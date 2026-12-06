@@ -1966,6 +1966,10 @@ void RSX_FUNC(SetTransferImage)(gcmContextData *context,u8 mode,u32 dstOffset,u3
 			u32 dstBlockOffset = bytesPerPixel*(dstLeft&~(BLOCK_SIZE - 1)) + dstPitch*dstTop;
 			u32 srcBlockOffset = bytesPerPixel*(srcX + x - dstX) + srcPitch*(srcY + y - dstY);
 			u32 safeDstBltWidth = (dstBltWidth < 16) ? 16 : (dstBltWidth + 1)&~1;
+			/* Real RSX mishandles a 1-row source image; the clip and out
+			   size above keep the real height, so only one extra source
+			   row is read and nothing extra is drawn. */
+			u32 safeDstBltHeight = (dstBltHeight < 2) ? 2 : dstBltHeight;
 			u32 destinOffset = dstOffset + dstBlockOffset;
 
 			RSX_CONTEXT_CURRENT_BEGIN(20);
@@ -1985,7 +1989,7 @@ void RSX_FUNC(SetTransferImage)(gcmContextData *context,u8 mode,u32 dstOffset,u3
 			RSX_CONTEXT_CURRENTP[13] = (1 << 20);
 			RSX_CONTEXT_CURRENTP[14] = (1 << 20);
 			RSX_CONTEXT_CURRENTP[15] = RSX_SUBCHANNEL_METHOD(6,NV03_SCALED_IMAGE_FROM_MEMORY_IMAGE_IN_SIZE,4);
-			RSX_CONTEXT_CURRENTP[16] = ((dstBltHeight << 16) | safeDstBltWidth);
+			RSX_CONTEXT_CURRENTP[16] = ((safeDstBltHeight << 16) | safeDstBltWidth);
 			RSX_CONTEXT_CURRENTP[17] = (srcPitch | (GCM_TRANSFER_ORIGIN_CORNER << 16) | (GCM_TRANSFER_INTERPOLATOR_NEAREST << 24));
 			RSX_CONTEXT_CURRENTP[18] = srcOffset + srcBlockOffset;
 			RSX_CONTEXT_CURRENTP[19] = 0;
