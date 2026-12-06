@@ -84,6 +84,10 @@ BUILDDIR		?=	$(CURDIR)/build
 	$(VERB) echo "" >> $(BUILDDIR)/$(basename $@).h
 	$(VERB) echo "#endif // __BUILD_INFO_H__" >> $(BUILDDIR)/$(basename $@).h
 #---------------------------------------------------------------------------------
+# keep compiled shaders: they are intermediates of %.vpo.o/%.fpo.o, and without
+# this make deletes them, forcing a rebuild with cgcomp (and the Cg Toolkit)
+.PRECIOUS: %.vpo %.fpo
+
 %.vpo: %.vcg
 	$(VERB) echo $(notdir $<)
 	$(VERB) $(CGCOMP) -v $(CGCFLAGS) $^ $@

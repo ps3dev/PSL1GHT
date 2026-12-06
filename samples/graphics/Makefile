@@ -1,7 +1,11 @@
-TARGETS := rsxtest rsxtest_spu cairo # jpgtest pngtest rsxTest rsxTestVP videoTest
+TARGETS := blitting cairo rsxtest rsxtest_dl rsxtest_flip rsxtest_spu rsxtest_tile videoTest
 
-all:
-	@for TARGET in $(TARGETS); do $(MAKE) --no-print-directory -C $$TARGET; done
+.PHONY: all clean $(TARGETS)
+
+all: $(TARGETS)
+
+$(TARGETS):
+	@$(MAKE) --no-print-directory -C $@
 
 clean:
-	@for TARGET in $(TARGETS); do $(MAKE) --no-print-directory -C $$TARGET clean; done
+	@for TARGET in $(TARGETS); do $(MAKE) --no-print-directory -C $$TARGET clean || exit 1; done
