@@ -14,24 +14,98 @@ jobs:
       id: slug
       run: |
         echo "sha_name=$(echo ${GITHUB_SHA} | cut -c1-8)" >> $GITHUB_ENV
-        sudo apt-get -y install autoconf automake bison flex gcc libelf-dev make texinfo patch wget zlib1g-dev libtool-bin bzip2 pkg-config
+        sudo apt-get update
+        sudo apt-get -y install autoconf automake bison flex gcc libelf-dev make texinfo patch wget zlib1g-dev libtool-bin bzip2 pkg-config libgmp-dev libssl-dev
 
       # using pre-compiled sdk
       # to do: replace toolchain link
     - name: Download PSL1GHT Toolchain
       run: |
-        curl -sL https://github.com/ps3dev/ps3toolchain/releases/download/2026-06-09/ps3dev-92534e60-ubuntu-latest.tar.gz | tar xvz -C ./
+        curl -sL https://github.com/ps3dev/ps3toolchain/releases/download/2026-06-09/ps3dev-92534e60-ubuntu-latest.tar.gz | tar xz -C ./
         echo "PS3DEV=${GITHUB_WORKSPACE}/ps3dev" >> $GITHUB_ENV
         echo "PSL1GHT=${GITHUB_WORKSPACE}/ps3dev" >> $GITHUB_ENV
 
+      # cgcomp loads libCg.so at runtime to compile the samples' .vcg/.fcg shaders.
+      # Cg Toolkit can't be redistributed, so fetch it from NVIDIA at build time.
+    - name: Install NVIDIA Cg Toolkit
+      run: |
+        mkdir -p "$RUNNER_TEMP/cg"
+        curl -sfL https://developer.download.nvidia.com/cg/Cg_3.1/Cg-3.1_April2012_x86_64.tgz | tar xz -C "$RUNNER_TEMP/cg"
+        test -f "$RUNNER_TEMP/cg/usr/lib64/libCg.so"
+        echo "LD_LIBRARY_PATH=$RUNNER_TEMP/cg/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> $GITHUB_ENV
+
     - name: Build PSL1GHT
       run: |
+        make install-ctrl
         make
-        7z a psl1ght.zip $PSL1GHT/bin
+        make install
+
+    - name: Build PSL1GHT samples
+      shell: bash
+      run: |
+        set -o pipefail
+        make -k -C samples 2>&1 | tee psl1ght-samples.log
+
+    - name: Validate sample outputs
+      shell: bash
+      run: |
+        set -euo pipefail
+        missing=0
+        for category in samples/*/; do
+          [ -f "${category}Makefile" ] || continue
+          # TARGETS := a b c # disabled d e
+          targets=$(sed -n 's/^TARGETS[[:space:]]*:=\([^#]*\).*/\1/p' "${category}Makefile")
+          for t in $targets; do
+            self="${category}${t}/${t}.self"
+            if [ -f "$self" ]; then
+              echo "ok      $self"
+            else
+              echo "MISSING $self"
+              missing=1
+            fi
+          done
+        done
+        exit $missing
 
     - name: Push package artifact
       uses: actions/upload-artifact@v4
       with:
         name: psl1ght-build_${{ env.sha_name }}
-        path: psl1ght.zip
+        # only what `make install` / `make install-ctrl` put into $PSL1GHT, not the toolchain
+        path: |
+          ${{ env.PSL1GHT }}/*_rules
+          ${{ env.PSL1GHT }}/bin/
+          ${{ env.PSL1GHT }}/ppu/include/
+          ${{ env.PSL1GHT }}/ppu/lib/
+          ${{ env.PSL1GHT }}/ppu/powerpc64-ps3-elf/lib/lv2*
+          ${{ env.PSL1GHT }}/spu/include/
+          ${{ env.PSL1GHT }}/spu/lib/
+          !${{ env.PSL1GHT }}/ppu/lib/gcc/
+          !${{ env.PSL1GHT }}/spu/lib/gcc/
+        if-no-files-found: error
+
+    - name: Push samples artifact
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: psl1ght-samples_${{ env.sha_name }}
+        path: |
+          psl1ght-samples.log
+          samples/*/*/*.self
+          samples/*/*/*.elf
+        if-no-files-found: error
+
+      # Compiled shaders for users without the Cg Toolkit (e.g. macOS arm64):
+      # extract into the PSL1GHT source tree and `make` skips cgcomp.
+    - name: Collect compiled shaders
+      run: |
+        mkdir -p "$RUNNER_TEMP/shaders"
+        find samples -path '*/build/*' \( -name '*.vpo' -o -name '*.fpo' \) -exec cp --parents {} "$RUNNER_TEMP/shaders/" \;
+        find "$RUNNER_TEMP/shaders" -type f | sort
+
+    - name: Push compiled shaders artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: psl1ght-shaders_${{ env.sha_name }}
+        path: ${{ runner.temp }}/shaders/
         if-no-files-found: error
