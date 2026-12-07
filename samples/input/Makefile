@@ -1,4 +1,4 @@
-TARGETS := eyesample # camera gemsample gemtest kbtest padtest
+TARGETS := camera eyesample gemsample gemtest kbtest padtest
 
 .PHONY: all clean $(TARGETS)
 

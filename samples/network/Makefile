@@ -1,4 +1,4 @@
-TARGETS := debugtest httptest ps3load # echoserv networktest
+TARGETS := debugtest echoserv httptest networktest ps3load
 
 .PHONY: all clean $(TARGETS)
 
