@@ -15,7 +15,7 @@
 int __attribute__((weak)) accept(int socket, struct sockaddr* address, socklen_t* address_len)
 {
 	s32 ret = 0;
-	socklen_t len;
+	socklen_t len = address_len ? *address_len : 0;
 	socklen_t *lenp = (address && address_len) ? &len : NULL;
 
 	ret = sysNetAccept(FD(socket),address,lenp);
@@ -68,7 +68,7 @@ ssize_t __attribute__((weak)) recv(int socket, void* buffer, size_t length, int 
 ssize_t __attribute__((weak)) recvfrom(int socket, void* buffer, size_t length, int flags,struct sockaddr* from, socklen_t* fromlen)
 {
 	s32 ret = 0;
-	socklen_t len;
+	socklen_t len = fromlen ? *fromlen : 0;
 	socklen_t *lenp = (from && fromlen) ? &len : NULL;
 
 	ret = sysNetRecvfrom(FD(socket),buffer,length,flags,from,lenp);
