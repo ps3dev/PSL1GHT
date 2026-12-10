@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <sys/memory.h>
 #include <io/camera.h>
+#include <io/move.h>
 #include <ppu-types.h>
 #include <../include/rsxutil.h>
 

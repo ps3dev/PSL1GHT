@@ -1,4 +1,4 @@
-TARGETS := audiosync # audiotest
+TARGETS := audiosync audiotest
 
 .PHONY: all clean $(TARGETS)
 
