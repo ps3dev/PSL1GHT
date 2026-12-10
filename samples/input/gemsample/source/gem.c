@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <malloc.h>
+#include <string.h>
 #include <io/move.h>
 #include <sys/memory.h>
 #include <ppu-types.h>
@@ -10,6 +12,7 @@
 #include <sys/systime.h>
 
 #include "../include/rsxutil.h"
+#include "../include/gemsample.h"
 
 #define SPURS_PREFIX_NAME "gemsample"
 
@@ -65,7 +68,7 @@ proccessGem (int t)
 
     case 0:
 
-      ret = gemUpdateStart (camread.buffer, camread.timestamp);
+      ret = gemUpdateStart ((void *) (u64) camread.buffer, camread.timestamp);
 
       if (ret != 0) {
 	printf ("Return from gemUpdateStart %X\n", ret);
@@ -73,7 +76,7 @@ proccessGem (int t)
       break;
     case 1:
 
-      ret = gemConvertVideoStart (camread.buffer);
+      ret = gemConvertVideoStart ((void *) (u64) camread.buffer);
 
       if (ret != 0) {
 	printf ("Return from gemConvertVideoStart %X\n", ret);
@@ -114,7 +117,7 @@ initSpurs ()
   printf ("sysSpuInitialize return %d\n", ret);
 
   ret = sysThreadGetId (&ppu_thread_id);
-  printf ("sysThreadGetId return %d ppu_thread_id %x\n", ret, ppu_thread_id);
+  printf ("sysThreadGetId return %d ppu_thread_id %lx\n", ret, ppu_thread_id);
 
   ret = sysThreadGetPriority (ppu_thread_id, &ppu_prio);
   printf ("sysThreadGetPriority return %d ppu_prio %d\n", ret, ppu_prio);
@@ -183,7 +186,7 @@ initSpurs ()
     printf ("SPU Number:%d\tSPU Thread ID:%x\n", i, info.spuThreads[i]);
   }
   printf ("SPURS initialized correctly!!!\n");
-
+  return 0;
 }
 
 int
@@ -259,7 +262,7 @@ initGem ()
   initAttributeGem (&gem_attr, 1, gem_memory, spurs, gem_spu_priorities);
 
   printf
-      ("calling GemInit with GemAttribute structure version=%d max_connect=%d spurs=%X memory_ptr=%X  \n",
+      ("calling GemInit with GemAttribute structure version=%d max_connect=%d spurs=%p memory_ptr=%p  \n",
       gem_attr.version, gem_attr.max, gem_attr.spurs, gem_attr.memory);
   ret = gemInit (&gem_attr);
   printf ("return from GemInit %X \n", ret);
@@ -414,5 +417,5 @@ getImageState ()
   printf (" projectiony  [%f]\n", imgState.projectiony);
   printf (" distance  [%f]\n", imgState.distance);
   printf ("visible=%d r_valid=%d\n", imgState.visible, imgState.r_valid);
-  printf ("tiemestamp=%Ld\n", imgState.frame_time);
+  printf ("tiemestamp=%ld\n", imgState.frame_time);
 }

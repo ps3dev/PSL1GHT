@@ -1,4 +1,4 @@
-TARGETS := msgdialog osk threadtest # save
+TARGETS := msgdialog osk save threadtest
 
 .PHONY: all clean $(TARGETS)
 
