@@ -111,14 +111,11 @@ int def(u8 *source, int source_size, u8 **dest, int* dest_size) {
 void init_Self_Shdr(Self_Shdr* hdr) {
   set_u32(&(hdr->s_magic), 0x53434500);
   set_u32(&(hdr->s_hdrversion), 2);
-#ifdef SPRX
-  // on 3.41
-  //set_u16(&(hdr->s_flags), 4);
-  // on 3.55
-  set_u16(&(hdr->s_flags), 7);
-#else
+  // s_flags is the key revision. SPRX mode used to write 7 (the 3.55 revision)
+  // while encrypting with KEY() = the revision-1 appold keys, so loaders looking
+  // the key up by revision could not decrypt it (found by PS3DK). Every mode
+  // here signs with revision-1 keys, so every mode writes 1.
   set_u16(&(hdr->s_flags), 1);
-#endif
   set_u16(&(hdr->s_hdrtype), 1);
 }
 

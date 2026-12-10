@@ -46,7 +46,8 @@ VPATH :=	$(BASEDIR)
 
 #---------------------------------------------------------------------------------
 OBJS		:= \
-			crt0.o crt1.o lv2-crti.o lv2-crtn.o lv2-sprx.o
+			crt0.o crt1.o lv2-crti.o lv2-crtn.o lv2-sprx.o \
+			lv2-prx-crt.o
 
 all: ppu
 
@@ -62,6 +63,7 @@ install: all
 #---------------------------------------------------------------------------------
 	@cp -frv $(CURDIR)/ppu/lv2-*.o $(PS3DEV)/ppu/ppu/lib
 	@cp -frv $(CURDIR)/lv2.ld $(PS3DEV)/ppu/ppu/lib
+	@cp -frv $(CURDIR)/lv2-prx.ld $(PS3DEV)/ppu/ppu/lib
 
 .PHONY: crts ppu install
 

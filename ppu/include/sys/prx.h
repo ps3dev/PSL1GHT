@@ -2,11 +2,10 @@
  \brief dynamic libraries.
 */
 
-#ifndef __LV2_PRX_H__
-#define __LV2_PRX_H__
+#ifndef __SYS_PRX_H__
+#define __SYS_PRX_H__
 
 #include <ppu-types.h>
-#include <lv2/prx.h>
 
 
 #ifdef __cplusplus
@@ -123,6 +122,11 @@ typedef struct sys_prx_module_info_t {
 #ifdef __cplusplus
 	}
 #endif
+
+/* The sysPrx* prototypes live in lv2/prx.h and use the types above, so it is
+   included after them. lv2/prx.h includes this file first, so either include
+   order sees the types before the prototypes. */
+#include <lv2/prx.h>
 
 #endif
 

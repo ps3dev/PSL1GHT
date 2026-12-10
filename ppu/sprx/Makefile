@@ -24,6 +24,8 @@ all:
 	@$(MAKE) -C libfontFT --no-print-directory
 	
 install:
+	@[ -d $(PSL1GHT)/ppu/share/prx-stub ] || mkdir -p $(PSL1GHT)/ppu/share/prx-stub
+	@cp -fv common/exports.S common/libexport.c $(PSL1GHT)/ppu/share/prx-stub
 	@$(MAKE) -C libio install --no-print-directory
 	@$(MAKE) -C liblv2 install --no-print-directory
 	@$(MAKE) -C liblv2dbg install --no-print-directory

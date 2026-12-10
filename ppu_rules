@@ -72,6 +72,63 @@ BUILDDIR		?=	$(CURDIR)/build
 	$(VERB) cp $@ $(basename $@).gnpdrm.pkg
 	$(VERB) $(PACKAGE_FINALIZE) $(basename $@).gnpdrm.pkg
 
+#---------------------------------------------------------------------------------
+# PRX modules (loadable with sysPrxLoadModule / sysPrxStartModule)
+#
+#   $(OUTPUT).prx:  $(OFILES)          link with lv2-prx.ld, then prxgen build + check
+#   $(OUTPUT).sprx: $(OUTPUT).prx      signed .sprx and fake-signed .fake.sprx
+#   lib$(TARGET).a: $(OUTPUT).prx      importer stub library, from the module's exports:
+#   	$(prx_stub)
+#
+# Module identity comes from SYS_MODULE_INFO in the sources (<sys/moduleexport.h>);
+# MODULE_NAME, MODULE_VERSION (major.minor) and MODULE_ATTRIBUTES override it
+# (they must agree when both are given).  Exports are declared in an exports.S
+# with <sys/prx_module.h>.  The linked ELF is kept as $(OUTPUT).prx.elf.
+#---------------------------------------------------------------------------------
+PRXGEN			:=	prxgen$(POSTFIX)
+SELF_SPRX		:=	make_sprx
+PRX_LDSCRIPT	?=	$(PS3DEV)/ppu/ppu/lib/lv2-prx.ld
+PRX_CRT			?=	$(PS3DEV)/ppu/ppu/lib/lv2-prx-crt.o
+PRX_LDFLAGS		:=	-nostartfiles -Wl,-q -Wl,--no-toc-optimize -T $(PRX_LDSCRIPT)
+PRX_STUB_SRC	?=	$(PSL1GHT)/ppu/share/prx-stub
+PRXGEN_FLAGS	=	$(if $(MODULE_NAME),--name $(MODULE_NAME)) \
+					$(if $(MODULE_VERSION),--version $(MODULE_VERSION)) \
+					$(if $(MODULE_ATTRIBUTES),--attributes $(MODULE_ATTRIBUTES))
+
+%.prx:
+	$(VERB) echo linking ... $(notdir $*).prx.elf
+	$(VERB) $(LD) $^ $(PRX_CRT) $(PRX_LDFLAGS) $(LDFLAGS) $(LIBPATHS) $(LIBS) -o $*.prx.elf
+	$(VERB) echo building prx ... $(notdir $@)
+	$(VERB) mkdir -p $(BUILDDIR)
+	$(VERB) $(PRXGEN) build $*.prx.elf -o $@ -q $(PRXGEN_FLAGS)
+	$(VERB) $(PRXGEN) check $@ > $(BUILDDIR)/$(notdir $*).prx.check || \
+		{ cat $(BUILDDIR)/$(notdir $*).prx.check; rm -f $@; exit 1; }
+
+%.sprx: %.prx
+	$(VERB) echo CEX sprx ... $(notdir $@)
+	$(VERB) $(SELF_SPRX) $< $@
+	$(VERB) $(FSELF) $< $(basename $@).fake.sprx
+
+# Stub library an importer links to call the module: exports.h and config.h are
+# generated from the built module (prxgen exports), then compiled with the
+# PSL1GHT stub sources.  Set PRX_LIBRARY when the module exports more than one
+# library.
+define prx_stub
+	$(VERB) echo stub library ... $(notdir $@)
+	$(VERB) mkdir -p $(BUILDDIR)/prxstub
+	$(VERB) $(PRXGEN) exports $< -o $(BUILDDIR)/prxstub/exports.h --config $(BUILDDIR)/prxstub/config.h \
+		$(if $(PRX_LIBRARY),--library $(PRX_LIBRARY))
+	$(VERB) $(CC) $(MACHDEP) -mcpu=cell -mregnames -D__ASSEMBLY__ -Wa,-mcell -iquote $(BUILDDIR)/prxstub \
+		$(LIBPSL1GHT_INC) -c $(PRX_STUB_SRC)/exports.S -o $(BUILDDIR)/prxstub/exports.o
+	$(VERB) $(CC) -w -iquote $(BUILDDIR)/prxstub $(LIBPSL1GHT_INC) -S -m32 $(PRX_STUB_SRC)/libexport.c \
+		-o $(BUILDDIR)/prxstub/libexport.s
+	$(VERB) $(CC) -c $(BUILDDIR)/prxstub/libexport.s -o $(BUILDDIR)/prxstub/libexport.o
+	$(VERB) $(PREFIX)ld -r $(BUILDDIR)/prxstub/exports.o $(BUILDDIR)/prxstub/libexport.o -o $(BUILDDIR)/prxstub/sprx.o
+	$(VERB) rm -f $@
+	$(VERB) $(AR) -rc $@ $(BUILDDIR)/prxstub/sprx.o
+endef
+
+#---------------------------------------------------------------------------------
 %.info: Makefile
 	$(VERB) echo "Generating $(basename $@).h"
 	$(VERB) mkdir -p $(BUILDDIR)
