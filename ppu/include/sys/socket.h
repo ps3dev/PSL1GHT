@@ -7,6 +7,7 @@
 
 #include <ppu-lv2.h>
 #include <net/socket.h>
+#include <sys/time.h>
 
 #ifdef __cplusplus
 extern "C" {

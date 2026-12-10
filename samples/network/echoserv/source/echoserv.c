@@ -112,8 +112,8 @@ int main(int argc, char *argv[]) {
 
 		/*  Close the connected socket  */
 
-		if ( closesocket(conn_s) < 0 ) {
-			fprintf(stderr, "ECHOSERV: Error calling closesocket()\n");
+		if ( close(conn_s) < 0 ) {
+			fprintf(stderr, "ECHOSERV: Error calling close()\n");
 			exit(EXIT_FAILURE);
 		}
 
