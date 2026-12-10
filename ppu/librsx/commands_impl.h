@@ -2261,7 +2261,7 @@ void RSX_FUNC(SetTimeStamp)(gcmContextData *context,u32 index)
 	RSX_CONTEXT_CURRENT_BEGIN(2);
 
 	RSX_CONTEXT_CURRENTP[0] = RSX_METHOD(NV40TCL_QUERY_GET,1);
-	RSX_CONTEXT_CURRENTP[2] = (((index << 4)&0x0fffffff) | 0x10000000);
+	RSX_CONTEXT_CURRENTP[1] = (((index << 4)&0x0fffffff) | 0x10000000);
 
 	RSX_CONTEXT_CURRENT_END(2);
 }
