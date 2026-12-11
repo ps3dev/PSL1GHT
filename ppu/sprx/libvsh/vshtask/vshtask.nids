@@ -1,0 +1,6 @@
+# XMB tasks ("vshtask").  Export names unknown; NIDs from ArtemisPS3
+# ArtemisPS3-PRX/inc/vshtask.h (MIT, https://github.com/Dnawrkshp/ArtemisPS3),
+# also listed on psdevwiki's VSH Exports page.
+#
+# Show a notification in the XMB: vshtask_notify(0, "text").
+vshtask_notify 0xA02D46E7

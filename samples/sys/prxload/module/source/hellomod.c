@@ -1,9 +1,11 @@
 /*
  * hellomod - the module half of the prxload sample.
  *
- * A PRX module cannot use thread-local storage, so it avoids newlib (errno,
- * malloc and stdio all reach it); only TLS-free code and lv2 imports.
+ * Shows a module's entry points, a static constructor (run before
+ * module_start), newlib (snprintf; the build links the module's newlib
+ * support automatically) and an lv2 import.
  */
+#include <stdio.h>
 #include <sys/moduleexport.h>
 #include <lv2/systime.h>
 
@@ -13,6 +15,13 @@ SYS_MODULE_STOP(hellomod_stop);
 
 static int started;
 static int calls;
+static int constructed;
+
+/* Static constructors and C++ static objects run before module_start. */
+__attribute__((constructor)) static void hellomod_init(void)
+{
+	constructed = 1;
+}
 
 int hellomod_start(size_t args, void *argp)
 {
@@ -30,21 +39,15 @@ int hellomod_stop(size_t args, void *argp)
 /* Exported: writes a greeting into buf and returns its length. */
 int hellomod_greet(char *buf, int size)
 {
-	static const char text[] = "Hello from a PRX module!";
-	int i;
-
 	calls++;
-	for (i = 0; i < size - 1 && text[i]; i++)
-		buf[i] = text[i];
-	if (size > 0)
-		buf[i] = 0;
-	return i;
+	return snprintf(buf, size, "Hello from a %s module!", "PRX");
 }
 
-/* Exported: how many times hellomod_greet ran; -1 if module_start did not run. */
+/* Exported: how many times hellomod_greet ran; -1 if the constructor or
+   module_start did not run. */
 int hellomod_calls(void)
 {
-	return started ? calls : -1;
+	return started && constructed ? calls : -1;
 }
 
 /* Exported: the module can call lv2 like any program (an import of sysPrxForUser). */

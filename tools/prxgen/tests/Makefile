@@ -3,7 +3,7 @@
 # `make check' in tools/prxgen runs this first, so the tests always exercise the
 # installed toolchain and the current PRX crt/linker script.
 #
-#   make -C tools/prxgen/tests fixtures      (needs PS3DEV; PSL1GHT optional)
+#   make -C tools/prxgen/tests fixtures      (needs PS3DEV; PSL1GHT defaults to it)
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 
@@ -11,6 +11,7 @@ ifeq ($(strip $(PS3DEV)),)
 $(error "Please set PS3DEV in your environment. export PS3DEV=<path>")
 endif
 
+PSL1GHT	?= $(PS3DEV)
 ROOT	:= $(CURDIR)/../../..
 CC	:= $(PS3DEV)/ppu/bin/ppu-gcc
 INC	:= -I$(ROOT)/ppu/include -I$(PSL1GHT)/ppu/include
@@ -20,7 +21,10 @@ OUT	:= out/fixtures
 TMP	:= out/obj
 
 fixtures: $(TMP) $(OUT)
-	$(CC) $(INC) -c $(ROOT)/ppu/crt/lv2-prx-crt.S -o $(TMP)/crt.o
+	$(CC) $(INC) -c $(ROOT)/ppu/crt/lv2-prx-crt.S -o $(TMP)/crt-asm.o
+	$(CC) $(CFLAGS) -c $(ROOT)/ppu/crt/lv2-prx-init.c -o $(TMP)/crt-init.o
+	$(PS3DEV)/ppu/bin/ppu-ld -r $(TMP)/crt-asm.o $(TMP)/crt-init.o -o $(TMP)/crt.o
+	$(CC) $(CFLAGS) -c $(ROOT)/ppu/crt/lv2-prx-libc.c -o $(TMP)/crt-libc.o
 	$(CC) $(CFLAGS) -c src/mod.c -o $(TMP)/mod.o
 	$(CC) $(INC) -c src/exports.S -o $(TMP)/exports.o
 	$(CC) $(PRXLD) $(TMP)/mod.o $(TMP)/exports.o $(TMP)/crt.o -o $(OUT)/good.elf
@@ -30,7 +34,11 @@ fixtures: $(TMP) $(OUT)
 	$(CC) $(PRXLD) $(TMP)/small.o $(TMP)/small_exports.o $(TMP)/crt.o -o $(OUT)/small.elf
 	$(CC) $(CFLAGS) -c src/tls.c -o $(TMP)/tls.o
 	$(CC) $(PRXLD) $(TMP)/tls.o $(TMP)/crt.o -o $(OUT)/tls.elf
-	$(PS3DEV)/ppu/bin/ppu-strip -g $(OUT)/good.elf $(OUT)/noq.elf $(OUT)/tls.elf $(OUT)/small.elf
+	$(CC) $(CFLAGS) -c src/libc.c -o $(TMP)/libc.o
+	$(CC) $(PRXLD) $(TMP)/libc.o $(TMP)/crt.o $(TMP)/crt-libc.o -L$(PSL1GHT)/ppu/lib -lrt -llv2 -o $(OUT)/libc.elf
+	$(CC) $(PRXLD) $(TMP)/libc.o $(TMP)/crt.o -L$(PSL1GHT)/ppu/lib -lrt -llv2 -o $(OUT)/libc-nolibc.elf
+	$(PS3DEV)/ppu/bin/ppu-strip -g $(OUT)/good.elf $(OUT)/noq.elf $(OUT)/tls.elf $(OUT)/small.elf \
+		$(OUT)/libc.elf $(OUT)/libc-nolibc.elf
 
 $(TMP) $(OUT):
 	@mkdir -p $@

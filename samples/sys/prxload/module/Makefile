@@ -5,8 +5,9 @@
 #   lib$(TARGET).a                stub library an application links to call the module
 #
 # Identity (name, version) comes from SYS_MODULE_INFO in source/module.c, exports
-# from source/exports.S.  Limits: no thread-local storage (so no errno, malloc or
-# stdio from newlib), and static constructors are not run.
+# from source/exports.S.  Static constructors run before module_start; newlib
+# (malloc, stdio, errno) works, with a module heap set by SYS_MODULE_HEAP_SIZE.
+# No thread-local storage (__thread).
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------

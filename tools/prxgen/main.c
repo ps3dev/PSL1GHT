@@ -23,6 +23,11 @@ static void usage(FILE *f)
 		"                 [--config <config.h>]\n"
 		"      Print the export table as a stub-library exports.h (default) or YAML;\n"
 		"      --config also writes the stub library's config.h (ppu/sprx/common).\n"
+		"  prxgen nid <name>...\n"
+		"      Print the NID computed from each function name.\n"
+		"  prxgen nids <list.nids> [-o <exports.h>]\n"
+		"      Turn a list of names (NIDs computed) and explicit `name 0xNID' entries\n"
+		"      into a stub-library exports.h; see ppu/sprx/libvsh for the format.\n"
 		"  prxgen --version | --help\n",
 		PRXGEN_VERSION);
 }
@@ -60,6 +65,20 @@ int main(int argc, char **argv)
 	if (!strcmp(cmd, "--version") || !strcmp(cmd, "-V")) {
 		printf("prxgen %s\n", PRXGEN_VERSION);
 		return 0;
+	}
+
+	if (!strcmp(cmd, "nid"))
+		return cmd_nid(argc - 2, argv + 2);
+	if (!strcmp(cmd, "nids")) {
+		const char *input = NULL, *output = NULL;
+		for (i = 2; i < argc; i++) {
+			if (!strcmp(argv[i], "-o") || !strcmp(argv[i], "--output")) output = need(argc, argv, &i);
+			else if (argv[i][0] == '-') die("nids: unknown option %s", argv[i]);
+			else if (!input) input = argv[i];
+			else die("nids: more than one input");
+		}
+		if (!input) die("nids: missing input list");
+		return cmd_nids(input, output);
 	}
 
 	if (!strcmp(cmd, "build")) {

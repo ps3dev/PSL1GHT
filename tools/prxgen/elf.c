@@ -108,6 +108,7 @@ void elf_parse(Elf *elf, uint8_t *data, size_t size, const char *path)
 		for (j = 0; j < n; j++) {
 			const uint8_t *b = data + st->sh_offset + j * SYM_SIZE;
 			elf->syms[j].name = safe_cstr(data, size, str->sh_offset + rd32(b));
+			elf->syms[j].st_bind = b[4] >> 4;
 			elf->syms[j].st_shndx = rd16(b + 6);
 			elf->syms[j].st_value = rd64(b + 8);
 		}

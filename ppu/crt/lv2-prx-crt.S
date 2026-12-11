@@ -20,9 +20,12 @@
  *      range end.
  *
  *   3. Weak default module_start / module_stop returning SYS_PRX_RESIDENT (0),
- *      and the nameless management export record (attributes 0x8000) carrying
- *      both, plus the module_info variable that shipped modules export from
- *      the same record.  Defining either function in C overrides the default.
+ *      and the nameless management export record (attributes 0x8000), plus
+ *      the module_info variable that shipped modules export from the same
+ *      record.  Defining either function in C overrides the default.  The
+ *      record's start/stop entries point at __psl1ght_prx_start/_stop
+ *      (lv2-prx-init.c, linked into the same lv2-prx-crt.o), which run the
+ *      module's constructors and destructors around module_start/module_stop.
  *
  * Function addresses in export records point at descriptor + 16: the third
  * doubleword of a 24-byte .opd entry, which prxgen fills with the 32-bit
@@ -126,8 +129,8 @@ module_stop:
 	.section ".rodata.sceExportAddr","a"
 	.align 2
 .Lprx_mgmt_addrs:
-	.long module_start + 16           /* -> 32-bit {code, toc} in the descriptor */
-	.long module_stop + 16
+	.long __psl1ght_prx_start + 16    /* -> 32-bit {code, toc} in the descriptor; */
+	.long __psl1ght_prx_stop + 16     /*    these call module_start / module_stop */
 	.long __sys_prx_module_info       /* -> the block in section 1 */
 .Lprx_mgmt_addrs_end:
 

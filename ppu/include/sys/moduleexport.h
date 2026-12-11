@@ -30,6 +30,11 @@
      unit and take (size_t args, void *argp).  In C++ declare it extern "C".
      Defining module_start / module_stop directly is equivalent.
 
+ SYS_MODULE_HEAP_SIZE(bytes)
+     Size of the module's malloc heap when it uses newlib (default 256 KB,
+     rounded up to 64 KB).  It is allocated on the first malloc and freed
+     when the module stops.  Use it once per module, at file scope.
+
  SYS_MODULE_EXIT(fn), SYS_MODULE_STOP_LEVEL(level)
      Not supported: using them fails to compile rather than producing a
      module that silently ignores them.
@@ -99,6 +104,16 @@
 
 #define SYS_MODULE_START(fn) __PSL1GHT_MODEXP_BIND(module_start, fn)
 #define SYS_MODULE_STOP(fn)  __PSL1GHT_MODEXP_BIND(module_stop, fn)
+
+#if defined(__cplusplus)
+#define __PSL1GHT_MODEXP_EXTERN extern "C"
+#else
+#define __PSL1GHT_MODEXP_EXTERN extern
+#endif
+
+#define SYS_MODULE_HEAP_SIZE(bytes)                                            \
+    __PSL1GHT_MODEXP_EXTERN unsigned int __psl1ght_prx_heap_size;              \
+    unsigned int __psl1ght_prx_heap_size = (bytes)
 
 #define SYS_MODULE_EXIT(fn)                                                    \
     __PSL1GHT_MODEXP_ASSERT(0, "SYS_MODULE_EXIT is not supported: modules "    \

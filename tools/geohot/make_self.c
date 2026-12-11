@@ -364,6 +364,13 @@ void write_self_file_in_memory() {
   }
 }
 
+/* --pad: append zeros so the file is at least header_len + data_len (the SCE
+   header's 0x10 and 0x18 fields; data_len is the input ELF's size).  The
+   signature does not cover the tail.  HEN and Cobra refuse a VSH plugin
+   shorter than that (a guard against truncated uploads), which a compressed
+   or section-less module always is. */
+static int pad_to_elf_size = 0;
+
 int main(int argc, char* argv[]) {
   int i;
   u8 ecount_buf[0x10], iv[0x10];
@@ -381,10 +388,13 @@ int main(int argc, char* argv[]) {
   }
 #else
   if(argc < 3) {
-    printf("usage: %s input.elf output.self\n", argv[0]);
+    printf("usage: %s input.elf output.self [--pad]\n", argv[0]);
+    printf("  --pad  pad the output to header + ELF size (needed for VSH plugins)\n");
     return 1;
   }
 #endif
+  for(i = 3; i < argc; i++)
+    if(!strcmp(argv[i], "--pad")) pad_to_elf_size = 1;
 
 // init randomness
   gmp_randinit_default(r_state);
@@ -571,6 +581,12 @@ int main(int argc, char* argv[]) {
 // write the output self
   FILE *output_self_file = fopen(argv[2], "wb");
   fwrite(output_self_data, 1, running_size, output_self_file);
+  if(pad_to_elf_size) {
+    u64 want = get_u64(&(output_self_header.s_shsize)) + (u64)input_elf_len;
+    u64 have = running_size;
+    for(; have < want; have++) fputc(0, output_self_file);
+    printf("padded to 0x%llx bytes\n", (unsigned long long)have);
+  }
   fclose(output_self_file);
   return 0;
 }

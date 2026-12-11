@@ -57,8 +57,11 @@
  * lib*.a stub archives link into a module unchanged.
  *
  * TLS (.tdata/.tbss) is placed rather than discarded, so prxgen can refuse a
- * module that uses it.  Constructors (.ctors/.init_array) are placed but not
- * run: module_start does not call them yet.
+ * module that uses it.  Constructors and destructors (.preinit_array,
+ * .init_array, .fini_array, .ctors, .dtors) are run by the crt's entry
+ * wrappers (lv2-prx-init.c) around module_start / module_stop; the
+ * __psl1ght_prx_ctors/dtors symbols mark the .ctors/.dtors contents, since
+ * there is no crtbegin/crtend list head.
  */
 
 OUTPUT_FORMAT("elf64-powerpc", "elf64-powerpc", "elf64-powerpc")
@@ -167,18 +170,22 @@ SECTIONS
 		PROVIDE_HIDDEN (__fini_array_end = .);
 	}
 	.ctors          : {
+		PROVIDE_HIDDEN (__psl1ght_prx_ctors_start = .);
 		KEEP (*crtbegin.o(.ctors))
 		KEEP (*crtbegin?.o(.ctors))
 		KEEP (*(EXCLUDE_FILE (*crtend.o *crtend?.o ) .ctors))
 		KEEP (*(SORT(.ctors.*)))
 		KEEP (*(.ctors))
+		PROVIDE_HIDDEN (__psl1ght_prx_ctors_end = .);
 	}
 	.dtors          : {
+		PROVIDE_HIDDEN (__psl1ght_prx_dtors_start = .);
 		KEEP (*crtbegin.o(.dtors))
 		KEEP (*crtbegin?.o(.dtors))
 		KEEP (*(EXCLUDE_FILE (*crtend.o *crtend?.o ) .dtors))
 		KEEP (*(SORT(.dtors.*)))
 		KEEP (*(.dtors))
+		PROVIDE_HIDDEN (__psl1ght_prx_dtors_end = .);
 	}
 	.jcr            : { KEEP (*(.jcr)) }
 	.data.rel.ro : { *(.data.rel.ro.local*) *(.data.rel.ro*) }

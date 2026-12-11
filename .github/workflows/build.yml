@@ -63,7 +63,10 @@ jobs:
         make install
 
     - name: Test prxgen
-      run: make -C tools/prxgen check
+      run: |
+        make -C tools/prxgen check
+        # libvsh's committed exports.h must match its .nids lists
+        make -C ppu/sprx/libvsh check PRXGEN="$PS3DEV/bin/prxgen"
 
     - name: Build PSL1GHT samples
       shell: bash
@@ -103,6 +106,15 @@ jobs:
           if [ -f "$d/$f" ]; then echo "ok      $d/$f"; else echo "MISSING $d/$f"; exit 1; fi
         done
         "$PS3DEV/bin/prxgen" check "$d/hellomod.prx"
+
+      # VSH plugins: the template links -nostdlib against libvsh.
+    - name: Build VSH plugin template
+      shell: bash
+      run: |
+        set -euo pipefail
+        make -C templates/vsh-plugin
+        "$PS3DEV/bin/prxgen" check templates/vsh-plugin/vsh-plugin.prx
+        test -f templates/vsh-plugin/vsh-plugin.sprx
 
     - name: Push package artifact
       uses: actions/upload-artifact@v4

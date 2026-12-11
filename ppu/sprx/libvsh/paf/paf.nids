@@ -1,0 +1,13 @@
+# PhyreEngine Application Framework ("paf"): the XMB's UI framework.  NIDs
+# are computed from the C++ names.
+#
+# paf::View::Find(const char *name): the loaded XMB plugin (view) called name,
+# for example "system_plugin".
+paf_view_find = _ZN3paf4View4FindEPKc
+#
+# paf::View::GetInterface(int id) const: the plugin's interface `id' (an XMB
+# plugin's function table); the first argument is the view from
+# paf_view_find.  Name from PS3GhidraScripts' nids.txt (via
+# github.com/Fancy2209/Cell-Headers); it hashes to the NID ArtemisPS3 and
+# psdevwiki list for this function, 0x23AFB290.
+paf_plugin_get_interface = _ZNK3paf4View12GetInterfaceEi

@@ -1,0 +1,13 @@
+# The XMB's main module ("vshmain").
+#
+# vsh::GetCooperationMode(): what is running: 0 the XMB, 1 a PS3 game, 2 the
+# video player, 3 PS1/PSP emulation.  Name from PS3GhidraScripts' nids.txt
+# (via github.com/Fancy2209/Cell-Headers); it hashes to the NID ArtemisPS3 and
+# psdevwiki list for this function, 0xEB757101.
+vshmain_get_running_mode = _ZN3vsh18GetCooperationModeEv
+#
+# The process id of the running game.  Export name unknown; NID from
+# ArtemisPS3 ArtemisPS3-PRX/inc/vshmain.h (MIT,
+# https://github.com/Dnawrkshp/ArtemisPS3), also listed on psdevwiki's
+# VSH Exports page.
+vshmain_get_game_process_id 0x0624D3AE

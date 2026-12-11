@@ -108,6 +108,7 @@ typedef struct {
 
 typedef struct {
 	const char *name;
+	uint8_t st_bind;	/* STB_LOCAL 0, STB_GLOBAL 1, STB_WEAK 2 */
 	uint16_t st_shndx;
 	uint64_t st_value;
 } Sym;
@@ -234,5 +235,11 @@ typedef struct {
 int cmd_build(const BuildOptions *opts);
 int cmd_check(const char *input);
 int cmd_exports(const char *input, const char *output, const char *library, int yaml, const char *config);
+
+/* ---- nid.c --------------------------------------------------------------- */
+
+uint32_t nid_of(const char *name);
+int cmd_nid(int argc, char **argv);
+int cmd_nids(const char *input, const char *output);
 
 #endif

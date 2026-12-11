@@ -28,7 +28,7 @@ ifneq (,$(findstring CYGWIN,$(UNAME)))
 endif
 
 TARGET		:= prxgen$(POSTFIX)
-CFILES		:= main.c util.c elf.c module.c reloc.c build.c check.c exports.c
+CFILES		:= main.c util.c elf.c module.c reloc.c build.c check.c exports.c nid.c
 HFILES		:= prxgen.h
 
 CC			?= gcc

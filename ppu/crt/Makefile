@@ -47,7 +47,7 @@ VPATH :=	$(BASEDIR)
 #---------------------------------------------------------------------------------
 OBJS		:= \
 			crt0.o crt1.o lv2-crti.o lv2-crtn.o lv2-sprx.o \
-			lv2-prx-crt.o
+			lv2-prx-crt.o lv2-prx-libc.o
 
 all: ppu
 
@@ -70,6 +70,19 @@ install: all
 #---------------------------------------------------------------------------------
 crts: $(OBJS)
 	  @$(LD) -r crt0.o crt1.o -o lv2-crt0.o
+
+# The PRX crt is one object: the entry points and export/import record
+# framing (lv2-prx-crt.S) plus the C module runtime (lv2-prx-init.c).
+prx-crt-asm.o: lv2-prx-crt.S
+	@echo $(notdir $<)
+	@$(CC) $(ASFLAGS) -c $< -o $@
+
+prx-crt-init.o: lv2-prx-init.c
+	@echo $(notdir $<)
+	@$(CC) $(CFLAGS) -c $< -o $@
+
+lv2-prx-crt.o: prx-crt-asm.o prx-crt-init.o
+	@$(LD) -r $^ -o $@
 #---------------------------------------------------------------------------------
 
 #---------------------------------------------------------------------------------

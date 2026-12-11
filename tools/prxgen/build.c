@@ -80,11 +80,23 @@ int cmd_build(const BuildOptions *o)
 	/* A module has no TLS: the loader accepts no PT_TLS segment. */
 	if (section_size(&elf, ".tdata") || section_size(&elf, ".tbss"))
 		die("the module uses thread-local storage (.tdata/.tbss is not empty), which a PRX cannot "
-		    "have. Common cause: newlib's errno/reentrancy (__getreent) pulled in by malloc, stdio "
-		    "or errno; use lv2 system calls or TLS-free code in modules.");
-	if (section_size(&elf, ".ctors") || section_size(&elf, ".init_array") || section_size(&elf, ".preinit_array"))
-		warnx("the module has static constructors (.ctors/.init_array); the PRX crt does not run "
-		      "them, so C++ static objects and __attribute__((constructor)) code will not execute");
+		    "have. Look for __thread / thread_local variables in the module or a library it links. "
+		    "(newlib's own TLS, __getreent, is replaced by lv2-prx-crt.o; if it is still pulled in, "
+		    "the module was not linked with lv2-prx-crt.o.)");
+
+	/* newlib reaches the system through its __syscalls table, which only
+	   lv2-prx-libc.o fills in for a module: without it the first malloc, printf
+	   or lock calls address 0. */
+	{
+		const Sym *sc = elf_symbol(&elf, "__syscalls");
+		const Sym *fini = elf_symbol(&elf, "__psl1ght_prx_libc_fini");
+
+		if (sc && sc->st_shndx != 0 && (!fini || fini->st_bind != 1))
+			die("the module uses newlib (it contains newlib's __syscalls table) but was not linked "
+			    "with lv2-prx-libc.o, which fills that table in: its first malloc, printf, file or "
+			    "lock call would jump to address 0. Link lv2-prx-libc.o and -lrt after the module's "
+			    "objects (ppu_rules does this automatically).");
+	}
 
 	loc = locate_module_info(&elf);
 	seg0 = &elf.phdrs[0];
