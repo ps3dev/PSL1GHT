@@ -93,13 +93,13 @@ jobs:
         exit $missing
 
       # PRX modules: the prxload sample also builds the hellomod module, its
-      # signed and fake-signed containers and its stub library.
+      # signed .sprx container and its stub library.
     - name: Validate PRX sample
       shell: bash
       run: |
         set -euo pipefail
         d=samples/sys/prxload
-        for f in hellomod.prx hellomod.sprx hellomod.fake.sprx module/libhellomod.a; do
+        for f in hellomod.prx hellomod.sprx module/libhellomod.a; do
           if [ -f "$d/$f" ]; then echo "ok      $d/$f"; else echo "MISSING $d/$f"; exit 1; fi
         done
         "$PS3DEV/bin/prxgen" check "$d/hellomod.prx"

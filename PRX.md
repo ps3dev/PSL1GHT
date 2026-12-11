@@ -21,8 +21,8 @@ that loads it and calls it. `templates/prx` is a starting point for a module.
    - `mymodule.prx`: the module;
    - `libmymodule.a`: the stub library a program links to call the module.
 
-   `make sprx` also builds `mymodule.sprx` (signed) and `mymodule.fake.sprx`
-   (fake-signed).
+   `make sprx` also builds `mymodule.sprx`, the signed module for consoles.
+   There is no fake-signed module: see the warning below.
 
 2. In the program that uses the module, link the stub library:
 
@@ -38,7 +38,8 @@ that loads it and calls it. `templates/prx` is a starting point for a module.
    extern int mymodule_add(int a, int b);
 
    s32 modres;
-   sysPrxId id = sysPrxLoadModule("/app_home/mymodule.prx", 0, NULL);
+   /* the module's full path; see step 3 */
+   sysPrxId id = sysPrxLoadModule("/dev_hdd0/game/MYAPP0000/USRDIR/mymodule.sprx", 0, NULL);
    if (id >= 0 && sysPrxStartModule(id, 0, NULL, &modres, 0, NULL) >= 0)
        printf("%d\n", mymodule_add(2, 3));
    ```
@@ -46,15 +47,28 @@ that loads it and calls it. `templates/prx` is a starting point for a module.
    `modres` must not be NULL. The module's exports become callable once
    `sysPrxStartModule` returns.
 
-3. Put the module's file next to the program. `/app_home` is the directory the
-   program was started from. Use the container that matches how the program
-   was built:
+3. Put the module's file next to the program. Which file to load:
 
-   | Program booted as | Module file to load |
+   | Program | Module file to load |
    |---|---|
-   | raw `.elf` (RPCS3 only; use the sprxlinked copy in `build/`) | `.prx` |
-   | `.fake.self` | `.fake.sprx` |
-   | `.self` | `.sprx` |
+   | installed package (`EBOOT.BIN`) or `.self`, on a console | `.sprx` (tested on HEN) |
+   | `.self` or `.fake.self`, in RPCS3 | `.sprx` |
+   | raw `.elf` in RPCS3 (the sprxlinked copy in `build/`) | `.sprx`, or the raw `.prx` |
+
+   A raw `.prx` loads only in RPCS3, and only from a raw `.elf`; a console
+   refuses it with `0x80011148`.
+
+   Load it by full path. On a console, `/app_home` (the program's directory in
+   RPCS3) is not mapped for a game installed on the HDD: loading from it gives
+   `0x80010006`, file not found. The directory in `argv[0]` works in both
+   (`/dev_hdd0/game/<TITLEID>/USRDIR/` for an installed package);
+   `samples/sys/prxload` shows how.
+
+   > **Do not fake-sign a module.** Loading a fake-signed module
+   > (`fself mymodule.prx mymodule.fake.sprx`) shut down a PS3 running HEN
+   > (firmware 4.84, HEN 3.0.3) inside `sysPrxLoadModule`. The signed `.sprx`
+   > from `make sprx` loads and runs on the same console. The build rules no
+   > longer produce a fake-signed module.
 
 ## Writing a module
 
@@ -119,7 +133,7 @@ stub library is built for.
 | Rule | Does |
 |---|---|
 | `$(OUTPUT).prx: $(OFILES)` | links `$(OUTPUT).prx.elf` with `lv2-prx-crt.o` and `-nostartfiles -Wl,-q -Wl,--no-toc-optimize -T lv2-prx.ld`, then `prxgen build` and `prxgen check` (the report is in `$(BUILDDIR)/<name>.prx.check`; a module that fails is deleted) |
-| `$(OUTPUT).sprx: $(OUTPUT).prx` | `make_sprx` writes the signed `.sprx`, `fself` the `.fake.sprx` |
+| `$(OUTPUT).sprx: $(OUTPUT).prx` | `make_sprx` writes the signed `.sprx` |
 | `lib<name>.a: <name>.prx` with recipe `$(prx_stub)` | generates `exports.h` and `config.h` from the module (`prxgen exports --config`) and builds the stub library with PSL1GHT's stub sources |
 
 Variables:
@@ -139,8 +153,7 @@ ppu-gcc module.o exports.o $PS3DEV/ppu/ppu/lib/lv2-prx-crt.o \
     -o mymodule.prx.elf
 prxgen build mymodule.prx.elf -o mymodule.prx
 prxgen check mymodule.prx
-make_sprx mymodule.prx mymodule.sprx          # signed
-fself mymodule.prx mymodule.fake.sprx          # fake-signed
+make_sprx mymodule.prx mymodule.sprx          # signed; do not use fself on a module
 ```
 
 Run `prxgen build` on the unstripped link output: it needs the symbol table
@@ -172,9 +185,14 @@ toolchain first, so it needs `PS3DEV` (and the toolchain installed there).
 
 ## Status
 
+- Tested on a PS3 (firmware 4.84, HEN 3.0.3): a signed `.sprx` loaded from an
+  installed package's program loads, runs `module_start`, serves calls into its
+  exports (including its own imports, data writes, jump tables and function
+  pointers), stops and unloads, in two separate runs. The raw `.prx` is refused
+  (`0x80011148`). A fake-signed module shuts the console down (see above).
 - The module layout follows what retail Lv-2 requires (separate code and data
   segments with the SPU permission bits, 28-byte export records); `prxgen check`
-  enforces it. Loading on real hardware has not been tested yet.
+  enforces it.
 - VSH plugins (modules loaded into the XMB by a plugin loader) have different
   start/stop rules and are not covered.
 

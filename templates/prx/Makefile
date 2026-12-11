@@ -1,7 +1,7 @@
 #---------------------------------------------------------------------------------
 # PRX module template.  `make' builds:
 #   $(TARGET).prx                 the module (raw ELF; loads next to a raw .elf in RPCS3)
-#   $(TARGET).sprx / .fake.sprx   signed and fake-signed containers (`make sprx')
+#   $(TARGET).sprx                the signed container, for consoles (`make sprx')
 #   lib$(TARGET).a                stub library an application links to call the module
 #
 # Identity (name, version) comes from SYS_MODULE_INFO in source/module.c, exports
@@ -94,7 +94,7 @@ sprx: $(BUILD)
 clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(OUTPUT).prx $(OUTPUT).prx.elf $(OUTPUT).sprx \
-		$(OUTPUT).fake.sprx $(dir $(OUTPUT))lib$(TARGET).a
+		$(dir $(OUTPUT))lib$(TARGET).a
 
 #---------------------------------------------------------------------------------
 else

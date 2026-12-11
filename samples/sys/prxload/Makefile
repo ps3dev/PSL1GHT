@@ -111,7 +111,7 @@ export OUTPUT	:=	$(CURDIR)/$(TARGET)
 $(BUILD): module
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
-	@cp -f $(MODDIR)/hellomod.prx $(MODDIR)/hellomod.sprx $(MODDIR)/hellomod.fake.sprx $(CURDIR)/
+	@cp -f $(MODDIR)/hellomod.prx $(MODDIR)/hellomod.sprx $(CURDIR)/
 
 module:
 	@$(MAKE) --no-print-directory -C $(MODDIR)
@@ -120,7 +120,7 @@ module:
 clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(OUTPUT).elf $(OUTPUT).self $(OUTPUT).fake.self \
-		$(CURDIR)/hellomod.prx $(CURDIR)/hellomod.sprx $(CURDIR)/hellomod.fake.sprx
+		$(CURDIR)/hellomod.prx $(CURDIR)/hellomod.sprx
 	@$(MAKE) --no-print-directory -C $(MODDIR) clean
 
 #---------------------------------------------------------------------------------
