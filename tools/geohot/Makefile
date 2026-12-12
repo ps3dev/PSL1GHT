@@ -64,7 +64,7 @@ ifneq (,$(findstring Linux,$(UNAME)))
 	OS		:= Linux
 endif
 
-TARGETS	:=	make_self$(POSTFIX) make_self_npdrm$(POSTFIX) package_finalize$(POSTFIX)
+TARGETS	:=	make_self$(POSTFIX) make_self_npdrm$(POSTFIX) make_sprx$(POSTFIX) package_finalize$(POSTFIX)
 
 all: $(TARGETS)
 
@@ -75,6 +75,10 @@ make_self$(POSTFIX): make_self.c
 make_self_npdrm$(POSTFIX): make_self.c
 	@echo building ... $(notdir $@)
 	@$(CC) $< $(CFLAGS) $(LDFLAGS) -DNPDRM -o $@
+
+make_sprx$(POSTFIX): make_self.c
+	@echo building ... $(notdir $@)
+	@$(CC) $< $(CFLAGS) $(LDFLAGS) -DSPRX -o $@
 
 package_finalize$(POSTFIX): package_finalize.c
 	@echo building ... $(notdir $@)

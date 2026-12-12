@@ -62,6 +62,12 @@ jobs:
         make
         make install
 
+    - name: Test prxgen
+      run: |
+        make -C tools/prxgen check
+        # libvsh's committed exports.h must match its .nids lists
+        make -C ppu/sprx/libvsh check PRXGEN="$PS3DEV/bin/prxgen"
+
     - name: Build PSL1GHT samples
       shell: bash
       run: |
@@ -89,6 +95,27 @@ jobs:
         done
         exit $missing
 
+      # PRX modules: the prxload sample also builds the hellomod module, its
+      # signed .sprx container and its stub library.
+    - name: Validate PRX sample
+      shell: bash
+      run: |
+        set -euo pipefail
+        d=samples/sys/prxload
+        for f in hellomod.prx hellomod.sprx module/libhellomod.a; do
+          if [ -f "$d/$f" ]; then echo "ok      $d/$f"; else echo "MISSING $d/$f"; exit 1; fi
+        done
+        "$PS3DEV/bin/prxgen" check "$d/hellomod.prx"
+
+      # VSH plugins: the template links -nostdlib against libvsh.
+    - name: Build VSH plugin template
+      shell: bash
+      run: |
+        set -euo pipefail
+        make -C templates/vsh-plugin
+        "$PS3DEV/bin/prxgen" check templates/vsh-plugin/vsh-plugin.prx
+        test -f templates/vsh-plugin/vsh-plugin.sprx
+
     - name: Push package artifact
       uses: actions/upload-artifact@v4
       with:
@@ -115,6 +142,8 @@ jobs:
           psl1ght-samples.log
           samples/*/*/*.self
           samples/*/*/*.elf
+          samples/*/*/*.prx
+          samples/*/*/*.sprx
         if-no-files-found: error
 
       # Compiled shaders for users without the Cg Toolkit (e.g. macOS arm64):

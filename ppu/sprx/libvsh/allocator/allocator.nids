@@ -1,0 +1,7 @@
+# VSH's heap ("allocator"): malloc and friends for plugins, from the XMB's own
+# allocator.  NIDs are computed from the names.
+malloc
+free
+calloc
+realloc
+memalign

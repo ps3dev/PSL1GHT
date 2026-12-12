@@ -22,8 +22,11 @@ all:
 	@$(MAKE) -C libspurs --no-print-directory
 	@$(MAKE) -C libfont --no-print-directory
 	@$(MAKE) -C libfontFT --no-print-directory
+	@$(MAKE) -C libvsh --no-print-directory
 	
 install:
+	@[ -d $(PSL1GHT)/ppu/share/prx-stub ] || mkdir -p $(PSL1GHT)/ppu/share/prx-stub
+	@cp -fv common/exports.S common/libexport.c $(PSL1GHT)/ppu/share/prx-stub
 	@$(MAKE) -C libio install --no-print-directory
 	@$(MAKE) -C liblv2 install --no-print-directory
 	@$(MAKE) -C liblv2dbg install --no-print-directory
@@ -47,6 +50,7 @@ install:
 	@$(MAKE) -C libspurs install --no-print-directory
 	@$(MAKE) -C libfont install --no-print-directory
 	@$(MAKE) -C libfontFT install --no-print-directory
+	@$(MAKE) -C libvsh install --no-print-directory
 	
 clean:
 	@$(MAKE) -C libio clean --no-print-directory
@@ -72,5 +76,6 @@ clean:
 	@$(MAKE) -C libspurs  clean --no-print-directory
 	@$(MAKE) -C libfont  clean --no-print-directory
 	@$(MAKE) -C libfontFT  clean --no-print-directory
+	@$(MAKE) -C libvsh clean --no-print-directory
 	
 .PHONY: all clean install

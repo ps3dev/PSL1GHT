@@ -72,6 +72,14 @@ Package metadata is set by the application's Makefile. Quitting from the XMB req
 application to register a callback to handle the event; an example can be found in the
 camera sample.
 
+## Building PRX Modules
+
+PSL1GHT can also build PRX modules: code a program loads at run time with
+`sysPrxLoadModule` and calls through a generated stub library. Start from
+`templates/prx`, or see `samples/sys/prxload` for a module and a program that loads it.
+[PRX.md](PRX.md) covers writing, building and loading modules, their limits, and the
+`prxgen` tool.
+
 ## Optional Dependencies
 
 ### ps3libraries

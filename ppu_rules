@@ -72,6 +72,77 @@ BUILDDIR		?=	$(CURDIR)/build
 	$(VERB) cp $@ $(basename $@).gnpdrm.pkg
 	$(VERB) $(PACKAGE_FINALIZE) $(basename $@).gnpdrm.pkg
 
+#---------------------------------------------------------------------------------
+# PRX modules (loadable with sysPrxLoadModule / sysPrxStartModule)
+#
+#   $(OUTPUT).prx:  $(OFILES)          link with lv2-prx.ld, then prxgen build + check
+#   $(OUTPUT).sprx: $(OUTPUT).prx      signed .sprx (the container to ship; there is no
+#                                      fake-signed module: HEN shuts down loading one)
+#   lib$(TARGET).a: $(OUTPUT).prx      importer stub library, from the module's exports:
+#   	$(prx_stub)
+#
+# A module that uses newlib (malloc, stdio, errno, ...) is linked a second time
+# with lv2-prx-libc.o and librt, which give its copy of newlib a system-call
+# table and a module-sized heap; the first link shows whether it needs them
+# (it then defines newlib's __syscalls).
+#
+# Module identity comes from SYS_MODULE_INFO in the sources (<sys/moduleexport.h>);
+# MODULE_NAME, MODULE_VERSION (major.minor) and MODULE_ATTRIBUTES override it
+# (they must agree when both are given).  Exports are declared in an exports.S
+# with <sys/prx_module.h>.  The linked ELF is kept as $(OUTPUT).prx.elf.
+#---------------------------------------------------------------------------------
+PRXGEN			:=	prxgen$(POSTFIX)
+SELF_SPRX		:=	make_sprx
+PRX_LDSCRIPT	?=	$(PS3DEV)/ppu/ppu/lib/lv2-prx.ld
+PRX_CRT			?=	$(PS3DEV)/ppu/ppu/lib/lv2-prx-crt.o
+PRX_LIBC		?=	$(PS3DEV)/ppu/ppu/lib/lv2-prx-libc.o
+PRX_NM			:=	$(PREFIX)nm
+PRX_LDFLAGS		:=	-nostartfiles -Wl,-q -Wl,--no-toc-optimize -T $(PRX_LDSCRIPT)
+PRX_STUB_SRC	?=	$(PSL1GHT)/ppu/share/prx-stub
+# make_sprx options; VSH plugins need --pad (HEN/Cobra refuse a plugin file
+# shorter than its SCE header's header + ELF size).
+SPRX_FLAGS		?=
+PRXGEN_FLAGS	=	$(if $(MODULE_NAME),--name $(MODULE_NAME)) \
+					$(if $(MODULE_VERSION),--version $(MODULE_VERSION)) \
+					$(if $(MODULE_ATTRIBUTES),--attributes $(MODULE_ATTRIBUTES))
+
+%.prx:
+	$(VERB) echo linking ... $(notdir $*).prx.elf
+	$(VERB) $(LD) $^ $(PRX_CRT) $(PRX_LDFLAGS) $(LDFLAGS) $(LIBPATHS) $(LIBS) -o $*.prx.elf
+	$(VERB) if $(PRX_NM) $*.prx.elf | grep -q ' __syscalls$$'; then \
+		echo "linking ... $(notdir $*).prx.elf (with newlib support)"; \
+		$(LD) $^ $(PRX_CRT) $(PRX_LIBC) $(PRX_LDFLAGS) $(LDFLAGS) $(LIBPATHS) $(LIBS) -lrt -o $*.prx.elf; \
+	fi
+	$(VERB) echo building prx ... $(notdir $@)
+	$(VERB) mkdir -p $(BUILDDIR)
+	$(VERB) $(PRXGEN) build $*.prx.elf -o $@ -q $(PRXGEN_FLAGS)
+	$(VERB) $(PRXGEN) check $@ > $(BUILDDIR)/$(notdir $*).prx.check || \
+		{ cat $(BUILDDIR)/$(notdir $*).prx.check; rm -f $@; exit 1; }
+
+%.sprx: %.prx
+	$(VERB) echo CEX sprx ... $(notdir $@)
+	$(VERB) $(SELF_SPRX) $< $@ $(SPRX_FLAGS)
+
+# Stub library an importer links to call the module: exports.h and config.h are
+# generated from the built module (prxgen exports), then compiled with the
+# PSL1GHT stub sources.  Set PRX_LIBRARY when the module exports more than one
+# library.
+define prx_stub
+	$(VERB) echo stub library ... $(notdir $@)
+	$(VERB) mkdir -p $(BUILDDIR)/prxstub
+	$(VERB) $(PRXGEN) exports $< -o $(BUILDDIR)/prxstub/exports.h --config $(BUILDDIR)/prxstub/config.h \
+		$(if $(PRX_LIBRARY),--library $(PRX_LIBRARY))
+	$(VERB) $(CC) $(MACHDEP) -mcpu=cell -mregnames -D__ASSEMBLY__ -Wa,-mcell -iquote $(BUILDDIR)/prxstub \
+		$(LIBPSL1GHT_INC) -c $(PRX_STUB_SRC)/exports.S -o $(BUILDDIR)/prxstub/exports.o
+	$(VERB) $(CC) -w -iquote $(BUILDDIR)/prxstub $(LIBPSL1GHT_INC) -S -m32 $(PRX_STUB_SRC)/libexport.c \
+		-o $(BUILDDIR)/prxstub/libexport.s
+	$(VERB) $(CC) -c $(BUILDDIR)/prxstub/libexport.s -o $(BUILDDIR)/prxstub/libexport.o
+	$(VERB) $(PREFIX)ld -r $(BUILDDIR)/prxstub/exports.o $(BUILDDIR)/prxstub/libexport.o -o $(BUILDDIR)/prxstub/sprx.o
+	$(VERB) rm -f $@
+	$(VERB) $(AR) -rc $@ $(BUILDDIR)/prxstub/sprx.o
+endef
+
+#---------------------------------------------------------------------------------
 %.info: Makefile
 	$(VERB) echo "Generating $(basename $@).h"
 	$(VERB) mkdir -p $(BUILDDIR)

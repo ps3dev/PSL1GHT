@@ -12,7 +12,12 @@
 
 char *__cwd = NULL;
 
-static void __glob_file_init(void)  __attribute__((constructor(105)));
+/* Must run after newlib's init_metalock (constructor 105): strdup() takes the
+   malloc lock, and a libc lock taken before metaLock exists calls abort(), so
+   the process exits with status 1 before main().  At equal priority the order
+   is link order, which only came out right when the program listed -lrt
+   itself (kbtest and padtest do not, and failed). */
+static void __glob_file_init(void)  __attribute__((constructor(106)));
 static void __glob_file_init(void)
 {
     __cwd = strdup("/");

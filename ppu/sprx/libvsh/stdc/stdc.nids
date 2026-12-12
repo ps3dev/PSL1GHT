@@ -1,0 +1,71 @@
+# VSH's C library ("stdc"), as a plugin's libc.  Only functions whose
+# prototypes and types are the same as newlib's, so a plugin can use the usual
+# headers (<string.h>, <stdio.h>, <stdlib.h>, <math.h>); no FILE streams, no
+# errno, no locale/wchar.  NIDs are computed from the names.
+
+# memory and strings
+memchr
+memcmp
+memcpy
+memmove
+memset
+strlen
+strcmp
+strncmp
+strcasecmp
+strncasecmp
+strcpy
+strncpy
+strcat
+strncat
+strchr
+strrchr
+strstr
+strpbrk
+strtok_r
+
+# conversion, sorting, random
+strtol
+abs
+ldiv
+# qsort and bsearch take a callback.  The XMB calls function pointers through
+# Sony's 8-byte {code32, toc32} descriptors, not PSL1GHT's 24-byte ones, so the
+# stubs get other names and callbacks.c passes __get_opd32(cmp) to them.
+__vsh_qsort = qsort
+__vsh_bsearch = bsearch
+rand
+srand
+
+# formatting into memory, and printing to the console's TTY.  `va 12': a call
+# may pass at most 12 arguments in all (the stub copies 4 from the stack), and
+# arguments after the 8th are passed as 32-bit values (no double or long long
+# there).
+snprintf va 12
+sprintf va 12
+vsnprintf
+vsprintf
+sscanf va 12
+printf va 12
+puts
+
+# math
+fabs
+floor
+floorf
+ceil
+ceilf
+round
+roundf
+trunc
+fmod
+fmodf
+sqrt
+sqrtf
+pow
+powf
+atan
+atanf
+atan2
+atan2f
+exp
+expf

@@ -1,0 +1,221 @@
+/* nid.c - function NIDs computed from names, and stub-library lists.
+ *
+ * A Lv-2 library export's NID is the first four bytes of
+ * SHA-1(name || suffix), read little-endian, where suffix is the fixed
+ * 16-byte value below.  This holds for named exports of Sony's libraries,
+ * C and C++ (mangled) names alike; exports whose names are not known are
+ * identified by NID alone and have to be listed explicitly.
+ *
+ * `prxgen nids' turns a list file into the EXPORT(name, nid) lines that
+ * PSL1GHT's stub sources (ppu/sprx/common) build an import library from:
+ *
+ *     # comment
+ *     strlen                       NID computed from the name
+ *     snprintf va 12               variadic: EXPORT_VA with that many arguments
+ *                                  (at most 12: EXPORT_VA's 160-byte frame has
+ *                                  room for 4 stack arguments; more overwrite
+ *                                  its saved r30/r31 and the caller's frame)
+ *     vshtask_notify 0xA02D46E7    explicit NID (the export's name is unknown)
+ *     vshtask_notify 0xA02D46E7 va 10
+ *     cxx_name = _ZN3paf4View4FindEPKc
+ *                                  NID of the second name, symbol of the first
+ */
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "prxgen.h"
+
+/* ---- SHA-1 (FIPS 180-1) ------------------------------------------------- */
+
+typedef struct {
+	uint32_t h[5];
+	uint64_t len;
+	uint8_t buf[64];
+	size_t n;
+} Sha1;
+
+static uint32_t rol(uint32_t x, int s) { return (x << s) | (x >> (32 - s)); }
+
+static void sha1_block(Sha1 *c, const uint8_t *p)
+{
+	uint32_t w[80], a, b, d, e, f, k, t, cc;
+	int i;
+
+	for (i = 0; i < 16; i++)
+		w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+	for (i = 16; i < 80; i++)
+		w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+	a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3]; e = c->h[4];
+	for (i = 0; i < 80; i++) {
+		if (i < 20)      { f = (b & cc) | (~b & d);           k = 0x5A827999; }
+		else if (i < 40) { f = b ^ cc ^ d;                    k = 0x6ED9EBA1; }
+		else if (i < 60) { f = (b & cc) | (b & d) | (cc & d); k = 0x8F1BBCDC; }
+		else             { f = b ^ cc ^ d;                    k = 0xCA62C1D6; }
+		t = rol(a, 5) + f + e + k + w[i];
+		e = d; d = cc; cc = rol(b, 30); b = a; a = t;
+	}
+	c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e;
+}
+
+static void sha1_init(Sha1 *c)
+{
+	static const uint32_t h0[5] = { 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 };
+	memcpy(c->h, h0, sizeof(h0));
+	c->len = 0;
+	c->n = 0;
+}
+
+static void sha1_update(Sha1 *c, const uint8_t *p, size_t n)
+{
+	c->len += n;
+	while (n--) {
+		c->buf[c->n++] = *p++;
+		if (c->n == 64) {
+			sha1_block(c, c->buf);
+			c->n = 0;
+		}
+	}
+}
+
+static void sha1_final(Sha1 *c, uint8_t out[20])
+{
+	uint64_t bits = c->len * 8;
+	uint8_t pad = 0x80, zero = 0, lenb[8];
+	int i;
+
+	sha1_update(c, &pad, 1);
+	while (c->n != 56)
+		sha1_update(c, &zero, 1);
+	for (i = 0; i < 8; i++)
+		lenb[i] = (uint8_t)(bits >> (56 - 8 * i));
+	sha1_update(c, lenb, 8);
+	for (i = 0; i < 5; i++) {
+		out[4 * i] = (uint8_t)(c->h[i] >> 24);
+		out[4 * i + 1] = (uint8_t)(c->h[i] >> 16);
+		out[4 * i + 2] = (uint8_t)(c->h[i] >> 8);
+		out[4 * i + 3] = (uint8_t)c->h[i];
+	}
+}
+
+/* ---- NIDs ---------------------------------------------------------------- */
+
+uint32_t nid_of(const char *name)
+{
+	static const uint8_t suffix[16] = {
+		0x67, 0x59, 0x65, 0x99, 0x04, 0x25, 0x04, 0x90,
+		0x56, 0x64, 0x27, 0x49, 0x94, 0x89, 0x74, 0x1A,
+	};
+	Sha1 c;
+	uint8_t d[20];
+
+	sha1_init(&c);
+	sha1_update(&c, (const uint8_t *)name, strlen(name));
+	sha1_update(&c, suffix, sizeof(suffix));
+	sha1_final(&c, d);
+	return (uint32_t)d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24;
+}
+
+int cmd_nid(int argc, char **argv)
+{
+	int i;
+
+	if (argc < 1) die("nid: give one or more function names");
+	for (i = 0; i < argc; i++)
+		printf("0x%08X  %s\n", nid_of(argv[i]), argv[i]);
+	return 0;
+}
+
+static int is_ident(const char *s)
+{
+	if (!*s || !(isalpha((unsigned char)*s) || *s == '_')) return 0;
+	for (; *s; s++)
+		if (!(isalnum((unsigned char)*s) || *s == '_')) return 0;
+	return 1;
+}
+
+static int parse_hex32(const char *s, uint32_t *v)
+{
+	char *end;
+	unsigned long x;
+
+	if (strncmp(s, "0x", 2) && strncmp(s, "0X", 2)) return 0;
+	x = strtoul(s + 2, &end, 16);
+	if (*end || end == s + 2 || end - (s + 2) > 8) return 0;
+	*v = (uint32_t)x;
+	return 1;
+}
+
+int cmd_nids(const char *input, const char *output)
+{
+	size_t size, lineno = 0;
+	uint8_t *data = read_file(input, &size);
+	char *text = xmalloc(size + 1), *line, *next;
+	FILE *out = stdout;
+	const char *base = strrchr(input, '/');
+
+	memcpy(text, data, size);
+	text[size] = 0;
+	free(data);
+	if (output && !(out = fopen(output, "w"))) die("cannot write %s", output);
+
+	fprintf(out, "/* Generated by `prxgen nids %s'; do not edit.\n", base ? base + 1 : input);
+	fprintf(out, "   NIDs without a comment are computed from the name. */\n");
+	for (line = text; line; line = next) {
+		char *tok[8], *q, *hash;
+		int n = 0, va = 0, explicit_nid = 0;
+		const char *sym, *nidname;
+		uint32_t nid = 0;
+
+		next = strchr(line, '\n');
+		if (next) *next++ = 0;
+		lineno++;
+		if ((hash = strchr(line, '#')) != NULL) *hash = 0;
+		for (q = line; n < 8; ) {
+			while (*q == ' ' || *q == '\t' || *q == '\r') q++;
+			if (!*q) break;
+			tok[n++] = q;
+			while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+			if (*q) *q++ = 0;
+		}
+		if (n == 0) continue;
+		sym = nidname = tok[0];
+		if (!is_ident(sym)) die("%s:%zu: '%s' is not a C identifier", input, lineno, sym);
+		{
+			int i = 1;
+			if (i + 1 < n && !strcmp(tok[i], "=")) {
+				nidname = tok[i + 1];
+				i += 2;
+			}
+			if (i < n && parse_hex32(tok[i], &nid)) {
+				explicit_nid = 1;
+				i++;
+			}
+			if (i + 1 < n && !strcmp(tok[i], "va")) {
+				va = atoi(tok[i + 1]);
+				if (va < 1) die("%s:%zu: bad argument count '%s'", input, lineno, tok[i + 1]);
+				if (va > 12)
+					die("%s:%zu: va %d: at most 12 arguments; EXPORT_VA's frame (ppu/sprx/common/"
+					    "exports.S) holds 4 stack arguments, and more overwrite the caller's "
+					    "registers", input, lineno, va);
+				i += 2;
+			}
+			if (i != n) die("%s:%zu: cannot parse '%s'", input, lineno, tok[i]);
+		}
+		if (!explicit_nid) nid = nid_of(nidname);
+		if (va)
+			fprintf(out, "EXPORT_VA(%s, 0x%08x, %d);", sym, nid, va);
+		else
+			fprintf(out, "EXPORT(%s, 0x%08x);", sym, nid);
+		if (explicit_nid)
+			fprintf(out, "  /* explicit NID */");
+		else if (nidname != sym)
+			fprintf(out, "  /* %s */", nidname);
+		fputc('\n', out);
+	}
+	if (out != stdout) fclose(out);
+	free(text);
+	return 0;
+}

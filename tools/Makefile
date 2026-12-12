@@ -23,6 +23,7 @@ endif
 all:
 	@$(MAKE) -C geohot --no-print-directory
 	@$(MAKE) -C sprxlinker --no-print-directory
+	@$(MAKE) -C prxgen --no-print-directory
 	@$(MAKE) -C ps3load --no-print-directory
 	@$(MAKE) -C generic --no-print-directory
 	@$(MAKE) -C cgcomp --no-print-directory
@@ -37,6 +38,7 @@ install-socat:
 install:
 	@$(MAKE) -C geohot install --no-print-directory
 	@$(MAKE) -C sprxlinker install --no-print-directory
+	@$(MAKE) -C prxgen install --no-print-directory
 	@$(MAKE) -C ps3load install --no-print-directory
 	@$(MAKE) -C generic install --no-print-directory
 	@$(MAKE) -C cgcomp install --no-print-directory
@@ -47,6 +49,7 @@ install:
 clean:
 	@$(MAKE) -C geohot clean --no-print-directory
 	@$(MAKE) -C sprxlinker clean --no-print-directory
+	@$(MAKE) -C prxgen clean --no-print-directory
 	@$(MAKE) -C ps3load clean --no-print-directory
 	@$(MAKE) -C generic clean --no-print-directory
 	@$(MAKE) -C cgcomp clean --no-print-directory

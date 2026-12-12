@@ -49,3 +49,8 @@ tools/ps3load/ps3load
 tools/raw2h/raw2h
 tools/sprxlinker/sprxlinker
 tools/fself/fself
+tools/prxgen/prxgen
+tools/prxgen/tests/out/
+tools/geohot/make_sprx
+*.prx
+*.sprx
