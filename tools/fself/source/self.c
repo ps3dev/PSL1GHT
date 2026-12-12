@@ -305,7 +305,8 @@ void self_build_sceversion_header(SCEVERSION_INFO *info,const void *elf_data,uin
 	info->unknown4 = 1;
 	info->unknown6 = 1;
 	info->offset = sce_off + elfOffset;
-	info->str_size = strlen((char*)elf_data + sce_off);
+	/* PSL1GHT ELFs have no .sceversion: sce_off is then (uint64_t)-1 and must not be read */
+	info->str_size = (sce_idx < 0) ? 0 : strlen((char*)elf_data + sce_off);
 }
 
 void self_write_self_header(char *self_data,uint64_t offset,SELF *in)
