@@ -324,10 +324,17 @@ Tested on PS3 consoles:
   serves calls into its exports (including its own imports, data writes, jump
   tables and function pointers), stops and unloads. The raw `.prx` is refused
   (`0x80011148`); a fake-signed module shuts a HEN console down.
+- **Constructors, destructors and newlib in modules** (firmware 4.84, HEN): a
+  C++ module ran its static constructors in priority order, then `errno`,
+  `malloc`/`free` (about 500 KB in a 1 MB module heap, `ENOMEM` past it) and
+  `snprintf`; at stop its C++ destructors, C destructor and `atexit` handler
+  ran. It loaded and stopped 20 times in a row.
 - **VSH plugins** (firmware 4.84, HEN): a test plugin loaded into the XMB
   through HEN's plugin slots started, ran 17 of 17 checks (the XMB's C library
   including `qsort` with a callback, its heap, the running mode, finding
   `system_plugin`) and showed its XMB notification, alongside webMAN MOD.
+  Unloaded through PS3MAPI, it ran `module_stop`, its worker thread finished
+  and the unload call returned 0.
 
 The module layout follows what retail Lv-2 requires (separate code and data
 segments with the SPU permission bits, 28-byte export records); `prxgen check`
