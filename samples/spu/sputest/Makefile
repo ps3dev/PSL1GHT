@@ -119,8 +119,8 @@ clean:
 run:
 	ps3load $(OUTPUT).self
 
-pkg:	$(BUILD)
-	@$(MAKE) --no-print-directory $(OUTPUT).pkg
+pkg:	| $(BUILD)
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile $(OUTPUT).pkg PKGFILES="$(abspath $(PKGFILES))"
 
 
 #---------------------------------------------------------------------------------
