@@ -21,6 +21,9 @@
 
 /*! \brief Event port type LOCAL */
 #define SYS_EVENT_PORT_LOCAL					0x01
+/*! \brief Event port type IPC: connects to an event queue of another process by its key
+(see \ref sysEventPortConnectIpc). */
+#define SYS_EVENT_PORT_IPC						0x03
 
 /*! \brief Used to auto create a port name */
 #define SYS_EVENT_PORT_NO_NAME					0x00
@@ -71,7 +74,9 @@ typedef struct sys_event
 /*! \brief Create an event queue.
 \param eventQ Pointer to receive the event queue id.
 \param attrib Pointer to attribute structure.
-\param key Key to be used with this event queue.
+\param key Key to be used with this event queue: \ref SYS_EVENT_QUEUE_KEY_LOCAL
+for a queue of this process only, or any other value to let other processes
+connect to it (\ref sysEventPortConnectIpc).
 \param size Initial size of the event queue.
 \return zero if no error, nonzero otherwise.
 */
@@ -130,7 +135,10 @@ This function creates an event port for sending events thru a connected event qu
 \param portType Type of the port to create. \n
 Possible values:
 - \ref SYS_EVENT_PORT_LOCAL
-\param name User defined name or \ref SYS_EVENT_PORT_NO_NAME.
+- \ref SYS_EVENT_PORT_IPC
+\param name User defined name or \ref SYS_EVENT_PORT_NO_NAME. The receiver
+sees it as the event's \c source (with no name: the process id in the high 32
+bits and the port id in the low ones).
 \return zero if no error, nonzero otherwise.
 */
 LV2_SYSCALL sysEventPortCreate(sys_event_port_t *portId,int portType,u64 name)
@@ -172,6 +180,20 @@ LV2_SYSCALL sysEventPortSend(sys_event_port_t portId,u64 data0,u64 data1,u64 dat
 LV2_SYSCALL sysEventPortConnectLocal(sys_event_port_t portId,sys_event_queue_t eventQ)
 {
 	lv2syscall2(136,portId,eventQ);
+	return_to_user_prog(s32);
+}
+
+/*! \brief Connect an event port to an event queue of any process, by the queue's key.
+
+The port must be of type \ref SYS_EVENT_PORT_IPC, and the queue must have been
+created with the same nonzero key (\ref sysEventQueueCreate).
+\param portId The event port id.
+\param key The event queue's key.
+\return zero if no error, nonzero otherwise (ESRCH while no queue has that key).
+*/
+LV2_SYSCALL sysEventPortConnectIpc(sys_event_port_t portId,sys_ipc_key_t key)
+{
+	lv2syscall2(140,portId,key);
 	return_to_user_prog(s32);
 }
 
