@@ -535,9 +535,37 @@ static int workload_unschedule_end(uint16_t id)
 	return MARS_SUCCESS;
 }
 
-static void host_signal_send(uint64_t watch_point_ea)
+/* lv2's answer to an event the host's event queue has no room for (CELL_EBUSY) */
+#define MARS_KERNEL_EVENT_BUSY		0x8001000A
+
+/* the time to let the host's handler thread drain its queue before sending again: about 10 us in
+ * decrementer ticks (79.8 MHz) */
+#define MARS_KERNEL_EVENT_RETRY_TICKS	800
+
+static void __attribute__((optimize("no-unroll-loops", "no-modulo-sched")))
+host_signal_send(uint64_t watch_point_ea)
 {
-	spu_thread_send_event(MARS_KERNEL_SPU_EVENT_PORT, (uint32_t)(watch_point_ea >> 32), (watch_point_ea & 0xffffffff));
+	/* spu_thread_send_event, inline: the kernel's inbound mailbox is never used, so it needs no
+	 * check that it is empty */
+	uint32_t event = (MARS_KERNEL_SPU_EVENT_PORT << EVENT_PORT_SHIFT) |
+			 ((uint32_t)(watch_point_ea >> 32) & EVENT_DATA0_MASK);
+
+	/* the host's event queue fills up when its handler thread falls behind; an event it turned
+	 * away would leave a host thread waiting for good, so send it again until it is taken */
+	for (;;) {
+		uint32_t start;
+
+		spu_writech(SPU_WrOutMbox, (uint32_t)watch_point_ea);
+		spu_writech(SPU_WrOutIntrMbox, event);
+		if (spu_readch(SPU_RdInMbox) != MARS_KERNEL_EVENT_BUSY)
+			return;
+
+		/* the decrementer counts down */
+		start = spu_read_decrementer();
+		while (start - spu_read_decrementer() <
+		       MARS_KERNEL_EVENT_RETRY_TICKS)
+			;
+	}
 }
 
 static int host_callback_queue_push(void)
