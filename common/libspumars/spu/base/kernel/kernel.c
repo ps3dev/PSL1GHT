@@ -726,11 +726,36 @@ static int search_block(int block, int ready)
 	uint16_t max_counter = 0;
 	uint64_t block_ea = get_block_ea(block);
 
-	/* most passes find no wait over: look without the lock first, as locking writes the block
-	 * back and so disturbs every other kernel that reads it */
-	if (!ready) {
-		atomic_get(&queue_block, block_ea);
+	/* look without the lock first, as locking writes the block back and so disturbs every other
+	 * kernel that reads it */
+	atomic_get(&queue_block, block_ea);
 
+	if (ready) {
+		uint32_t status = (uint32_t)(queue_block.bits[0] >> 32);
+
+		/* the block is held or about to be: a kernel woken with the others would queue up
+		 * behind them all for the one workload one of them takes; look again instead, as the
+		 * block will have changed by then */
+		if ((status >> 24) == MARS_MUTEX_LOCKED ||
+		    ((status >> 8) & 0xff) != (status & 0xff))
+			return -1;
+
+		for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++)
+			if (MARS_BITS_GET(&queue_block.bits[i], WORKLOAD_STATE) &
+			    MARS_WORKLOAD_STATE_READY)
+				break;
+
+		/* none ready: the ready bit is stale, and needs the lock to clear, unless another
+		 * kernel cleared it already */
+		if (i == MARS_WORKLOAD_PER_BLOCK) {
+			atomic_get(&kernel_buffer.workload_queue_header,
+				   kernel_params.workload_queue_ea);
+			if (!MARS_BITS_GET(&kernel_buffer.workload_queue_header.bits[block],
+					   BLOCK_READY))
+				return -1;
+		}
+	} else {
+		/* most passes find no wait over */
 		for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++) {
 			uint64_t bits = queue_block.bits[i];
 
@@ -897,13 +922,14 @@ static int workload_reserve(void)
 		return retry ?
 			MARS_KERNEL_STATUS_RETRY : MARS_KERNEL_STATUS_IDLE;
 
+	/* start the next search past this block, whether this one gives a workload or not: a block
+	 * another kernel holds may leave a ready one elsewhere to take */
+	first_block = block + 1 < MARS_WORKLOAD_NUM_BLOCKS ? block + 1 : 0;
+
 	/* search block for workload index to run */
 	index = search_block(block, 1);
 	if (index < 0)
 		return MARS_KERNEL_STATUS_RETRY;
-
-	/* start the next search past this block */
-	first_block = block + 1 < MARS_WORKLOAD_NUM_BLOCKS ? block + 1 : 0;
 
 	/* set global workload info based on workload_id */
 	workload_id = MARS_WORKLOAD_PER_BLOCK * block + index;

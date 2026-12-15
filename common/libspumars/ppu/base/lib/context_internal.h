@@ -63,6 +63,9 @@ struct mars_context {
 	uint32_t reference_count;
 	/* num of mpu context threads */
 	uint32_t mpu_context_count;
+	/* the block, of the first mpu_context_count ones, the next workload added is put in first;
+	 * only a hint, so it needs no lock */
+	uint32_t next_block;
 	/* array of mpu contexts */
 	mars_mpu_context_t *mpu_context;
 	/* callback handler */

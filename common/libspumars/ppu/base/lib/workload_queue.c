@@ -543,6 +543,9 @@ int mars_workload_queue_add_begin(struct mars_context *mars,
 {
 	int ret;
 	int block;
+	int n;
+	uint32_t first;
+	uint32_t spread;
 	int index = 0;
 	uint64_t queue_ea;
 
@@ -561,9 +564,22 @@ int mars_workload_queue_add_begin(struct mars_context *mars,
 
 	queue_ea = mars->workload_queue_ea;
 
+	/* spread workloads over as many blocks as there are kernels, in turn, before filling the
+	 * rest: workloads in one block share its lock, which every kernel takes that runs one of
+	 * them, so kernels running workloads of different blocks never wait for each other */
+	spread = mars->mpu_context_count;
+	if (spread < 1)
+		spread = 1;
+	if (spread > MARS_WORKLOAD_NUM_BLOCKS)
+		spread = MARS_WORKLOAD_NUM_BLOCKS;
+	first = mars->next_block++ % spread;
+
 	/* find free workload queue entry */
-	for (block = 0; block < MARS_WORKLOAD_NUM_BLOCKS; block++) {
-		uint64_t block_ea = get_block_ea(queue_ea, block);
+	for (n = 0; n < MARS_WORKLOAD_NUM_BLOCKS; n++) {
+		uint64_t block_ea;
+
+		block = n < spread ? (first + n) % spread : n;
+		block_ea = get_block_ea(queue_ea, block);
 
 		index = alloc_block(block_ea);
 		if (index >= 0)
@@ -571,7 +587,7 @@ int mars_workload_queue_add_begin(struct mars_context *mars,
 	}
 
 	/* no more free workload queue entry */
-	if (block >= MARS_WORKLOAD_NUM_BLOCKS)
+	if (n >= MARS_WORKLOAD_NUM_BLOCKS)
 		return MARS_ERROR_LIMIT;
 
 	/* calculate and return workload id */
