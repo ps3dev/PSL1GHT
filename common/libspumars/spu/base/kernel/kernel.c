@@ -904,10 +904,26 @@ static void notify_host_bits(uint64_t block_ea, int index)
 	host_signal_send(bits_ea);
 }
 
-/* the state of a workload_reserve scan */
-#define RESERVE_RETRY		0x1
-#define RESERVE_OTHER		0x2
-#define RESERVE_RESCAN		0x4
+/*
+ * The number of blocks to scan in the queue header: up to the end of the last quadword with a
+ * block bit set, as the host fills blocks from the first. A scan of all 50 would branch on every
+ * one. The header is 8 quadwords of 8 halfwords, the block bits the last 50: quadword 1 holds
+ * blocks 0 and 1, so these are always scanned, and quadword n ends with block 8n - 7.
+ */
+static inline int __attribute__((always_inline))
+header_blocks(void)
+{
+	const vec_uint4 *qw = (const vec_uint4 *)&queue_header;
+	vec_uint4 used = spu_splats((unsigned int)((MARS_BITS_MASK_BLOCK_READY |
+						    MARS_BITS_MASK_BLOCK_WAITING) * 0x10001));
+	int n = MARS_WORKLOAD_QUEUE_HEADER_SIZE / 16;
+
+	/* the block bits of the 8 halfwords of a quadword, or'ed together */
+	while (--n > 1 && !spu_extract(spu_orx(spu_and(qw[n], used)), 0))
+		;
+
+	return n * 8 - 6;
+}
 
 /* the block the next search for a ready block starts at */
 static int first_block;
@@ -916,10 +932,9 @@ static int workload_reserve(void)
 {	
 	int i;
 	int block;
+	int limit;
 	int busy = -1;
 	int index;
-	/* RESERVE_RETRY: a waiting workload was made ready; RESERVE_OTHER: the scan saw more than one
-	 * ready block; RESERVE_RESCAN: this is a scan again, past a block that gave nothing */
 	int retry = 0;
 	uint8_t max_block_priority = 0;
 
@@ -936,8 +951,10 @@ static int workload_reserve(void)
 	 * equal ones take the first from first_block on, which moves past each
 	 * block served, so this kernel serves them in turn */
 scan:
+	/* the blocks in use: first_block may be past them after blocks were freed */
 	block = -1;
-	i = first_block;
+	limit = header_blocks();
+	i = first_block = first_block < limit ? first_block : 0;
 	do {
 		uint16_t *bits = &queue_header.bits[i];
 		uint8_t block_ready    = MARS_BITS_GET(bits, BLOCK_READY);
@@ -945,25 +962,21 @@ scan:
 		uint8_t block_priority = MARS_BITS_GET(bits, BLOCK_PRIORITY);
 
 		/* block is ready so check scheduling conditions */
-		if (block_ready) {
-			if (block >= 0)
-				retry |= RESERVE_OTHER;
-			if (block < 0 || block_priority > max_block_priority) {
-				block = i;
-				max_block_priority = block_priority;
-			}
+		if (block_ready &&
+		    (block < 0 || block_priority > max_block_priority)) {
+			block = i;
+			max_block_priority = block_priority;
 		}
 
-		/* block is waiting so check block, on the first scan only */
-		if (block_waiting && !(retry & RESERVE_RESCAN))
+		/* block is waiting so check block */
+		if (block_waiting)
 			retry |= (search_block(i, MARS_KERNEL_SEARCH_WAITING) >= 0);
 
-		if (++i == MARS_WORKLOAD_NUM_BLOCKS)
+		if (++i == limit)
 			i = 0;
 	} while (i != first_block);
 
 	if (block < 0) {
-wait_busy:
 		/* every ready block was busy or had none: wait for the first busy one, rather than
 		 * look again */
 		if (busy >= 0) {
@@ -984,16 +997,12 @@ wait_busy:
 		if (index < -1 && busy < 0)
 			busy = block;
 
-		/* no other ready block to try: wait for this one if it is busy */
-		if (!(retry & RESERVE_OTHER))
-			goto wait_busy;
-
-		/* scan the other ready blocks, without looking at the waiting ones again; the
-		 * header is changed here, so idle_wait must not compare it: retry */
+		/* scan the other ready blocks; the header is changed here, so idle_wait must not
+		 * compare it: retry */
 		MARS_BITS_SET(&queue_header.bits[block], BLOCK_READY,
 			      MARS_WORKLOAD_BLOCK_READY_OFF);
 		max_block_priority = 0;
-		retry = RESERVE_RESCAN;
+		retry = 1;
 		goto scan;
 	}
 
