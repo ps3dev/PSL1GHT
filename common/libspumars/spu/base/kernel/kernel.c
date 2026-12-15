@@ -382,18 +382,22 @@ static uint64_t set_signal_bits(uint64_t bits, uint64_t signal)
 {
 	MARS_BITS_SET(&bits, WORKLOAD_SIGNAL, signal);
 
-	/* update queue header bits access in case kernel is idle */
-	update_header_bits(MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS, 0);
-
 	return bits;
 }
 
 static int workload_signal_set(uint16_t id)
 {
-	return change_bits(id,
-			   check_state_bits_not, MARS_WORKLOAD_STATE_NONE,
-			   set_signal_bits, MARS_WORKLOAD_SIGNAL_ON,
-			   NULL);
+	int ret = change_bits(id,
+			      check_state_bits_not, MARS_WORKLOAD_STATE_NONE,
+			      set_signal_bits, MARS_WORKLOAD_SIGNAL_ON,
+			      NULL);
+
+	/* wake idle kernels to look for the signalled workload only now, with the signal stored and
+	 * its block let go: woken before, one could read the block as it was, and sleep again */
+	if (ret == MARS_SUCCESS)
+		update_header_bits(MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS, 0);
+
+	return ret;
 }
 
 static int workload_signal_reset(void)
@@ -714,6 +718,37 @@ static int wait_is_over(int block, const struct mars_workload_queue_block *blk, 
 }
 
 /*
+ * Read the block at block_ea into queue_block, once no one holds it or waits to: what a holder
+ * changes is written back only as it lets go, so a kernel that looked at it before would see it
+ * as it was. A kernel woken with the others would otherwise queue up behind them all for the
+ * one workload one of them takes; this one sleeps until the block changes, and takes no ticket.
+ */
+static void __attribute__((optimize("no-unroll-loops", "no-modulo-sched")))
+get_free_block(uint64_t block_ea)
+{
+	spu_write_event_mask(MFC_LLR_LOST_EVENT);
+
+	for (;;) {
+		uint32_t status;
+
+		/* drop an event left from before: one after the read below means the block changed */
+		spu_write_event_ack(MFC_LLR_LOST_EVENT);
+
+		atomic_get(&queue_block, block_ea);
+
+		status = (uint32_t)(queue_block.bits[0] >> 32);
+		if ((status >> 24) != MARS_MUTEX_LOCKED &&
+		    ((status >> 8) & 0xff) == (status & 0xff))
+			break;
+
+		/* wait until the block is changed */
+		spu_read_event_status();
+	}
+
+	spu_write_event_ack(MFC_LLR_LOST_EVENT);
+}
+
+/*
  * ready: reserve the workload in block to run next; if block has none, clear its ready bit.
  * !ready: make ready the waiting workloads in block whose wait is over.
  * Returns the index of a workload it reserved or made ready, -1 if none.
@@ -728,18 +763,9 @@ static int search_block(int block, int ready)
 
 	/* look without the lock first, as locking writes the block back and so disturbs every other
 	 * kernel that reads it */
-	atomic_get(&queue_block, block_ea);
+	get_free_block(block_ea);
 
 	if (ready) {
-		uint32_t status = (uint32_t)(queue_block.bits[0] >> 32);
-
-		/* the block is held or about to be: a kernel woken with the others would queue up
-		 * behind them all for the one workload one of them takes; look again instead, as the
-		 * block will have changed by then */
-		if ((status >> 24) == MARS_MUTEX_LOCKED ||
-		    ((status >> 8) & 0xff) != (status & 0xff))
-			return -1;
-
 		for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++)
 			if (MARS_BITS_GET(&queue_block.bits[i], WORKLOAD_STATE) &
 			    MARS_WORKLOAD_STATE_READY)
