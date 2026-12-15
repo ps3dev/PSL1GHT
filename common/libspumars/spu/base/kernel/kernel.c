@@ -141,7 +141,7 @@ static struct mars_workload_context *get_workload_by_id(uint16_t id)
 	return &ret_workload;
 }
 
-static uint64_t get_block_ea(int block)
+static uint64_t __attribute__((noinline)) get_block_ea(int block)
 {
 	return queue_header.queue_ea +
 	       offsetof(struct mars_workload_queue, block) +
@@ -753,10 +753,41 @@ get_free_block(uint64_t block_ea, int nowait)
 }
 
 /*
+ * Lock the block at block_ea into queue_block at once, if no one holds it or waits for it: 0 if
+ * it did, -1 if not. The kernels woken together all find the same in a block; of them one takes
+ * it, and the others look again later, rather than queue up for it one after another to find
+ * nothing left to do. The lock is the mutex's own, released with mutex_unlock_put.
+ */
+typedef uint32_t kernel_mutex_word __attribute__((may_alias));
+
+static int __attribute__((noinline)) block_try_lock(uint64_t block_ea)
+{
+	kernel_mutex_word *status = (kernel_mutex_word *)&queue_block;
+	uint32_t bits;
+
+	mfc_getllar(&queue_block, block_ea, 0, 0);
+	mfc_read_atomic_status();
+
+	/* the status as one word: lock, pad, current_id, next_id */
+	bits = *status;
+	if ((bits >> 24) == MARS_MUTEX_LOCKED || ((bits >> 8) & 0xff) != (bits & 0xff))
+		return -1;
+
+	/* take the next id, whose turn it is: both ids move past it */
+	*status = (MARS_MUTEX_LOCKED << 24) | (bits & 0x00ff0000) |
+		  (((bits + 1) & 0xff) * 0x0101);
+	spu_dsync();
+
+	mfc_putllc(&queue_block, block_ea, 0, 0);
+	return (mfc_read_atomic_status() & MFC_PUTLLC_STATUS) ? -1 : 0;
+}
+
+/*
  * ready: reserve the workload in block to run next; if block has none, clear its ready bit.
  * !ready: make ready the waiting workloads in block whose wait is over.
  * Returns the index of a workload it reserved or made ready, -1 if none; with ready
- * MARS_KERNEL_SEARCH_READY_NOWAIT, -2 for a block busy, without waiting for it.
+ * MARS_KERNEL_SEARCH_READY_NOWAIT, -2 for a block busy, without waiting for it. A waiting
+ * workload another kernel took the block for first counts as made ready, for a look again.
  */
 static int search_block(int block, int ready)
 {
@@ -801,8 +832,9 @@ static int search_block(int block, int ready)
 			return -1;
 	}
 
-	/* lock the queue block */
-	mutex_lock_get(block_ea, (struct mars_mutex *)&queue_block);
+	/* lock the queue block, unless another kernel took it first */
+	if (block_try_lock(block_ea))
+		return ready ? -1 : 0;
 
 	/* search through all workloads in block */
 	for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++) {
