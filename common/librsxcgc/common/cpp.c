@@ -762,10 +762,16 @@ static int PasteJoin(int *token, YYSTYPE *a, int btoken, const YYSTYPE *b)
 {
     char abuf[16], bbuf[16], buf[MAX_STRING_LEN + 1];
     const char *as = PasteSpelling(abuf, *token, a, 0), *bs = PasteSpelling(bbuf, btoken, b, 0), *p;
+    size_t alen, blen;
 
-    if (!as || !bs || strlen(as) + strlen(bs) > MAX_STRING_LEN)
+    if (!as || !bs)
         return 0;
-    sprintf(buf, "%s%s", as, bs);
+    alen = strlen(as);
+    blen = strlen(bs);
+    if (alen + blen > MAX_STRING_LEN)
+        return 0;
+    memcpy(buf, as, alen);
+    memcpy(buf + alen, bs, blen + 1);
     for (p = buf; *p && (isalnum((unsigned char) *p) || *p == '_'); p++)
         ;
     if (*p)

@@ -3298,7 +3298,7 @@ static void AddUcode(const char *opname, const Dest *d, int nsrc, const Operand 
 					 int texUnit)
 {
 	static const unsigned char vecSlots[3][3] = { { 0 }, { 0, 1 }, { 0, 1, 2 } };
-	char name[16];
+	char name[32];
 	RsxVpInsn *in;
 	RsxVpDst *dst;
 	unsigned char ccpos[4];
@@ -3434,7 +3434,7 @@ static RsxFpInsn *NewFpInsn(void)
 static void AddFpUcode(const char *opname, const Dest *d, int nsrc, const Operand *s, int layout,
 					   int texUnit)
 {
-	char name[16];
+	char name[32];
 	RsxFpInsn *in;
 	unsigned char ccpos[4];
 	int have[4], sat = 0, cc = 0, scale = 0, prec = 0, i, len, op;
@@ -9330,6 +9330,8 @@ static void PairRenamed(void)
 	RsxVpInsn *orig, *best = NULL;
 	int *origLines, *bestLines = NULL, n = G.nucode, i, k, regs = 0, pool, bestN;
 
+	if(n <= 0)				/* WriteBinary has checked; this tells the compiler the sizes are small */
+		return;
 	for(i = 0; i < n; i++) {
 		if(G.ucode[i].scaOp == RSX_SCA_BRI || G.ucode[i].scaOp == RSX_SCA_BRB ||
 		   G.ucode[i].scaOp == RSX_SCA_CAL || G.ucode[i].scaOp == RSX_SCA_RET) {
@@ -9398,7 +9400,7 @@ static int WriteBinary(FILE *out, Symbol *program)
 	}
 	PairRenamed();
 	G.ucode[G.nucode - 1].last = 1;
-	words = (unsigned int *) malloc(G.nucode * RSX_VP_UCODE_WORDS * sizeof(unsigned int));
+	words = (unsigned int *) malloc((unsigned) G.nucode * RSX_VP_UCODE_WORDS * sizeof(unsigned int));
 	for(i = 0; i < G.nucode; i++) {
 		err = RsxVpEncode(&G.ucode[i], words + i * RSX_VP_UCODE_WORDS);
 		if(err) {
