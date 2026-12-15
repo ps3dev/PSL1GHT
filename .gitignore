@@ -42,6 +42,8 @@ ppu/sprx/libfont/ppu/
 ppu/sprx/libfontFT/ppu/
 tools/generic/bin2s
 tools/rsx-cgc/rsx-cgc
+tools/sfo_pkg/pkg
+tools/sfo_pkg/sfo
 tools/geohot/make_self
 tools/geohot/make_self_npdrm
 tools/geohot/package_finalize
