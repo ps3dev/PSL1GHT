@@ -13,7 +13,6 @@ static struct mars_task_context *task;
 
 /* called by task_switch.S */
 void __module_main(void);
-void __dma_registers(void *ptr, int put);
 void __task_save(void *task_heap);
 void __task_restore(int task_cached);
 
@@ -67,35 +66,28 @@ static void dma(void *ls, uint64_t ea, int size, int put)
  *                                      High Address
  * +------------------------------------+
  * |       Local Storage (stack)        |
+ * |  with the non-volatile registers   |
+ * |   task_save pushed at its bottom   |
  * +------------------------------------+
- * | Local Storage (text + data + heap) |
- * +------------------------------------+
- * |      Non-volatile Registers        |
+ * |   Local Storage (data + heap)      |
  * +------------------------------------+
  *                                      Low Address
+ *
+ * The registers take MARS_TASK_REGISTER_SAVE_AREA_SIZE of the stack, the room the area has on top
+ * of the size given for it.
 */
 static void dma_context(uint32_t low_size, uint32_t high_size, int put)
 {
 	/* save or restore data segment and heap (low address) */
-	dma((void *)task->data_vaddr, task->context_save_area_ea +
-	    MARS_TASK_REGISTER_SAVE_AREA_SIZE,
+	dma((void *)task->data_vaddr, task->context_save_area_ea,
 	    low_size, put);
 
 	/* save or restore stack (high address) */
 	dma((void *)MARS_TASK_BASE_ADDR + MARS_TASK_CONTEXT_SAVE_SIZE_MAX -
-	    high_size, task->context_save_area_ea +
-	    MARS_TASK_REGISTER_SAVE_AREA_SIZE + low_size,
+	    high_size, task->context_save_area_ea + low_size,
 	    high_size, put);
 
-	dma_wait();
-}
-
-void __dma_registers(void *ptr, int put)
-{
-	/* dma registers state to/from the context save area */
-	dma(ptr, task->context_save_area_ea, MARS_TASK_REGISTER_SAVE_AREA_SIZE,
-	    put);
-
+	/* one wait for all of it, and for a text DMA __module_main started */
 	dma_wait();
 }
 

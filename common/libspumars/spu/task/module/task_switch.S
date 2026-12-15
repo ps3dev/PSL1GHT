@@ -14,11 +14,11 @@ __module_stack:
 __task_stack:
 .space 16
 
-/* void *__work_stack*/
+/* task_save's wait parameter */
 .align	4
 .global	__work_stack
 __work_stack:
-.space (NUM_REGS + 3) * 16
+.space 16
 
 
 .text
@@ -55,6 +55,13 @@ task_exit:
 .size	task_exit, .-task_exit
 
 
+/*
+ * The non-volatile registers $80 to $127 are saved on the task's stack, below task_save's frame
+ * ($80 at the lowest address), one instruction each: the context DMA then saves and restores them
+ * with the rest of the stack, and a task whose context is still in local storage needs no DMA. The
+ * module itself never uses them (it is built with -mfixed-range=80-127).
+ */
+
 /* void task_save(void *task_heap, int wait) */
 .global	task_save
 .type	task_save, @function
@@ -63,18 +70,19 @@ task_save:
 	stqd	$SP, -32($SP)			/* save back chain */
 	ai	$SP, $SP, -32			/* push stack frame */
 
+.irp	reg, 80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+	stqd	$\reg, (\reg - 80 - NUM_REGS) * 16($SP)
+.endr
+	il	$2, -NUM_REGS * 16
+	a	$SP, $SP, $2			/* push saved registers */
+
 	stqa	$4, __work_stack		/* save func param */
-
 	stqa	$SP, __task_stack		/* save task stack */
-
 	lqa	$SP, __module_stack		/* restore module stack */
 
 	brsl	$LR, __task_save		/* call task save body */
 
-	brsl	$LR, __registers_save		/* save registers */
-
 	lqa	$2, __work_stack		/* restore func param */
-
 	brz	$2, mars_module_workload_yield	/* module yield (no return) */
 	br	mars_module_workload_wait	/* module wait (no return) */
 
@@ -89,15 +97,16 @@ task_restore:
 	stqd	$SP, -32($SP)			/* save back chain */
 	ai	$SP, $SP, -32			/* push stack frame */
 
-	stqa	$3, __work_stack		/* save func param */
-
-	brsl	$LR, __registers_restore	/* restore registers */
-
-	lqa	$3, __work_stack		/* restore func param */
-
 	brsl	$LR, __task_restore		/* call task restore body */
 
 	lqa	$SP, __task_stack		/* restore task stack */
+
+.irp	reg, 80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+	lqd	$\reg, (\reg - 80) * 16($SP)
+.endr
+	il	$2, NUM_REGS * 16
+	a	$SP, $SP, $2			/* pop saved registers */
+
 	sync					/* sync before execution */
 
 	ai	$SP, $SP, 32			/* pop task_save stack frame */
@@ -105,91 +114,3 @@ task_restore:
 	bi	$LR				/* return from task_save call */
 
 .size	task_restore, .-task_restore
-
-
-/*
- * Registers are saved/restored to task module work stack
- *
- *                          High Address
-* +------------------------+ <--- TOP OF STACK   (__work_stack + 48 + 768)
- * | Non-volatile Registers |          |
- * |         $127           |          |
- * |         $126           |          |
- * |         $125           |       (size)
- * |         ...            |    NUM_REGS * 16   (48 * 16 = 768)
- * |         $82            |          |
- * |         $81            |          |
- * |         $80            |          |
- * +------------------------+ <--- REGS_PTR      (__work_stack + 48)
- * |    Work Code Block     |
- * +------------------------+ <--- CODE_PTR + 16 (__work_stack + 32)
- * |    Loop Code Block     |
- * +------------------------+ <--- CODE_PTR      (__work_stack + 16)
- * |    Save Func Param     |
- * +------------------------+ <--- __work_stack
- *                          Low Address
- */
-
-#define CODE_PTR	$74	/* where code will be loaded into stack */
-#define REGS_PTR	$75	/* where regs will be placed into stack */
-#define REGS_INC	$76	/* register increment value for instruction */
-#define TEMP		$77	/* temporary register */
-#define INST		$78	/* register to store volatile instruction */
-#define INST_MASK	$79	/* mask instruction to store or load */
-
-__registers_save:
-	stqd	$LR, 16($SP)			/* save link register */
-	stqd	$SP, -32($SP)			/* save back chain pointer */
-	ai	$SP, $SP, -32			/* push stack frame */
-
-	il	INST_MASK, 0			/* no mask - default is stqd */
-	br	body				/* jump to the body */
-
-__registers_restore:
-	stqd	$LR, 16($SP)			/* save link register */
-	stqd	$SP, -32($SP)			/* save back chain pointer */
-	ai	$SP, $SP, -32			/* push stack frame */
-
-	ila	$3, __work_stack + 48		/* ptr = __work_stack */
-	il	$4, 0				/* restore so put = 0 */
-	brsl	$LR, __dma_registers		/* call __dma_registers(0) */
-
-	il	INST_MASK, 16			/* set necessary bits */
-	shlqbyi	INST_MASK, INST_MASK, 15	/* shift to correct position */
-
-body:
-	ila	CODE_PTR, __work_stack + 16	/* set code load addr pointer */
-	ila	REGS_PTR, __work_stack + 48	/* set regs load addr pointer */
-	lqr	TEMP, loop			/* load loop code to register */
-	stqd	TEMP, 0(CODE_PTR)		/* store loop code to stack */
-	lqr	INST, inst			/* load inst code to register */
-	or	INST, INST, INST_MASK		/* mask instr to stqd or lqd */
-	il	REGS_INC, 1			/* set bit in reg incrementer */
-	shlqbyi	REGS_INC, REGS_INC, 12		/* shift to correct word slot */
-	il	TEMP, NUM_REGS - 1		/* initialize loop counter */
-	sync					/* wait till loop code stored */
-	bisl	$LR, CODE_PTR			/* jump and return */
-
-	brnz	INST_MASK, done			/* restore called so done */
-
-	ila	$3, __work_stack + 48		/* ptr = __work_stack */
-	il	$4, 1				/* regs save so put = 1 */
-	brsl	$LR, __dma_registers		/* call __dma_registers(1) */
-
-done:
-	ai	$SP, $SP, 32			/* pop stack frame */
-	lqd	$LR, 16($SP)			/* load saved link register */
-	bi	$LR				/* done so return to caller */
-
-	.balignl	16, 0			/* align self modifying code */
-loop:
-	stqd	INST, 16(CODE_PTR)		/* store inst code to stack */
-	a	INST, INST, REGS_INC		/* increment register number */
-	ai	TEMP, TEMP, -1			/* decrment loop counter */
-	sync					/* wait till inst code stored */
-
-inst:
-	stqd	$80, 0(REGS_PTR)		/* store reg to stack */
-	ai	REGS_PTR, REGS_PTR, 16		/* increment regs pointer */
-	biz	TEMP, $LR			/* if (TEMP == 0) done */
-	br	loop				/* if (TEMP != 0) loop */

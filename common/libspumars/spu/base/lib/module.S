@@ -41,32 +41,6 @@ kernel_syscalls:
 .section .interrupt, "ax", @progbits
 	heq $LR, $LR, $LR
 	
-.section .init
-
-.globl _init
-.type  _init, @function
-_init:
-	stqd $LR, 16($SP)
-	stqd $SP, -32($SP)
-	ai $SP, $SP, -32
-	
-	ai $SP, $SP, 32
-	lqd $LR, 16($SP)
-	bi $LR
-	
-.section .fini
-
-.globl _fini
-.type  _fini, @function
-_fini:
-	stqd $LR, 16($SP)
-	stqd $SP, -32($SP)
-	ai $SP, $SP, -32
-	
-	ai $SP, $SP, 32
-	lqd $LR, 16($SP)
-	bi $LR
-		
 .section .text
 
 /* void mars_module_entry(const struct mars_kernel_syscalls *syscalls) */
@@ -80,7 +54,6 @@ mars_module_entry:
 	ai	$SP, $SP, -32			/* push stack frame */
 
 	stqr	$3, kernel_syscalls		/* save kernel syscalls ptr */
-	brsl	$LR, _init			/* call _init() */
 	brsl	$LR, mars_module_main		/* call mars_module_main() */
 	br	mars_module_workload_finish	/* return to kernel */
 .size	mars_module_entry, .-mars_module_entry
