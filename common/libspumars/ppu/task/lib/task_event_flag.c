@@ -55,6 +55,7 @@ int mars_task_event_flag_create(struct mars_context *mars,
 	event_flag->direction = direction;
 	event_flag->clear_mode = clear_mode;
 	event_flag->wait_count = 0;
+	event_flag->host_wait_count = 0;
 
 	/* update event flag on EA */
 	mars_ea_put(event_flag_ea, event_flag, MARS_TASK_EVENT_FLAG_SIZE);
@@ -206,12 +207,42 @@ static int test_all_bits(uint32_t bits, void *param)
 	return ((bits & *mask) == *mask) ? MARS_SUCCESS : -1;
 }
 
+/*
+ * Wait until test passes for the event flag's bits, with the event flag unlocked meanwhile, and
+ * lock it again. A task signals the host only while a host thread sleeps on the event flag, as
+ * that signal waits for lv2: so watch the bits for a while first, and count this thread in the
+ * event flag, under its lock, only when it has to sleep.
+ */
+static int wait_bits(uint64_t event_flag_ea, struct mars_task_event_flag *event_flag,
+		     int (*test)(uint32_t, void *), uint32_t *mask)
+{
+	int ret;
+	uint64_t bits_ea = event_flag_bits_ea(event_flag_ea);
+
+	mars_mutex_unlock_put(event_flag_ea, (struct mars_mutex *)event_flag);
+
+	ret = mars_ea_cond_spin(bits_ea, test, mask);
+
+	mars_mutex_lock_get(event_flag_ea, (struct mars_mutex *)event_flag);
+
+	if (ret < 0 && (*test)(event_flag->bits, mask) < 0) {
+		event_flag->host_wait_count++;
+		mars_mutex_unlock_put(event_flag_ea, (struct mars_mutex *)event_flag);
+
+		ret = mars_ea_cond_sleep(bits_ea, test, mask);
+
+		mars_mutex_lock_get(event_flag_ea, (struct mars_mutex *)event_flag);
+		event_flag->host_wait_count--;
+	}
+
+	return ret < 0 ? MARS_SUCCESS : ret;
+}
+
 static int wait(uint64_t event_flag_ea,
 		uint32_t mask, uint8_t mask_mode, uint32_t *bits, int try)
 {
 	int ret;
 	struct mars_task_event_flag *event_flag;
-	uint64_t bits_ea;
 
 	/* check function params */
 	if (!event_flag_ea)
@@ -235,7 +266,6 @@ static int wait(uint64_t event_flag_ea,
 		goto end;
 
 	/* check condition based on wait mode */
-	bits_ea = event_flag_bits_ea(event_flag_ea);
 	switch (mask_mode) {
 	case MARS_TASK_EVENT_FLAG_MASK_OR:
 		while ((event_flag->bits & mask) == 0) {
@@ -243,20 +273,16 @@ static int wait(uint64_t event_flag_ea,
 			if (bits)
 				*bits = event_flag->bits;
 
-			mars_mutex_unlock_put(event_flag_ea,
-					      (struct mars_mutex *)event_flag);
-
 			/* only try so return busy */
+			ret = MARS_ERROR_BUSY;
 			if (try)
-				return MARS_ERROR_BUSY;
+				goto end;
 
 			/* wait until condition is met */
-			ret = mars_ea_cond_wait(bits_ea, test_any_bits, &mask);
+			ret = wait_bits(event_flag_ea, event_flag,
+					test_any_bits, &mask);
 			if (ret)
-				return ret;
-
-			mars_mutex_lock_get(event_flag_ea,
-					    (struct mars_mutex *)event_flag);
+				goto end;
 		}
 		break;
 	case MARS_TASK_EVENT_FLAG_MASK_AND:
@@ -265,20 +291,16 @@ static int wait(uint64_t event_flag_ea,
 			if (bits)
 				*bits = event_flag->bits;
 
-			mars_mutex_unlock_put(event_flag_ea,
-					      (struct mars_mutex *)event_flag);
-
 			/* only try so return busy */
+			ret = MARS_ERROR_BUSY;
 			if (try)
-				return MARS_ERROR_BUSY;
+				goto end;
 
 			/* wait until condition is met */
-			ret = mars_ea_cond_wait(bits_ea, test_all_bits, &mask);
+			ret = wait_bits(event_flag_ea, event_flag,
+					test_all_bits, &mask);
 			if (ret)
-				return ret;
-
-			mars_mutex_lock_get(event_flag_ea,
-					    (struct mars_mutex *)event_flag);
+				goto end;
 		}
 		break;
 	}
