@@ -42,10 +42,10 @@ private:
 	static u32 mColorOffset;
 
 	static u8 *mpTexture;
-	static rsxProgramAttrib *mPosIndex;
-	static rsxProgramAttrib *mTexIndex;
-	static rsxProgramAttrib *mColIndex;
-	static rsxProgramAttrib *mTexUnit;
+	static s32 mPosIndex;
+	static s32 mTexIndex;
+	static s32 mColIndex;
+	static s32 mTexUnit;
 
 	static rsxVertexProgram *mRSXVertexProgram;
 	static rsxFragmentProgram *mRSXFragmentProgram;

@@ -37,7 +37,7 @@ rsxProgramConst *projMatrix;
 rsxProgramConst *mvMatrix;
 
 // fragment shader
-rsxProgramAttrib *textureUnit;
+s32 textureUnit;
 rsxProgramConst *eyePosition;
 rsxProgramConst *globalAmbient;
 rsxProgramConst *litPosition;
@@ -196,7 +196,7 @@ void init_shader()
 	memcpy(fp_buffer,fp_ucode,fpsize);
 	rsxAddressToOffset(fp_buffer,&fp_offset);
 
-	textureUnit = rsxFragmentProgramGetAttrib(fpo,"texture");
+	textureUnit = rsxFragmentProgramGetAttribIndex(fpo,"texture");
 	eyePosition = rsxFragmentProgramGetConst(fpo,"eyePosition");
 	globalAmbient = rsxFragmentProgramGetConst(fpo,"globalAmbient");
 	litPosition = rsxFragmentProgramGetConst(fpo,"lightPosition");
@@ -234,7 +234,7 @@ void drawFrame()
 	SMeshBuffer *mesh = NULL;
 
 	setDrawEnv();
-	setTexture(textureUnit->index);
+	setTexture(textureUnit);
 
 	rsxSetClearColor(context,color);
 	rsxSetClearDepthStencil(context,0xffff);
@@ -353,8 +353,8 @@ int main(int argc,const char *argv[])
 	donut = createDonut(3.0f,1.5f,32,32);
 	cube = createCube(5.0f);
 
-	rsxConstOffsetTable *co_table = rsxFragmentProgramGetConstOffsetTable(fpo,litColor->index);
-	u32 const_addr = (u32)((u64)fp_buffer + co_table->offset[0]);
+	rsxShaderEmbeddedConstant *ec = rsxFragmentProgramGetEmbeddedConstant(fpo,litColor);
+	u32 const_addr = (u32)((u64)fp_buffer + ec->ucodeOffset[0]);
 	setup_shared_buffer(const_addr,(u32)(u64)mem_align(128,128),(u32)(u64)gcmGetLabelAddress(64));
 	signal_spu_ppu();
 	signal_spu_rsx();

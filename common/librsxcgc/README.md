@@ -23,6 +23,8 @@ built-in standard library, made from `stdlib.cg` by `tokenize.c`).
 To update: in cgcomp-v2, `make` (it regenerates `stdlib.c`, and `parser.c` when `parser.y`
 changed) and `make check`; then copy every `.c` and `.h` file except `rsxvpasm.c`, plus
 `parser.y`, `stdlib.cg`, `LICENSE` and `LICENSING.md`, and name the new commit above.
+`common/rsx_shader_program.h` is also the container layout librsx reads: librsx's build takes it
+from here, and `make install` in PSL1GHT's `ppu` folder installs it next to `rsx/rsx_program.h`.
 
 ## License
 

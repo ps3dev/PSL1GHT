@@ -9,41 +9,53 @@
 
 void rsxVertexProgramGetUCode(const rsxVertexProgram *vp,void **ucode,u32 *size)
 {
-	*size = vp->num_insn*sizeof(u32)*4;
-	*ucode = (void*)(((u8*)vp) + vp->ucode_off);
+	*size = vp->ucodeSize;
+	*ucode = __rsxAt(vp,vp->ucode);
 }
 
 u16 rsxVertexProgramGetNumConst(const rsxVertexProgram *vp)
 {
-	return vp->num_const;
+	return vp->parameterCount;
 }
 
 u16 rsxVertexProgramGetNumAttrib(const rsxVertexProgram *vp)
 {
-	return vp->num_attr;
+	return vp->parameterCount;
 }
 
 rsxProgramConst* rsxVertexProgramGetConsts(const rsxVertexProgram *vp)
 {
-	return __rsxGetConsts((rsxProgram*) vp);
+	return __rsxGetParams(vp);
+}
+
+s32 rsxVertexProgramGetConstIndex(const rsxVertexProgram *vp,const char *name)
+{
+	return __rsxGetParamIndex(vp,name);
 }
 
 rsxProgramConst* rsxVertexProgramGetConst(const rsxVertexProgram *vp,const char *name)
 {
-	rsxProgramConst *vpc = __rsxGetConsts((rsxProgram*) vp);
-	s32 index = __rsxGetConstIndex((rsxProgram*) vp, name);
-
-	if (index == -1) return NULL;
-
-	return &vpc[index];
+	return __rsxGetParam(vp,name);
 }
 
 rsxProgramAttrib* rsxVertexProgramGetAttribs(const rsxVertexProgram *vp)
 {
-	return __rsxGetAttrs((rsxProgram*) vp);
+	return __rsxGetParams(vp);
 }
 
 rsxProgramAttrib* rsxVertexProgramGetAttrib(const rsxVertexProgram *vp,const char *name)
 {
-	return __rsxGetAttr((rsxProgram*) vp, name);
+	return __rsxGetParam(vp,name);
+}
+
+s32 rsxVertexProgramGetAttribIndex(const rsxVertexProgram *vp,const char *name)
+{
+	const rsxShaderParameter *p = __rsxGetParam(vp,name);
+
+	if(!p) return -1;
+	if(p->var==RSX_CG_VARYING && p->direction==RSX_CG_IN && p->res>=RSX_CG_ATTR0 && p->res<RSX_CG_ATTR0 + 16)
+		return p->res - RSX_CG_ATTR0;
+	if(p->res>=RSX_CG_TEXUNIT0 && p->res<RSX_CG_TEXUNIT0 + 16)
+		return p->res - RSX_CG_TEXUNIT0;
+	return -1;
 }
