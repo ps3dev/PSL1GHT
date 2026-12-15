@@ -66,55 +66,18 @@ static void kernel_memcpy(void *dst, const void *src, int size)
 		*vptr_dst++ = *vptr_src++;
 }
 
-static int kernel_memcmp(const void *s1, const void *s2, int size)
+/* Whether two 16-byte aligned buffers hold the same bytes (size a multiple of 16) */
+static int __attribute__((noinline, optimize("no-unroll-loops", "no-modulo-sched"))) kernel_memeq(const void *s1, const void *s2, int size)
 {
-	unsigned int offset1, offset2;
-	__vector int n_v;
-	__vector unsigned char shuffle1, shuffle2;
-	__vector const unsigned char *vptr_1 = (__vector const unsigned char*)s1;
-	__vector const unsigned char *vptr_2 = (__vector const unsigned char*)s2;
-	__vector unsigned int neq_v, tmp1_v, shift_n_v, mask_v, gt_v, lt_v;
-	__vector unsigned char data1A, data1B, data1, data2A, data2B, data2;
+	__vector const unsigned int *vptr_1 = (__vector const unsigned int *)s1;
+	__vector const unsigned int *vptr_2 = (__vector const unsigned int *)s2;
+	__vector unsigned int diff = spu_splats(0u);
 
-	n_v = spu_promote(size, 0);
-	data1 = data2 = spu_splats((unsigned char)0);
-	
-	offset1 = (unsigned int)(vptr_1)&15;
-	offset2 = (unsigned int)(vptr_2)&15;
-	
-	shuffle1 = (__vector unsigned char)spu_add((__vector unsigned int)spu_splats((unsigned char)offset1), 
-					   						   ((__vector unsigned int) {0x00010203, 0x04050607, 0x08090A0B, 0x0C0D0E0F}));
-	shuffle2 = (__vector unsigned char)spu_add((__vector unsigned int)spu_splats((unsigned char)offset2), 
-					   						   ((__vector unsigned int) {0x00010203, 0x04050607, 0x08090A0B, 0x0C0D0E0F}));
-	
-	data1A = *vptr_1++;
-	data2A = *vptr_2++;			   					   
-	do {
-		data1B = *vptr_1++;
-		data2B = *vptr_2++;
-		
-		data1 = spu_shuffle(data1A, data1B, shuffle1);
-		data2 = spu_shuffle(data2A, data2B, shuffle2);
-		
-		data1A = data1B;
-		data2A = data2B;
-		
-		neq_v = spu_gather(spu_xor(spu_cmpeq(data1, data2), -1));
-		n_v = spu_add(n_v, -16);
-		tmp1_v = spu_cmpeq(neq_v, 0);
-		tmp1_v = spu_and(tmp1_v, spu_cmpgt(n_v, 0));
-	} while(spu_extract(tmp1_v, 0));
-	
-	mask_v = spu_splats((unsigned int)0xFFFF);
-	shift_n_v = spu_andc((__vector unsigned int)spu_sub(0, n_v), spu_cmpgt(n_v, -1));
-	mask_v = spu_and(spu_sl(mask_v, spu_extract(shift_n_v, 0)), mask_v);
-	
-	gt_v = spu_gather(spu_cmpgt(data1, data2));
-	lt_v = spu_gather(spu_cmpgt(data2, data1));
-	gt_v = spu_sub(-1, spu_sl(spu_cmpgt(gt_v, lt_v), 1));
-	
-	mask_v = spu_cmpeq(spu_and(neq_v, mask_v), 0);
-	return (spu_extract(spu_andc(gt_v, mask_v), 0));
+	for (; size > 0; size -= 16)
+		diff = spu_or(diff, spu_xor(*vptr_1++, *vptr_2++));
+
+	/* one bit for each word that is equal in all of them */
+	return spu_extract(spu_gather(spu_cmpeq(diff, 0u)), 0) == 0xf;
 }
 
 /* Read a 128-byte line of the workload queue as one consistent snapshot, without locking it */
@@ -845,12 +808,22 @@ static int search_block(int block, int ready)
 	return index;
 }
 
+/* Called after the workload's finished state is stored, with its block unlocked */
 static void notify_host_bits(uint64_t block_ea, int index)
 {
 	uint64_t bits_ea =
 		block_ea +
 		offsetof(struct mars_workload_queue_block, bits) +
 		sizeof(uint64_t) * index;
+
+	/* signalling the host waits for lv2, so do it only if a host thread waits for a workload.
+	 * A host thread counts itself in the queue header before it reads the workload's state;
+	 * this reads the count after the state was stored, so one of the two sees the other. */
+	atomic_get(&kernel_buffer.workload_queue_header,
+		   kernel_params.workload_queue_ea);
+	if (!(kernel_buffer.workload_queue_header.flag &
+	      MARS_WORKLOAD_QUEUE_FLAG_HOST_WAIT_MASK))
+		return;
 
 	host_signal_send(bits_ea);
 }
@@ -970,8 +943,8 @@ static void workload_module_load(void)
 	__vector unsigned char *bss_ptr, *bss_end;
 
 	workload_module_is_cached =
-		!(kernel_memcmp(&cached_workload_module, workload_module,
-				MARS_WORKLOAD_MODULE_SIZE));
+		kernel_memeq(&cached_workload_module, workload_module,
+			     MARS_WORKLOAD_MODULE_SIZE);
 
 	/* only reload the readonly text segment if different from cached */
 	if (!workload_module_is_cached) {
@@ -1024,8 +997,8 @@ static void idle_wait(void)
 	mfc_read_atomic_status();
 
 	/* check if queue header has been modified since we last fetched it */
-	if (!kernel_memcmp(&queue_header, cur_queue_header,
-			   MARS_WORKLOAD_QUEUE_HEADER_SIZE)) {
+	if (kernel_memeq(&queue_header, cur_queue_header,
+			 MARS_WORKLOAD_QUEUE_HEADER_SIZE)) {
 		/* wait until queue header is modified */
 		spu_read_event_status();
 	}

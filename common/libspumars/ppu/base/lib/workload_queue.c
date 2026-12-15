@@ -1,4 +1,5 @@
 #include <string.h>
+#include <ppu_intrinsics.h>
 
 #include <mars/base.h>
 #include <mars/error.h>
@@ -285,6 +286,7 @@ int mars_workload_queue_destroy(struct mars_context *mars)
 int mars_workload_queue_exit(struct mars_context *mars)
 {
 	uint64_t queue_ea;
+	uint64_t flag_ea;
 
 	/* check function params */
 	if (!mars)
@@ -293,12 +295,13 @@ int mars_workload_queue_exit(struct mars_context *mars)
 		return MARS_ERROR_PARAMS;
 
 	queue_ea = mars->workload_queue_ea;
+	flag_ea = queue_ea + offsetof(struct mars_workload_queue_header, flag);
 
 	mars_mutex_lock(queue_ea);
 
-	mars_ea_put_uint32(queue_ea +
-			   offsetof(struct mars_workload_queue_header, flag),
-			   MARS_WORKLOAD_QUEUE_FLAG_EXIT);
+	/* keep the count of waiting host threads */
+	mars_ea_put_uint32(flag_ea, mars_ea_get_uint32(flag_ea) |
+				    MARS_WORKLOAD_QUEUE_FLAG_EXIT);
 
 	mars_mutex_unlock(queue_ea);
 
@@ -799,6 +802,27 @@ static int is_workload_finished(uint32_t upper, void *param)
 	}
 }
 
+/*
+ * Count the calling thread in (delta 1) or out (delta -1) of the host threads waiting for a
+ * workload to finish: kernels signal the host that a workload finished only while some are.
+ */
+static void host_wait_count(uint64_t queue_ea, int delta)
+{
+	uint64_t flag_ea =
+		queue_ea + offsetof(struct mars_workload_queue_header, flag);
+
+	mars_mutex_lock(queue_ea);
+
+	mars_ea_put_uint32(flag_ea, mars_ea_get_uint32(flag_ea) +
+			   delta * MARS_WORKLOAD_QUEUE_FLAG_HOST_WAIT_ONE);
+
+	mars_mutex_unlock(queue_ea);
+
+	/* the count has to be visible before the waiting thread reads the workload's state: a
+	 * kernel reads the count after it stores the state, so one of them sees the other */
+	__sync();
+}
+
 static int workload_queue_wait(struct mars_context *mars,
 			       uint16_t id,
 			       int try,
@@ -834,7 +858,9 @@ static int workload_queue_wait(struct mars_context *mars,
 		if (ret < 0)
 			ret = MARS_ERROR_BUSY;
 	} else {
+		host_wait_count(queue_ea, 1);
 		ret = mars_ea_cond_wait(bits_ea, is_workload_finished, NULL);
+		host_wait_count(queue_ea, -1);
 	}
 
 	if (ret != MARS_SUCCESS)
