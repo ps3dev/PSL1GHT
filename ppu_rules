@@ -90,6 +90,11 @@ BUILDDIR		?=	$(CURDIR)/build
 # MODULE_NAME, MODULE_VERSION (major.minor) and MODULE_ATTRIBUTES override it
 # (they must agree when both are given).  Exports are declared in an exports.S
 # with <sys/prx_module.h>.  The linked ELF is kept as $(OUTPUT).prx.elf.
+#
+# Modules are linked with --gc-sections: code and data nothing reaches are
+# dropped, and so are the import stubs of functions never called (and the
+# import record of a library none of whose functions is), which matters for
+# VSH plugins.  Add -Wl,--no-gc-sections to LDFLAGS to keep everything.
 #---------------------------------------------------------------------------------
 PRXGEN			:=	prxgen$(POSTFIX)
 SELF_SPRX		:=	make_sprx
@@ -97,7 +102,7 @@ PRX_LDSCRIPT	?=	$(PS3DEV)/ppu/ppu/lib/lv2-prx.ld
 PRX_CRT			?=	$(PS3DEV)/ppu/ppu/lib/lv2-prx-crt.o
 PRX_LIBC		?=	$(PS3DEV)/ppu/ppu/lib/lv2-prx-libc.o
 PRX_NM			:=	$(PREFIX)nm
-PRX_LDFLAGS		:=	-nostartfiles -Wl,-q -Wl,--no-toc-optimize -T $(PRX_LDSCRIPT)
+PRX_LDFLAGS		:=	-nostartfiles -Wl,-q -Wl,--no-toc-optimize -Wl,--gc-sections -T $(PRX_LDSCRIPT)
 PRX_STUB_SRC	?=	$(PSL1GHT)/ppu/share/prx-stub
 # make_sprx options; VSH plugins need --pad (HEN/Cobra refuse a plugin file
 # shorter than its SCE header's header + ELF size).
