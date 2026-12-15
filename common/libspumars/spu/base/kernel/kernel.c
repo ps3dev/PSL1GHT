@@ -36,7 +36,8 @@ static uint64_t kernel_params_ea;
 static struct mars_workload_queue_header queue_header;
 static struct mars_workload_queue_block queue_block;
 
-/* workload */
+/* workload; workload_buf holds the context a schedule or unschedule begin hands to the module up
+ * to its end, or the one get_workload_by_id read, up to the next syscall */
 static struct mars_workload_context workload_buf;
 static struct mars_workload_context workload;
 static uint16_t workload_id;
@@ -128,17 +129,15 @@ static uint64_t get_workload_ea(uint16_t id)
 
 static struct mars_workload_context *get_workload_by_id(uint16_t id)
 {
-	static struct mars_workload_context ret_workload;
-
 	/* id is caller workload's id so return current workload */
 	if (id == workload_id)
 		return &workload;
 
 	/* get the workload context from workload queue */
-	dma_get(&ret_workload, get_workload_ea(id), MARS_WORKLOAD_CONTEXT_SIZE, MARS_KERNEL_DMA_TAG);
+	dma_get(&workload_buf, get_workload_ea(id), MARS_WORKLOAD_CONTEXT_SIZE, MARS_KERNEL_DMA_TAG);
 	dma_wait(MARS_KERNEL_DMA_TAG);
 
-	return &ret_workload;
+	return &workload_buf;
 }
 
 static uint64_t __attribute__((noinline)) get_block_ea(int block)
@@ -572,7 +571,8 @@ host_signal_send(uint64_t watch_point_ea)
 static int host_callback_queue_push(void)
 {
 	uint64_t queue_ea = kernel_params.callback_queue_ea;
-	struct mars_callback_queue *queue = &kernel_buffer.callback_queue;
+	/* not kernel_buffer, which mutex_unlock_put reads the lock into */
+	struct mars_callback_queue *queue = (struct mars_callback_queue *)&queue_block;
 
 	/* lock the queue */
 	mutex_lock_get(queue_ea, (struct mars_mutex *)queue);

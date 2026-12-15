@@ -78,6 +78,7 @@ struct mars_kernel_params {
 
 /* mars kernel buffer */
 union mars_kernel_buffer {
+	struct mars_mutex mutex;
 	struct mars_callback_queue callback_queue;
 	struct mars_workload_queue_header workload_queue_header;
 	struct mars_workload_queue_block workload_queue_block;
