@@ -78,7 +78,19 @@ install: all install-header
 	@cp -frv $(CURDIR)/lib/ppu/*.a $(PSL1GHT)/ppu/lib
 
 #---------------------------------------------------------------------------------
-$(LIBRARY).a: $(OBJS)
+# the library is one object: the compiler linked together (-r), with every symbol it defines made
+# local but the API in rsxcgc.h, so that its own global names (GetBase, Cg, ...) can't clash with
+# a program's
+#---------------------------------------------------------------------------------
+librsxcgc.o: $(OBJS)
+#---------------------------------------------------------------------------------
+	$(VERB) echo linking ... $(notdir $@)
+	$(VERB) $(CC) -r -nostdlib $^ -o librsxcgc_all.o
+	$(VERB) $(OBJCOPY) --keep-global-symbol=rsxCgcCompile --keep-global-symbol=rsxCgcFreeResult \
+		librsxcgc_all.o $@
+
+#---------------------------------------------------------------------------------
+$(LIBRARY).a: librsxcgc.o
 #---------------------------------------------------------------------------------
 
 .PHONY: lib ppu clean install
