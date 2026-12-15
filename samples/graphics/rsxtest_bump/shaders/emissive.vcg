@@ -1,0 +1,12 @@
+// Flat color: marks where a light is
+void main
+(
+	float3 vertexPosition : POSITION,
+
+	uniform float4x4 mvpMatrix,
+
+	out float4 ePosition : POSITION
+)
+{
+	ePosition = mul(mvpMatrix,float4(vertexPosition,1.0f));
+}
