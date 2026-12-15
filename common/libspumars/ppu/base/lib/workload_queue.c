@@ -858,9 +858,16 @@ static int workload_queue_wait(struct mars_context *mars,
 		if (ret < 0)
 			ret = MARS_ERROR_BUSY;
 	} else {
-		host_wait_count(queue_ea, 1);
-		ret = mars_ea_cond_wait(bits_ea, is_workload_finished, NULL);
-		host_wait_count(queue_ea, -1);
+		/* most workloads finish soon: watch for that first, and count
+		 * this thread as waiting, for the kernels to signal, only when
+		 * it has to sleep */
+		ret = mars_ea_cond_spin(bits_ea, is_workload_finished, NULL);
+		if (ret < 0) {
+			host_wait_count(queue_ea, 1);
+			ret = mars_ea_cond_sleep(bits_ea, is_workload_finished,
+						 NULL);
+			host_wait_count(queue_ea, -1);
+		}
 	}
 
 	if (ret != MARS_SUCCESS)

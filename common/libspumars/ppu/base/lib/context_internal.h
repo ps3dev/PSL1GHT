@@ -27,6 +27,17 @@ static inline void mars_spin_wait(int *spins)
 	}
 }
 
+/*
+ * mars_ea_cond_wait in two steps: mars_ea_cond_spin watches the value for a short time and returns
+ * <0 if test_cond still fails, mars_ea_cond_sleep sleeps until a signal makes test_cond pass.
+ */
+int mars_ea_cond_spin(uint64_t watch_point_ea,
+		      int (*test_cond)(uint32_t , void *),
+		      void *test_cond_param);
+int mars_ea_cond_sleep(uint64_t watch_point_ea,
+		       int (*test_cond)(uint32_t , void *),
+		       void *test_cond_param);
+
 typedef struct {
 	uint32_t num_spu;
 	uint32_t spu_prio;

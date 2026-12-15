@@ -5,9 +5,12 @@
 
 #include <sys/mutex.h>
 #include <sys/cond.h>
+#include <sys/systime.h>
 
 #include <mars/base.h>
 #include <mars/error.h>
+
+#include "context_internal.h"
 
 /*
  * Threads waiting for a value in EA to change sleep on a condition variable chosen by the address
@@ -17,8 +20,16 @@
  */
 #define MARS_EA_COND_BUCKETS		16
 
+/*
+ * How long a thread watches the value before it sleeps. Sleeping costs two thread wakeups when the
+ * SPU signals, the event handler thread's and the waiting thread's, which take longer than most
+ * waits for an SPU: watching for this long answers those without either.
+ */
+#define MARS_EA_COND_SPIN_USEC		20
+
 static sys_cond_t eaCond[MARS_EA_COND_BUCKETS];
 static sys_mutex_t eaCondMutex;
+static uint64_t eaCondSpinTicks;	/* MARS_EA_COND_SPIN_USEC in timebase ticks */
 
 /* Watch points are workload queue bits 8 bytes apart in blocks of 128, and other 128-byte aligned
  * structures: mix the bits above the first 3 */
@@ -43,11 +54,58 @@ static void __mars_ea_cond_init()
 	sysMutexCreate(&eaCondMutex, &mattr);
 	for (i = 0; i < MARS_EA_COND_BUCKETS; i++)
 		sysCondCreate(&eaCond[i], eaCondMutex, &cattr);
+
+	eaCondSpinTicks = sysGetTimebaseFrequency() * MARS_EA_COND_SPIN_USEC / 1000000;
+}
+
+/* the timebase, read again when its low word reads 0, as __gettime in ppu-asm.h does on the Cell */
+static inline uint64_t timebase(void)
+{
+	uint64_t tb;
+
+	do
+		__asm__ volatile ("mftb %0" : "=r" (tb));
+	while (!(uint32_t)tb);
+	return tb;
+}
+
+int mars_ea_cond_spin(uint64_t watch_point_ea,
+		      int (*test_cond)(uint32_t , void *),
+		      void *test_cond_param)
+{
+	uint64_t end = timebase() + eaCondSpinTicks;
+
+	do {
+		uint32_t val = *(volatile uint32_t *)mars_ea_to_ptr(watch_point_ea);
+		int ret = (*test_cond)(val, test_cond_param);
+
+		if (ret >= 0) {
+			/* what the value announces is read after it */
+			__asm__ volatile ("lwsync" : : : "memory");
+			return ret;
+		}
+
+		__asm__ volatile ("or 31,31,31" : : : "memory");	/* __db16cyc */
+	} while (timebase() < end);
+
+	return -1;
 }
 
 int mars_ea_cond_wait(uint64_t watch_point_ea,
 		      int (*test_cond)(uint32_t , void *),
 		      void *test_cond_param)
+{
+	int ret = mars_ea_cond_spin(watch_point_ea, test_cond, test_cond_param);
+
+	if (ret >= 0)
+		return ret;
+
+	return mars_ea_cond_sleep(watch_point_ea, test_cond, test_cond_param);
+}
+
+int mars_ea_cond_sleep(uint64_t watch_point_ea,
+		       int (*test_cond)(uint32_t , void *),
+		       void *test_cond_param)
 {
 	volatile int ret;
 	sys_cond_t cond = ea_cond(watch_point_ea);
