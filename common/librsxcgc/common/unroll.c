@@ -1,0 +1,682 @@
+/*
+ * unroll.c
+ *
+ * Unrolls for loops whose trip count is known at compile time, so that code generators for
+ * straight-line code can compile them:
+ *
+ *     for (i = A; i REL B; i = i + C) body      (also i = i - C, i = C + i, and i++/i-- forms)
+ *
+ * where A, B and C are constants or variables that the whole program assigns exactly once, from
+ * a constant ("static const int N = 3;" reaches the code generator as the global initialisation
+ * "N = 3;"). The body must not assign the counter. The loop becomes its init statements, one copy
+ * of the body per iteration with the counter replaced by its value, and a final assignment of the
+ * counter's exit value. Other loops are left alone. A loop with
+ * break is unrolled only on request (CAPS_UNROLL_BREAK_LOOPS): the copies go into
+ * "do { ... } while (false)", which the break leaves, and each copy first sets the counter, so
+ * that it holds the value of the iteration that broke out.
+ *
+ * It runs before if statements are flattened (CAPS_UNROLL_LOOPS), so a loop inside an if that is
+ * unrolled no longer keeps the if from becoming conditional assignments.
+ *
+ * A loop unrolled loses its continue statements first (RemoveContinue), and so does every loop
+ * where a profile has no continue (CAPS_NO_CONTINUE): what follows one runs only on the paths that
+ * do not take it, "if (c) continue; s;" becoming "if (c) { } else { s; }", as the reference
+ * compiler has them (a for loop's step runs after the body all the same).
+ */
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "slglobals.h"
+#include "unroll.h"
+
+/* memory.h maps these to the current scope's pool; the symbol table here is released at the end. */
+#undef realloc
+#undef free
+
+/* A variable and what the program assigns to it. */
+typedef struct UnrollSym {
+	Symbol *sym;
+	int defs;				/* number of assignments */
+	int isConst;			/* its one assignment stores a constant */
+	double value;
+} UnrollSym;
+
+static struct {
+	UnrollSym *syms;
+	int nsyms, maxsyms;
+	int maxIterations;
+	int allowBreak;			/* unroll loops with break too */
+	int removeContinue;		/* from every loop, not only from those unrolled */
+	int tooLong;			/* a countable loop exceeded maxIterations */
+	SourceLoc tooLongLoc;
+} U;
+
+static UnrollSym *FindSym(Symbol *s, int add)
+{
+	int i;
+
+	for(i = 0; i < U.nsyms; i++) {
+		if(U.syms[i].sym == s)
+			return &U.syms[i];
+	}
+	if(!add)
+		return NULL;
+	if(U.nsyms == U.maxsyms) {
+		U.maxsyms = U.maxsyms ? U.maxsyms * 2 : 64;
+		U.syms = (UnrollSym *) realloc(U.syms, U.maxsyms * sizeof(UnrollSym));
+	}
+	memset(&U.syms[U.nsyms], 0, sizeof(UnrollSym));
+	U.syms[U.nsyms].sym = s;
+	return &U.syms[U.nsyms++];
+}
+
+static int IsAssign(expr *e)
+{
+	if(e->common.kind == BINARY_N) {
+		switch(e->bin.op) {
+		case ASSIGN_OP: case ASSIGN_V_OP: case ASSIGN_GEN_OP: case ASSIGN_MASKED_KV_OP:
+		case ASSIGNMINUS_OP: case ASSIGNMOD_OP: case ASSIGNPLUS_OP: case ASSIGNSLASH_OP:
+		case ASSIGNSTAR_OP:
+			return 1;
+		}
+	} else if(e->common.kind == TRINARY_N) {
+		switch(e->tri.op) {
+		case ASSIGN_COND_OP: case ASSIGN_COND_V_OP: case ASSIGN_COND_SV_OP: case ASSIGN_COND_GEN_OP:
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static expr *AssignTarget(expr *e)
+{
+	return e->common.kind == BINARY_N ? e->bin.left : e->tri.arg1;
+}
+
+/* The variable an lvalue writes: strips swizzles, write masks, indexing and member selection. */
+static Symbol *TargetSymbol(expr *e)
+{
+	while(e) {
+		if(e->common.kind == SYMB_N)
+			return e->sym.op == VARIABLE_OP ? e->sym.symbol : NULL;
+		if(e->common.kind == UNARY_N)
+			e = e->un.arg;
+		else if(e->common.kind == BINARY_N)
+			e = e->bin.left;
+		else
+			return NULL;
+	}
+	return NULL;
+}
+
+static int IsVar(expr *e, Symbol *s)
+{
+	return e && e->common.kind == SYMB_N && e->sym.op == VARIABLE_OP && e->sym.symbol == s;
+}
+
+static int IsFloatBase(int base)
+{
+	return base == TYPE_BASE_FLOAT || base == TYPE_BASE_CFLOAT;
+}
+
+/* Does st hold a break or continue of the loop it is the body of (not of a loop inside it)? */
+/* Does st hold a statement of kind (BREAK_STMT, CONTINUE_STMT) of this loop, not of an inner one? */
+static int HasJump(stmt *st, int kind)
+{
+	for(; st; st = st->commonst.next) {
+		switch(st->commonst.kind) {
+		case BREAK_STMT:
+		case CONTINUE_STMT:
+			if(st->commonst.kind == kind)
+				return 1;
+			break;
+		case IF_STMT:
+			if(HasJump(st->ifst.thenstmt, kind) || HasJump(st->ifst.elsestmt, kind))
+				return 1;
+			break;
+		case BLOCK_STMT:
+			if(HasJump(st->blockst.body, kind))
+				return 1;
+			break;
+		default:
+			break;
+		}
+	}
+	return 0;
+}
+
+/* The value of a scalar constant expression: a literal, a variable assigned once from a constant,
+   and casts and negation of those. */
+static int ConstValue(expr *e, double *val)
+{
+	UnrollSym *u;
+	int base;
+
+	if(!e)
+		return 0;
+	switch(e->common.kind) {
+	case CONST_N:
+		if(!IsScalar(e->common.type))
+			return 0;
+		base = GetBase(e->common.type);
+		*val = IsFloatBase(base) ? e->co.val[0].f : e->co.val[0].i;
+		return 1;
+	case SYMB_N:
+		if(e->sym.op != VARIABLE_OP)
+			return 0;
+		if(e->sym.symbol && e->sym.symbol->kind == VARIABLE_S && e->sym.symbol->details.var.constinit)
+			return ConstValue(e->sym.symbol->details.var.constinit, val);	/* "const int N = 4;" */
+		if((u = FindSym(e->sym.symbol, 0)) == NULL || !u->isConst)
+			return 0;
+		*val = u->value;
+		return 1;
+	case UNARY_N:
+		if(!ConstValue(e->un.arg, val))
+			return 0;
+		if(e->un.op == NEG_OP) {
+			*val = -*val;
+			return 1;
+		}
+		if(e->un.op == CAST_CS_OP) {
+			base = GetBase(e->common.type);
+			if(!IsFloatBase(base))
+				*val = (double) (int) *val;
+			return 1;
+		}
+		return 0;
+	default:
+		return 0;
+	}
+}
+
+/********************************* Which variables are constant *********************************/
+
+static expr *NoteAssignment(expr *e, void *arg1, int arg2)
+{
+	UnrollSym *u;
+	Symbol *s;
+	double v;
+
+	if(IsAssign(e) && (s = TargetSymbol(AssignTarget(e))) != NULL) {
+		u = FindSym(s, 1);
+		u->defs++;
+		u->isConst = 0;
+		if(u->defs == 1 && e->common.kind == BINARY_N && e->bin.op == ASSIGN_OP &&
+		   IsVar(e->bin.left, s) && e->bin.right->common.kind == CONST_N &&
+		   ConstValue(e->bin.right, &v))
+		{
+			u->isConst = 1;
+			u->value = v;
+		}
+	}
+	return e;
+}
+
+static void ScanStatements(stmt *st)
+{
+	for(; st; st = st->commonst.next) {
+		switch(st->commonst.kind) {
+		case EXPR_STMT:
+			PostApplyToNodes(NoteAssignment, st->exprst.exp, NULL, 0);
+			break;
+		case IF_STMT:
+			PostApplyToNodes(NoteAssignment, st->ifst.cond, NULL, 0);
+			ScanStatements(st->ifst.thenstmt);
+			ScanStatements(st->ifst.elsestmt);
+			break;
+		case WHILE_STMT:
+		case DO_STMT:
+			PostApplyToNodes(NoteAssignment, st->whilest.cond, NULL, 0);
+			ScanStatements(st->whilest.body);
+			break;
+		case FOR_STMT:
+			ScanStatements(st->forst.init);
+			PostApplyToNodes(NoteAssignment, st->forst.cond, NULL, 0);
+			ScanStatements(st->forst.step);
+			ScanStatements(st->forst.body);
+			break;
+		case BLOCK_STMT:
+			ScanStatements(st->blockst.body);
+			break;
+		case RETURN_STMT:
+			PostApplyToNodes(NoteAssignment, st->exprst.exp, NULL, 0);
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+/****************************************** Copying ******************************************/
+
+static stmt *CopyStatements(stmt *st)
+{
+	stmt *head = NULL, *last = NULL, *n;
+
+	for(; st; st = st->commonst.next) {
+		switch(st->commonst.kind) {
+		case EXPR_STMT:
+			n = (stmt *) NewExprStmt(&st->commonst.loc, DupExpr(st->exprst.exp));
+			break;
+		case IF_STMT:
+			n = (stmt *) NewIfStmt(&st->commonst.loc, DupExpr(st->ifst.cond),
+								   CopyStatements(st->ifst.thenstmt), CopyStatements(st->ifst.elsestmt));
+			break;
+		case WHILE_STMT:
+		case DO_STMT:
+			n = (stmt *) NewWhileStmt(&st->commonst.loc, st->whilest.kind, DupExpr(st->whilest.cond),
+									  CopyStatements(st->whilest.body));
+			break;
+		case FOR_STMT:
+			n = (stmt *) NewForStmt(&st->commonst.loc, CopyStatements(st->forst.init),
+									DupExpr(st->forst.cond), CopyStatements(st->forst.step),
+									CopyStatements(st->forst.body));
+			break;
+		case BLOCK_STMT:
+			n = (stmt *) NewBlockStmt(&st->commonst.loc, CopyStatements(st->blockst.body));
+			break;
+		case RETURN_STMT:
+			n = (stmt *) NewReturnStmt(&st->commonst.loc, NULL, DupExpr(st->exprst.exp));
+			break;
+		case DISCARD_STMT:
+			n = (stmt *) NewDiscardStmt(&st->commonst.loc, DupExpr(st->discardst.cond));
+			break;
+		case COMMENT_STMT:
+			n = (stmt *) NewCommentStmt(&st->commonst.loc, GetAtomString(atable, st->commentst.str));
+			break;
+		case BREAK_STMT:
+		case CONTINUE_STMT:
+			n = NewJumpStmt(&st->commonst.loc, st->commonst.kind);
+			break;
+		default:
+			assert(!"CopyStatements: unknown statement");
+			n = st;
+			break;
+		}
+		if(head)
+			last->commonst.next = n;
+		else
+			head = n;
+		last = n;
+	}
+	return head;
+}
+
+/* The statements of a and then those of b. */
+static stmt *Append(stmt *a, stmt *b)
+{
+	stmt *t;
+
+	if(!a)
+		return b;
+	for(t = a; t->commonst.next; t = t->commonst.next)
+		;
+	t->commonst.next = b;
+	return a;
+}
+
+/*
+ * The statements st of a loop body without the loop's continue statements: the statements after
+ * an if holding one go into both its branches (a copy into the second), where they stop at the
+ * continue; a block's statements are run as the list's.
+ */
+static stmt *RemoveContinue(stmt *st)
+{
+	stmt *rest;
+
+	if(!st)
+		return NULL;
+	rest = st->commonst.next;
+	switch(st->commonst.kind) {
+	case CONTINUE_STMT:
+		return NULL;		/* the rest is never reached */
+	case BLOCK_STMT:
+		if(HasJump(st->blockst.body, CONTINUE_STMT))
+			return RemoveContinue(Append(st->blockst.body, rest));
+		break;
+	case IF_STMT:
+		if(HasJump(st->ifst.thenstmt, CONTINUE_STMT) || HasJump(st->ifst.elsestmt, CONTINUE_STMT)) {
+			st->commonst.next = NULL;
+			st->ifst.elsestmt = RemoveContinue(Append(st->ifst.elsestmt, CopyStatements(rest)));
+			st->ifst.thenstmt = RemoveContinue(Append(st->ifst.thenstmt, rest));
+			return st;
+		}
+		break;
+	default:
+		break;
+	}
+	st->commonst.next = RemoveContinue(rest);
+	return st;
+}
+
+/* Replaces reads of the counter (arg1) with its value (the constant node arg2 points to). */
+static Symbol *replSym;
+static expr *replValue;
+
+static expr *ReplaceCounter(expr *e, void *arg1, int arg2)
+{
+	return IsVar(e, replSym) ? DupExpr(replValue) : e;
+}
+
+static void ReplaceInStatements(stmt *st)
+{
+	for(; st; st = st->commonst.next) {
+		switch(st->commonst.kind) {
+		case EXPR_STMT:
+		case RETURN_STMT:
+			st->exprst.exp = PostApplyToNodes(ReplaceCounter, st->exprst.exp, NULL, 0);
+			break;
+		case IF_STMT:
+			st->ifst.cond = PostApplyToNodes(ReplaceCounter, st->ifst.cond, NULL, 0);
+			ReplaceInStatements(st->ifst.thenstmt);
+			ReplaceInStatements(st->ifst.elsestmt);
+			break;
+		case WHILE_STMT:
+		case DO_STMT:
+			st->whilest.cond = PostApplyToNodes(ReplaceCounter, st->whilest.cond, NULL, 0);
+			ReplaceInStatements(st->whilest.body);
+			break;
+		case FOR_STMT:
+			ReplaceInStatements(st->forst.init);
+			st->forst.cond = PostApplyToNodes(ReplaceCounter, st->forst.cond, NULL, 0);
+			ReplaceInStatements(st->forst.step);
+			ReplaceInStatements(st->forst.body);
+			break;
+		case BLOCK_STMT:
+			ReplaceInStatements(st->blockst.body);
+			break;
+		case DISCARD_STMT:
+			st->discardst.cond = PostApplyToNodes(ReplaceCounter, st->discardst.cond, NULL, 0);
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+/***************************************** Unrolling *****************************************/
+
+/* Does any statement in st assign the variable s? */
+static Symbol *assignSym;
+static int assignFound;
+
+static expr *FindAssignment(expr *e, void *arg1, int arg2)
+{
+	if(IsAssign(e) && TargetSymbol(AssignTarget(e)) == assignSym)
+		assignFound = 1;
+	return e;
+}
+
+static int AssignsIn(stmt *st, Symbol *s)
+{
+	Symbol *saved = assignSym;
+	int found;
+
+	assignSym = s;
+	assignFound = 0;
+	for(; st && !assignFound; st = st->commonst.next) {
+		switch(st->commonst.kind) {
+		case EXPR_STMT:
+		case RETURN_STMT:
+			PostApplyToNodes(FindAssignment, st->exprst.exp, NULL, 0);
+			break;
+		case IF_STMT:
+			PostApplyToNodes(FindAssignment, st->ifst.cond, NULL, 0);
+			if(AssignsIn(st->ifst.thenstmt, s) || AssignsIn(st->ifst.elsestmt, s))
+				assignFound = 1;
+			assignSym = s;
+			break;
+		case WHILE_STMT:
+		case DO_STMT:
+			PostApplyToNodes(FindAssignment, st->whilest.cond, NULL, 0);
+			if(AssignsIn(st->whilest.body, s))
+				assignFound = 1;
+			assignSym = s;
+			break;
+		case FOR_STMT:
+			PostApplyToNodes(FindAssignment, st->forst.cond, NULL, 0);
+			if(AssignsIn(st->forst.init, s) || AssignsIn(st->forst.step, s) ||
+			   AssignsIn(st->forst.body, s))
+				assignFound = 1;
+			assignSym = s;
+			break;
+		case BLOCK_STMT:
+			if(AssignsIn(st->blockst.body, s))
+				assignFound = 1;
+			assignSym = s;
+			break;
+		default:
+			break;
+		}
+	}
+	found = assignFound;
+	assignSym = saved;
+	return found;
+}
+
+/* The step "s = s + c", "s = c + s" or "s = s - c" somewhere in e's comma list: c, or 0 if none. */
+static int FindStep(expr *e, Symbol *s, double *step, int *nsteps)
+{
+	expr *r;
+	double c;
+
+	if(!e)
+		return 1;
+	if(e->common.kind == BINARY_N && e->bin.op == COMMA_OP)
+		return FindStep(e->bin.left, s, step, nsteps) && FindStep(e->bin.right, s, step, nsteps);
+	if(!IsAssign(e) || TargetSymbol(AssignTarget(e)) != s)
+		return 1;
+	if(e->common.kind != BINARY_N || e->bin.op != ASSIGN_OP || !IsVar(e->bin.left, s))
+		return 0;
+	r = e->bin.right;
+	if(r->common.kind != BINARY_N)
+		return 0;
+	if(r->bin.op == ADD_OP && IsVar(r->bin.left, s) && ConstValue(r->bin.right, &c)) {
+		*step = c;
+	} else if(r->bin.op == ADD_OP && IsVar(r->bin.right, s) && ConstValue(r->bin.left, &c)) {
+		*step = c;
+	} else if(r->bin.op == SUB_OP && IsVar(r->bin.left, s) && ConstValue(r->bin.right, &c)) {
+		*step = -c;
+	} else {
+		return 0;
+	}
+	(*nsteps)++;
+	return 1;
+}
+
+static int Compare(int op, double a, double b, int *ok)
+{
+	*ok = 1;
+	switch(op) {
+	case LT_OP: return a < b;
+	case GT_OP: return a > b;
+	case LE_OP: return a <= b;
+	case GE_OP: return a >= b;
+	case EQ_OP: return a == b;
+	case NE_OP: return a != b;
+	}
+	*ok = 0;
+	return 0;
+}
+
+/* The comparison with the operands swapped: "B < i" is "i > B". */
+static int Mirror(int op)
+{
+	switch(op) {
+	case LT_OP: return GT_OP;
+	case GT_OP: return LT_OP;
+	case LE_OP: return GE_OP;
+	case GE_OP: return LE_OP;
+	}
+	return op;
+}
+
+static expr *ValueNode(Type *t, double v)
+{
+	if(IsFloatBase(GetBase(t)))
+		return (expr *) NewFConstNode(FCONST_OP, (float) v, TYPE_BASE_FLOAT);
+	return (expr *) NewIConstNode(ICONST_OP, (int) v, TYPE_BASE_INT);
+}
+
+/* Unrolls one for statement; returns the statements replacing it, or NULL to keep it. */
+static stmt *UnrollFor(stmt *st)
+{
+	expr *cond = st->forst.cond, *ctr = NULL, *lhs;
+	stmt *init, *head = NULL, *last = NULL, *body, *s2;
+	Symbol *s;
+	double start = 0, bound, step = 0, v;
+	stmt *copies = NULL, *lastCopy = NULL;
+	int op, ok, n, nsteps = 0, found = 0, isFloat, hasBreak;
+
+	/* The condition "i REL B" or "B REL i" names the counter. */
+	if(!cond || cond->common.kind != BINARY_N)
+		return NULL;
+	hasBreak = HasJump(st->forst.body, BREAK_STMT);
+	if(hasBreak && !U.allowBreak)
+		return NULL;
+	op = cond->bin.op;
+	if(cond->bin.left->common.kind == SYMB_N && ConstValue(cond->bin.right, &bound)) {
+		ctr = cond->bin.left;
+	} else if(cond->bin.right->common.kind == SYMB_N && ConstValue(cond->bin.left, &bound)) {
+		ctr = cond->bin.right;
+		op = Mirror(op);
+	}
+	if(!ctr || ctr->sym.op != VARIABLE_OP || !IsScalar(ctr->common.type))
+		return NULL;
+	s = ctr->sym.symbol;
+	Compare(op, 0, 0, &ok);
+	if(!ok)
+		return NULL;
+
+	/* The init part must give it a constant start value. */
+	for(init = st->forst.init; init; init = init->commonst.next) {
+		if(init->commonst.kind != EXPR_STMT)
+			return NULL;
+		lhs = init->exprst.exp;
+		if(IsAssign(lhs) && TargetSymbol(AssignTarget(lhs)) == s) {
+			if(lhs->common.kind != BINARY_N || lhs->bin.op != ASSIGN_OP ||
+			   !IsVar(lhs->bin.left, s) || !ConstValue(lhs->bin.right, &start))
+				return NULL;
+			found = 1;
+		}
+	}
+	if(!found)
+		return NULL;
+
+	/* One step that adds a constant; the body leaves the counter alone. */
+	for(s2 = st->forst.step; s2; s2 = s2->commonst.next) {
+		if(s2->commonst.kind != EXPR_STMT || !FindStep(s2->exprst.exp, s, &step, &nsteps))
+			return NULL;
+	}
+	if(nsteps != 1 || step == 0 || AssignsIn(st->forst.body, s))
+		return NULL;
+
+	st->forst.body = RemoveContinue(st->forst.body);	/* the copies run one after the other */
+	head = CopyStatements(st->forst.init);
+	for(last = head; last && last->commonst.next; last = last->commonst.next)
+		;
+	isFloat = IsFloatBase(GetBase(ctr->common.type));
+	for(v = start, n = 0; Compare(op, v, bound, &ok); n++) {
+		if(n == U.maxIterations) {
+			if(!U.tooLong) {
+				U.tooLong = 1;
+				U.tooLongLoc = st->commonst.loc;
+			}
+			return NULL;
+		}
+		body = CopyStatements(st->forst.body);
+		replSym = s;
+		replValue = ValueNode(ctr->common.type, v);
+		ReplaceInStatements(body);
+		if(hasBreak) {
+			s2 = NewSimpleAssignmentStmt(&st->commonst.loc, DupExpr(ctr), ValueNode(ctr->common.type, v), 0);
+			s2->commonst.next = body;
+			body = s2;
+		}
+		if(body) {
+			if(copies)
+				lastCopy->commonst.next = body;
+			else
+				copies = body;
+			for(lastCopy = body; lastCopy->commonst.next; lastCopy = lastCopy->commonst.next)
+				;
+		}
+		v = isFloat ? (double) (float) (v + step) : v + step;	/* as the program would count */
+	}
+	/* The counter's value after the loop. */
+	s2 = NewSimpleAssignmentStmt(&st->commonst.loc, DupExpr(ctr), ValueNode(ctr->common.type, v), 0);
+	if(copies)
+		lastCopy->commonst.next = s2;
+	else
+		copies = s2;
+	if(hasBreak)
+		copies = (stmt *) NewWhileStmt(&st->commonst.loc, DO_STMT, GenBoolConst(0), copies);
+	if(head)
+		last->commonst.next = copies;
+	else
+		head = copies;
+	return head;
+}
+
+static stmt *UnrollList(stmt *st)
+{
+	stmt *head = NULL, *last = NULL, *next, *repl, *t;
+
+	for(; st; st = next) {
+		next = st->commonst.next;
+		st->commonst.next = NULL;
+		repl = st;
+		switch(st->commonst.kind) {
+		case FOR_STMT:
+			if(U.removeContinue)
+				st->forst.body = RemoveContinue(st->forst.body);
+			if((t = UnrollFor(st)) != NULL) {
+				repl = UnrollList(t);		/* loops inside the copies, now with the counter known */
+			} else {
+				st->forst.body = UnrollList(st->forst.body);
+			}
+			break;
+		case IF_STMT:
+			st->ifst.thenstmt = UnrollList(st->ifst.thenstmt);
+			st->ifst.elsestmt = UnrollList(st->ifst.elsestmt);
+			break;
+		case WHILE_STMT:
+		case DO_STMT:
+			st->whilest.body = UnrollList(U.removeContinue ? RemoveContinue(st->whilest.body) : st->whilest.body);
+			break;
+		case BLOCK_STMT:
+			st->blockst.body = UnrollList(st->blockst.body);
+			break;
+		default:
+			break;
+		}
+		if(!repl)
+			continue;
+		if(head)
+			last->commonst.next = repl;
+		else
+			head = repl;
+		for(last = repl; last->commonst.next; last = last->commonst.next)
+			;
+	}
+	return head;
+}
+
+stmt *UnrollConstantLoops(stmt *list, int maxIterations, int allowBreak, int removeContinue,
+						  SourceLoc *tooLongLoc)
+{
+	memset(&U, 0, sizeof(U));
+	U.maxIterations = maxIterations;
+	U.allowBreak = allowBreak;
+	U.removeContinue = removeContinue;
+	ScanStatements(list);
+	list = UnrollList(list);
+	if(U.tooLong && tooLongLoc)
+		*tooLongLoc = U.tooLongLoc;
+	free(U.syms);
+	U.syms = NULL;
+	return list;
+}

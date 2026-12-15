@@ -41,7 +41,7 @@ ppu/sprx/libvdec/ppu/
 ppu/sprx/libfont/ppu/
 ppu/sprx/libfontFT/ppu/
 tools/generic/bin2s
-tools/cgcomp/cgcomp
+tools/rsx-cgc/rsx-cgc
 tools/geohot/make_self
 tools/geohot/make_self_npdrm
 tools/geohot/package_finalize
