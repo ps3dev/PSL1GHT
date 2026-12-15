@@ -22,6 +22,11 @@
 #define MARS_KERNEL_UPDATE_HEADER_BITS_STATE				0x1
 #define MARS_KERNEL_UPDATE_HEADER_BITS_RESERVE				0x2
 
+/* search_block: the waiting workloads, or the ready ones, waiting for a busy block or not */
+#define MARS_KERNEL_SEARCH_WAITING					0x0
+#define MARS_KERNEL_SEARCH_READY					0x1
+#define MARS_KERNEL_SEARCH_READY_NOWAIT					0x2
+
 /* kernel */
 union mars_kernel_buffer kernel_buffer;
 static struct mars_kernel_params kernel_params;
@@ -722,9 +727,10 @@ static int wait_is_over(int block, const struct mars_workload_queue_block *blk, 
  * changes is written back only as it lets go, so a kernel that looked at it before would see it
  * as it was. A kernel woken with the others would otherwise queue up behind them all for the
  * one workload one of them takes; this one sleeps until the block changes, and takes no ticket.
+ * With nowait it returns -1 for a busy block instead of sleeping, 0 once it read a free one.
  */
-static void __attribute__((optimize("no-unroll-loops", "no-modulo-sched")))
-get_free_block(uint64_t block_ea)
+static inline int __attribute__((always_inline))
+get_free_block(uint64_t block_ea, int nowait)
 {
 	spu_write_event_mask(MFC_LLR_LOST_EVENT);
 
@@ -741,17 +747,23 @@ get_free_block(uint64_t block_ea)
 		    ((status >> 8) & 0xff) == (status & 0xff))
 			break;
 
+		if (nowait)
+			return -1;
+
 		/* wait until the block is changed */
 		spu_read_event_status();
 	}
 
 	spu_write_event_ack(MFC_LLR_LOST_EVENT);
+
+	return 0;
 }
 
 /*
  * ready: reserve the workload in block to run next; if block has none, clear its ready bit.
  * !ready: make ready the waiting workloads in block whose wait is over.
- * Returns the index of a workload it reserved or made ready, -1 if none.
+ * Returns the index of a workload it reserved or made ready, -1 if none; with ready
+ * MARS_KERNEL_SEARCH_READY_NOWAIT, -2 for a block busy, without waiting for it.
  */
 static int search_block(int block, int ready)
 {
@@ -763,7 +775,8 @@ static int search_block(int block, int ready)
 
 	/* look without the lock first, as locking writes the block back and so disturbs every other
 	 * kernel that reads it */
-	get_free_block(block_ea);
+	if (get_free_block(block_ea, ready == MARS_KERNEL_SEARCH_READY_NOWAIT))
+		return -2;
 
 	if (ready) {
 		for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++)
@@ -904,8 +917,8 @@ static int first_block;
 static int workload_reserve(void)
 {	
 	int i;
-	int n;
-	int block = -1;
+	int block;
+	int busy = -1;
 	int index;
 	int retry = 0;
 	uint8_t max_block_priority = 0;
@@ -922,7 +935,10 @@ static int workload_reserve(void)
 	/* search workload queue header for the highest priority ready block; of
 	 * equal ones take the first from first_block on, which moves past each
 	 * block served, so this kernel serves them in turn */
-	for (i = first_block, n = 0; n < MARS_WORKLOAD_NUM_BLOCKS; n++) {
+scan:
+	block = -1;
+	i = first_block;
+	do {
 		uint16_t *bits = &queue_header.bits[i];
 		uint8_t block_ready    = MARS_BITS_GET(bits, BLOCK_READY);
 		uint8_t block_waiting  = MARS_BITS_GET(bits, BLOCK_WAITING);
@@ -937,23 +953,46 @@ static int workload_reserve(void)
 
 		/* block is waiting so check block */
 		if (block_waiting)
-			retry |= (search_block(i, 0) >= 0);
+			retry |= (search_block(i, MARS_KERNEL_SEARCH_WAITING) >= 0);
 
 		if (++i == MARS_WORKLOAD_NUM_BLOCKS)
 			i = 0;
-	}
+	} while (i != first_block);
 
-	/* no runnable workload found */
-	if (block < 0)
+	if (block < 0) {
+		/* every ready block was busy or had none: wait for the first busy one, rather than
+		 * look again */
+		if (busy >= 0) {
+			block = busy;
+			index = search_block(block, MARS_KERNEL_SEARCH_READY);
+			goto found;
+		}
+
+		/* no runnable workload found */
 		return retry ?
 			MARS_KERNEL_STATUS_RETRY : MARS_KERNEL_STATUS_IDLE;
+	}
 
-	/* start the next search past this block, whether this one gives a workload or not: a block
-	 * another kernel holds may leave a ready one elsewhere to take */
+	/* search block for workload index to run, passing over it if it is busy: another kernel is
+	 * likely taking the workload in it, while another block may have one free to take */
+	index = search_block(block, MARS_KERNEL_SEARCH_READY_NOWAIT);
+	if (index < 0) {
+		if (index < -1 && busy < 0)
+			busy = block;
+
+		/* scan the other ready blocks; the header is changed here, so idle_wait must not
+		 * compare it: retry */
+		MARS_BITS_SET(&queue_header.bits[block], BLOCK_READY,
+			      MARS_WORKLOAD_BLOCK_READY_OFF);
+		max_block_priority = 0;
+		retry = 1;
+		goto scan;
+	}
+
+found:
+	/* start the next search past the block tried last, whether it gave a workload or not */
 	first_block = block + 1 < MARS_WORKLOAD_NUM_BLOCKS ? block + 1 : 0;
 
-	/* search block for workload index to run */
-	index = search_block(block, 1);
 	if (index < 0)
 		return MARS_KERNEL_STATUS_RETRY;
 
