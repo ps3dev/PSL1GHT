@@ -298,9 +298,16 @@ void self_build_sceversion_header(SCEVERSION_INFO *info,const void *elf_data,uin
 
 	memset(info,0,sizeof(SCEVERSION_INFO));
 
-	info->unknown1 = 1;
-	info->unknown2 = 1;
+	info->unknown1 = 1;			/* header type: SCE version */
 	info->size = sizeof(SCEVERSION_INFO);
+
+	/* PSL1GHT ELFs have no .sceversion section: mark the version as not
+	   present (unknown2 = 0, as scetool writes it) and leave the section
+	   index, offset and length zero; there is no string to read. */
+	if (sce_idx < 0)
+		return;
+
+	info->unknown2 = 1;			/* present */
 	info->section_idx = sce_idx;
 	info->unknown4 = 1;
 	info->unknown6 = 1;
