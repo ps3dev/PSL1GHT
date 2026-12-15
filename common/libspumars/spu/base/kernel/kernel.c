@@ -327,7 +327,8 @@ static int change_state(uint16_t id,
 
 static int workload_query(uint16_t id, int query)
 {
-	uint64_t bits;
+	uint32_t bits;
+	uint32_t state;
 
 	/* these two are known here, without reading the queue */
 	if (query == MARS_WORKLOAD_QUERY_IS_MODULE_CACHED)
@@ -335,29 +336,21 @@ static int workload_query(uint16_t id, int query)
 	if (query == MARS_WORKLOAD_QUERY_IS_CONTEXT_CACHED)
 		return (id == workload_id && workload_is_cached);
 
-	bits = get_block_bits(id);
+	/* the state and the signal are in the upper word */
+	bits = (uint32_t)(get_block_bits(id) >> 32);
+	state = bits >> (MARS_BITS_SHIFT_WORKLOAD_STATE - 32);
 
-	switch (query) {
-	case MARS_WORKLOAD_QUERY_IS_INITIALIZED:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE));
-	case MARS_WORKLOAD_QUERY_IS_READY:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE) &
-			MARS_WORKLOAD_STATE_READY);
-	case MARS_WORKLOAD_QUERY_IS_WAITING:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE) &
-			MARS_WORKLOAD_STATE_WAITING);
-	case MARS_WORKLOAD_QUERY_IS_RUNNING:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE) &
-			MARS_WORKLOAD_STATE_RUNNING);
-	case MARS_WORKLOAD_QUERY_IS_FINISHED:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE) &
-			MARS_WORKLOAD_STATE_FINISHED);
-	case MARS_WORKLOAD_QUERY_IS_SIGNAL_SET:
-		return (MARS_BITS_GET(&bits, WORKLOAD_SIGNAL) &
-			MARS_WORKLOAD_SIGNAL_ON);
-	}
+	if (query == MARS_WORKLOAD_QUERY_IS_INITIALIZED)
+		return state;
+	if (query == MARS_WORKLOAD_QUERY_IS_SIGNAL_SET)
+		return bits & (MARS_WORKLOAD_SIGNAL_ON << (MARS_BITS_SHIFT_WORKLOAD_SIGNAL - 32));
 
-	return 0;
+	/* ready, waiting, running and finished query the state bits in the same order */
+	if ((unsigned int)(query - MARS_WORKLOAD_QUERY_IS_READY) >
+	    MARS_WORKLOAD_QUERY_IS_FINISHED - MARS_WORKLOAD_QUERY_IS_READY)
+		return 0;
+
+	return state & (MARS_WORKLOAD_STATE_READY << (query - MARS_WORKLOAD_QUERY_IS_READY));
 }
 
 static uint64_t set_wait_id_bits(uint64_t bits, uint64_t id)
@@ -911,6 +904,11 @@ static void notify_host_bits(uint64_t block_ea, int index)
 	host_signal_send(bits_ea);
 }
 
+/* the state of a workload_reserve scan */
+#define RESERVE_RETRY		0x1
+#define RESERVE_OTHER		0x2
+#define RESERVE_RESCAN		0x4
+
 /* the block the next search for a ready block starts at */
 static int first_block;
 
@@ -920,6 +918,8 @@ static int workload_reserve(void)
 	int block;
 	int busy = -1;
 	int index;
+	/* RESERVE_RETRY: a waiting workload was made ready; RESERVE_OTHER: the scan saw more than one
+	 * ready block; RESERVE_RESCAN: this is a scan again, past a block that gave nothing */
 	int retry = 0;
 	uint8_t max_block_priority = 0;
 
@@ -945,14 +945,17 @@ scan:
 		uint8_t block_priority = MARS_BITS_GET(bits, BLOCK_PRIORITY);
 
 		/* block is ready so check scheduling conditions */
-		if (block_ready &&
-		    (block < 0 || block_priority > max_block_priority)) {
-			block = i;
-			max_block_priority = block_priority;
+		if (block_ready) {
+			if (block >= 0)
+				retry |= RESERVE_OTHER;
+			if (block < 0 || block_priority > max_block_priority) {
+				block = i;
+				max_block_priority = block_priority;
+			}
 		}
 
-		/* block is waiting so check block */
-		if (block_waiting)
+		/* block is waiting so check block, on the first scan only */
+		if (block_waiting && !(retry & RESERVE_RESCAN))
 			retry |= (search_block(i, MARS_KERNEL_SEARCH_WAITING) >= 0);
 
 		if (++i == MARS_WORKLOAD_NUM_BLOCKS)
@@ -960,6 +963,7 @@ scan:
 	} while (i != first_block);
 
 	if (block < 0) {
+wait_busy:
 		/* every ready block was busy or had none: wait for the first busy one, rather than
 		 * look again */
 		if (busy >= 0) {
@@ -980,12 +984,16 @@ scan:
 		if (index < -1 && busy < 0)
 			busy = block;
 
-		/* scan the other ready blocks; the header is changed here, so idle_wait must not
-		 * compare it: retry */
+		/* no other ready block to try: wait for this one if it is busy */
+		if (!(retry & RESERVE_OTHER))
+			goto wait_busy;
+
+		/* scan the other ready blocks, without looking at the waiting ones again; the
+		 * header is changed here, so idle_wait must not compare it: retry */
 		MARS_BITS_SET(&queue_header.bits[block], BLOCK_READY,
 			      MARS_WORKLOAD_BLOCK_READY_OFF);
 		max_block_priority = 0;
-		retry = 1;
+		retry = RESERVE_RESCAN;
 		goto scan;
 	}
 
