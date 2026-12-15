@@ -47,15 +47,6 @@ jobs:
         echo "PS3DEV=${GITHUB_WORKSPACE}/ps3dev" >> $GITHUB_ENV
         echo "PSL1GHT=${GITHUB_WORKSPACE}/ps3dev" >> $GITHUB_ENV
 
-      # cgcomp loads libCg.so at runtime to compile the samples' .vcg/.fcg shaders.
-      # Cg Toolkit can't be redistributed, so fetch it from NVIDIA at build time.
-    - name: Install NVIDIA Cg Toolkit
-      run: |
-        mkdir -p "$RUNNER_TEMP/cg"
-        curl -sfL https://developer.download.nvidia.com/cg/Cg_3.1/Cg-3.1_April2012_x86_64.tgz | tar xz -C "$RUNNER_TEMP/cg"
-        test -f "$RUNNER_TEMP/cg/usr/lib64/libCg.so"
-        echo "LD_LIBRARY_PATH=$RUNNER_TEMP/cg/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> $GITHUB_ENV
-
     - name: Build PSL1GHT
       run: |
         make install-ctrl
@@ -144,19 +135,4 @@ jobs:
           samples/*/*/*.elf
           samples/*/*/*.prx
           samples/*/*/*.sprx
-        if-no-files-found: error
-
-      # Compiled shaders for users without the Cg Toolkit (e.g. macOS arm64):
-      # extract into the PSL1GHT source tree and `make` skips cgcomp.
-    - name: Collect compiled shaders
-      run: |
-        mkdir -p "$RUNNER_TEMP/shaders"
-        find samples -path '*/build/*' \( -name '*.vpo' -o -name '*.fpo' \) -exec cp --parents {} "$RUNNER_TEMP/shaders/" \;
-        find "$RUNNER_TEMP/shaders" -type f | sort
-
-    - name: Push compiled shaders artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: psl1ght-shaders_${{ env.sha_name }}
-        path: ${{ runner.temp }}/shaders/
         if-no-files-found: error
