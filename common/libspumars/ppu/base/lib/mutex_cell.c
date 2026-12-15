@@ -8,6 +8,7 @@
 #include <mars/mutex.h>
 
 #include "context_internal.h"
+#include "kernel_internal_types.h"
 
 union mars_mutex_header {
 	struct mars_mutex_status status;
@@ -100,6 +101,7 @@ int mars_mutex_lock(uint64_t mutex_ea)
 			continue;
 
 		header.status.lock = MARS_MUTEX_LOCKED;
+		header.status.pad = MARS_MUTEX_HOLDER_HOST;
 		header.status.current_id++;
 		if (__stwcx(&mutex->status, header.bits))
 			break;

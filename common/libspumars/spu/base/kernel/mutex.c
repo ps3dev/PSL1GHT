@@ -61,8 +61,8 @@ int mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex)
 			 * update (current_id is my id, so it becomes the next) */
 			if (lock != MARS_MUTEX_LOCKED && current_id == id) {
 				bits = (MARS_MUTEX_LOCKED << 24) |
-				       (bits & 0x00ff00ff) |
-				       ((bits & 0xff) << 8);
+				       (MARS_MUTEX_HOLDER_KERNEL << 16) |
+				       (bits & 0xff) * 0x0101;
 				next = MARS_MUTEX_STATE_DONE;
 			}
 		}
@@ -74,8 +74,8 @@ int mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex)
 		}
 		else {
 			/* get lock */
-			bits = (MARS_MUTEX_LOCKED << 24) | (bits & 0x00ff00ff) |
-			       (((current_id + 1) & 0xff) << 8);
+			bits = (MARS_MUTEX_LOCKED << 24) | (MARS_MUTEX_HOLDER_KERNEL << 16) |
+			       (bits & 0xff) | (((current_id + 1) & 0xff) << 8);
 			next = MARS_MUTEX_STATE_DONE;
 		}
 
