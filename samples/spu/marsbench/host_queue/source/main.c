@@ -96,7 +96,11 @@ int main(int argc, char *argv[])
 	bench_start("MARS benchmark: host_queue",
 		    "the PPU pushes into a task queue, the task pushes it back in another");
 
+	/* one task on more and more SPUs: the kernels idle meanwhile all wake for each signal */
 	measure(1, 1);
+	measure(2, 1);
+	measure(3, 1);
+	measure(4, 1);
 	measure(BENCH_SPUS, 1);
 	measure(BENCH_SPUS, TASKS_MAX);
 
