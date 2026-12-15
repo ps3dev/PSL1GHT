@@ -9,6 +9,24 @@
 
 #define MARS_SHARED_CONTEXT_MAX				16
 
+/* How often a thread checks something the SPUs will soon change before it gives up its time slice */
+#define MARS_SPIN_MAX						256
+
+/*
+ * One step of waiting for the SPUs (or another thread): mostly a short pause, which lets the other
+ * hardware thread of the PPU run, and every MARS_SPIN_MAX steps a yield, so that a thread this
+ * one waits for gets to run. spins starts at 0.
+ */
+static inline void mars_spin_wait(int *spins)
+{
+	if (++*spins < MARS_SPIN_MAX) {
+		__asm__ volatile ("or 31,31,31" : : : "memory");	/* __db16cyc */
+	} else {
+		*spins = 0;
+		sysThreadYield();
+	}
+}
+
 typedef struct {
 	uint32_t num_spu;
 	uint32_t spu_prio;
