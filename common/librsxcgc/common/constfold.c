@@ -101,9 +101,9 @@ static expr *NewConst(int base, int len)
 
 // GetConstVal
 // get the actual value from a constant node
-static scalar_constant *GetConstVal(expr *constexpr) {
-    if (!constexpr || constexpr->common.kind != CONST_N) return 0;
-    return constexpr->co.val;
+static scalar_constant *GetConstVal(expr *cexpr) {
+    if (!cexpr || cexpr->common.kind != CONST_N) return 0;
+    return cexpr->co.val;
 } // GetConstVal
 
 typedef struct constlist_iter {
