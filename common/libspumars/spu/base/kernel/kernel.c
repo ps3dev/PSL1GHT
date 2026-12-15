@@ -756,9 +756,10 @@ get_free_block(uint64_t block_ea, int nowait)
  * Lock the block at block_ea into queue_block at once, if no one holds it or waits for it: 0 if
  * it did, -1 if not. The kernels woken together all find the same in a block; of them one takes
  * it, and the others look again later, rather than queue up for it one after another to find
- * nothing left to do. Only for a waiting workload: a kernel after a ready one is better off
- * queuing, as it does not find the block empty after its turn, and the host may hold the block
- * a long time when it schedules. The lock is the mutex's own, released with mutex_unlock_put.
+ * nothing left to do. A kernel that waits for a busy block with a ready workload queues for it
+ * instead: it comes to the block only when every ready one was busy, and so likely after the
+ * host, which holds a block a long time when it schedules; after other kernels it finds the
+ * workload taken before it locks. The lock is the mutex's own, released with mutex_unlock_put.
  */
 typedef uint32_t kernel_mutex_word __attribute__((may_alias));
 
@@ -788,8 +789,9 @@ static int __attribute__((noinline)) block_try_lock(uint64_t block_ea)
  * ready: reserve the workload in block to run next; if block has none, clear its ready bit.
  * !ready: make ready the waiting workloads in block whose wait is over.
  * Returns the index of a workload it reserved or made ready, -1 if none; with ready
- * MARS_KERNEL_SEARCH_READY_NOWAIT, -2 for a block busy, without waiting for it. A waiting
- * workload another kernel took the block for first counts as made ready, for a look again.
+ * MARS_KERNEL_SEARCH_READY_NOWAIT, -2 for a block busy or taken by another kernel first, without
+ * waiting for it. A waiting workload another kernel took the block for first counts as made
+ * ready, for a look again.
  */
 static int search_block(int block, int ready)
 {
@@ -834,11 +836,12 @@ static int search_block(int block, int ready)
 			return -1;
 	}
 
-	/* lock the queue block; for a wait over, unless another kernel took it first */
-	if (ready)
+	/* lock the queue block: wait for a busy one in turn, else take it unless another kernel
+	 * took it first, which gives 0 for a wait over and -2 for a block busy */
+	if (ready == MARS_KERNEL_SEARCH_READY)
 		mutex_lock_get(block_ea, (struct mars_mutex *)&queue_block);
 	else if (block_try_lock(block_ea))
-		return 0;
+		return -ready;
 
 	/* search through all workloads in block */
 	for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++) {
