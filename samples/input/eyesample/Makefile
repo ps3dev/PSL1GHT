@@ -58,7 +58,8 @@ clean:
 run:
 	ps3load $(OUTPUT).self
 
-pkg: $(BUILD) $(OUTPUT).pkg
+pkg:	| $(BUILD)
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile $(OUTPUT).pkg PKGFILES="$(abspath $(PKGFILES))"
 
 npdrm: $(BUILD)
 	@$(SELF_NPDRM) $(SCETOOL_FLAGS) $(BUILDDIR)/$(basename $(notdir $(OUTPUT))).elf $(BUILDDIR)/../EBOOT.BIN --np-content-id=$(CONTENTID)
