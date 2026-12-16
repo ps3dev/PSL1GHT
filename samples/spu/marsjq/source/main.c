@@ -4,6 +4,7 @@
 #include <malloc.h>
 
 #include <sys/spu.h>
+#include <lv2/systime.h>
 
 #include <mars/context.h>
 #include <mars/jq.h>
@@ -14,7 +15,7 @@
 #define NUM_JOBS		64
 
 static struct mars_context *mars;
-static uint64_t program;
+static uint64_t program, program2;	/* the same job, made twice: two programs to a module */
 static int failures;
 
 #define CHECK(call)															\
@@ -260,6 +261,117 @@ static void expect(const char *what, int ret, int want)
 	}
 }
 
+/* jobs of two programs in turn: no job runs the program of the job before, nothing is prefetched */
+static void test_programs(const struct mars_jq_id *jq, struct jqtest_ro *ro)
+{
+	uint32_t j, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
+	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	uint64_t fence;
+
+	fill(in, NUM_JOBS, 11);
+	memset(out, 0, NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	ro->scale = 13;
+
+	CHECK(mars_jq_fence_create(&fence));
+	for (j = 0; j < NUM_JOBS; j++) {
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+		if (j & 1)
+			jobs[j].header.program_ea = program2;
+		CHECK(mars_jq_submit(jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	}
+	CHECK(mars_jq_fence_wait(fence));
+	verify("two programs in turn", in, out, NUM_JOBS, 13, 0);
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(out);
+	free(in);
+}
+
+/*
+ * Jobs whose scratch leaves LS for one slot of in and out buffers, not two: they load one after
+ * another. The margin holds the program's image and bss, a few hundred bytes, but not that and a
+ * second slot of 2 KB.
+ */
+static void test_one_slot(const struct mars_jq_id *jq, struct jqtest_ro *ro)
+{
+	uint32_t j, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
+	uint32_t slot = 2 * JQTEST_WORDS * sizeof(uint32_t), margin = 0x600;
+	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	uint64_t fence;
+
+	fill(in, NUM_JOBS, 17);
+	memset(out, 0, NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	ro->scale = 19;
+
+	CHECK(mars_jq_fence_create(&fence));
+	for (j = 0; j < NUM_JOBS; j++) {
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+		jobs[j].header.scratch_size = 0x40000 - MARS_JOB_BASE_ADDR -
+			MARS_JOB_STACK_SIZE_DEFAULT - 128 - slot - margin;
+		CHECK(mars_jq_submit(jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	}
+	CHECK(mars_jq_fence_wait(fence));
+	verify("room for one slot only", in, out, NUM_JOBS, 19, 0);
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(out);
+	free(in);
+}
+
+/* the same stream of short jobs on a queue that prefetches and on one that does not */
+#define SPEED_JOBS		256
+#define SPEED_ROUNDS	16
+
+static void test_speed(struct jqtest_ro *ro)
+{
+	static const struct {
+		const char *name;
+		uint8_t flags;
+	} runs[] = {
+		{ "prefetch", MARS_JQ_FLAG_NONE },
+		{ "no prefetch", MARS_JQ_FLAG_NO_PREFETCH },
+	};
+	uint32_t r, j, k, *in = words_alloc(SPEED_JOBS), *out = words_alloc(SPEED_JOBS);
+	struct mars_job256 *jobs = jobs_alloc(SPEED_JOBS);
+	uint64_t fence;
+
+	fill(in, SPEED_JOBS, 23);
+	ro->scale = 29;
+	for (j = 0; j < SPEED_JOBS; j++)
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+
+	CHECK(mars_jq_fence_create(&fence));
+	for (k = 0; k < sizeof(runs) / sizeof(runs[0]); k++) {
+		struct mars_jq_params params = { 0, 0, 0, 0, runs[k].flags };
+		struct mars_jq_id jq;
+		s64 start;
+		char what[48];
+
+		memset(out, 0, SPEED_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+		CHECK(mars_jq_create(mars, &jq, runs[k].name, &params));
+
+		start = sysGetSystemTime();
+		for (r = 0; r < SPEED_ROUNDS; r++) {
+			for (j = 0; j < SPEED_JOBS; j++)
+				CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		}
+		CHECK(mars_jq_fence_wait(fence));
+		printf("  ..   %s: %u jobs in %lld us\n", runs[k].name, SPEED_JOBS * SPEED_ROUNDS,
+		       (long long)(sysGetSystemTime() - start));
+
+		CHECK(mars_jq_destroy(&jq));
+		snprintf(what, sizeof(what), "jobs of a queue with %s", runs[k].name);
+		verify(what, in, out, SPEED_JOBS, 29, 0);
+	}
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(out);
+	free(in);
+}
+
 /* what submit refuses */
 static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
@@ -291,7 +403,7 @@ int main(int argc, char *argv[])
 	 * Modules keep read-only data loaded by address until mars_jq_invalidate(), so each test
 	 * has entries of its own, and only test_invalidate changes one it used before.
 	 */
-	struct jqtest_ro *ro = memalign(128, 8 * sizeof(struct jqtest_ro));
+	struct jqtest_ro *ro = memalign(128, 9 * sizeof(struct jqtest_ro));
 	int ret;
 
 	printf("MARS job queue sample start\n");
@@ -309,6 +421,11 @@ int main(int argc, char *argv[])
 		printf("FAIL mars_job_program_create returned %d\n", ret);
 		return 1;
 	}
+	ret = mars_job_program_create(job_bin, &program2);
+	if (ret != MARS_SUCCESS) {
+		printf("FAIL mars_job_program_create returned %d\n", ret);
+		return 1;
+	}
 
 	ret = mars_jq_create(mars, &jq, "sample", NULL);
 	if (ret != MARS_SUCCESS) {
@@ -319,13 +436,17 @@ int main(int argc, char *argv[])
 	test_fan_out(&jq, &ro[0]);
 	test_barrier(&jq, &ro[1]);
 	test_invalidate(&jq, &ro[3]);
+	test_programs(&jq, &ro[6]);
+	test_one_slot(&jq, &ro[7]);
 	test_refused(&jq, &ro[4]);
 
 	ret = mars_jq_destroy(&jq);
 	expect("destroy", ret, MARS_SUCCESS);
 
 	test_full(&ro[5]);
+	test_speed(&ro[8]);
 
+	mars_job_program_destroy(program2);
 	mars_job_program_destroy(program);
 	mars_context_destroy(mars);
 	free(ro);

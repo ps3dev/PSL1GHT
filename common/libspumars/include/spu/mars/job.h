@@ -10,7 +10,8 @@ extern "C" {
 #endif
 
 /*
- * What a job finds when it starts. Its buffers are in LS, each 128-byte aligned:
+ * What a job finds when it starts. Its buffers are in LS, each 128-byte aligned, and may lie
+ * elsewhere for each run: a module loads the next job into buffers of its own while one runs.
  *
  *   in		the inputs of the descriptor, back to back; the rest of in_size bytes holds
  *		whatever was there
@@ -25,7 +26,7 @@ extern "C" {
  *
  * A job returns its results by DMA put from in or out on dma_tag. The module waits for that tag
  * before it reuses the buffers, so the job need not; DMA on any other tag must be finished
- * before the job returns.
+ * before the job returns. Tags 29 to 31 belong to the module and kernel.
  */
 struct mars_job_env {
 	void *in;

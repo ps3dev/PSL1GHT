@@ -40,7 +40,7 @@ static int params_get(struct mars_context *mars, const struct mars_jq_params *pa
 	if (!out->max_jobs_per_spu)
 		out->max_jobs_per_spu = MARS_JQ_MAX_JOBS_PER_SPU_DEFAULT;
 
-	if (out->flags & ~MARS_JQ_FLAG_BUSY_WAIT)
+	if (out->flags & ~(MARS_JQ_FLAG_BUSY_WAIT | MARS_JQ_FLAG_NO_PREFETCH))
 		return MARS_ERROR_PARAMS;
 
 	return MARS_SUCCESS;

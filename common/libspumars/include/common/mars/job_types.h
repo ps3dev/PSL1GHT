@@ -24,10 +24,10 @@
 #define MARS_JOB_RO_MAX				4	/* read-only entries per job */
 #define MARS_JOB_DMA_SIZE_MAX		16384	/* bytes per input entry */
 
-#define MARS_JOB_BASE_ADDR			0x4880	/* LS address job programs are linked to run from */
+#define MARS_JOB_BASE_ADDR			0x5400	/* LS address job programs are linked to run from */
 #define MARS_JOB_STACK_SIZE_DEFAULT	0x2000
 
-/* tag of the job's output DMA, which the module waits for after the job returned: tags 30 and
+/* tag of the job's output DMA, which the module waits for after the job returned: tags 29 to
  * 31 belong to the module and kernel, the job may use any other */
 #define MARS_JOB_DMA_TAG			1
 

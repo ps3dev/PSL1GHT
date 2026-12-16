@@ -22,6 +22,8 @@
 /* mars_jq_params.flags */
 #define MARS_JQ_FLAG_NONE				0x00
 #define MARS_JQ_FLAG_BUSY_WAIT			0x01	/* a module keeps its SPU while the queue is empty */
+#define MARS_JQ_FLAG_NO_PREFETCH		0x02	/* a module loads a job only once the one before
+						   finished, and takes no jobs ahead while one runs */
 
 /* flags of mars_jq_submit(), mars_jq_barrier() and mars_jq_invalidate() */
 #define MARS_JQ_SUBMIT_NONE				0x00
@@ -42,7 +44,8 @@ struct mars_jq_params {
 	uint32_t depth;				/* commands the queue holds: power of 2, 0 for the default */
 	uint8_t num_spus;			/* modules running jobs: 0 for every MPU of the context */
 	uint8_t priority;			/* workload priority of the modules */
-	uint8_t max_jobs_per_spu;	/* jobs a module takes ahead: 0 for the default */
+	uint8_t max_jobs_per_spu;	/* jobs a module takes at once, and ahead while one
+					   runs: 0 for the default */
 	uint8_t flags;				/* MARS_JQ_FLAG_* */
 };
 
