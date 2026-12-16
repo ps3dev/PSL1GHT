@@ -182,7 +182,7 @@ struct mars_job_program {
  *
  *   0x00000	kernel
  *   0x02a00	module text, data and bss, its stack a part of the bss: spu/Makefile fails the
- *		build when the module reaches META
+ *		build when the module reaches META, and prints the room left below it
  *   META	what the module keeps loaded across runs: survives as long as no other module ran
  *   JOB	two descriptor slots, MARS_JOB_SIZE_MAX bytes each: the running job's and the next's
  *   MARS_JOB_BASE_ADDR	the job's program and bss, then up to 3 slots of in and out buffers,
@@ -192,8 +192,8 @@ struct mars_job_program {
  *   top	the job's read-only data, entry 0 highest
  */
 #define MARS_JQ_LS_MODULE_STACK_SIZE		0x400
-#define MARS_JQ_LS_META						0x5180
-#define MARS_JQ_LS_JOB						0x5200	/* 2 * MARS_JOB_SIZE_MAX bytes */
+#define MARS_JQ_LS_JOB						(MARS_JOB_BASE_ADDR - 2 * MARS_JOB_SIZE_MAX)
+#define MARS_JQ_LS_META						(MARS_JQ_LS_JOB - 0x80)
 #define MARS_JQ_LS_TOP						0x40000
 
 #define MARS_JQ_LS_ALIGN					128

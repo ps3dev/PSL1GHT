@@ -18,7 +18,7 @@
 #define MARS_JOB_ALIGN				16
 #define MARS_JOB_ALIGN_MASK			0xf
 #define MARS_JOB_SIZE_MIN			64	/* header and two entries */
-#define MARS_JOB_SIZE_MAX			1024
+#define MARS_JOB_SIZE_MAX			512	/* the header and up to 58 entries with data */
 #define MARS_JOB_HEADER_SIZE		48
 
 #define MARS_JOB_RO_MAX				4	/* read-only entries per job */

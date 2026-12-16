@@ -649,6 +649,12 @@ static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 	expect("refuses group 16",
 	       mars_jq_submit(jq, (struct mars_job *)job, 16, 0, 0), MARS_ERROR_PARAMS);
 
+	/* refused on its size alone, before anything past the 256 bytes is read */
+	job_init(job, words, words, ro, 0);
+	job->header.size = MARS_JOB_SIZE_MAX + 16;
+	expect("refuses a descriptor over MARS_JOB_SIZE_MAX",
+	       mars_jq_submit(jq, (struct mars_job *)job, 0, 0, 0), MARS_ERROR_FORMAT);
+
 	free(job);
 	free(words);
 }
