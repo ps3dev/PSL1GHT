@@ -11,6 +11,26 @@ static uint32_t runs;
 static uint32_t seed = 7;
 
 /*
+ * Addresses in initialized data: the link puts them there for LS address 0, and they are right
+ * only once the program was relocated to where it runs. Not static, so they stay in data.
+ */
+static uint32_t __attribute__((noinline)) reloc_one(uint32_t x) { return x + 1; }
+static uint32_t __attribute__((noinline)) reloc_two(uint32_t x) { return x * 2; }
+static uint32_t reloc_target = 5;
+uint32_t (*reloc_calls[2])(uint32_t) = { reloc_one, reloc_two };
+uint32_t *reloc_ptr = &reloc_target;
+
+/* the LS address of the instruction after the call */
+static inline uint32_t pc_here(void)
+{
+	uint32_t pc;
+
+	__asm__ volatile ("brsl %0, 1f\n1:" : "=r"(pc));
+
+	return pc;
+}
+
+/*
  * out = in * scale + add over n quadwords; out may be in. Four quadwords a turn, all loaded
  * first: their multiplies overlap, where one at a time waits out each load and multiply.
  */
@@ -66,6 +86,25 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 	vec_uint4 *out = env->out, scale, add;
 	uint32_t p, words = job->header.in_size / sizeof(uint32_t);
 	int fresh = runs == 0 && seed == 7;
+
+	/*
+	 * Nothing is called through an address before it was checked: an address of LS 0 would
+	 * jump into the kernel.
+	 */
+	if (params->copy == JQTEST_RELOC) {
+		struct jqtest_reloc *report = env->out;
+		uint32_t pc = pc_here(), main = (uint32_t)mars_job_main;
+
+		report->pc = pc;
+		report->text_ok = pc - main < 0x1000;
+		report->data_ok = report->text_ok && reloc_calls[0] == reloc_one &&
+				  reloc_calls[1] == reloc_two && reloc_ptr == &reloc_target &&
+				  *reloc_ptr == 5 && (uint32_t)reloc_one - main + 0x1000 < 0x2000;
+		report->calls = report->data_ok ?
+				reloc_calls[0](params->arg) + reloc_calls[1](params->arg) : 0;
+		mfc_put(report, params->out_ea, sizeof(*report), env->dma_tag, 0, 0);
+		return;
+	}
 
 	if (params->copy == JQTEST_COPY) {
 		mfc_put(env->in, params->out_ea, job->header.in_size, env->dma_tag, 0, 0);

@@ -167,8 +167,9 @@ struct mars_jq_context {
 } __attribute__((aligned(MARS_JQ_CONTEXT_ALIGN)));
 
 /*
- * A job program: its image is the program's loadable segments as linked from MARS_JOB_BASE_ADDR,
- * in the allocation after this header. The first text_size bytes are never written by the job,
+ * A job program: its image is the program's loadable segments, linked from LS address 0 and
+ * relocated to MARS_JQ_LS_PROGRAM by mars_job_program_create(), in the allocation after this
+ * header. The first text_size bytes are never written by the job,
  * so a module that still holds them loads only the rest. bss_size bytes after the image are
  * zeroed before each run.
  */
@@ -192,21 +193,22 @@ struct mars_job_program {
  *		build when the module reaches META, and prints the room left below it
  *   META	what the module keeps loaded across runs: survives as long as no other module ran
  *   JOB	two descriptor slots, MARS_JOB_SIZE_MAX bytes each: the running job's and the next's
- *   MARS_JOB_BASE_ADDR	the job's program and bss, then up to 3 slots of in and out buffers,
+ *   PROGRAM	the job's program and bss, then up to 3 slots of in and out buffers,
  *		as many as fit (see mars_jq_ls_job_need), then scratch
  *   ...	free
  *		the job's stack
  *   top	the job's read-only data, entry 0 highest
  */
 #define MARS_JQ_LS_MODULE_STACK_SIZE		0x400
-#define MARS_JQ_LS_JOB						(MARS_JOB_BASE_ADDR - 2 * MARS_JOB_SIZE_MAX)
-#define MARS_JQ_LS_META						(MARS_JQ_LS_JOB - 0x80)
 #define MARS_JQ_LS_TOP						0x40000
+#define MARS_JQ_LS_PROGRAM					(MARS_JQ_LS_TOP - MARS_JOB_LS_MAX)
+#define MARS_JQ_LS_JOB						(MARS_JQ_LS_PROGRAM - 2 * MARS_JOB_SIZE_MAX)
+#define MARS_JQ_LS_META						(MARS_JQ_LS_JOB - 0x80)
 
 #define MARS_JQ_LS_ALIGN					128
 #define MARS_JQ_LS_ROUND(size)				(((size) + MARS_JQ_LS_ALIGN - 1) & ~(MARS_JQ_LS_ALIGN - 1))
 
-/* what a job takes of LS from MARS_JOB_BASE_ADDR on: a module runs only jobs it fits in */
+/* what a job takes of LS from MARS_JQ_LS_PROGRAM on: a module runs only jobs it fits in */
 static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *program,
 					   const struct mars_job_header *header,
 					   const struct mars_job_dma *ro)
@@ -225,6 +227,6 @@ static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *progra
 	return need;
 }
 
-#define MARS_JQ_LS_JOB_MAX					(MARS_JQ_LS_TOP - MARS_JOB_BASE_ADDR)
+#define MARS_JQ_LS_JOB_MAX					MARS_JOB_LS_MAX
 
 #endif /* __MARS_JQ_INTERNAL_TYPES_H__ */

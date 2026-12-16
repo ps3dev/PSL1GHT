@@ -210,7 +210,7 @@ static void test_one_slot(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 	CHECK(mars_jq_fence_create(&fence));
 	for (j = 0; j < NUM_JOBS; j++) {
 		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
-		jobs[j].header.scratch_size = 0x40000 - MARS_JOB_BASE_ADDR -
+		jobs[j].header.scratch_size = MARS_JOB_LS_MAX -
 			MARS_JOB_STACK_SIZE_DEFAULT - 128 - slot - margin;
 		CHECK(mars_jq_submit(jq, (struct mars_job *)&jobs[j], 0, fence, 0));
 	}
@@ -322,7 +322,7 @@ static void test_exclusive(struct jqtest_ro *ro)
 	uint32_t j, i, bad = 0, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
 	uint32_t slot = 2 * JQTEST_WORDS * sizeof(uint32_t);
 	/* LS for a job, less the program, a slot, the stack and ro */
-	uint32_t free_min = 0x40000 - MARS_JOB_BASE_ADDR - PROGRAM_LS_MAX - slot -
+	uint32_t free_min = MARS_JOB_LS_MAX - PROGRAM_LS_MAX - slot -
 			    MARS_JOB_STACK_SIZE_DEFAULT - 128;
 	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
@@ -574,7 +574,7 @@ int main(int argc, char *argv[])
 	 * Modules keep read-only data loaded by address until mars_jq_invalidate(), so each test
 	 * has entries of its own, and only test_invalidate changes one it used before.
 	 */
-	struct jqtest_ro *ro = memalign(128, 12 * sizeof(struct jqtest_ro));
+	struct jqtest_ro *ro = memalign(128, 13 * sizeof(struct jqtest_ro));
 	int ret;
 
 	printf("MARS job queue sample start\n");
@@ -622,6 +622,7 @@ int main(int argc, char *argv[])
 	test_paths();
 	test_queue_options();
 	test_threads();
+	test_reloc(&ro[12]);
 
 	mars_job_program_destroy(program2);
 	mars_job_program_destroy(program);

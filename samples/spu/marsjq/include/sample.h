@@ -60,4 +60,7 @@ void test_queue_options(void);
 /* the tests of threads.c: several threads on a queue or fence, and destroy with work left */
 void test_threads(void);
 
+/* the tests of reloc.c: programs relocated to where they run, and ones that cannot be */
+void test_reloc(const struct jqtest_ro *ro);
+
 #endif /* __SAMPLE_H__ */

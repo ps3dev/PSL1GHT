@@ -227,7 +227,7 @@ static const char *ro_check(const struct jqtest_ro_report *report, uint32_t s,
 		if (entry->first != bufs[b][0] || entry->last != bufs[b][n - 1] ||
 		    entry->sum != jqtest_ro_sum(bufs[b], n))
 			return "an entry holds what it should not";
-		if (entry->addr < MARS_JOB_BASE_ADDR || entry->addr + ro_size[b] > 0x40000)
+		if (entry->addr < 0x40000 - MARS_JOB_LS_MAX || entry->addr + ro_size[b] > 0x40000)
 			return "an entry outside the job's LS";
 
 		/* no two entries overlap */
@@ -368,7 +368,7 @@ static void test_stack(void)
 		job->header.out_size = sizeof(*report);
 		job->header.stack_size = runs[k].stack_size;
 		/* LS less the program, in and out (128 bytes each), the stack and ro */
-		job->header.scratch_size = (0x40000 - MARS_JOB_BASE_ADDR - PROGRAM_LS_MAX - 256 -
+		job->header.scratch_size = (MARS_JOB_LS_MAX - PROGRAM_LS_MAX - 256 -
 					    stack - 128) & ~127;
 		mars_job_dma_set(&MARS_JOB_DMA(job)[0], 16, mars_ptr_to_ea(in));
 		mars_job_dma_set(&MARS_JOB_DMA(job)[1], sizeof(*ro), mars_ptr_to_ea(ro));

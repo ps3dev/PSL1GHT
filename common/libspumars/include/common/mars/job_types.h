@@ -8,8 +8,9 @@
  * in main memory: a 48-byte header, then the job's DMA entries (inputs first, read-only data
  * after them), then data of the job's own, which the job reads from its descriptor.
  *
- * The program comes from mars_job_program_create(), made from an SPU ELF linked to run from
- * MARS_JOB_BASE_ADDR with mars_job_main as its entry. Before the job starts its inputs are in one
+ * The program comes from mars_job_program_create(), made from an SPU ELF linked from LS address
+ * 0 with its relocations kept (JOB_LDFLAGS in spu_rules), mars_job_main as its entry: it is
+ * relocated to where the modules run it when the program is made. Before the job starts its inputs are in one
  * LS buffer, back to back, and each read-only entry is in a buffer of its own. Read-only data
  * stays cached on the SPU for jobs that name the same addresses and sizes, until
  * mars_jq_invalidate().
@@ -24,7 +25,9 @@
 #define MARS_JOB_RO_MAX				4	/* read-only entries per job */
 #define MARS_JOB_DMA_SIZE_MAX		16384	/* bytes per input entry */
 
-#define MARS_JOB_BASE_ADDR			0x5a00	/* LS address job programs are linked to run from */
+/* LS a job runs in, at the top of LS: its program and bss, its buffers, scratch, stack and
+ * read-only data together */
+#define MARS_JOB_LS_MAX				0x3a600
 #define MARS_JOB_STACK_SIZE_DEFAULT	0x2000
 
 /* first of the two tags of jobs' output DMA (mars_job_env.dma_tag), which the module waits for

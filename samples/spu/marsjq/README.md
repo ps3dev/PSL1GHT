@@ -66,9 +66,12 @@ A job must keep to these rules:
 
 ## Building a job
 
-A job is linked to run at `MARS_JOB_BASE_ADDR` (0x5a00), without start files. `spu_rules` has
-what that takes: compile with `$(JOB_CFLAGS)` and link the target `name.job`, which the `%.job`
-rule links with `$(JOB_LDFLAGS)`. `spu/Makefile` here does that and copies the result to
+A job is linked from LS address 0, without start files, and keeps its relocations and symbols:
+`mars_job_program_create` relocates it to where the modules run it. Any code works, libc and
+addresses in initialized data included. `spu_rules` has what that takes: compile with
+`$(JOB_CFLAGS)` and link the target `name.job`, which the `%.job` rule links with
+`$(JOB_LDFLAGS)`. Do not strip a `.job` file: without its relocations it cannot be moved, and
+`mars_job_program_create` refuses it with `MARS_ERROR_FORMAT`. `spu/Makefile` here does that and copies the result to
 `data/job.bin`, which the PPU program embeds like any other binary.
 
 ## Running jobs
@@ -141,7 +144,7 @@ buffers and the DMA tags of other jobs.
 | job descriptor | 64 to 512 bytes (`MARS_JOB_SIZE_MIN`, `MARS_JOB_SIZE_MAX`), a multiple of 16 |
 | input entry | at most 16 KB (`MARS_JOB_DMA_SIZE_MAX`), a multiple of 16 |
 | read-only entries | at most 4 (`MARS_JOB_RO_MAX`), each a multiple of 16 |
-| local storage | the program, its bss, `in_size`, `out_size`, `scratch_size`, the stack and the read-only data together must fit from 0x5a00 to the end of local storage; submit refuses a job that does not, with `MARS_ERROR_LIMIT` |
+| local storage | the program, its bss, `in_size`, `out_size`, `scratch_size`, the stack and the read-only data together must fit in `MARS_JOB_LS_MAX` bytes; submit refuses a job that does not, with `MARS_ERROR_LIMIT` |
 | stack | `stack_size`, or 8 KB (`MARS_JOB_STACK_SIZE_DEFAULT`) when 0 |
 
 ## What the tests cover
@@ -150,6 +153,7 @@ buffers and the DMA tags of other jobs.
 |---|---|
 | `source/main.c` | jobs fanned out over every SPU; barriers; invalidation; two programs in turn; a job that leaves room for one buffer slot only; what submit refuses; a full queue; exclusive jobs; a queue waiting at a barrier beside another; speed on one SPU with and without prefetch; how bursts of jobs spread over the SPUs |
 | `source/paths.c` | jobs computing in place; four inputs; read-only entries and their cache; a stack of the job's own size; a queue on fewer SPUs than the context has; busy-waiting modules; more jobs of a group than its counters reach |
+| `source/reloc.c` | jobs whose text and initialized data hold addresses, of two programs in turn; programs that cannot be relocated |
 | `source/threads.c` | several threads submitting to one queue and asleep on one fence; destroying a queue that still has jobs queued, or waiting at a barrier |
 | `spu/source/job.c` | the job all of them run, in a mode each test picks |
 

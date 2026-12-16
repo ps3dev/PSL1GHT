@@ -23,6 +23,8 @@ struct jqtest_ro {
 #define JQTEST_FILL				3	/* exclusive: fill env->free, DMA on every job tag, report */
 #define JQTEST_RO_CHECK			4	/* report what each read-only entry holds */
 #define JQTEST_STACK			5	/* use arg bytes of stack, report whether scratch and ro survived */
+#define JQTEST_RELOC			6	/* report whether the addresses in its text and data are where
+					   it runs, and call through a table of them with arg */
 
 /* what a JQTEST_FILL job puts to out_ea: 16 bytes */
 #define JQTEST_FILL_OK			0x600df111
@@ -81,6 +83,14 @@ struct jqtest_stack {
 	uint32_t scratch_end;	/* LS address past scratch */
 	uint32_t ro_low;		/* LS address of ro[0], the lowest entry */
 	uint32_t pad[2];
+} __attribute__((aligned(16)));
+
+/* what a JQTEST_RELOC job puts to out_ea */
+struct jqtest_reloc {
+	uint32_t text_ok;		/* 1 when an address its code built lay where it ran */
+	uint32_t data_ok;		/* 1 when the addresses in its initialized data were those too */
+	uint32_t calls;			/* arg + 1 + arg * 2, through the table, when both were */
+	uint32_t pc;			/* LS address it ran at */
 } __attribute__((aligned(16)));
 
 #endif /* __JQTEST_H__ */

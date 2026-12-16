@@ -10,6 +10,26 @@
 
 #define MARS_JOB_EM_SPU				23
 
+/* SPU relocation types */
+#define R_SPU_NONE					0
+#define R_SPU_ADDR10				1
+#define R_SPU_ADDR16				2
+#define R_SPU_ADDR16_HI				3
+#define R_SPU_ADDR16_LO				4
+#define R_SPU_ADDR18				5
+#define R_SPU_ADDR32				6
+#define R_SPU_REL16					7
+#define R_SPU_ADDR7					8
+#define R_SPU_REL9					9
+#define R_SPU_REL9I					10
+#define R_SPU_ADDR10I				11
+#define R_SPU_ADDR16I				12
+#define R_SPU_REL32					13
+#define R_SPU_ADDR16X				14
+#define R_SPU_PPU32					15
+#define R_SPU_PPU64					16
+#define R_SPU_ADD_PIC				17
+
 /* LS a job's image and bss may take at most; submit checks it with the job's buffers */
 #define MARS_JOB_PROGRAM_SIZE_MAX	MARS_JQ_LS_JOB_MAX
 
@@ -33,10 +53,194 @@ static const Elf32_Phdr *phdr_get(const Elf32_Ehdr *ehdr, int i)
 	return (const Elf32_Phdr *)((const uint8_t *)ehdr + ehdr->e_phoff + i * ehdr->e_phentsize);
 }
 
+static const Elf32_Shdr *shdr_get(const Elf32_Ehdr *ehdr, uint32_t i)
+{
+	return (const Elf32_Shdr *)((const uint8_t *)ehdr + ehdr->e_shoff + i * ehdr->e_shentsize);
+}
+
+/*
+ * Where an absolute relocation puts its value in the word at its offset: shifted right by shift,
+ * into the bits of mask from lsb up. Returns 0 for a relocation that needs nothing when the
+ * program moves (PC-relative ones), -1 for one that cannot be moved.
+ */
+static int reloc_field(uint32_t type, uint32_t *shift, uint32_t *mask, uint32_t *lsb,
+		       int *is_signed)
+{
+	*shift = 0;
+	*lsb = 7;
+	*mask = 0x007fff80;
+	*is_signed = 0;
+
+	switch (type) {
+	case R_SPU_NONE:
+	case R_SPU_REL16:
+	case R_SPU_REL9:
+	case R_SPU_REL9I:
+	case R_SPU_REL32:
+	case R_SPU_ADD_PIC:
+		return 0;
+	case R_SPU_ADDR10:		/* lqd, stqd: a quadword address */
+		*shift = 4;
+		*lsb = 14;
+		*mask = 0x00ffc000;
+		return 1;
+	case R_SPU_ADDR10I:
+		*lsb = 14;
+		*mask = 0x00ffc000;
+		*is_signed = 1;
+		return 1;
+	case R_SPU_ADDR16:		/* lqa, stqa, bra, brasl: a word address */
+		*shift = 2;
+		return 1;
+	case R_SPU_ADDR16_HI:	/* ilhu */
+		*shift = 16;
+		return 1;
+	case R_SPU_ADDR16_LO:	/* iohl */
+	case R_SPU_ADDR16X:
+		return 1;
+	case R_SPU_ADDR16I:
+		*is_signed = 1;
+		return 1;
+	case R_SPU_ADDR18:		/* ila */
+		*mask = 0x01ffff80;
+		return 1;
+	case R_SPU_ADDR7:
+		*lsb = 14;
+		*mask = 0x001fc000;
+		return 1;
+	case R_SPU_ADDR32:
+		*lsb = 0;
+		*mask = 0xffffffff;
+		return 1;
+	}
+
+	/* R_SPU_PPU32, R_SPU_PPU64: addresses in main memory, which a job program has none of */
+	return -1;
+}
+
+/* the field of value as the relocation puts it; 0 when value does not fit */
+static int reloc_encode(uint32_t type, uint32_t value, uint32_t *field)
+{
+	uint32_t shift, mask, lsb, bits, max;
+	int is_signed;
+
+	if (reloc_field(type, &shift, &mask, &lsb, &is_signed) <= 0)
+		return 0;
+
+	bits = mask >> lsb;
+	value >>= shift;
+
+	/* the halves of ilhu and iohl take what they get; addresses are not negative */
+	if (type != R_SPU_ADDR16_HI && type != R_SPU_ADDR16_LO && type != R_SPU_ADDR32) {
+		max = is_signed ? bits >> 1 : bits;
+		if (value > max)
+			return 0;
+	}
+
+	*field = (value << lsb) & mask;
+
+	return 1;
+}
+
+/*
+ * Moves the program from LS address 0, as linked, to base: adds base to every address in it the
+ * relocations the link kept (JOB_LDFLAGS links with --emit-relocs) name. The image holds the
+ * loadable segments from address 0, its first file_size bytes from the file.
+ */
+static int relocate(const Elf32_Ehdr *ehdr, uint8_t *image, uint32_t file_size, uint32_t base)
+{
+	const Elf32_Shdr *symtab = 0;
+	uint32_t i, j;
+
+	if (!ehdr->e_shoff || !ehdr->e_shnum || ehdr->e_shentsize < sizeof(Elf32_Shdr))
+		return MARS_ERROR_FORMAT;
+
+	/* without its symbols a program has lost its relocations too, if it ever had them */
+	for (i = 0; i < ehdr->e_shnum; i++) {
+		if (shdr_get(ehdr, i)->sh_type == SHT_SYMTAB)
+			symtab = shdr_get(ehdr, i);
+	}
+	if (!symtab || symtab->sh_entsize < sizeof(Elf32_Sym))
+		return MARS_ERROR_FORMAT;
+
+	for (i = 0; i < ehdr->e_shnum; i++) {
+		const Elf32_Shdr *rel = shdr_get(ehdr, i);
+		const Elf32_Shdr *target;
+
+		if (rel->sh_type != SHT_RELA && rel->sh_type != SHT_REL)
+			continue;
+		if (rel->sh_info >= ehdr->e_shnum)
+			return MARS_ERROR_FORMAT;
+
+		/* relocations of what is not loaded are of no concern */
+		target = shdr_get(ehdr, rel->sh_info);
+		if (!(target->sh_flags & SHF_ALLOC) || target->sh_type == SHT_NOBITS)
+			continue;
+
+		/* the SPU's are all with addends */
+		if (rel->sh_type != SHT_RELA || rel->sh_entsize < sizeof(Elf32_Rela) ||
+		    shdr_get(ehdr, rel->sh_link) != symtab)
+			return MARS_ERROR_FORMAT;
+
+		for (j = 0; j < rel->sh_size / rel->sh_entsize; j++) {
+			const Elf32_Rela *rela = (const Elf32_Rela *)
+				((const uint8_t *)ehdr + rel->sh_offset + j * rel->sh_entsize);
+			uint32_t type = ELF32_R_TYPE(rela->r_info), sym = ELF32_R_SYM(rela->r_info);
+			uint32_t shift, mask, lsb, value, field, linked, word;
+			const Elf32_Sym *symbol;
+			int is_signed, moves, absolute;
+
+			moves = reloc_field(type, &shift, &mask, &lsb, &is_signed);
+			if (moves < 0)
+				return MARS_ERROR_FORMAT;
+			if (type == R_SPU_NONE || type == R_SPU_ADD_PIC)
+				continue;
+
+			if (file_size < 4 || rela->r_offset > file_size - 4 || (rela->r_offset & 3) ||
+			    sym >= symtab->sh_size / symtab->sh_entsize)
+				return MARS_ERROR_FORMAT;
+
+			symbol = (const Elf32_Sym *)((const uint8_t *)ehdr + symtab->sh_offset +
+						     sym * symtab->sh_entsize);
+			absolute = !sym || symbol->st_shndx == SHN_ABS || symbol->st_shndx == SHN_UNDEF;
+
+			/* code moves with what it branches to, but not away from a fixed address */
+			if (!moves) {
+				if (absolute)
+					return MARS_ERROR_FORMAT;
+				continue;
+			}
+
+			/* undefined symbols are 0 when weak, else the link failed */
+			if (sym && symbol->st_shndx == SHN_UNDEF &&
+			    ELF32_ST_BIND(symbol->st_info) != STB_WEAK)
+				return MARS_ERROR_FORMAT;
+
+			value = symbol->st_value + rela->r_addend;
+
+			/* what the link put there: a check that the relocation is read as it was made */
+			memcpy(&word, image + rela->r_offset, 4);
+			if (!reloc_encode(type, value, &linked) || (word & mask) != linked)
+				return MARS_ERROR_FORMAT;
+
+			/* addresses in the program move with it; absolute ones stay */
+			if (!absolute)
+				value += base;
+
+			if (!reloc_encode(type, value, &field))
+				return MARS_ERROR_FORMAT;
+			word = (word & ~mask) | field;
+			memcpy(image + rela->r_offset, &word, 4);
+		}
+	}
+
+	return MARS_SUCCESS;
+}
+
 int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
 {
 	int ret, i, found = 0;
-	uint32_t file_end = 0, mem_end = 0, text_end = ~0u, image_size, bss_size;
+	uint32_t file_end = 0, mem_end = 0, text_end = ~0u, start = ~0u, image_size, bss_size;
 	uint64_t program_ea;
 	uint8_t *image;
 	struct mars_job_program *program;
@@ -49,7 +253,7 @@ int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
 	if (ret != MARS_SUCCESS)
 		return ret;
 
-	/* the image spans the loadable segments as linked, from MARS_JOB_BASE_ADDR */
+	/* the image spans the loadable segments as linked, from LS address 0 */
 	for (i = 0; i < ehdr->e_phnum; i++) {
 		const Elf32_Phdr *phdr = phdr_get(ehdr, i);
 		uint32_t offset;
@@ -58,10 +262,7 @@ int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
 			continue;
 		if (phdr->p_filesz > phdr->p_memsz)
 			return MARS_ERROR_FORMAT;
-		if (phdr->p_vaddr < MARS_JOB_BASE_ADDR)
-			return MARS_ERROR_FORMAT;
-
-		offset = phdr->p_vaddr - MARS_JOB_BASE_ADDR;
+		offset = phdr->p_vaddr;
 		if (offset > MARS_JOB_PROGRAM_SIZE_MAX ||
 		    phdr->p_memsz > MARS_JOB_PROGRAM_SIZE_MAX - offset)
 			return MARS_ERROR_FORMAT;
@@ -74,11 +275,13 @@ int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
 		/* the text ends where the first segment the job may write begins */
 		if ((phdr->p_flags & PF_W) && offset < text_end)
 			text_end = offset;
+		if (offset < start)
+			start = offset;
 		found = 1;
 	}
 
-	if (!found || ehdr->e_entry < MARS_JOB_BASE_ADDR ||
-	    ehdr->e_entry - MARS_JOB_BASE_ADDR >= file_end)
+	/* a program linked to run elsewhere, as before relocation came */
+	if (!found || start || ehdr->e_entry >= file_end)
 		return MARS_ERROR_FORMAT;
 
 	image_size = (file_end + 15) & ~15;
@@ -99,15 +302,22 @@ int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
 		const Elf32_Phdr *phdr = phdr_get(ehdr, i);
 
 		if (phdr->p_type == PT_LOAD && phdr->p_memsz && phdr->p_filesz)
-			memcpy(image + phdr->p_vaddr - MARS_JOB_BASE_ADDR,
-			       (const uint8_t *)ehdr + phdr->p_offset, phdr->p_filesz);
+			memcpy(image + phdr->p_vaddr, (const uint8_t *)ehdr + phdr->p_offset,
+			       phdr->p_filesz);
+	}
+
+	/* the program runs where the modules load it */
+	ret = relocate(ehdr, image, file_end, MARS_JQ_LS_PROGRAM);
+	if (ret != MARS_SUCCESS) {
+		mars_ea_free(program_ea);
+		return ret;
 	}
 
 	program->image_ea = program_ea + MARS_JOB_PROGRAM_HEADER_SIZE;
 	program->image_size = image_size;
 	program->text_size = text_end < image_size ? (text_end & ~15) : image_size;
 	program->bss_size = bss_size;
-	program->entry = ehdr->e_entry;
+	program->entry = MARS_JQ_LS_PROGRAM + ehdr->e_entry;
 
 	mars_ea_sync();
 
