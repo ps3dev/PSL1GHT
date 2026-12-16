@@ -14,6 +14,10 @@ EXPORT(videoUnregisterCallback, 0x7871bed4);
 EXPORT(videoGetNumberOfDevice, 0x75bbb672);
 EXPORT(videoGetConvertCursorColorInfo, 0x55e425c3);
 
+/* cache utility support (sysutil/cache.h) */
+EXPORT(sysCacheMount, 0x1e7bff94);
+EXPORT(sysCacheClear, 0x744c1544);
+
 /* message dialog support */
 EXPORT(msgDialogClose, 0x20543730);
 EXPORT(msgDialogOpenErrorCodeEx, 0x3e22cb4b);
