@@ -31,10 +31,10 @@ enum { SCT, TEX, SCB, SRB, NUNITS };
 static const int Stage[NUNITS] = { 0, 1, 2, 1 };
 
 /* register parts: 16-bit unit u of R register r is key r * 8 + u (H2n is Rn units 0-3, H2n+1
-   units 4-7); the condition register is one more key */
+   units 4-7); element c of the condition register is key CC_KEY + c */
 #define NREGS		RSX_FP_SCHED_NREGS
 #define CC_KEY		(NREGS * 8)
-#define NKEYS		(CC_KEY + 1)
+#define NKEYS		(CC_KEY + 4)
 #define KEY_WORDS	((NKEYS + 31) / 32)
 
 typedef struct { unsigned w[KEY_WORDS]; } KeySet;
@@ -274,8 +274,10 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 					AddParts(&f->reads, s->index, s->half, s->swz[p]);
 		}
 	}
-	if(in->cond != RSX_FP_COND_TR)
-		KeyAdd(&f->reads, CC_KEY);
+	if(in->cond != RSX_FP_COND_TR)		/* the elements it tests */
+		for(c = 0; c < 4; c++)
+			if(in->op == RSX_FP_KIL || (mask >> c) & 1)
+				KeyAdd(&f->reads, CC_KEY + in->ccSwz[c]);
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
 	if(in->op == RSX_FP_NRM || ((IsPerComponent(in->op) || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) &&
 								(mask & 4) && f->dreg >= 0 && !in->dstHalf && input != 'c'))
@@ -293,7 +295,9 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	}
 	if(in->op != RSX_FP_KIL) {
 		if(in->ccUpdate)
-			KeyAdd(&f->writes, CC_KEY);
+			for(c = 0; c < 4; c++)
+				if((mask >> c) & 1)
+					KeyAdd(&f->writes, CC_KEY + c);
 		if(in->dst != RSX_FP_NO_DST)
 			for(c = 0; c < 4; c++)
 				if(mask & (1 << c))
@@ -326,6 +330,7 @@ typedef struct Sched {
 
 typedef struct Place {
 	int pass, last, out, n;
+	int sctReads;			/* it reads registers on SCT */
 	int unit[5], halves[5], dp[5];
 } Place;
 
@@ -385,12 +390,15 @@ static int Find(Sched *s, const Info *f, Place *best)
 	for(a = 0; a < f->nalts; a++) {
 		const Alt *alt = &f->alt[a];
 		int first = 9, last = -1, rs, p, ok = 0, rp = 0, extra = 0, twoPass = 0, key = Stage[alt->out];
+		int sctReads = alt->out == SCT;
 
 		for(i = 0; i < alt->n; i++) {
 			if(Stage[alt->unit[i]] < first)
 				first = Stage[alt->unit[i]];
 			if(Stage[alt->unit[i]] > last)
 				last = Stage[alt->unit[i]];
+			/* a lookup's coordinates from a register (or NRM's operand) go through SCT */
+			sctReads |= alt->unit[i] == SCT && (alt->out == TEX || alt->out == SRB) && !alt->fwd && f->regs;
 		}
 		rs = (alt->out == TEX || alt->out == SRB) && !alt->fwd ? first : Stage[alt->out];
 		for(p = s->curPass;; p++) {
@@ -411,7 +419,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 				wu = s->readyStage[k];
 				ok = alt->fwd ? wp == p && wu == 0 : wp < p || (wp == p && wu < rs);
 			}
-			if(ok && alt->out == SCT)
+			if(ok && sctReads)
 				ok = BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | f->regs) <= 2;
 			else if(ok && alt->out == SCB && SctReadOf(s, p + 1))
 				ok = BitCount(ScbFileOf(s, p) | FileRegs(s, f, p) | SctReadOf(s, p + 1)) <= 2;
@@ -449,6 +457,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 			best->pass = rp;
 			best->last = last;
 			best->out = alt->out;
+			best->sctReads = sctReads;
 			best->n = 0;
 			for(i = 0; i < alt->n; i++) {
 				best->unit[best->n] = alt->unit[i];
@@ -488,7 +497,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		}
 	}
 	u = GetPass(s, p);
-	if(pl->out == SCT)
+	if(pl->sctReads)
 		u->sctRead |= f->regs;
 	else if(pl->out == SCB)
 		u->scbFile |= FileRegs(s, f, p);
@@ -1120,7 +1129,7 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 				if(!((KeyHas(&fo[i].writes, k) && (KeyHas(&fo[j].reads, k) || KeyHas(&fo[j].writes, k))) ||
 					 (KeyHas(&fo[i].reads, k) && KeyHas(&fo[j].writes, k))))
 					continue;
-				if(k == CC_KEY) {
+				if(k >= CC_KEY) {
 					d = 1;
 					continue;
 				}

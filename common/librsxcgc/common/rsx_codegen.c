@@ -3832,6 +3832,22 @@ static int SameOperand(const Operand *a, const Operand *b)
 		   !memcmp(a->swz, b->swz, a->len);
 }
 
+/* Fragment programs: makes the instruction of a listing line one that sets CC as well ("DP3" to
+   "DP3C", "MUL_SAT" to "MULC_SAT"). Returns 0 where the line has no opcode to change. */
+static int SetLineCC(int l)
+{
+	char *line = G.lines[l], *sp, buf[256];
+
+	if(!(sp = strchr(line, ' ')) || sp - line > 16)
+		return 0;
+	if(sp - line > 4 && !strncmp(sp - 4, "_SAT", 4))
+		sp -= 4;
+	snprintf(buf, sizeof(buf), "%.*sC%s", (int) (sp - line), line, sp);
+	free(G.lines[l]);
+	G.lines[l] = strdup(buf);
+	return 1;
+}
+
 /*
  * Fragment programs: if the instruction just emitted wrote c (element i in component i), it
  * sets CC as well ("DP3C R1.x" instead of "DP3 R1.x; MOVC RC.x, R1.x").
@@ -3839,7 +3855,6 @@ static int SameOperand(const Operand *a, const Operand *b)
 static int SetCCAtProducer(const Operand *c)
 {
 	RsxFpInsn *in;
-	char *line, *sp, buf[256];
 	int i, need = 0;
 
 	if(!G.fp || c->kind != RK_TEMP || c->neg || c->abs || G.lastFp < 0 || G.lastFp != G.nfucode - 1 ||
@@ -3861,14 +3876,8 @@ static int SetCCAtProducer(const Operand *c)
 	}
 	if((in->mask & need) != need)
 		return 0;
-	line = G.lines[G.lastLine];
-	if(!(sp = strchr(line, ' ')) || sp - line > 16)
+	if(!SetLineCC(G.lastLine))
 		return 0;
-	if(sp - line > 4 && !strncmp(sp - 4, "_SAT", 4))
-		sp -= 4;
-	snprintf(buf, sizeof(buf), "%.*sC%s", (int) (sp - line), line, sp);
-	free(G.lines[G.lastLine]);
-	G.lines[G.lastLine] = strdup(buf);
 	in->ccUpdate = 1;
 	G.ccOp = *c;
 	G.ccOp.owned = 0;
@@ -11348,14 +11357,15 @@ static int FpZeroInit(int i, const int *written, const char *inLoop)
 	return 1;
 }
 
+static void RemoveFpInsns(const char *gone);
+
 static void RemoveSelfMoves(void)
 {
 	RsxFpInsn *in;
-	int *newIndex, i, j, c, n = G.nfucode, kept = 0, line;
+	int i, j, c, n = G.nfucode, kept = 0;
 	int written[MAX_TEMPS];
 	char *gone, *inLoop;
 
-	newIndex = (int *) malloc((n + 1) * sizeof(int));
 	gone = (char *) calloc(n + 1, 1);
 	inLoop = (char *) calloc(n + 1, 1);
 	memset(written, 0, sizeof(written));
@@ -11368,7 +11378,6 @@ static void RemoveSelfMoves(void)
 	}
 	for(i = 0; i < n; i++) {
 		in = &G.fucode[i];
-		newIndex[i] = kept;
 		if(gone[i])
 			continue;
 		if(FpZeroInit(i, written, inLoop)) {
@@ -11397,13 +11406,331 @@ static void RemoveSelfMoves(void)
 		}
 		kept++;
 	}
-	newIndex[n] = kept;
 	free(inLoop);
-	if(kept == n) {
-		free(newIndex);
-		free(gone);
-		return;
+	if(kept < n)
+		RemoveFpInsns(gone);
+	free(gone);
+}
+
+/* Fragment programs: does instruction i read element c of R register r (or an H register in it)? */
+static int FpReadsReg(int i, int r, int c)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, p;
+
+	if(in->flow)
+		return 0;
+	for(k = 0; k < in->nsrc; k++) {
+		const RsxFpSrc *s = &in->src[k];
+
+		if(s->type != RSX_FP_SRC_TEMP)
+			continue;
+		if(s->half && s->index >> 1 == r)
+			return 1;
+		for(p = 0; p < 4 && !s->half && s->index == r; p++)
+			if(s->swz[p] == c)
+				return 1;
 	}
+	return 0;
+}
+
+/* Fragment programs: does instruction i write element c of R register r (or an H register in it)? */
+static int FpWritesReg(int i, int r, int c)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+
+	return !in->flow && in->op != RSX_FP_KIL && in->dst != RSX_FP_NO_DST && FpRegOf(in->dst, in->dstHalf) == r &&
+		   (in->dstHalf || (in->mask >> c) & 1);
+}
+
+/* Fragment programs: does instruction i test the condition register (and with all it tests,
+   element c alone, NE or EQ)? 1: so; 2: it tests something else; 0: it tests nothing. */
+static int FpTestsCC(int i, int c)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k;
+
+	if(in->cond == RSX_FP_COND_TR)
+		return 0;
+	if(in->cond != RSX_FP_COND_NE && in->cond != RSX_FP_COND_EQ)
+		return 2;
+	for(k = 0; k < 4; k++)
+		if((in->flow || in->op == RSX_FP_KIL || (in->mask >> k) & 1) && in->ccSwz[k] != c)
+			return 2;
+	return 1;
+}
+
+/* Fragment programs: replaces the condition test of instruction i's listing line ("NE.x") by
+   cond on element c. Returns 0 where the line has no such test. */
+static int FpSetLineCond(int i, int cond, int c, int dry)
+{
+	char *line = G.lines[G.fline[i]], *t, buf[256];
+	const char *old = CondName(G.fucode[i].cond);
+	int n;
+
+	for(t = line; (t = strstr(t, old)); t++) {
+		if(t[2] != '.' || !strchr("xyzw", t[3]) || (t > line && isalnum((unsigned char) t[-1])))
+			continue;
+		for(n = 3; t[n] && strchr("xyzw", t[n]); n++)
+			;
+		if(dry)
+			return 1;
+		snprintf(buf, sizeof(buf), "%.*s%s.%c%s", (int) (t - line), line, CondName(cond), "xyzw"[c], t + n);
+		free(G.lines[G.fline[i]]);
+		G.lines[G.fline[i]] = strdup(buf);
+		return 1;
+	}
+	return 0;
+}
+
+/* Fragment programs: is element c of R register r, as it stands after instruction from - 1, read
+   nowhere after (skip aside) before it is written again? Not where it is read on another path. */
+static int FpDeadAfter(int from, int r, int c, int skip, const char *gone, const int *loopEnd)
+{
+	int t, k;
+
+	for(t = from; t < G.nfucode; t++) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(gone[t] || t == skip)
+			continue;
+		if(t == loopEnd[from - 1] || FpReadsReg(t, r, c) || (q->flow && (q->op == RSX_FP_RET || q->op == RSX_FP_CAL)))
+			return 0;
+		if(FpWritesReg(t, r, c) && !q->dstHalf && q->cond == RSX_FP_COND_TR) {
+			for(k = from; k < t && !G.fucode[k].flow; k++)
+				;
+			if(k == t)
+				return 1;		/* overwritten in the same straight run */
+		}
+	}
+	return !((G.reserved >> r) & 1);
+}
+
+/* Fragment programs: may the instruction before from set element k of the condition register
+   for the tests test[0..ntest-1]? Nothing else after it, on any path out of its flow but a
+   loop's way back, reads that element before it is set again. */
+static int FpCCFree(int from, int k, int skip, const int *test, int ntest, const char *gone, const int *loopEnd)
+{
+	int t, i, depth = 0, ends[64];
+
+	for(t = from; t < G.nfucode; t++) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		while(depth && ends[depth - 1] <= t)
+			depth--;
+		if(t == loopEnd[from - 1] || (q->flow && (q->op == RSX_FP_RET || q->op == RSX_FP_CAL || q->op == RSX_FP_BRK)))
+			return 0;
+		if(gone[t] || t == skip)
+			continue;
+		for(i = 0; i < ntest && test[i] != t; i++)
+			;
+		if(i == ntest && q->cond != RSX_FP_COND_TR) {
+			for(i = 0; i < 4; i++)
+				if((q->flow || q->op == RSX_FP_KIL || (q->mask >> i) & 1) && q->ccSwz[i] == k)
+					return 0;
+		}
+		if(q->flow && q->op == RSX_FP_IFE && depth < 64)
+			ends[depth++] = q->endTarget;
+		if(!q->flow && q->op != RSX_FP_KIL && q->ccUpdate && (q->mask >> k) & 1 && q->cond == RSX_FP_COND_TR && !depth)
+			return 1;
+	}
+	return 1;
+}
+
+/* Fragment programs: makes the instruction of a listing line write the condition register
+   element c alone ("DP2C R4.x, ..." to "DP2C RC.y, ..."). */
+static void FpSetLineCCDst(int l, int c)
+{
+	char *line = G.lines[l], *a, *b, buf[256];
+
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	if(!(b = strchr(a, ',')))
+		return;
+	snprintf(buf, sizeof(buf), "%.*sRC.%c%s", (int) (a - line), line, "xyzw"[c], b);
+	free(G.lines[l]);
+	G.lines[l] = strdup(buf);
+}
+
+/*
+ * Fragment programs: "DP2 R4.x, a, b; SLTC R0.x, 0, R4.x; ADD R1(NE.x), ..." becomes
+ * "DP2C R4.x, a, b; ADD R1(GT.x), ...", as the reference compiler writes it. An if statement
+ * made into conditional writes keeps its condition in a temporary (FlattenIfStatements), which
+ * the condition register then takes from the comparison; where the comparison is with zero and
+ * only the condition register used its result, the instruction computing the other side sets
+ * the condition register instead, tested the way the comparison tested it. That instruction
+ * writes that element alone, and nothing in between touches the condition register or the
+ * value; the tests that follow, up to where the element is set again, test it alone.
+ */
+static void FoldZeroComparesFp(void)
+{
+	static const int condOf[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+								  RSX_FP_COND_LT, RSX_FP_COND_GE, RSX_FP_COND_LE, RSX_FP_COND_GT,
+								  RSX_FP_COND_NE, RSX_FP_COND_EQ };
+	int n = G.nfucode, i, j, t, k, e, c, x, z, cond, depth, ok, any = 0, cc, lastCC = -1;
+	int *loopEnd, *bound, *ifEnd, *test, ntest;
+	char *gone;
+
+	gone = (char *) calloc(n + 1, 1);
+	loopEnd = (int *) malloc((n + 1) * sizeof(int));	/* the end of the innermost loop around i, or n */
+	bound = (int *) malloc((n + 1) * sizeof(int));	/* where the flow around i first joins other paths */
+	ifEnd = (int *) malloc((n + 1) * sizeof(int));
+	test = (int *) malloc((n + 1) * sizeof(int));
+	for(i = 0; i < n; i++)
+		loopEnd[i] = bound[i] = n;
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
+			for(j = i + 1; j < in->endTarget && j < n; j++) {
+				loopEnd[j] = in->endTarget;
+				if(in->endTarget < bound[j])
+					bound[j] = in->endTarget;
+			}
+		}
+		if(in->flow && in->op == RSX_FP_IFE) {
+			int mid = in->elseTarget >= 0 && in->elseTarget < in->endTarget ? in->elseTarget : in->endTarget;
+
+			for(j = i + 1; j < in->endTarget && j < n; j++) {
+				int b = j < mid ? mid : in->endTarget;
+
+				if(b < bound[j])
+					bound[j] = b;
+			}
+		}
+	}
+	for(i = 1; i < n; i++) {
+		RsxFpInsn *s = &G.fucode[i], *p;
+
+		if(s->flow || s->op < RSX_FP_SLT || s->op > RSX_FP_SEQ || !s->ccUpdate || s->cond != RSX_FP_COND_TR ||
+		   s->dst == RSX_FP_NO_DST || s->dstHalf || s->sat || s->scale || s->prec || s->nsrc != 2 ||
+		   G.fline[i] < 0 || (s->mask & (s->mask - 1)))
+			continue;
+		for(e = 0; !((s->mask >> e) & 1); e++)
+			;
+		/* one side the literal zero, the other an element of an R register */
+		for(z = 0; z < 2; z++) {
+			const RsxFpSrc *a = &s->src[z], *b = &s->src[1 - z];
+
+			if(a->type == RSX_FP_SRC_CONST && s->constParam < 0 && s->constVal[a->swz[e]] == 0.0f &&
+			   b->type == RSX_FP_SRC_TEMP && !b->half && !b->neg && !b->abs)
+				break;
+		}
+		if(z == 2)
+			continue;
+		x = s->src[1 - z].index;
+		c = s->src[1 - z].swz[e];
+		cond = condOf[s->op];
+		if(!z)
+			cond = cond == RSX_FP_COND_LT ? RSX_FP_COND_GT : cond == RSX_FP_COND_GT ? RSX_FP_COND_LT :
+				   cond == RSX_FP_COND_LE ? RSX_FP_COND_GE : cond == RSX_FP_COND_GE ? RSX_FP_COND_LE : cond;
+		/* the instruction that computed it, just before as far as the value and CC go */
+		for(j = i - 1; j >= 0; j--) {
+			const RsxFpInsn *q = &G.fucode[j];
+
+			if(gone[j])
+				continue;
+			if(q->flow || G.fline[j] < 0 || q->cond != RSX_FP_COND_TR || q->ccUpdate || FpWritesReg(j, x, c))
+				break;
+		}
+		if(j < 0 || !FpWritesReg(j, x, c))
+			continue;
+		p = &G.fucode[j];
+		if(p->dstHalf || p->dst != x || p->mask != 1 << c || p->ccUpdate || p->cond != RSX_FP_COND_TR ||
+		   p->op == RSX_FP_KIL || p->op == RSX_FP_TEX || p->op == RSX_FP_TXP || p->op == RSX_FP_TXL ||
+		   p->op == RSX_FP_TXB || p->op == RSX_FP_TXD || loopEnd[j] != loopEnd[i])
+			continue;
+		/* the tests of element e that follow, up to where it is set again */
+		ok = 1;
+		ntest = 0;
+		depth = 0;
+		for(t = i + 1; t < n && ok; t++) {
+			const RsxFpInsn *q = &G.fucode[t];
+
+			while(depth && ifEnd[depth - 1] <= t)
+				depth--;
+			if(t >= bound[i] || (q->flow && (q->op == RSX_FP_RET || q->op == RSX_FP_CAL || q->op == RSX_FP_BRK))) {
+				ok = 0;
+				break;
+			}
+			if(gone[t])
+				continue;
+			k = FpTestsCC(t, e);
+			if(k == 2 || (k == 1 && (G.fline[t] < 0 || !FpSetLineCond(t, 0, 0, 1))))
+				ok = 0;
+			else if(k == 1)
+				test[ntest++] = t;
+			if(q->flow && q->op == RSX_FP_IFE)
+				ifEnd[depth++] = q->endTarget;
+			if(!q->flow && q->ccUpdate && (q->mask >> e) & 1 && q->cond == RSX_FP_COND_TR && !depth)
+				break;
+		}
+		if(!ok)
+			continue;
+		/* the comparison's own result: unused */
+		if(!FpDeadAfter(i + 1, s->dst, e, -1, gone, loopEnd))
+			continue;
+		/* the element of the condition register: where the computed value is not needed but for
+		   the comparison, the instruction sets the condition register alone, in an element the
+		   last fold did not take (iterations of a loop then overlap, as the reference compiler
+		   has them), else in the element it writes */
+		cc = -1;
+		if(FpDeadAfter(j + 1, x, c, i, gone, loopEnd)) {
+			for(k = 0; k < 5 && cc < 0; k++) {
+				int kk = k < 4 ? k : lastCC;
+
+				if(kk >= 0 && (k == 4 || kk != lastCC) && FpCCFree(j + 1, kk, i, test, ntest, gone, loopEnd))
+					cc = kk;
+			}
+		}
+		if(cc >= 0) {
+			p->dst = RSX_FP_NO_DST;
+			p->mask = 1 << cc;
+			FpSetLineCCDst(G.fline[j], cc);
+		} else if(FpCCFree(j + 1, c, i, test, ntest, gone, loopEnd)) {
+			cc = c;
+		} else {
+			continue;
+		}
+		/* fold */
+		lastCC = cc;
+		SetLineCC(G.fline[j]);
+		p->ccUpdate = 1;
+		for(k = 0; k < ntest; k++) {
+			RsxFpInsn *q = &G.fucode[test[k]];
+			int nc = q->cond == RSX_FP_COND_NE ? cond : InverseCond(cond);
+
+			FpSetLineCond(test[k], nc, cc, 0);
+			q->cond = nc;
+			for(t = 0; t < 4; t++)
+				q->ccSwz[t] = (unsigned char) cc;
+		}
+		gone[i] = 1;
+		any = 1;
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(gone);
+	free(loopEnd);
+	free(bound);
+	free(ifEnd);
+	free(test);
+}
+
+/* Fragment programs: removes the instructions gone marks, with their listing lines. */
+static void RemoveFpInsns(const char *gone)
+{
+	RsxFpInsn *in;
+	int *newIndex, i, j, c, n = G.nfucode, kept = 0, line;
+
+	newIndex = (int *) malloc((n + 1) * sizeof(int));
+	for(i = 0; i < n; i++) {
+		newIndex[i] = kept;
+		kept += !gone[i];
+	}
+	newIndex[n] = kept;
 	/* newIndex[i] of a removed instruction is that of the next one kept */
 	for(i = 0, j = 0; i < n; i++) {
 		in = &G.fucode[i];
@@ -11429,7 +11756,6 @@ static void RemoveSelfMoves(void)
 	}
 	G.nfucode = j;
 	free(newIndex);
-	free(gone);
 }
 
 /* Fragment programs: renames the registers of a listing line (map: rsx_fp_sched.h). */
@@ -11677,6 +12003,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	}
 	G.loc = loc;
 	if(!G.failed && fp) {
+		FoldZeroComparesFp();
 		ReallocateTemps();
 		RemoveSelfMoves();
 		SchedulePassesFp();
