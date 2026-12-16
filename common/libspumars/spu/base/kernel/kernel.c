@@ -755,11 +755,11 @@ get_free_block(uint64_t block_ea, int nowait)
 
 /*
  * Lock the block at block_ea into queue_block at once, if no one holds it or waits for it: 0 if
- * it did, -1 if not; with queue, a block the host holds with no one waiting for it is queued
- * for, and locked once the host lets go. The kernels woken together all find the same in a block; of
- * them one takes it, and the others look again later, rather than queue up for it one after
- * another to find nothing left to do. The lock is the mutex's own, released with
- * mutex_unlock_put.
+ * it did, -1 if not. With queue it locks only a block the host holds with no one waiting for
+ * it, by queuing for it, and -1 for any other: a free one is better looked at first. The
+ * kernels woken together all find the same in a block; of them one takes it, and the others
+ * look again later, rather than queue up for it one after another to find nothing left to do.
+ * The lock is the mutex's own, released with mutex_unlock_put.
  */
 typedef uint32_t kernel_mutex_word __attribute__((may_alias));
 
@@ -775,9 +775,11 @@ static int __attribute__((noinline)) block_try_lock(uint64_t block_ea, int queue
 	bits = *status;
 	if (((bits >> 8) & 0xff) != (bits & 0xff))
 		return -1;
-	if ((bits >> 24) == MARS_MUTEX_LOCKED)
-		return queue && ((bits >> 16) & 0xff) == MARS_MUTEX_HOLDER_HOST ?
+	if (queue)
+		return (bits >> 16) == ((MARS_MUTEX_LOCKED << 8) | MARS_MUTEX_HOLDER_HOST) ?
 		       mutex_lock_get(block_ea, (struct mars_mutex *)&queue_block) : -1;
+	if ((bits >> 24) == MARS_MUTEX_LOCKED)
+		return -1;
 
 	/* lock it as a kernel, and take the next id, whose turn it is: both ids move past it, the
 	 * carry of one that wraps undone */
@@ -807,9 +809,9 @@ static int search_block(int block, int ready)
 	uint64_t block_ea = get_block_ea(block);
 
 	/* waiting for a busy block with a ready workload: queue for it if the host holds it and no
-	 * one else waits yet, so as to come in right after the host while it schedules, or take it
-	 * if it is free by now; else wait until it is free and look, which finds the workload taken
-	 * after another kernel's turn, without locking, and reads the block only as it changes */
+	 * one else waits yet, so as to come in right after the host while it schedules; else wait
+	 * until it is free and look, which finds the workload taken after another kernel's turn,
+	 * without locking, and reads the block only as it changes */
 	if (ready == MARS_KERNEL_SEARCH_READY && !block_try_lock(block_ea, 1))
 		goto locked;
 
