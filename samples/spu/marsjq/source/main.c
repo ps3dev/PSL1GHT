@@ -546,6 +546,17 @@ static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 	expect("refuses group 16",
 	       mars_jq_submit(jq, (struct mars_job *)job, 16, 0, 0), MARS_ERROR_PARAMS);
 
+	/* sizes past LS: their sum would wrap around to one that fits */
+	job_init(job, words, words, ro, 0);
+	job->header.in_size = 0xfffffff0;
+	expect("refuses an input buffer larger than LS",
+	       mars_jq_submit(jq, (struct mars_job *)job, 0, 0, 0), MARS_ERROR_LIMIT);
+
+	job_init(job, words, words, ro, 0);
+	MARS_JOB_DMA(job)[1].size = 0xffffff80;
+	expect("refuses a read-only entry larger than LS",
+	       mars_jq_submit(jq, (struct mars_job *)job, 0, 0, 0), MARS_ERROR_LIMIT);
+
 	/* refused on its size alone, before anything past the 256 bytes is read */
 	job_init(job, words, words, ro, 0);
 	job->header.size = MARS_JOB_SIZE_MAX + 16;

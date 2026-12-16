@@ -395,7 +395,14 @@ static int job_check(const struct mars_job *job)
 	for (; i < header->num_in + header->num_ro; i++) {
 		if (!dma[i].size || ((dma[i].size | dma[i].eal) & 0xf))
 			return MARS_ERROR_FORMAT;
+		if (dma[i].size > MARS_JQ_LS_JOB_MAX)
+			return MARS_ERROR_LIMIT;
 	}
+
+	/* each size on its own first: a sum of sizes past LS could wrap around to a small one */
+	if (header->in_size > MARS_JQ_LS_JOB_MAX || header->out_size > MARS_JQ_LS_JOB_MAX ||
+	    header->scratch_size > MARS_JQ_LS_JOB_MAX || header->stack_size > MARS_JQ_LS_JOB_MAX)
+		return MARS_ERROR_LIMIT;
 
 	if (header->program_ea & (MARS_JOB_PROGRAM_ALIGN - 1))
 		return MARS_ERROR_ALIGN;
