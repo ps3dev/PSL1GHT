@@ -301,8 +301,9 @@ static void count_done(const struct jq_taken *taken)
 		line.fence.done++;
 	} while (!putllc(&line, taken->fence_ea));
 
-	/* host_wait as read with the update: a host thread asleep on done learns of it */
-	if (line.fence.host_wait)
+	/* sleep as read with the update: a host thread asleep for this count learns of it */
+	if (MARS_JQ_FENCE_SLEEP_THREADS(line.fence.sleep) &&
+	    (int32_t)(line.fence.done - MARS_JQ_FENCE_SLEEP_WAKE(line.fence.sleep)) >= 0)
 		mars_module_host_signal_send(taken->fence_ea + offsetof(struct mars_jq_fence, done));
 }
 

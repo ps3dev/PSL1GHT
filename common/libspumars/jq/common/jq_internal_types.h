@@ -117,15 +117,20 @@ struct mars_jq {
 #define MARS_JQ_FENCE_ALIGN_MASK			0x7f
 
 /*
- * A fence counts the jobs submitted with it and the jobs of those that finished. A module adds
- * to done with a lock-line update that also reads host_wait, and signals the host only when a
- * host thread sleeps on the fence.
+ * A fence counts the jobs submitted with it and the jobs of those that finished. A host thread that
+ * sleeps on done says so in sleep: the number of sleeping threads, and the lowest count of done
+ * one of them waits for. A module adds to done with a lock-line update that also reads sleep, and
+ * signals the host only when a thread sleeps and done reached that count.
  */
+#define MARS_JQ_FENCE_SLEEP(threads, wake)	(((uint64_t)(threads) << 32) | (uint32_t)(wake))
+#define MARS_JQ_FENCE_SLEEP_THREADS(sleep)	((uint32_t)((sleep) >> 32))
+#define MARS_JQ_FENCE_SLEEP_WAKE(sleep)		((uint32_t)(sleep))
+
 struct mars_jq_fence {
 	uint32_t done;			/* jobs finished: the watch point of waiting host threads */
-	uint32_t host_wait;		/* host threads asleep on done */
 	uint32_t submitted;		/* jobs submitted with the fence */
-	uint32_t pad[29];
+	uint64_t sleep;			/* MARS_JQ_FENCE_SLEEP(): host threads asleep on done, and for what */
+	uint32_t pad[28];
 } __attribute__((aligned(MARS_JQ_FENCE_ALIGN)));
 
 /* the per-module workload context */

@@ -58,11 +58,42 @@ static int fence_get(uint64_t fence_ea, struct mars_jq_fence **fence_ret)
 	return MARS_SUCCESS;
 }
 
+/* counts this thread asleep on the fence for target: the lowest count a sleeping thread waits for
+ * is the one modules signal at */
+static void sleep_enter(struct mars_jq_fence *fence, uint32_t target)
+{
+	uint64_t old = __atomic_load_n(&fence->sleep, __ATOMIC_RELAXED), new;
+
+	do {
+		uint32_t threads = MARS_JQ_FENCE_SLEEP_THREADS(old);
+		uint32_t wake = MARS_JQ_FENCE_SLEEP_WAKE(old);
+
+		if (!threads || (int32_t)(target - wake) < 0)
+			wake = target;
+		new = MARS_JQ_FENCE_SLEEP(threads + 1, wake);
+	} while (!__atomic_compare_exchange_n(&fence->sleep, &old, new, 1,
+					      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+}
+
+/* a thread that leaves keeps wake as it is: a thread that waits for more is signalled earlier
+ * than it needs, and tests done again */
+static void sleep_leave(struct mars_jq_fence *fence)
+{
+	uint64_t old = __atomic_load_n(&fence->sleep, __ATOMIC_RELAXED), new;
+
+	do {
+		new = MARS_JQ_FENCE_SLEEP(MARS_JQ_FENCE_SLEEP_THREADS(old) - 1,
+					  MARS_JQ_FENCE_SLEEP_WAKE(old));
+	} while (!__atomic_compare_exchange_n(&fence->sleep, &old, new, 1,
+					      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+}
+
 /*
- * A module signals the host only while a host thread sleeps on the fence, as that signal waits
- * for lv2: so watch done for a while first, and count this thread in host_wait only when it has
- * to sleep. The module reads host_wait in the same lock-line update that adds to done, so either
- * it sees this thread counted, or this thread sees done changed before it sleeps.
+ * A module signals the host only while a host thread sleeps on the fence, and only once done
+ * reached what one waits for, as that signal waits for lv2: so watch done for a while first, and
+ * say what this thread waits for only when it has to sleep. The module reads sleep in the same
+ * lock-line update that adds to done, so either it sees this thread counted, or this thread sees
+ * done changed before it sleeps.
  */
 int mars_jq_fence_wait(uint64_t fence_ea)
 {
@@ -80,9 +111,9 @@ int mars_jq_fence_wait(uint64_t fence_ea)
 
 	ret = mars_ea_cond_spin(done_ea, test_done, &target);
 	if (ret < 0) {
-		__atomic_add_fetch(&fence->host_wait, 1, __ATOMIC_SEQ_CST);
+		sleep_enter(fence, target);
 		ret = mars_ea_cond_sleep(done_ea, test_done, &target);
-		__atomic_sub_fetch(&fence->host_wait, 1, __ATOMIC_SEQ_CST);
+		sleep_leave(fence);
 	}
 
 	return ret < 0 ? MARS_SUCCESS : ret;
