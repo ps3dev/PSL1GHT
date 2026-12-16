@@ -40,8 +40,10 @@
  * gate[g], in the same update that moves head, so in the order of the ring. A barrier sets gate[g]
  * to taken[g] for its groups. A job starts once done[g] reached its gate: the jobs of g taken
  * after a barrier cannot start before that, so done[g] reaching gate[g] means every job of g
- * before the barrier finished. The counters are 16-bit; the ring's depth keeps the jobs of a group
- * between a gate and done well below 32768.
+ * before the barrier finished. The counters are 16-bit and compared by their difference, which must
+ * stay below 32768: a gate that falls MARS_JQ_GATE_REACH behind taken[g] is moved up to that
+ * distance. That orders nothing: of the jobs taken, only those the modules hold are not done, a
+ * few dozen at most, so every job that far back finished already.
  *
  * A module whose job waits for its gate watches done for a while, then leaves its SPU: in the
  * update that reads done it sets its bit in waiting[g] and lowers wake_at[g] to its gate, and it
@@ -54,6 +56,9 @@
  * idle bits and signals those modules. A module that finds a command after setting its bit clears
  * the bit itself; a signal it then receives as well only makes it look at the ring once more.
  */
+
+/* how far a group's gate may fall behind the jobs of the group taken */
+#define MARS_JQ_GATE_REACH					0x4000
 
 /* mars_jq_command.type */
 #define MARS_JQ_COMMAND_JOB					1

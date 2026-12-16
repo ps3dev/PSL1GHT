@@ -230,6 +230,8 @@ static int take(uint32_t max_jobs, int ahead)
 			switch (command->type) {
 			case MARS_JQ_COMMAND_JOB:
 				g = command->group & (MARS_JQ_GROUPS - 1);
+				if ((uint16_t)(head.taken[g] - head.gate[g]) > MARS_JQ_GATE_REACH)
+					head.gate[g] = head.taken[g] - MARS_JQ_GATE_REACH;
 				batch[batch_count].job_ea = command->job_ea;
 				batch[batch_count].fence_ea = command->fence_ea;
 				batch[batch_count].job_size = command->job_size;

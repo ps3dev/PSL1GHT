@@ -615,10 +615,63 @@ static void test_busy_wait(void)
 	free(in);
 }
 
+/*
+ * More jobs of one group than its 16-bit counters reach, with no barrier: 40000 jobs of group 3,
+ * then a barrier on it and one job behind. A gate left at 0 would shut once 32768 jobs were done.
+ * 10 s for them, then the queue is left as it is, and the fence too.
+ */
+#define MANY_JOBS		40000
+
+static void test_many_jobs(void)
+{
+	struct mars_jq_id jq;
+	uint32_t j, bytes = NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t);
+	uint32_t *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
+	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
+	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	uint64_t fence;
+	s64 start;
+	int ret;
+
+	fill(in, NUM_JOBS, 103);
+	memset(out, 0, bytes);
+	ro->scale = 107;
+
+	CHECK(mars_jq_fence_create(&fence));
+	CHECK(mars_jq_create(mars, &jq, "many", NULL));
+	for (j = 0; j < NUM_JOBS; j++)
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+
+	/* the same descriptors again and again: unchanged, so they may be in the queue twice */
+	for (j = 0; j < MANY_JOBS; j++)
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j % NUM_JOBS], 3, fence, 0));
+	CHECK(mars_jq_barrier(&jq, 1 << 3, 0));
+	CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[0], 3, fence, 0));
+
+	start = sysGetSystemTime();
+	while ((ret = mars_jq_fence_try_wait(fence)) == MARS_ERROR_BUSY &&
+	       sysGetSystemTime() - start < 10000000)
+		;
+	if (ret != MARS_SUCCESS) {
+		printf("  FAIL %u jobs of one group did not finish in 10 s\n", MANY_JOBS + 1);
+		failures++;
+		return;
+	}
+	CHECK(mars_jq_destroy(&jq));
+	verify("40000 jobs of one group, then a barrier", in, out, NUM_JOBS, 107, 0);
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(ro);
+	free(out);
+	free(in);
+}
+
 void test_queue_options(void)
 {
 	test_spus();
 	test_busy_wait();
+	test_many_jobs();
 }
 
 void test_paths(void)
