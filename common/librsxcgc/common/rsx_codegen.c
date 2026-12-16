@@ -3559,7 +3559,7 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 					 int texUnit)
 {
 	char text[256], dtext[64], stext[64], precName[16], satName[24], scaleName[32];
-	Operand s[3], copies[3];
+	Operand s[3], copies[6];
 	Dest dc;
 	int i, ncopies, cc, len, prec = G.prec > d->prec ? G.prec : d->prec;
 
@@ -3604,7 +3604,19 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 	}
 	for(i = 0; i < nsrc; i++)
 		s[i] = src[i];
-	Legalize(nsrc, s, copies, &ncopies, G.fp && texUnit >= 0 && nsrc == 2 ? 1 : -1);
+	ncopies = 0;
+	if(G.fp && texUnit < 0 && strncmp(opname, "MOV", 3) != 0) {
+		/* arithmetic reads an input with perspective correction (f[]) from a copy: each
+		   instruction reading f[] takes SCT's interpolation in its shader pass. The copy is
+		   made once and reused; one read by a single instruction goes back to reading the
+		   input (ReallocateTemps) */
+		for(i = 0; i < nsrc; i++) {
+			if(s[i].kind == RK_INPUT && !s[i].noPersp && !s[i].rel)
+				CopySource(&s[i], copies, &ncopies);
+		}
+	}
+	Legalize(nsrc, s, copies + ncopies, &i, G.fp && texUnit >= 0 && nsrc == 2 ? 1 : -1);
+	ncopies += i;
 	DestText(dtext, d);
 	snprintf(text, sizeof(text), "%-7s %s", opname, dtext);
 	for(i = 0; i < nsrc; i++) {
@@ -10752,15 +10764,31 @@ static void ReallocateTemps(void)
 	/* an instruction reading no other input reads an input copy's input itself, unless another
 	   write to the copy's register may come first; a copy left without readers goes
 	   (RemoveSelfMoves). Writes in a branch join the copy's group: a reader such a write
-	   always comes before reads that write's value, not the copy. */
+	   always comes before reads that write's value, not the copy. An input with perspective
+	   correction (f[]) stays copied when two or more instructions read the copy: each
+	   instruction reading f[] takes SCT's interpolation in its shader pass, so the reads
+	   would cost passes (the reference compiler reads only g[] in several instructions). */
 	{
 		for(i = 0; i < n; i++) {
 			RsxFpInsn *ci = &G.fucode[i];
-			int left = 0;
+			int left = 0, nreaders = 0;
 
-			if(!InputCopy(ci, dstWeb[i]) || ci->prec)
+			if(!InputCopy(ci, dstWeb[i]))
 				continue;
 			g = WebFind(w, dstWeb[i]);
+			for(j = 0; j < n && !ci->noPersp && nreaders < 2; j++) {
+				if(G.fucode[j].flow)
+					continue;
+				for(k = 0; k < G.fucode[j].nsrc; k++) {
+					if(G.fucode[j].src[k].type == RSX_FP_SRC_TEMP && srcWeb[j * 3 + k] >= 0 &&
+					   WebFind(w, srcWeb[j * 3 + k]) == g) {
+						nreaders++;
+						break;
+					}
+				}
+			}
+			if(nreaders > 1)
+				continue;
 			for(j = 0; j < n; j++) {
 				RsxFpInsn *rj = &G.fucode[j];
 				int other = 0, cover = 0, unsure = 0, x, d, used, readers;
@@ -10800,12 +10828,16 @@ static void ReallocateTemps(void)
 					if(rj->src[k].type != RSX_FP_SRC_TEMP || srcWeb[j * 3 + k] < 0 ||
 					   WebFind(w, srcWeb[j * 3 + k]) != g)
 						continue;
-					if(other || unsure || cover || rj->src[k].half || j < i) {
+					/* a half precision copy only for a reader as coarse, reading it as the same
+					   register */
+					if(other || unsure || cover || rj->src[k].half != ci->dstHalf || j < i ||
+					   (ci->prec && rj->prec < ci->prec)) {
 						left++;
 						continue;
 					}
 					rj->src[k].type = RSX_FP_SRC_INPUT;
 					rj->input = ci->input;
+					rj->noPersp = ci->noPersp;
 					srcWeb[j * 3 + k] = -1;
 					toInput[j * 3 + k] = 1;
 				}
@@ -10817,6 +10849,7 @@ static void ReallocateTemps(void)
 				ci->src[0].type = RSX_FP_SRC_TEMP;
 				ci->src[0].index = ci->dst;
 				ci->src[0].half = ci->dstHalf;
+				ci->prec = 0;			/* nothing reads it: no rounding to keep */
 			}
 		}
 	}
