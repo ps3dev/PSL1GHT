@@ -90,6 +90,7 @@ typedef enum
 	SYSMODULE_GEM = 0x5a,
 	SYSMODULE_GIFDEC = 0xf0a0,
 	SYSMODULE_ADEC_MP3 = 0xf01e,
+	SYSMODULE_SYSUTIL_NP_TROPHY = 0xf035,
 } sysModuleId;
 
 
