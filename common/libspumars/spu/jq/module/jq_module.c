@@ -78,7 +78,7 @@ static union {
 	struct mars_jq_tail tail;
 } line __attribute__((aligned(128)));
 static struct mars_job_program program __attribute__((aligned(128)));
-static uint64_t program_ea;		/* whose header program holds, 0 for none */
+static uint64_t program_ea;		/* whose header program holds, or gets on JQ_DMA_TAG: 0 for none */
 
 static struct jq_taken batch[MARS_JQ_BATCH_MAX];
 static uint32_t batch_pos, batch_count, slot_next;
@@ -579,12 +579,12 @@ static int job_prepare(const struct jq_taken *taken)
 	}
 	dma = MARS_JOB_DMA(job);
 
-	/* a prefetched job of the program the last job ran finds its header loaded */
-	if (!taken->prefetched || header->program_ea != program_ea) {
+	/* a prefetched job finds its program's header loaded, or on its way */
+	if (!taken->prefetched) {
 		load(&program, header->program_ea, sizeof(program));
-		load_wait();
 		program_ea = header->program_ea;
 	}
+	load_wait();
 
 	if (!layout(header, dma + header->num_in, taken->buf, taken->exclusive))
 		return 0;
@@ -666,8 +666,8 @@ static int job_prepare(const struct jq_taken *taken)
  * Whether next, laid out as the job prepared last, finds everything but its inputs as that job
  * leaves it: the same read-only data and buffer sizes, of the same generation, with two slots
  * laid out, and its gate open, so its inputs are final. Without a program area its buffers
- * follow its program, which must be the same; with one they follow the area, and its program
- * loads once the job before finished.
+ * follow its program, which must be the same; with one they follow the area, and its program's
+ * text and data load once the job before finished.
  */
 static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur)
 {
@@ -697,10 +697,13 @@ static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur
 /*
  * The next job's descriptor arrived: start its inputs into the in and out slot after cur's if it
  * can run as cur did. When that is the slot of the job before cur, whose output may still be on
- * its way, the inputs come after that output, on its tag.
+ * its way, the inputs come after that output, on its tag. The header of another program comes
+ * too, as cur, prepared, needs its own no more.
  */
 static void prefetch(struct jq_taken *next, const struct jq_taken *cur)
 {
+	uint64_t ea;
+
 	prefetch_wait();
 
 	if (!prefetch_fits(next, cur))
@@ -714,6 +717,12 @@ static void prefetch(struct jq_taken *next, const struct jq_taken *cur)
 	inputs_load((void *)((uint32_t)env.in + (next->buf - cur->buf) * slot_stride),
 		    job_desc(next->slot), next->in_tag, next->in_tag != JQ_PREFETCH_TAG);
 	next->prefetched = 1;
+
+	ea = job_desc(next->slot)->header.program_ea;
+	if (ea != program_ea) {
+		load(&program, ea, sizeof(program));
+		program_ea = ea;
+	}
 }
 
 static void pending_finish(void)
@@ -757,6 +766,7 @@ void __module_main(void)
 
 	for (;;) {
 		struct jq_taken cur, *next = 0;
+		uint32_t entry;
 		int run;
 
 		/*
@@ -794,6 +804,8 @@ void __module_main(void)
 
 		gate_wait(&cur);
 		run = job_prepare(&cur);
+		/* the next job's program header may come over cur's */
+		entry = program.entry;
 
 		if (next) {
 			if (run)
@@ -810,7 +822,7 @@ void __module_main(void)
 		}
 
 		if (run)
-			jq_job_call(program.entry, &env, job_desc(cur.slot), (void *)stack_top);
+			jq_job_call(entry, &env, job_desc(cur.slot), (void *)stack_top);
 
 		/* the output of the job before went out while this one ran */
 		pending_finish();
