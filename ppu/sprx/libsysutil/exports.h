@@ -47,10 +47,30 @@ EXPORT(sysUtilGetSystemParamInt, 0x40e895d3);
 EXPORT(sysUtilGetSystemParamString, 0x938013a0);
 
 /* Save utility support */
+/* (the cellSaveData library's calls: ../libsysutil_savedata) */
+EXPORT(sysSaveListLoadEx, 0xef5a353d);               /* cellSaveDataListLoad */
+EXPORT(sysSaveListSaveEx, 0x3dbd2314);               /* cellSaveDataListSave */
+EXPORT(sysSaveFixedLoadEx, 0x50183b44);              /* cellSaveDataFixedLoad */
+EXPORT(sysSaveFixedSaveEx, 0x41bc2ca1);              /* cellSaveDataFixedSave */
+EXPORT(sysSaveAutoLoadEx, 0xc22c79b5);               /* cellSaveDataAutoLoad */
+EXPORT(sysSaveAutoSaveEx, 0xf8a175ec);               /* cellSaveDataAutoSave */
+EXPORT(sysSaveFixedDeleteEx, 0xced17573);            /* cellSaveDataFixedDelete */
+EXPORT_VA(sysSaveUserListLoadEx, 0x39dd8425, 9);     /* cellSaveDataUserListLoad */
+EXPORT_VA(sysSaveUserListSaveEx, 0x0f03cfb0, 9);     /* cellSaveDataUserListSave */
+EXPORT_VA(sysSaveUserFixedLoadEx, 0x6e7264ed, 9);    /* cellSaveDataUserFixedLoad */
+EXPORT_VA(sysSaveUserFixedSaveEx, 0x40b34847, 9);    /* cellSaveDataUserFixedSave */
+EXPORT_VA(sysSaveUserListAutoLoadEx, 0x248bd1d8, 10); /* cellSaveDataUserListAutoLoad */
+EXPORT_VA(sysSaveUserListAutoSaveEx, 0x0e091c36, 10); /* cellSaveDataUserListAutoSave */
+EXPORT_VA(sysSaveUserAutoLoadEx, 0xcdc6aefd, 9);     /* cellSaveDataUserAutoLoad */
+EXPORT_VA(sysSaveUserAutoSaveEx, 0x52aac4fa, 9);     /* cellSaveDataUserAutoSave */
+EXPORT(sysSaveUserFixedDeleteEx, 0x8b8a2f48);        /* cellSaveDataUserFixedDelete */
+EXPORT(sysSaveDelete, 0xa4ed7dfe);                  /* cellSaveDataDelete */
+EXPORT(sysSaveEnableOverlay, 0xe7fa820b);           /* cellSaveDataEnableOverlay */
+EXPORT(sysSaveGetEnableOverlay, 0xb96f2f5d);        /* cellSaveDataGetEnableOverlay */
 EXPORT(sysSaveListLoad2Ex, 0x1dfbfdd6);
 EXPORT(sysSaveListSave2Ex, 0x2de0d663);
-EXPORT(sysSaveListAutoLoadEx, 0x21425307);
-EXPORT(sysSaveListAutoSaveEx, 0x4dd03a4e);
+EXPORT_VA(sysSaveListAutoLoadEx, 0x21425307, 9);                 /* 9 arguments: the last one on the stack */
+EXPORT_VA(sysSaveListAutoSaveEx, 0x4dd03a4e, 9);                 /* 9 arguments: the last one on the stack */
 EXPORT(sysSaveFixedLoad2Ex, 0x2a8eada2);
 EXPORT(sysSaveFixedSave2Ex, 0x2aae9ef5);
 EXPORT(sysSaveAutoLoad2Ex, 0xfbd5c856);

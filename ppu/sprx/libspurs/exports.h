@@ -46,7 +46,7 @@ EXPORT(spursTasksetSetExceptionEventHandler, 0x2edcff92);
 EXPORT(spursCreateJobChainWithAttribute, 0x303c19cd);
 EXPORT(spursEnableExceptionEventHandler, 0x32b94add);
 EXPORT(spursTaskExitCodeInitialize, 0x34552fa6);
-EXPORT(spursJobChainAttributeInitialize, 0x3548f483);
+EXPORT_VA(spursJobChainAttributeInitialize, 0x3548f483, 14);  /* 14 arguments: 6 on the stack */
 EXPORT(spursLFQueuePopBody, 0x35dae22b);
 EXPORT(spursQueueDepth, 0x35f02287);
 EXPORT(spursQueueGetEntrySize, 0x369fe03d);
@@ -136,7 +136,7 @@ EXPORT(spursTaskExitCodeTryGet, 0xe717ac73);
 EXPORT(spursJobSetMaxGrab, 0xe7b0e69a);
 EXPORT(spursGetTasksetId, 0xe7dd87e1);
 EXPORT(spursQueueGetDirection, 0xec68442c);
-EXPORT(spursWorkloadAttributeInitialize, 0xefeb2679);
+EXPORT_VA(spursWorkloadAttributeInitialize, 0xefeb2679, 9);    /* 9 arguments: 1 on the stack */
 EXPORT(spursReadyCountCompareAndSwap, 0xf1d3552d);
 EXPORT(spursRunJobChain, 0xf31731bb);
 EXPORT(spursEventFlagSet, 0xf5507729);
