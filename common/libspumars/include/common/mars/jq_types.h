@@ -14,7 +14,8 @@
 /*
  * Jobs belong to one of 16 groups. A barrier names groups by a mask: jobs of those groups
  * submitted after it start only once the jobs of those groups submitted before it finished.
- * Jobs of other groups go on meanwhile.
+ * Jobs of other groups go on meanwhile. A job between two barriers on MARS_JQ_GROUP_MASK_ALL runs
+ * while no other job of the queue does.
  */
 #define MARS_JQ_GROUPS					16
 #define MARS_JQ_GROUP_MASK_ALL			0xffff
@@ -28,8 +29,8 @@
 /* flags of mars_jq_submit(), mars_jq_barrier() and mars_jq_invalidate() */
 #define MARS_JQ_SUBMIT_NONE				0x00
 #define MARS_JQ_SUBMIT_TRY				0x01	/* MARS_ERROR_BUSY at once when the queue is full */
-#define MARS_JQ_SUBMIT_EXCLUSIVE		0x02	/* the job runs alone on its SPU: every job does so
-						   while a module runs one job at a time */
+#define MARS_JQ_SUBMIT_EXCLUSIVE		0x02	/* the job runs alone on its SPU, with the LS and DMA
+						   tags of the others (see mars_job_env) */
 
 #ifdef __cplusplus
 extern "C" {

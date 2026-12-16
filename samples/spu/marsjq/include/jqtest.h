@@ -19,6 +19,16 @@ struct jqtest_ro {
 #define JQTEST_COMPUTE			0
 #define JQTEST_COPY				1	/* the input put to out_ea as it came */
 #define JQTEST_HOLD				2	/* wait until the word at out_ea is not 0 */
+#define JQTEST_FILL				3	/* exclusive: fill env->free, DMA on every job tag, report */
+
+/* what a JQTEST_FILL job puts to out_ea: 16 bytes */
+#define JQTEST_FILL_OK			0x600df111
+
+struct jqtest_fill {
+	uint32_t ok;			/* JQTEST_FILL_OK when free lay between scratch and stack */
+	uint32_t free_size;
+	uint32_t pad[2];
+};
 
 /*
  * The job's own data in its descriptor: out[i] = in[i] * ro->scale + add, put to out_ea, or what

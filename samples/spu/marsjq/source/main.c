@@ -416,6 +416,79 @@ static void test_speed(struct jqtest_ro *ro)
 	free(in);
 }
 
+/*
+ * Every 8th job of a stream on one SPU runs exclusive: it fills the LS it is given and runs DMA on
+ * every tag a job may use, between jobs that are prefetched and whose output goes out while the
+ * next runs. Those jobs come out right only if none of that was theirs.
+ */
+static void test_exclusive(struct jqtest_ro *ro)
+{
+	struct mars_jq_params params = { 0, 1, 0, 0, MARS_JQ_FLAG_NONE };
+	struct mars_jq_id jq;
+	uint32_t j, i, bad = 0, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
+	uint32_t slot = 2 * JQTEST_WORDS * sizeof(uint32_t);
+	/* LS for a job, less a program of at most 0x600 bytes, a slot, the stack and ro */
+	uint32_t free_min = 0x40000 - MARS_JOB_BASE_ADDR - 0x600 - slot -
+			    MARS_JOB_STACK_SIZE_DEFAULT - 128;
+	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	uint64_t fence;
+
+	fill(in, NUM_JOBS, 31);
+	memset(out, 0, NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	ro->scale = 37;
+
+	CHECK(mars_jq_create(mars, &jq, "exclusive", &params));
+	CHECK(mars_jq_fence_create(&fence));
+	for (j = 0; j < NUM_JOBS; j++) {
+		int exclusive = (j & 7) == 7;
+
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+		if (exclusive)
+			((struct jqtest_params *)MARS_JOB_USER_DATA(&jobs[j]))->copy = JQTEST_FILL;
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence,
+				     exclusive ? MARS_JQ_SUBMIT_EXCLUSIVE : 0));
+	}
+	CHECK(mars_jq_fence_wait(fence));
+	CHECK(mars_jq_destroy(&jq));
+
+	for (j = 0; j < NUM_JOBS; j++) {
+		const uint32_t *o = out + j * JQTEST_WORDS;
+
+		if ((j & 7) == 7) {
+			const struct jqtest_fill *f = (const struct jqtest_fill *)o;
+
+			if (f->ok != JQTEST_FILL_OK || f->free_size < free_min) {
+				if (!bad)
+					printf("  FAIL exclusive: job %u: ok 0x%08x, %u bytes free, "
+					       "not at least %u\n", j, f->ok, f->free_size, free_min);
+				bad++;
+			}
+			continue;
+		}
+		for (i = 0; i < JQTEST_WORDS; i++) {
+			uint32_t k = j * JQTEST_WORDS + i;
+
+			if (o[i] != in[k] * 37 + j) {
+				if (!bad)
+					printf("  FAIL exclusive: job %u word %u is 0x%08x, not 0x%08x\n",
+					       j, i, o[i], in[k] * 37 + j);
+				bad++;
+				break;
+			}
+		}
+	}
+	if (bad) {
+		printf("  FAIL exclusive: %u jobs wrong\n", bad);
+		failures++;
+	} else
+		printf("  ok   exclusive jobs among prefetched ones\n");
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(out);
+	free(in);
+}
+
 /* what submit refuses */
 static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
@@ -447,7 +520,7 @@ int main(int argc, char *argv[])
 	 * Modules keep read-only data loaded by address until mars_jq_invalidate(), so each test
 	 * has entries of its own, and only test_invalidate changes one it used before.
 	 */
-	struct jqtest_ro *ro = memalign(128, 9 * sizeof(struct jqtest_ro));
+	struct jqtest_ro *ro = memalign(128, 10 * sizeof(struct jqtest_ro));
 	int ret;
 
 	printf("MARS job queue sample start\n");
@@ -488,6 +561,7 @@ int main(int argc, char *argv[])
 	expect("destroy", ret, MARS_SUCCESS);
 
 	test_full(&ro[5]);
+	test_exclusive(&ro[9]);
 	test_speed(&ro[8]);
 
 	mars_job_program_destroy(program2);

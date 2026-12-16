@@ -29,6 +29,10 @@ extern "C" {
  * and the job counts as finished once it is in main memory. DMA on any other tag must be finished
  * before the job returns. dma_tag is one of MARS_JOB_DMA_TAGS from MARS_JOB_DMA_TAG; those and
  * tags 29 to 31 belong to the module and kernel.
+ *
+ * A job submitted with MARS_JQ_SUBMIT_EXCLUSIVE runs alone on its SPU: no other job's output or
+ * inputs move while it runs. It may use any tag but 29 to 31, and free_size bytes of LS from
+ * free, which lie between its scratch and its stack; contents undefined. Other jobs find free 0.
  */
 struct mars_job_env {
 	void *in;
@@ -37,6 +41,8 @@ struct mars_job_env {
 	const void *ro[MARS_JOB_RO_MAX];
 	uint32_t num_ro;
 	uint32_t dma_tag;
+	void *free;				/* exclusive jobs: LS of their own beyond their buffers */
+	uint32_t free_size;		/* multiple of 128 */
 	uint64_t job_ea;		/* the descriptor in main memory */
 };
 

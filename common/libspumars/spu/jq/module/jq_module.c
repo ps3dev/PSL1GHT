@@ -49,7 +49,8 @@ struct jq_taken {
 	uint8_t prefetched;			/* its inputs come on in_tag, the rest as the last job's */
 	uint8_t buf;				/* its in and out slot, of buf_count */
 	uint8_t in_tag;				/* tag its prefetched inputs come on */
-	uint8_t pad[2];
+	uint8_t exclusive;			/* it runs alone: nothing loads or goes out meanwhile */
+	uint8_t pad;
 };
 
 static struct mars_jq_config config __attribute__((aligned(128)));
@@ -205,6 +206,8 @@ static int take(uint32_t max_jobs, int ahead)
 				batch[batch_count].gate = head.gate[g];
 				batch[batch_count].slot = slot;
 				batch[batch_count].buf = 0;
+				batch[batch_count].exclusive =
+					!!(command->flags & MARS_JQ_COMMAND_FLAG_EXCLUSIVE);
 				batch[batch_count].loading = 0;
 				batch[batch_count].prefetched = 0;
 				slot ^= 1;
@@ -345,7 +348,7 @@ static uint32_t slot_size(const struct mars_job_header *header)
  * fit.
  */
 static int layout(const struct mars_job_header *header, const struct mars_job_dma *ro,
-		  uint32_t buf)
+		  uint32_t buf, int exclusive)
 {
 	uint32_t ls, need = mars_jq_ls_job_need(&program, header, ro);
 
@@ -355,7 +358,7 @@ static int layout(const struct mars_job_header *header, const struct mars_job_dm
 
 	slot_stride = slot_size(header);
 	buf_count = 1;
-	if (!(config.flags & MARS_JQ_FLAG_NO_PREFETCH)) {
+	if (!exclusive && !(config.flags & MARS_JQ_FLAG_NO_PREFETCH)) {
 		while (buf_count < 3 && need + buf_count * slot_stride <= MARS_JQ_LS_JOB_MAX)
 			buf_count++;
 	}
@@ -408,7 +411,7 @@ static int job_prepare(const struct jq_taken *taken)
 		load_wait();
 	}
 
-	if (!layout(header, dma + header->num_in, taken->buf))
+	if (!layout(header, dma + header->num_in, taken->buf, taken->exclusive))
 		return 0;
 
 	/* what is held for an older generation or another queue is void */
@@ -453,6 +456,20 @@ static int job_prepare(const struct jq_taken *taken)
 	meta->num_ro = header->num_ro;
 	stack_top = top;
 
+	/* an exclusive job has the LS between its scratch and its stack */
+	env.free = 0;
+	env.free_size = 0;
+	if (taken->exclusive) {
+		uint32_t free = (uint32_t)env.scratch + MARS_JQ_LS_ROUND(header->scratch_size);
+		uint32_t stack = header->stack_size ? header->stack_size : MARS_JOB_STACK_SIZE_DEFAULT;
+		uint32_t end = (top - stack) & ~(MARS_JQ_LS_ALIGN - 1);
+
+		if (end > free) {
+			env.free = (void *)free;
+			env.free_size = end - free;
+		}
+	}
+
 	if (taken->prefetched) {
 		prefetch_wait();
 		mars_module_dma_wait(taken->in_tag);
@@ -483,7 +500,7 @@ static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur
 	const struct mars_job_dma *hro = MARS_JOB_DMA(job_desc(next->slot)) + h->num_in;
 	uint32_t i;
 
-	if (buf_count < 2 || next->generation != cur->generation)
+	if (buf_count < 2 || next->exclusive || next->generation != cur->generation)
 		return 0;
 	if (h->program_ea != c->program_ea || h->flags != c->flags ||
 	    h->in_size != c->in_size || h->out_size != c->out_size ||
@@ -576,8 +593,8 @@ void __module_main(void)
 
 		cur = batch[batch_pos++];
 
-		/* the next job's descriptor comes while this one loads and runs */
-		if (ahead) {
+		/* the next job's descriptor comes while this one loads and runs, unless it runs alone */
+		if (ahead && !cur.exclusive) {
 			if (batch_pos == batch_count)
 				take(max_jobs, 1);
 			if (batch_pos < batch_count) {
@@ -614,5 +631,9 @@ void __module_main(void)
 		/* this job's goes out while the next runs: it counts once it is in main memory */
 		pending = cur;
 		pending_set = 1;
+
+		/* but not that of a job that runs alone */
+		if (cur.exclusive)
+			pending_finish();
 	}
 }
