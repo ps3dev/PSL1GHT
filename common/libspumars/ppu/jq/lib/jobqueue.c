@@ -60,7 +60,9 @@ static int module_add(struct mars_context *mars, uint64_t jq_ea, uint8_t index,
 
 	context = mars_ea_work_area_get(workload_ea, MARS_JQ_CONTEXT_ALIGN,
 					MARS_JQ_CONTEXT_SIZE);
-	memset(context, 0, MARS_JQ_CONTEXT_SIZE);
+	/* add_begin put the module's load info in the reserved part: keep it */
+	memset((uint8_t *)context + MARS_WORKLOAD_RESERVED_SIZE, 0,
+	       MARS_JQ_CONTEXT_SIZE - MARS_WORKLOAD_RESERVED_SIZE);
 	context->jq_ea = jq_ea;
 	context->index = index;
 
