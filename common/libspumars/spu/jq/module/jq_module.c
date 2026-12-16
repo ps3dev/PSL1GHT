@@ -34,20 +34,22 @@ struct jq_meta {
 
 /*
  * A job taken from the ring, with what it was handed when taken. Jobs run in the order taken, and
- * take turns in the two descriptor slots and the two in and out slots, so the next job can load
- * while one runs.
+ * take turns in the two descriptor slots and output tags, and in up to 3 in and out slots, so the
+ * next job can load while one runs and the output of the one before goes out.
  */
 struct jq_taken {
 	uint64_t job_ea;
 	uint64_t fence_ea;
-	uint32_t job_size;
 	uint32_t generation;
-	uint16_t group;
+	uint16_t job_size;			/* at most MARS_JOB_SIZE_MAX */
 	uint16_t gate;
-	uint8_t slot;
+	uint8_t group;
+	uint8_t slot;				/* its descriptor slot and output tag, by turns */
 	uint8_t loading;			/* its descriptor comes on JQ_PREFETCH_TAG */
-	uint8_t prefetched;			/* its inputs come on JQ_PREFETCH_TAG, the rest as the last job's */
-	uint8_t pad;
+	uint8_t prefetched;			/* its inputs come on in_tag, the rest as the last job's */
+	uint8_t buf;				/* its in and out slot, of buf_count */
+	uint8_t in_tag;				/* tag its prefetched inputs come on */
+	uint8_t pad[2];
 };
 
 static struct mars_jq_config config __attribute__((aligned(128)));
@@ -62,10 +64,20 @@ static struct mars_job_program program __attribute__((aligned(128)));
 static struct jq_taken batch[MARS_JQ_BATCH_MAX];
 static uint32_t batch_pos, batch_count, slot_next;
 
-/* the buffers of the job laid out last, and the distance between its two in and out slots, or 0
- * when only one fits */
+/*
+ * The buffers of the job laid out last: the distance between its in and out slots, and how many
+ * fit, up to 3. With 3 the next job loads into a slot no job uses; with 2 into that of the job
+ * before, whose output may still be on its way.
+ */
 static struct mars_job_env env;
-static uint32_t slot_stride, stack_top;
+static uint32_t slot_stride, buf_count, stack_top;
+
+/*
+ * The job that ran last, its output maybe still on its way: it counts as finished once that
+ * arrived. It is finished before anything could wait for it or reuse its buffers.
+ */
+static struct jq_taken pending;
+static int pending_set;
 
 static uint64_t jq_ea, head_ea, group_ea;
 static uint32_t idle_bit;
@@ -192,6 +204,7 @@ static int take(uint32_t max_jobs, int ahead)
 				batch[batch_count].group = g;
 				batch[batch_count].gate = head.gate[g];
 				batch[batch_count].slot = slot;
+				batch[batch_count].buf = 0;
 				batch[batch_count].loading = 0;
 				batch[batch_count].prefetched = 0;
 				slot ^= 1;
@@ -327,11 +340,12 @@ static uint32_t slot_size(const struct mars_job_header *header)
 }
 
 /*
- * Lays out the buffers of a job of the loaded program in its slot: two slots of in and out
- * buffers after the program when they fit, then scratch. Returns 0 when the job does not fit.
+ * Lays out the buffers of a job of the loaded program in its in and out slot: as many slots of in
+ * and out buffers after the program as fit, up to 3, then scratch. Returns 0 when the job does not
+ * fit.
  */
 static int layout(const struct mars_job_header *header, const struct mars_job_dma *ro,
-		  uint32_t slot)
+		  uint32_t buf)
 {
 	uint32_t ls, need = mars_jq_ls_job_need(&program, header, ro);
 
@@ -339,16 +353,18 @@ static int layout(const struct mars_job_header *header, const struct mars_job_dm
 	if (need > MARS_JQ_LS_JOB_MAX)
 		return 0;
 
-	slot_stride = 0;
-	if (!(config.flags & MARS_JQ_FLAG_NO_PREFETCH) &&
-	    need + slot_size(header) <= MARS_JQ_LS_JOB_MAX)
-		slot_stride = slot_size(header);
+	slot_stride = slot_size(header);
+	buf_count = 1;
+	if (!(config.flags & MARS_JQ_FLAG_NO_PREFETCH)) {
+		while (buf_count < 3 && need + buf_count * slot_stride <= MARS_JQ_LS_JOB_MAX)
+			buf_count++;
+	}
 
 	ls = MARS_JQ_LS_ROUND(MARS_JOB_BASE_ADDR + program.image_size + program.bss_size);
-	env.in = (void *)(ls + slot * slot_stride);
+	env.in = (void *)(ls + buf * slot_stride);
 	env.out = (header->flags & MARS_JOB_FLAG_INOUT) ? env.in :
 		  (void *)((uint32_t)env.in + MARS_JQ_LS_ROUND(header->in_size));
-	env.scratch = (void *)(ls + (slot_stride ? 2 * slot_stride : slot_size(header)));
+	env.scratch = (void *)(ls + buf_count * slot_stride);
 
 	return 1;
 }
@@ -392,7 +408,7 @@ static int job_prepare(const struct jq_taken *taken)
 		load_wait();
 	}
 
-	if (!layout(header, dma + header->num_in, taken->slot))
+	if (!layout(header, dma + header->num_in, taken->buf))
 		return 0;
 
 	/* what is held for an older generation or another queue is void */
@@ -439,7 +455,7 @@ static int job_prepare(const struct jq_taken *taken)
 
 	if (taken->prefetched) {
 		prefetch_wait();
-		mars_module_dma_wait(slot_tag(taken->slot));
+		mars_module_dma_wait(taken->in_tag);
 	} else
 		inputs_load(env.in, job, JQ_DMA_TAG, 0);
 
@@ -467,7 +483,7 @@ static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur
 	const struct mars_job_dma *hro = MARS_JOB_DMA(job_desc(next->slot)) + h->num_in;
 	uint32_t i;
 
-	if (!slot_stride || next->generation != cur->generation)
+	if (buf_count < 2 || next->generation != cur->generation)
 		return 0;
 	if (h->program_ea != c->program_ea || h->flags != c->flags ||
 	    h->in_size != c->in_size || h->out_size != c->out_size ||
@@ -486,9 +502,9 @@ static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur
 }
 
 /*
- * The next job's descriptor arrived: start its inputs into its slot if it can run as cur did. The
- * job before cur may still be putting its output from that slot: the inputs come after it, on its
- * tag.
+ * The next job's descriptor arrived: start its inputs into the in and out slot after cur's if it
+ * can run as cur did. When that is the slot of the job before cur, whose output may still be on
+ * its way, the inputs come after that output, on its tag.
  */
 static void prefetch(struct jq_taken *next, const struct jq_taken *cur)
 {
@@ -497,17 +513,15 @@ static void prefetch(struct jq_taken *next, const struct jq_taken *cur)
 	if (!prefetch_fits(next, cur))
 		return;
 
-	inputs_load((void *)((uint32_t)env.in - cur->slot * slot_stride + next->slot * slot_stride),
-		    job_desc(next->slot), slot_tag(next->slot), 1);
+	next->buf = cur->buf + 1 == buf_count ? 0 : cur->buf + 1;
+	next->in_tag = JQ_PREFETCH_TAG;
+	if (pending_set && pending.buf == next->buf)
+		next->in_tag = slot_tag(pending.slot);
+
+	inputs_load((void *)((uint32_t)env.in + (next->buf - cur->buf) * slot_stride),
+		    job_desc(next->slot), next->in_tag, next->in_tag != JQ_PREFETCH_TAG);
 	next->prefetched = 1;
 }
-
-/*
- * The job that ran last, its output maybe still on its way: it counts as finished once that
- * arrived. It is finished before anything could wait for it or reuse its buffers.
- */
-static struct jq_taken pending;
-static int pending_set;
 
 static void pending_finish(void)
 {
