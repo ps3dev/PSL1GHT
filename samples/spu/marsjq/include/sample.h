@@ -54,4 +54,7 @@ void expect(const char *what, int ret, int want);
 void test_paths(void);
 void test_queue_options(void);
 
+/* the tests of threads.c: several threads on a queue or fence, and destroy with work left */
+void test_threads(void);
+
 #endif /* __SAMPLE_H__ */

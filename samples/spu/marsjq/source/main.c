@@ -610,6 +610,7 @@ int main(int argc, char *argv[])
 	test_spread(&ro[11]);
 	test_paths();
 	test_queue_options();
+	test_threads();
 
 	mars_job_program_destroy(program2);
 	mars_job_program_destroy(program);
