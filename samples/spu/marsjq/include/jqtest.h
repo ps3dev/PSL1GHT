@@ -15,11 +15,19 @@ struct jqtest_ro {
 	uint32_t pad[3];
 } __attribute__((aligned(16)));
 
-/* the job's own data in its descriptor: out[i] = in[i] * ro->scale + add, put to out_ea */
+/* jqtest_params.copy */
+#define JQTEST_COMPUTE			0
+#define JQTEST_COPY				1	/* the input put to out_ea as it came */
+#define JQTEST_HOLD				2	/* wait until the word at out_ea is not 0 */
+
+/*
+ * The job's own data in its descriptor: out[i] = in[i] * ro->scale + add, put to out_ea, or what
+ * copy says.
+ */
 struct jqtest_params {
 	uint64_t out_ea;
 	uint32_t add;
-	uint32_t pad;
+	uint32_t copy;
 };
 
 #endif /* __JQTEST_H__ */

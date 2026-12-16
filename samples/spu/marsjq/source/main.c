@@ -39,11 +39,11 @@ static struct mars_job256 *jobs_alloc(uint32_t jobs)
 	return memalign(128, jobs * sizeof(struct mars_job256));
 }
 
-static void job_init(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
-		     const struct jqtest_ro *ro, uint32_t add)
+static void job_init_words(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
+			   const struct jqtest_ro *ro, uint32_t add, uint32_t words)
 {
 	struct jqtest_params *params;
-	uint32_t bytes = JQTEST_WORDS * sizeof(uint32_t);
+	uint32_t bytes = words * sizeof(uint32_t);
 
 	memset(job, 0, sizeof(*job));
 	job->header.program_ea = program;
@@ -62,15 +62,21 @@ static void job_init(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
 	params->add = add;
 }
 
+static void job_init(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
+		     const struct jqtest_ro *ro, uint32_t add)
+{
+	job_init_words(job, in, out, ro, add, JQTEST_WORDS);
+}
+
 /* out of job j must be in * scale + add + j */
-static void verify(const char *what, const uint32_t *in, const uint32_t *out, uint32_t jobs,
-		   uint32_t scale, uint32_t add)
+static void verify_words(const char *what, const uint32_t *in, const uint32_t *out, uint32_t jobs,
+			 uint32_t scale, uint32_t add, uint32_t words)
 {
 	uint32_t j, i, bad = 0;
 
 	for (j = 0; j < jobs; j++) {
-		for (i = 0; i < JQTEST_WORDS; i++) {
-			uint32_t k = j * JQTEST_WORDS + i;
+		for (i = 0; i < words; i++) {
+			uint32_t k = j * words + i;
 			uint32_t want = in[k] * scale + add + j;
 
 			if (out[k] != want) {
@@ -89,6 +95,12 @@ static void verify(const char *what, const uint32_t *in, const uint32_t *out, ui
 		failures++;
 	} else
 		printf("  ok   %s\n", what);
+}
+
+static void verify(const char *what, const uint32_t *in, const uint32_t *out, uint32_t jobs,
+		   uint32_t scale, uint32_t add)
+{
+	verify_words(what, in, out, jobs, scale, add, JQTEST_WORDS);
 }
 
 static void fill(uint32_t *words, uint32_t jobs, uint32_t base)
@@ -320,53 +332,85 @@ static void test_one_slot(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 	free(in);
 }
 
-/* the same stream of short jobs on a queue that prefetches and on one that does not */
-#define SPEED_JOBS		256
+/*
+ * The same stream of jobs on one SPU, with and without prefetch: 16 KB in and 16 KB out each.
+ * A job first holds the SPU until every job is queued, so the time is the SPU's alone, not the
+ * submitting thread's. Jobs that compute show what the loads cost beside the work; jobs that
+ * only copy show what they cost on their own.
+ */
+#define SPEED_JOBS		64
 #define SPEED_ROUNDS	16
+#define SPEED_WORDS		4096
 
 static void test_speed(struct jqtest_ro *ro)
 {
 	static const struct {
 		const char *name;
 		uint8_t flags;
+		uint32_t copy;
 	} runs[] = {
-		{ "prefetch", MARS_JQ_FLAG_NONE },
-		{ "no prefetch", MARS_JQ_FLAG_NO_PREFETCH },
+		{ "compute, prefetch", MARS_JQ_FLAG_NONE, 0 },
+		{ "compute, no prefetch", MARS_JQ_FLAG_NO_PREFETCH, 0 },
+		{ "copy, prefetch", MARS_JQ_FLAG_NONE, 1 },
+		{ "copy, no prefetch", MARS_JQ_FLAG_NO_PREFETCH, 1 },
 	};
-	uint32_t r, j, k, *in = words_alloc(SPEED_JOBS), *out = words_alloc(SPEED_JOBS);
-	struct mars_job256 *jobs = jobs_alloc(SPEED_JOBS);
+	uint32_t bytes = SPEED_JOBS * SPEED_WORDS * sizeof(uint32_t);
+	uint32_t r, j, k, *in = memalign(128, bytes), *out = memalign(128, bytes);
+	struct mars_job256 *jobs = jobs_alloc(SPEED_JOBS), *hold = jobs_alloc(1);
+	uint32_t *release = memalign(128, 128);
 	uint64_t fence;
 
-	fill(in, SPEED_JOBS, 23);
+	for (j = 0; j < SPEED_JOBS * SPEED_WORDS; j++)
+		in[j] = 23 + j;
 	ro->scale = 29;
-	for (j = 0; j < SPEED_JOBS; j++)
-		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
 
 	CHECK(mars_jq_fence_create(&fence));
 	for (k = 0; k < sizeof(runs) / sizeof(runs[0]); k++) {
-		struct mars_jq_params params = { 0, 0, 0, 0, runs[k].flags };
+		struct mars_jq_params params = { 2 * SPEED_JOBS * SPEED_ROUNDS, 1, 0, 0,
+						 runs[k].flags };
 		struct mars_jq_id jq;
 		s64 start;
-		char what[48];
+		char what[64];
 
-		memset(out, 0, SPEED_JOBS * JQTEST_WORDS * sizeof(uint32_t));
-		CHECK(mars_jq_create(mars, &jq, runs[k].name, &params));
+		for (j = 0; j < SPEED_JOBS; j++) {
+			job_init_words(&jobs[j], in + j * SPEED_WORDS, out + j * SPEED_WORDS, ro, j,
+				       SPEED_WORDS);
+			((struct jqtest_params *)MARS_JOB_USER_DATA(&jobs[j]))->copy = runs[k].copy;
+		}
 
-		start = sysGetSystemTime();
+		job_init_words(hold, in, release, ro, 0, SPEED_WORDS);
+		((struct jqtest_params *)MARS_JOB_USER_DATA(hold))->copy = JQTEST_HOLD;
+		memset(release, 0, 128);
+
+		memset(out, 0, bytes);
+		CHECK(mars_jq_create(mars, &jq, "speed", &params));
+
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, 0, 0));
 		for (r = 0; r < SPEED_ROUNDS; r++) {
 			for (j = 0; j < SPEED_JOBS; j++)
 				CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
 		}
+
+		start = sysGetSystemTime();
+		__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
 		CHECK(mars_jq_fence_wait(fence));
-		printf("  ..   %s: %u jobs in %lld us\n", runs[k].name, SPEED_JOBS * SPEED_ROUNDS,
-		       (long long)(sysGetSystemTime() - start));
+		printf("  ..   %s: %u jobs of 16 KB on 1 SPU in %lld us\n", runs[k].name,
+		       SPEED_JOBS * SPEED_ROUNDS, (long long)(sysGetSystemTime() - start));
 
 		CHECK(mars_jq_destroy(&jq));
-		snprintf(what, sizeof(what), "jobs of a queue with %s", runs[k].name);
-		verify(what, in, out, SPEED_JOBS, 29, 0);
+		snprintf(what, sizeof(what), "jobs of %s", runs[k].name);
+		if (!runs[k].copy)
+			verify_words(what, in, out, SPEED_JOBS, 29, 0, SPEED_WORDS);
+		else if (memcmp(in, out, bytes)) {
+			printf("  FAIL %s: output is not the input\n", what);
+			failures++;
+		} else
+			printf("  ok   %s\n", what);
 	}
 
 	mars_jq_fence_destroy(fence);
+	free(release);
+	free(hold);
 	free(jobs);
 	free(out);
 	free(in);
