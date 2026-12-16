@@ -30,4 +30,11 @@ int RsxFpCountPasses(const RsxFpInsn *code, int n);
 int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 					  unsigned char *map);
 
+/*
+ * Should a FENCB go before the last of n straight-line instructions? Where the last writes an
+ * output register (outputs: one bit per R register) and would issue on SCT of the last pass, the
+ * hardware adds a pass to hand the output over; on SCB of the same pass it does not.
+ */
+int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs);
+
 #endif /* RSX_FP_SCHED_H_ */

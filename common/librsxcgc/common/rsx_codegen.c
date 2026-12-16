@@ -11534,6 +11534,39 @@ static void SchedulePassesFp(void)
 	free(boundary);
 }
 
+/*
+ * Fragment programs: a FENCB before the last instruction when it writes an output and would
+ * otherwise issue on SCT of the last pass, where it costs the hardware a pass to hand the output
+ * over (RsxFpFinalFence). The reference compiler does the same.
+ */
+static void FenceOutputFp(void)
+{
+	int n = G.nfucode, line, i;
+	RsxFpInsn *in;
+	char *text;
+
+	if(n < 2 || G.fline[n - 1] < 0 || !RsxFpFinalFence(G.fucode, n, (unsigned long long) G.reserved))
+		return;
+	line = G.fline[n - 1];
+	in = NewFpInsn();				/* room for one more; the last moves up */
+	*in = G.fucode[n - 1];
+	G.fline[n] = line + 1;
+	in = &G.fucode[n - 1];
+	RsxFpInitInsn(in);
+	in->op = RSX_FP_FENCB;
+	in->dst = RSX_FP_NO_DST;
+	G.fline[n - 1] = line;
+	Line("FENCB;");					/* appended: moved to before the last instruction's line */
+	text = G.lines[G.nlines - 1];
+	memmove(G.lines + line + 1, G.lines + line, (G.nlines - 1 - line) * sizeof(char *));
+	G.lines[line] = text;
+	for(i = 0; i < n - 1; i++) {
+		if(G.fline[i] >= line)
+			G.fline[i]++;
+	}
+	CountInsn();
+}
+
 static void FinishFp(void)
 {
 	RsxFpInsn *in;
@@ -11647,6 +11680,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		ReallocateTemps();
 		RemoveSelfMoves();
 		SchedulePassesFp();
+		FenceOutputFp();
 	}
 	if(!G.failed && !fp)
 		VpReallocate();

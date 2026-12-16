@@ -250,7 +250,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	int k, c, p, mask, input = 0, h;
 
 	memset(f, 0, sizeof(*f));
-	if(in->op == RSX_FP_NOP) {
+	if(in->op == RSX_FP_NOP || in->op == RSX_FP_FENCT || in->op == RSX_FP_FENCB) {
 		f->skip = 1;
 		return;
 	}
@@ -513,6 +513,49 @@ static int CountInfo(const Info *f, const int *order, int n)
 	passes = PassCount(&s);
 	free(s.pass);
 	return passes;
+}
+
+/*
+ * The output. Where a program's last write of an output register goes on SCT of the last pass,
+ * the hardware adds a pass to hand the output over (one cycle); on SCB it does not. A FENCB makes
+ * the next instruction issue on SCB: before the last instruction, it saves that cycle where SCB
+ * of the same pass can take it. Where SCB is full, the instruction would wait for SCB of the next
+ * pass, which costs as much. Only for a last instruction that begins the last pass: where it
+ * would share SCT with the one before, the hardware often puts both on SCB already (where the
+ * model is out of step with it), and a FENCB before an instruction on SCB costs a cycle.
+ */
+int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
+{
+	const RsxFpInsn *last = &code[n - 1];
+	Info *f, onScb;
+	Sched s;
+	Place pl, pb;
+	int i, a, fence = 0;
+
+	if(n < 1 || last->flow || last->op == RSX_FP_KIL || last->dst == RSX_FP_NO_DST ||
+	   !((outputs >> (last->dstHalf ? last->dst >> 1 : last->dst)) & 1))
+		return 0;
+	for(i = 0; i < n; i++)
+		if(code[i].flow)
+			return 0;
+	f = (Info *) malloc(n * sizeof(Info));
+	for(i = 0; i < n; i++)
+		Analyse(&code[i], &f[i]);
+	SchedInit(&s);
+	for(i = 0; i < n - 1; i++)
+		if(!f[i].skip && Find(&s, &f[i], &pl))
+			Commit(&s, &f[i], &pl);
+	if(!f[n - 1].skip && Find(&s, &f[n - 1], &pl) && pl.out == SCT && pl.pass > s.curPass) {
+		onScb = f[n - 1];
+		onScb.nalts = 0;
+		for(a = 0; a < f[n - 1].nalts; a++)
+			if(f[n - 1].alt[a].out == SCB)
+				onScb.alt[onScb.nalts++] = f[n - 1].alt[a];
+		fence = onScb.nalts && Find(&s, &onScb, &pb) && pb.pass == pl.pass;
+	}
+	free(s.pass);
+	free(f);
+	return fence;
 }
 
 int RsxFpCountPasses(const RsxFpInsn *code, int n)
