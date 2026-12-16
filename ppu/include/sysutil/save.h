@@ -257,6 +257,18 @@ typedef void (* sysSaveFileCallback) (sysSaveCallbackResult *result,
 typedef void (* sysSaveFixedCallback) (sysSaveCallbackResult *result,
     sysSaveListIn *in, sysSaveFixedOut *out);
 
+/* Result of a delete, export or import (sysSaveDoneCallback) */
+typedef struct {
+  s32 result;                   /* the operation's result */
+  char directoryName[SYS_SAVE_MAX_DIRECTORY_NAME];
+  s32 sizeKB;
+  s32 freeSpaceKB;
+  u8 reserved[64];
+} sysSaveDoneIn;
+
+typedef void (* sysSaveDoneCallback) (sysSaveCallbackResult *result,
+    sysSaveDoneIn *in);
+
 
 s32 sysSaveListLoad2 (u32 version,
     sysSaveListSettings *listSettings,
@@ -333,6 +345,133 @@ s32 sysSaveAutoSave2 (s32 version,
     void *user_data);
 
 s32 sysSaveDelete2(sys_mem_container_t container);
+
+/* The versions without user_data (the callbacks' result->user_data is NULL) */
+s32 sysSaveListLoad(u32 version, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveListCallback listCb,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container);
+
+s32 sysSaveListSave(u32 version, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveListCallback listCb,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container);
+
+s32 sysSaveFixedLoad(u32 version, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveFixedCallback fixedCb,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container);
+
+s32 sysSaveFixedSave(u32 version, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveFixedCallback fixedCb,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container);
+
+s32 sysSaveAutoLoad(u32 version, const char *directoryName,
+    sysSaveErrorDialogMode errorDialogMode, sysSaveBufferSettings *bufferSettings,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container);
+
+s32 sysSaveAutoSave(u32 version, const char *directoryName,
+    sysSaveErrorDialogMode errorDialogMode, sysSaveBufferSettings *bufferSettings,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container);
+
+s32 sysSaveDelete(sys_mem_container_t container);
+
+s32 sysSaveFixedDelete(sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveFixedCallback fixedCb,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+/* The same for another user than the current one (userId: see the userinfo utility) */
+s32 sysSaveUserListLoad(u32 version, u32 userId, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveListCallback listCb,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserListSave(u32 version, u32 userId, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveListCallback listCb,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserFixedLoad(u32 version, u32 userId, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveFixedCallback fixedCb,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserFixedSave(u32 version, u32 userId, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveFixedCallback fixedCb,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserListAutoLoad(u32 version, u32 userId, sysSaveErrorDialogMode errorDialogMode,
+    sysSaveListSettings *listSettings, sysSaveBufferSettings *bufferSettings,
+    sysSaveFixedCallback fixedCb, sysSaveStatusCallback statusCb,
+    sysSaveFileCallback fileCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserListAutoSave(u32 version, u32 userId, sysSaveErrorDialogMode errorDialogMode,
+    sysSaveListSettings *listSettings, sysSaveBufferSettings *bufferSettings,
+    sysSaveFixedCallback fixedCb, sysSaveStatusCallback statusCb,
+    sysSaveFileCallback fileCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserAutoLoad(u32 version, u32 userId, const char *directoryName,
+    sysSaveErrorDialogMode errorDialogMode, sysSaveBufferSettings *bufferSettings,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserAutoSave(u32 version, u32 userId, const char *directoryName,
+    sysSaveErrorDialogMode errorDialogMode, sysSaveBufferSettings *bufferSettings,
+    sysSaveStatusCallback statusCb, sysSaveFileCallback fileCb,
+    sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserFixedDelete(u32 userId, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveFixedCallback fixedCb,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+/* The save data dialogs: draw over the game's screen (enable 1) or not */
+void sysSaveEnableOverlay(s32 enable);
+s32 sysSaveGetEnableOverlay(void);
+
+/* The cellSaveData library (link with -lsysutil_savedata, load SYSMODULE_SAVEDATA):
+   delete, export to and import from USB, and one directory's status */
+s32 sysSaveListDelete(sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveListCallback listCb,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserListDelete(u32 userId, sysSaveListSettings *listSettings,
+    sysSaveBufferSettings *bufferSettings, sysSaveListCallback listCb,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveFixedExport(const char *directoryName, u32 maxSizeKB, sysSaveDoneCallback doneCb,
+    sys_mem_container_t container, void *user_data);
+
+s32 sysSaveFixedImport(const char *directoryName, u32 maxSizeKB, sysSaveDoneCallback doneCb,
+    sys_mem_container_t container, void *user_data);
+
+s32 sysSaveListExport(sysSaveListSettings *listSettings, u32 maxSizeKB,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveListImport(sysSaveListSettings *listSettings, u32 maxSizeKB,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserFixedExport(u32 userId, const char *directoryName, u32 maxSizeKB,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserFixedImport(u32 userId, const char *directoryName, u32 maxSizeKB,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserListExport(u32 userId, sysSaveListSettings *listSettings, u32 maxSizeKB,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveUserListImport(u32 userId, sysSaveListSettings *listSettings, u32 maxSizeKB,
+    sysSaveDoneCallback doneCb, sys_mem_container_t container, void *user_data);
+
+s32 sysSaveGetListItem(const char *directoryName, sysSaveDirectoryStatus *dir,
+    sysSaveSystemFileParam *sysFileParam, u32 *bind, s32 *sizeKB);
+
+s32 sysSaveUserGetListItem(u32 userId, const char *directoryName,
+    sysSaveDirectoryStatus *dir, sysSaveSystemFileParam *sysFileParam, u32 *bind,
+    s32 *sizeKB);
 
 #ifdef __cplusplus
 	}
