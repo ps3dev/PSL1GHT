@@ -493,7 +493,7 @@ static int layout(const struct mars_job_header *header, const struct mars_job_dm
 			buf_count++;
 	}
 
-	ls = MARS_JQ_LS_ROUND(MARS_JQ_LS_PROGRAM + program.image_size + program.bss_size);
+	ls = MARS_JQ_LS_ROUND(program.base + program.image_size + program.bss_size);
 	env.in = (void *)(ls + buf * slot_stride);
 	env.out = (header->flags & MARS_JOB_FLAG_INOUT) ? env.in :
 		  (void *)((uint32_t)env.in + MARS_JQ_LS_ROUND(header->in_size));
@@ -556,9 +556,9 @@ static int job_prepare(const struct jq_taken *taken)
 	keep = meta->program_ea == header->program_ea ? program.text_size : 0;
 	meta->program_ea = header->program_ea;
 	if (program.image_size > keep)
-		load((void *)(MARS_JQ_LS_PROGRAM + keep), program.image_ea + keep,
+		load((void *)(program.base + keep), program.image_ea + keep,
 		     program.image_size - keep);
-	zero((void *)(MARS_JQ_LS_PROGRAM + program.image_size), program.bss_size);
+	zero((void *)(program.base + program.image_size), program.bss_size);
 
 	/* read-only data from the top down: an entry stays while it and those above it are the same */
 	top = MARS_JQ_LS_TOP;

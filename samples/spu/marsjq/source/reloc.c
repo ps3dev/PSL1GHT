@@ -241,8 +241,100 @@ static void test_relocated(const struct jqtest_ro *ro)
 	free(jobs);
 }
 
+/* what mars_job_program_create_at returns for the job's program at ls_offset */
+static void expect_program_at(const char *what, uint32_t ls_offset, int want)
+{
+	uint64_t made = 0;
+	int ret = mars_job_program_create_at(job_bin, job_bin_size, ls_offset, &made);
+
+	expect(what, ret, want);
+	if (ret == MARS_SUCCESS)
+		mars_job_program_destroy(made);
+}
+
+/*
+ * A program made 4 KB into the job's LS runs there: the same jobs, of it and of the program at
+ * 0 in turn, run 4 KB higher. A job that fits with its program at 0 does not with it 4 KB in.
+ */
+#define AT_OFFSET		0x1000
+#define AT_JOBS			16
+
+static void test_program_at(const struct jqtest_ro *ro)
+{
+	struct mars_jq_id jq;
+	struct jqtest_job *jobs = jobs_alloc(AT_JOBS);
+	uint32_t *in = words_alloc(AT_JOBS), *out = words_alloc(AT_JOBS), j, bad = 0;
+	uint32_t pc[2] = { 0, 0 }, pc_bad = 0;
+	uint64_t fence, program_at;
+
+	expect_program_at("refuses an offset not a multiple of 128", AT_OFFSET + 16, MARS_ERROR_ALIGN);
+	expect_program_at("refuses a program past the job's LS", MARS_JOB_LS_MAX, MARS_ERROR_LIMIT);
+	expect_program_at("refuses an offset past the end of LS", 0xffffff80, MARS_ERROR_LIMIT);
+
+	CHECK(mars_job_program_create_at(job_bin, job_bin_size, AT_OFFSET, &program_at));
+
+	memset(in, 0, AT_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	memset(out, 0, AT_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+
+	CHECK(mars_jq_create(mars, &jq, "program at", NULL));
+	CHECK(mars_jq_fence_create(&fence));
+	for (j = 0; j < AT_JOBS; j++) {
+		struct jqtest_params *params;
+
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, 0);
+		jobs[j].header.program_ea = (j & 4) ? program_at : program;
+		params = MARS_JOB_USER_DATA(&jobs[j]);
+		params->copy = JQTEST_RELOC;
+		params->arg = j + 10;
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	}
+	CHECK(mars_jq_fence_wait(fence));
+
+	for (j = 0; j < AT_JOBS; j++) {
+		const struct jqtest_reloc *report =
+			(const struct jqtest_reloc *)(out + j * JQTEST_WORDS);
+		uint32_t at = (j & 4) ? 1 : 0;
+
+		if (!report->text_ok || !report->data_ok ||
+		    report->calls != (j + 10) + 1 + (j + 10) * 2) {
+			if (!bad)
+				printf("  FAIL job %u: text %u, data %u, calls %u, at 0x%x\n", j,
+				       report->text_ok, report->data_ok, report->calls, report->pc);
+			bad++;
+		}
+		if (!pc[at])
+			pc[at] = report->pc;
+		else if (pc[at] != report->pc)
+			pc_bad++;
+	}
+	if (bad) {
+		printf("  FAIL a program 4 KB in: %u of %u jobs wrong\n", bad, AT_JOBS);
+		failures++;
+	} else if (pc_bad || pc[1] != pc[0] + AT_OFFSET) {
+		printf("  FAIL a program 4 KB in ran at 0x%x, the one at 0 at 0x%x\n", pc[1], pc[0]);
+		failures++;
+	} else
+		printf("  ok   a program 4 KB in ran 4 KB higher: %u jobs\n", AT_JOBS);
+
+	/* LS less the default stack, in and out, ro and 4 KB: the program at 0 takes at most 4 KB */
+	job_init(&jobs[0], in, out, ro, 0);
+	jobs[0].header.program_ea = program_at;
+	jobs[0].header.scratch_size = MARS_JOB_LS_MAX - AT_OFFSET - MARS_JOB_STACK_SIZE_DEFAULT -
+				      2 * JQTEST_WORDS * sizeof(uint32_t) - 128;
+	expect("refuses a job that fits only with its program at 0",
+	       mars_jq_submit(&jq, (struct mars_job *)&jobs[0], 0, 0, 0), MARS_ERROR_LIMIT);
+
+	mars_jq_destroy(&jq);
+	mars_jq_fence_destroy(fence);
+	mars_job_program_destroy(program_at);
+	free(out);
+	free(in);
+	free(jobs);
+}
+
 void test_reloc(const struct jqtest_ro *ro)
 {
 	test_refused_programs();
 	test_relocated(ro);
+	test_program_at(ro);
 }

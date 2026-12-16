@@ -168,8 +168,8 @@ struct mars_jq_context {
 
 /*
  * A job program: its image is the program's loadable segments, linked from LS address 0 and
- * relocated to MARS_JQ_LS_PROGRAM by mars_job_program_create(), in the allocation after this
- * header. The first text_size bytes are never written by the job,
+ * relocated to base, MARS_JQ_LS_PROGRAM and the offset given to mars_job_program_create(), in
+ * the allocation after this header. The first text_size bytes are never written by the job,
  * so a module that still holds them loads only the rest. bss_size bytes after the image are
  * zeroed before each run.
  */
@@ -182,7 +182,9 @@ struct mars_job_program {
 	uint32_t text_size;		/* multiple of 16, at most image_size */
 	uint32_t bss_size;		/* multiple of 16 */
 	uint32_t entry;			/* LS address of mars_job_main */
-	uint8_t pad[MARS_JOB_PROGRAM_HEADER_SIZE - sizeof(uint64_t) - 4 * sizeof(uint32_t)];
+	uint32_t base;			/* LS address the image is loaded at, a multiple of 128 */
+	uint32_t stamp;			/* when it was made: tells programs made at one address apart */
+	uint8_t pad[MARS_JOB_PROGRAM_HEADER_SIZE - sizeof(uint64_t) - 6 * sizeof(uint32_t)];
 } __attribute__((aligned(MARS_JOB_PROGRAM_ALIGN)));
 
 /*
@@ -215,7 +217,8 @@ static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *progra
 {
 	uint32_t i, need;
 
-	need = MARS_JQ_LS_ROUND(program->image_size + program->bss_size) +
+	need = MARS_JQ_LS_ROUND(program->base - MARS_JQ_LS_PROGRAM + program->image_size +
+				program->bss_size) +
 	       MARS_JQ_LS_ROUND(header->in_size) +
 	       MARS_JQ_LS_ROUND(header->out_size) +
 	       MARS_JQ_LS_ROUND(header->scratch_size) +

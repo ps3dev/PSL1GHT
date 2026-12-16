@@ -251,10 +251,12 @@ static int relocate(const Elf32_Ehdr *ehdr, uint32_t elf_size, uint8_t *image, u
 	return MARS_SUCCESS;
 }
 
-int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *program_ea_ret)
+int mars_job_program_create_at(const void *elf_image, uint32_t elf_size, uint32_t ls_offset,
+			       uint64_t *program_ea_ret)
 {
 	int ret, i, found = 0;
 	uint32_t file_end = 0, mem_end = 0, text_end = ~0u, start = ~0u, image_size, bss_size;
+	uint32_t base = MARS_JQ_LS_PROGRAM + ls_offset;
 	uint64_t program_ea;
 	uint8_t *image;
 	struct mars_job_program *program;
@@ -262,6 +264,8 @@ int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *
 
 	if (!elf_image || !program_ea_ret)
 		return MARS_ERROR_NULL;
+	if (ls_offset & (MARS_JQ_LS_ALIGN - 1))
+		return MARS_ERROR_ALIGN;
 
 	ret = elf_check(ehdr, elf_size);
 	if (ret != MARS_SUCCESS)
@@ -302,6 +306,10 @@ int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *
 	image_size = (file_end + 15) & ~15;
 	bss_size = mem_end > image_size ? ((mem_end - image_size + 15) & ~15) : 0;
 
+	/* image and bss lie in the job's LS from ls_offset on */
+	if (ls_offset > MARS_JOB_LS_MAX || image_size + bss_size > MARS_JOB_LS_MAX - ls_offset)
+		return MARS_ERROR_LIMIT;
+
 	program_ea = mars_ea_memalign(MARS_JOB_PROGRAM_ALIGN,
 				      MARS_JOB_PROGRAM_HEADER_SIZE + image_size);
 	if (!program_ea)
@@ -322,7 +330,7 @@ int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *
 	}
 
 	/* the program runs where the modules load it */
-	ret = relocate(ehdr, elf_size, image, file_end, MARS_JQ_LS_PROGRAM);
+	ret = relocate(ehdr, elf_size, image, file_end, base);
 	if (ret != MARS_SUCCESS) {
 		mars_ea_free(program_ea);
 		return ret;
@@ -332,13 +340,20 @@ int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *
 	program->image_size = image_size;
 	program->text_size = text_end < image_size ? (text_end & ~15) : image_size;
 	program->bss_size = bss_size;
-	program->entry = MARS_JQ_LS_PROGRAM + ehdr->e_entry;
+	program->entry = base + ehdr->e_entry;
+	program->base = base;
+	program->stamp = mars_get_ticks();
 
 	mars_ea_sync();
 
 	*program_ea_ret = program_ea;
 
 	return MARS_SUCCESS;
+}
+
+int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *program_ea_ret)
+{
+	return mars_job_program_create_at(elf_image, elf_size, 0, program_ea_ret);
 }
 
 int mars_job_program_destroy(uint64_t program_ea)
