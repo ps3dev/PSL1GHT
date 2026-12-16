@@ -9848,7 +9848,8 @@ static int FpSameInsn(int i, int j, const int *vn, const FpWeb *w)
 			   x.sca.out == y.sca.out && x.vec.mask == y.vec.mask && x.sca.mask == y.sca.mask &&
 			   x.vec.temp == y.vec.temp && x.sca.temp == y.sca.temp && !memcmp(x.src, y.src, sizeof(x.src));
 	}
-	if(a->op != b->op || a->prec != b->prec || a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2)
+	if(a->op != b->op || a->prec != b->prec || a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2 ||
+	   a->halfOut != b->halfOut)
 		return 0;
 	for(k = 0; k < a->nsrc; k++) {
 		if(memcmp(a->src[k].swz, b->src[k].swz, 4) || a->src[k].neg != b->src[k].neg ||
@@ -10516,6 +10517,37 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 	return maxTemp;
 }
 
+/* A plain copy of a temp: it holds what its source holds (a value fp16 represents exactly, where
+   the source does). */
+static int FpTempCopy(const RsxFpInsn *in)
+{
+	return G.fp && !in->flow && in->op == RSX_FP_MOV && in->nsrc == 1 && in->src[0].type == RSX_FP_SRC_TEMP &&
+		   !in->src[0].half && !in->scale && !in->bx2;
+}
+
+/* The groups copies (FpTempCopy) write need an R register where their sources do, through chains of
+   copies. A copy whose source no write reaches keeps one. */
+static void CopyPrecision(FpWeb *w, const int *dstWeb, const int *srcWeb)
+{
+	int i, changed;
+
+	do {
+		changed = 0;
+		for(i = 0; i < G.nfucode; i++) {
+			int d, sg;
+
+			if(dstWeb[i] < 0 || !FpTempCopy(&G.fucode[i]) || G.fucode[i].prec)
+				continue;
+			d = WebFind(w, dstWeb[i]);
+			sg = srcWeb[i * 3] >= 0 ? WebFind(w, srcWeb[i * 3]) : -1;
+			if(!w[d].hBad && (sg < 0 || w[sg].hBad)) {
+				w[d].hBad = 1;
+				changed = 1;
+			}
+		}
+	} while(changed);
+}
+
 static void ReallocateTemps(void)
 {
 	enum { NREG = RSX_FP_MAX_TEMPS };
@@ -10525,7 +10557,7 @@ static void ReallocateTemps(void)
 	RsxFpInsn *saved, *orig;
 	char **savedLines, **origLines;
 	int nw = 0, n = G.nfucode, i, j, k, c, r, a, b, kill, changed, g, ng, *vn, *defWeb;
-	char buf[512], *l, *q, *toInput, *same, *dirty;
+	char buf[512], *l, *q, *same, *dirty;
 
 	for(i = 0; i < n; i++) {
 		in = &G.fucode[i];
@@ -10697,14 +10729,15 @@ static void ReallocateTemps(void)
 			w[cur[r][c]].end = i;
 			if(kill)
 				defWeb[i * 4 + c] = cur[r][c];
-			if(in->prec == 0)
-				w[cur[r][c]].hBad = 1;
+			if(in->prec == 0 && !in->halfOut && !FpTempCopy(in))
+				w[cur[r][c]].hBad = 1;		/* a copy: as its source (CopyPrecision) */
 			if(dstWeb[i] < 0)
 				dstWeb[i] = cur[r][c];
 			else
 				WebUnion(w, dstWeb[i], cur[r][c]);
 		}
 	}
+	CopyPrecision(w, dstWeb, srcWeb);
 	/* an output register holds one group, from its first write to the end of the program; a
 	   reserved register the program never writes is kept for all of it */
 	for(r = 0; r < NREG; r++) {
@@ -10775,7 +10808,6 @@ static void ReallocateTemps(void)
 		}
 		free(defs);
 	}
-	toInput = (char *) calloc(n * 3 + 1, 1);		/* sources now reading the input: listing */
 	/* an instruction reading no other input reads an input copy's input itself, unless another
 	   write to the copy's register may come first; a copy left without readers goes
 	   (RemoveSelfMoves). Writes in a branch join the copy's group: a reader such a write
@@ -10854,7 +10886,6 @@ static void ReallocateTemps(void)
 					rj->input = ci->input;
 					rj->noPersp = ci->noPersp;
 					srcWeb[j * 3 + k] = -1;
-					toInput[j * 3 + k] = 1;
 				}
 				(void) x;
 			}
@@ -10959,6 +10990,7 @@ static void ReallocateTemps(void)
 		w[g].hBad |= w[i].hBad;
 		w[g].shared |= w[i].shared;
 	}
+	CopyPrecision(w, dstWeb, srcWeb);		/* the groups now joined */
 	/* the order before scheduling, in case the groups then do not fit */
 	saved = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
 	savedLines = (char **) malloc((G.nlines + 1) * sizeof(char *));
@@ -11017,7 +11049,7 @@ static void ReallocateTemps(void)
 			memcpy(G.lines, origLines, G.nlines * sizeof(char *));
 			G.maxTemp = savedMaxTemp;
 			free(w); free(dstWeb); free(srcWeb); free(depth); free(order); free(killAt);
-			free(saved); free(savedLines); free(orig); free(origLines); free(toInput);
+			free(saved); free(savedLines); free(orig); free(origLines);
 			free(vn); free(defWeb); free(same); free(dirty);
 			return;
 		}
@@ -11075,9 +11107,11 @@ static void ReallocateTemps(void)
 			char *op = buf, tail[512];
 			int field = 0;
 
-			if(!toInput[i * 3 + k])
+			if(in->src[k].type != RSX_FP_SRC_INPUT)
 				continue;
-			/* source k is the text's operand k + 1: its register becomes f[name] */
+			/* source k is the text's operand k + 1: where it still names a register (a source now
+			   reading the input a copy held; the scheduler has moved the instructions since), that
+			   becomes f[name] */
 			while(*op && field < k + 1) {
 				if(*op++ == ',')
 					field++;
@@ -11109,7 +11143,7 @@ static void ReallocateTemps(void)
 								   RemoveSelfMoves */
 	}
 	free(w); free(dstWeb); free(srcWeb); free(depth); free(order); free(killAt);
-	free(saved); free(savedLines); free(orig); free(origLines); free(toInput);
+	free(saved); free(savedLines); free(orig); free(origLines);
 	free(vn); free(defWeb); free(same); free(dirty);
 }
 
@@ -12044,6 +12078,138 @@ static void ForwardMovesFp(void)
 	free(gone);
 }
 
+static int IsFpLookup(int op)
+{
+	return op == RSX_FP_TEX || op == RSX_FP_TXP || op == RSX_FP_TXB || op == RSX_FP_TXL || op == RSX_FP_TXD;
+}
+
+/* Fragment programs: rewrites the destination of instruction i's listing line from its register
+   and mask. */
+static void FpSetLineDst(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	char *line = G.lines[G.fline[i]], *a, *b, buf[256], m[8];
+	int c, k = 0;
+
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	for(b = a; *b && *b != ',' && *b != '(' && *b != ';'; b++)
+		;
+	if(in->mask != 15) {
+		m[k++] = '.';
+		for(c = 0; c < 4; c++)
+			if((in->mask >> c) & 1)
+				m[k++] = "xyzw"[c];
+	}
+	m[k] = '\0';
+	snprintf(buf, sizeof(buf), "%.*s%c%d%s%s", (int) (a - line), line, in->dstHalf ? 'H' : 'R', in->dst, m, b);
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/*
+ * Fragment programs: "TEX R1.xyz, ...; MOVH R2.xyz, R1" (a half vector of lookups: "half3x3 m =
+ * half3x3(h3tex2D(...).rgb, ...)") becomes "TEX R2.xyz, ..." where nothing else reads the lookup:
+ * the lookup may then write an H register (halfOut), as the reference compiler's "TEXR H0.xyz",
+ * which rounds as the copy did. Where register allocation keeps it in an R register, it is only
+ * more exact.
+ */
+static void LookupsIntoHalvesFp(void)
+{
+	int n = G.nfucode, i, j, t, k, c, p, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i];
+		int r, ok = 1;
+
+		if(x->flow || !IsFpLookup(x->op) || x->dst == RSX_FP_NO_DST || x->dstHalf || x->cond != RSX_FP_COND_TR ||
+		   x->ccUpdate || x->sat || x->scale || x->bx2 || x->halfOut || G.fline[i] < 0 ||
+		   x->dst >= FP_LIVE_REGS || ((G.reserved >> x->dst) & 1))
+			continue;
+		r = x->dst;
+		/* its one reader, in the same straight run */
+		for(j = i + 1; j < n && ok; j++) {
+			const RsxFpInsn *q = &G.fucode[j];
+			int reads = 0;
+
+			if(q->flow || gone[j]) {
+				ok = !q->flow;
+				continue;
+			}
+			for(k = 0; k < q->nsrc; k++) {
+				int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask);
+
+				if(q->src[k].type == RSX_FP_SRC_TEMP && FpRegOf(q->src[k].index, q->src[k].half) == r)
+					for(p = 0; p < 4; p++)
+						if((pos >> p) & 1)
+							reads |= 1 << (q->src[k].half ? (q->src[k].index & 1) * 2 + (q->src[k].swz[p] >> 1) : q->src[k].swz[p]);
+			}
+			if(reads & x->mask)
+				break;
+			for(c = 0; c < 4; c++)
+				if(((x->mask >> c) & 1) && FpWritesReg(j, r, c))
+					ok = 0;
+		}
+		if(!ok || j == n)
+			continue;
+		{
+			RsxFpInsn *m = &G.fucode[j];
+			const RsxFpSrc *s = &m->src[0];
+			int d = m->dst;
+
+			if(m->op != RSX_FP_MOV || m->nsrc != 1 || m->prec != 1 || m->dstHalf || m->cond != RSX_FP_COND_TR ||
+			   m->ccUpdate || m->sat || m->scale || m->bx2 || d == RSX_FP_NO_DST || d == r || d >= FP_LIVE_REGS ||
+			   ((G.reserved >> d) & 1) || s->type != RSX_FP_SRC_TEMP || s->half || s->index != r || s->neg ||
+			   s->abs || (m->mask & ~x->mask) || G.fline[j] < 0)
+				continue;
+			for(c = 0; c < 4; c++)
+				if(((m->mask >> c) & 1) && s->swz[c] != c)
+					break;
+			if(c < 4)
+				continue;
+			/* the lookup's other elements and the copy read nothing after; nothing reads or writes
+			   the copy's elements between the two */
+			for(c = 0; c < 4; c++)
+				if(((x->mask >> c) & 1) && FP_LIVE_BIT(lo + j * FP_LIVE_WORDS, r * 4 + c))
+					ok = 0;
+			for(c = 0; c < 4; c++)
+				if(((x->mask & ~m->mask) >> c) & 1 && FP_LIVE_BIT(lo + i * FP_LIVE_WORDS, r * 4 + c))
+					ok = 0;
+			for(t = i + 1; t < j && ok; t++) {
+				const RsxFpInsn *q = &G.fucode[t];
+
+				if(gone[t])
+					continue;
+				for(c = 0; c < 4; c++)
+					if(((m->mask >> c) & 1) && (FpWritesReg(t, d, c) || FpReadsReg(t, d, c)))
+						ok = 0;
+				if(q->flow)
+					ok = 0;
+			}
+			if(!ok)
+				continue;
+			x->dst = d;
+			x->mask = m->mask;
+			x->halfOut = 1;
+			FpSetLineDst(i);
+			gone[j] = 1;
+			any = 1;
+			FpLiveness(lv, lo);
+		}
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(gone);
+}
+
 /*
  * Fragment programs: results nothing reads. An instruction that sets the condition register and
  * whose register result is dead writes the condition register alone ("MAXC R5.x" to "MAXC
@@ -12618,6 +12784,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		FoldZeroComparesFp();
 		ForwardMovesFp();
 		DropDeadResultsFp();
+		LookupsIntoHalvesFp();
 		ReallocateTemps();
 		RemoveSelfMoves();
 		PackScalarsFp();

@@ -78,6 +78,8 @@ typedef struct RsxFpInsn {
 	int input;					/* input register read by an RSX_FP_SRC_INPUT source */
 	int noPersp;				/* the input read without perspective correction (g[]) */
 	int texUnit;
+	int halfOut;				/* a lookup whose result may be rounded to half: it may write an H
+								   register (its precision stays R) */
 	int nsrc;
 	RsxFpSrc src[3];
 	int end;
