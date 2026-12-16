@@ -3,16 +3,46 @@
 
 #include <stdint.h>
 
-#define MARS_JQ_NAME_LEN_MAX				21
+#define MARS_JQ_NAME_LEN_MAX			21
+
+#define MARS_JQ_SPUS_MAX				8		/* modules one job queue runs on */
+
+#define MARS_JQ_DEPTH_MIN				16
+#define MARS_JQ_DEPTH_MAX				32768
+#define MARS_JQ_DEPTH_DEFAULT			256
+
+/*
+ * Jobs belong to one of 16 groups. A barrier names groups by a mask: jobs of those groups
+ * submitted after it start only once the jobs of those groups submitted before it finished.
+ * Jobs of other groups go on meanwhile.
+ */
+#define MARS_JQ_GROUPS					16
+#define MARS_JQ_GROUP_MASK_ALL			0xffff
+
+/* mars_jq_params.flags */
+#define MARS_JQ_FLAG_NONE				0x00
+#define MARS_JQ_FLAG_BUSY_WAIT			0x01	/* a module keeps its SPU while the queue is empty */
+
+/* flags of mars_jq_submit(), mars_jq_barrier() and mars_jq_invalidate() */
+#define MARS_JQ_SUBMIT_NONE				0x00
+#define MARS_JQ_SUBMIT_TRY				0x01	/* MARS_ERROR_BUSY at once when the queue is full */
+#define MARS_JQ_SUBMIT_EXCLUSIVE		0x02	/* the job runs alone on its SPU */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 struct mars_jq_id {
-    uint64_t mars_context_ea;
-    uint16_t workload_id;
-    uint8_t name[MARS_JQ_NAME_LEN_MAX + 1];
+	uint64_t mars_context_ea;
+	uint64_t jq_ea;
+};
+
+struct mars_jq_params {
+	uint32_t depth;				/* commands the queue holds: power of 2, 0 for the default */
+	uint8_t num_spus;			/* modules running jobs: 0 for every MPU of the context */
+	uint8_t priority;			/* workload priority of the modules */
+	uint8_t max_jobs_per_spu;	/* jobs a module takes ahead: 0 for the default */
+	uint8_t flags;				/* MARS_JQ_FLAG_* */
 };
 
 #ifdef __cplusplus

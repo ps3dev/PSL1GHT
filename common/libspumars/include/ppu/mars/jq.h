@@ -7,16 +7,116 @@
 #include <mars/context.h>
 #include <mars/error.h>
 #include <mars/jq_types.h>
+#include <mars/job_types.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-int mars_jq_create(struct mars_context *mars,struct mars_jq_id *id_ret,const char *name);
+/**
+ * \brief <b>[host]</b> Creates a job queue and starts the modules that run its jobs.
+ *
+ * Each of params->num_spus modules is a workload of the context: a module runs on one MPU at a
+ * time, so the jobs of a queue spread over as many MPUs as it has modules.
+ *
+ * \param[in] mars		- context to run the jobs in
+ * \param[out] id_ret		- the job queue's id
+ * \param[in] name		- name of up to MARS_JQ_NAME_LEN_MAX characters, or NULL
+ * \param[in] params		- queue parameters, or NULL for the defaults
+ * \return
+ *	MARS_SUCCESS		- the queue takes jobs
+ * \n	MARS_ERROR_NULL		- mars or id_ret is NULL
+ * \n	MARS_ERROR_PARAMS	- name too long, or a parameter out of range
+ * \n	MARS_ERROR_MEMORY	- not enough memory for the queue
+ * \n	MARS_ERROR_LIMIT	- no room in the workload queue for the modules
+ */
+int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
+		   const char *name, const struct mars_jq_params *params);
 
-int mars_jq_run(struct mars_jq_id *id);
+/**
+ * \brief <b>[host]</b> Lets the modules run the jobs left in the queue, ends them and frees it.
+ *
+ * Wait on the fences of the jobs first if their results are needed: destroy does not report
+ * them. No job may be submitted once destroy was called.
+ */
+int mars_jq_destroy(struct mars_jq_id *id);
 
-int mars_jq_wait(struct mars_jq_id *id);
+/**
+ * \brief <b>[host]</b> Submits a job.
+ *
+ * The descriptor and everything it names must stay unchanged until the job finished.
+ *
+ * \param[in] id		- the job queue
+ * \param[in] job		- job descriptor in main memory, MARS_JOB_ALIGN aligned
+ * \param[in] group		- the job's group, 0 to MARS_JQ_GROUPS - 1
+ * \param[in] fence_ea		- fence to count the job on, or 0
+ * \param[in] flags		- MARS_JQ_SUBMIT_*
+ * \return
+ *	MARS_SUCCESS		- the job is in the queue
+ * \n	MARS_ERROR_BUSY		- the queue is full and MARS_JQ_SUBMIT_TRY was given
+ * \n	MARS_ERROR_ALIGN	- the descriptor or the fence is not aligned
+ * \n	MARS_ERROR_FORMAT	- the descriptor's header is not valid
+ */
+int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
+		   uint8_t group, uint64_t fence_ea, uint32_t flags);
+
+/**
+ * \brief <b>[host]</b> Orders the jobs of the groups in group_mask.
+ *
+ * Jobs of those groups submitted after the barrier start only once all jobs of those groups
+ * submitted before it finished. Only MARS_JQ_SUBMIT_TRY applies to flags.
+ */
+int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t flags);
+
+/**
+ * \brief <b>[host]</b> Drops the programs and read-only data the modules cached.
+ *
+ * Jobs submitted after it load them from main memory again. Only MARS_JQ_SUBMIT_TRY applies to
+ * flags.
+ */
+int mars_jq_invalidate(const struct mars_jq_id *id, uint32_t flags);
+
+/**
+ * \brief <b>[host]</b> Creates a fence, which counts the jobs submitted with it.
+ */
+int mars_jq_fence_create(uint64_t *fence_ea_ret);
+
+/**
+ * \brief <b>[host]</b> Frees a fence. No job submitted with it may still run.
+ */
+int mars_jq_fence_destroy(uint64_t fence_ea);
+
+/**
+ * \brief <b>[host]</b> Waits until every job submitted with the fence so far finished.
+ */
+int mars_jq_fence_wait(uint64_t fence_ea);
+
+/**
+ * \brief <b>[host]</b> Like mars_jq_fence_wait(), but returns MARS_ERROR_BUSY at once while a job
+ * submitted with the fence has not finished.
+ */
+int mars_jq_fence_try_wait(uint64_t fence_ea);
+
+/**
+ * \brief <b>[host]</b> Makes a job program from a job's SPU ELF.
+ *
+ * The program's loadable segments are copied, so the ELF image may be freed afterwards. Put
+ * the returned address in the program_ea of the job descriptors that run it.
+ *
+ * \param[in] elf_image		- the job's ELF, linked from LS address 0
+ * \param[out] program_ea_ret	- the program
+ * \return
+ *	MARS_SUCCESS		- the program can run
+ * \n	MARS_ERROR_NULL		- elf_image or program_ea_ret is NULL
+ * \n	MARS_ERROR_FORMAT	- not an SPU ELF a job can run
+ * \n	MARS_ERROR_MEMORY	- not enough memory for the program
+ */
+int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret);
+
+/**
+ * \brief <b>[host]</b> Frees a job program. No job running it may still be in a queue.
+ */
+int mars_job_program_destroy(uint64_t program_ea);
 
 #ifdef __cplusplus
 	}

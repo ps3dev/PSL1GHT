@@ -3,37 +3,21 @@
 #include <mars/error.h>
 #include <mars/module.h>
 
-#include <sys/spu_printf.h>
-
 #include "jq_module.h"
 
-static struct mars_jq_context *jobQ;
+/* the module's workload context: the queue it runs and its bit in the idle mask */
+static struct mars_jq_context *context;
 
 extern void jq_exit(void);
 
-static uint32_t get_ticks(void)
-{
-    return mars_module_get_ticks();
-}
-
-static struct mars_jq_context* get_jobQ(void)
-{
-    return (struct mars_jq_context*)mars_module_get_workload();
-}
-
-static struct mars_jq_module_syscalls jq_module_syscalls =
-{
-    get_ticks,
-    get_jobQ
-};
-
+/*
+ * Not taking jobs yet: the module finishes at once, so that mars_jq_create() and
+ * mars_jq_destroy() can be exercised before the job pipeline exists.
+ */
 void __module_main(void)
 {
-    spu_printf("jq module main\n");
+	context = (struct mars_jq_context *)mars_module_get_workload();
+	(void)context;
 
-    jobQ = get_jobQ();
-
-    spu_printf("jq workload id: %04x\n", jobQ->id.workload_id);
-
-    jq_exit();
+	jq_exit();
 }
