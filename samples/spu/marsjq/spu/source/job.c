@@ -172,10 +172,14 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 
 		for (p = 0; p < n; p++)
 			scratch[p] = pattern;
-		report->sp = (uint32_t)__builtin_frame_address(0);
+		/* the stack pointer itself: GCC's frame address lies 32 bytes above it */
+		__asm__ volatile ("ori %0, $1, 0" : "=r" (report->sp));
+		report->chain = *(const uint32_t *)report->sp;
 		report->used = stack_use(params->arg);
 		report->scratch_ok = all_are(scratch, n, pattern);
 		report->ro_ok = all_are(ro0, 1, ro_was);
+		/* ro_was is read once the job's own frame is written: the host knows what ro[0] held */
+		*(vec_uint4 *)report->ro_word = ro0[0];
 		report->scratch_end = (uint32_t)env->scratch + job->header.scratch_size;
 		report->ro_low = (uint32_t)env->ro[0];
 		mfc_put(report, params->out_ea, sizeof(*report), env->dma_tag, 0, 0);

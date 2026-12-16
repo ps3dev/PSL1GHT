@@ -13,8 +13,9 @@
 
 /*
  * Options the tests of main.c leave out: jobs that compute in place, jobs with several inputs,
- * read-only entries beyond the first and their cache, and a stack of a size of the job's own;
- * queues on fewer SPUs than the context has, and queues whose modules busy-wait.
+ * read-only entries beyond the first and their cache, a queue made where one was, and a stack
+ * of a size of the job's own; queues on fewer SPUs than the context has, and queues whose
+ * modules busy-wait.
  */
 
 static void pass_or_fail(const char *what, uint32_t bad)
@@ -186,14 +187,23 @@ static void test_gather(void)
  * keep entries from the top of LS down while they and those above them stay the same, so the
  * sets come in an order that keeps some, drops some, adds and swaps:
  *
- *   A B C D, A B C D again, A B, A B E D twice, D C B A, C alone, A B C D
+ *   A B C D, A B C D again, A B, A B C D, A B E D twice, D C B A, C alone, F alone, B alone
+ *
+ * A B C D right after A B finds C and D where the stack of A B lay. A B E D right after A B C D
+ * keeps D at its address in main memory, but E above it is smaller than C, so D lies higher.
+ * F is the first KB of B: B after F has F's address but is larger. The cycle goes on to the
+ * next one's A B C D. On 1 SPU the jobs run in this order; on every SPU, in whatever order
+ * each module takes them.
  */
-#define RO_BUFS			5
-#define RO_SETS			8
+#define RO_BUFS			6
+#define RO_SETS			10
 #define RO_CYCLES		6
 #define RO_JOBS			(RO_SETS * RO_CYCLES)
 
-static const uint32_t ro_size[RO_BUFS] = { 16, 4096, 32768, 1024, 2048 };	/* A to E */
+/* A to F: F is B's first KB, at B's address */
+static const uint32_t ro_size[RO_BUFS] = { 16, 4096, 32768, 1024, 2048, 1024 };
+#define RO_F			5
+#define RO_F_OF			1
 
 static const struct {
 	uint32_t num;
@@ -202,11 +212,13 @@ static const struct {
 	{ 4, { 0, 1, 2, 3 } },
 	{ 4, { 0, 1, 2, 3 } },
 	{ 2, { 0, 1 } },
+	{ 4, { 0, 1, 2, 3 } },
 	{ 4, { 0, 1, 4, 3 } },
 	{ 4, { 0, 1, 4, 3 } },
 	{ 4, { 3, 2, 1, 0 } },
 	{ 1, { 2 } },
-	{ 4, { 0, 1, 2, 3 } },
+	{ 1, { RO_F } },
+	{ 1, { 1 } },
 };
 
 /* what is wrong with the report of a job of set s, or NULL */
@@ -260,6 +272,10 @@ static void test_ro_cache(void)
 
 	memset(in, 0, 128);
 	for (b = 0; b < RO_BUFS; b++) {
+		if (b == RO_F) {
+			bufs[b] = bufs[RO_F_OF];
+			continue;
+		}
 		bufs[b] = memalign(128, ro_size[b]);
 		for (k = 0; k < ro_size[b] / sizeof(uint32_t); k++)
 			bufs[b][k] = ((b + 1) << 24) ^ (k * 2654435761u);
@@ -317,9 +333,101 @@ static void test_ro_cache(void)
 
 	mars_jq_fence_destroy(fence);
 	for (b = 0; b < RO_BUFS; b++)
-		free(bufs[b]);
+		if (b != RO_F)
+			free(bufs[b]);
 	free(jobs);
 	free(reports);
+	free(in);
+}
+
+/*
+ * A queue made where a destroyed one was finds nothing its modules held: its jobs read their
+ * read-only entry, of the same address and size, after the host changed it in between. The
+ * first queue's jobs run on every SPU, so each module that ran one holds the old entry.
+ */
+#define REUSE_WORDS		1024
+
+static void reuse_run(const char *what, const struct mars_jq_id *jq, struct jqtest_job *jobs,
+		      struct jqtest_ro_report *reports, const uint32_t *ro, uint64_t fence)
+{
+	uint32_t j, bad = 0;
+
+	memset(reports, 0, NUM_JOBS * sizeof(*reports));
+	for (j = 0; j < NUM_JOBS; j++)
+		CHECK(mars_jq_submit(jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	CHECK(mars_jq_fence_wait(fence));
+
+	for (j = 0; j < NUM_JOBS; j++) {
+		const struct jqtest_ro_entry *entry = &reports[j].entry[0];
+
+		if (reports[j].num_ro != 1 || entry->first != ro[0] ||
+		    entry->last != ro[REUSE_WORDS - 1] ||
+		    entry->sum != jqtest_ro_sum(ro, REUSE_WORDS)) {
+			if (!bad)
+				printf("  FAIL %s: job %u read 0x%08x, not 0x%08x\n", what, j,
+				       entry->first, ro[0]);
+			bad++;
+		}
+	}
+	pass_or_fail(what, bad);
+}
+
+static void test_queue_reuse(void)
+{
+	uint32_t j, k, *in = memalign(128, 128);
+	uint32_t *ro = memalign(128, REUSE_WORDS * sizeof(uint32_t));
+	struct jqtest_ro_report *reports = memalign(128, NUM_JOBS * sizeof(*reports));
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
+	struct mars_jq_id jq;
+	uint64_t fence, first_ea;
+
+	memset(in, 0, 128);
+	for (k = 0; k < REUSE_WORDS; k++)
+		ro[k] = 0x11000000 ^ (k * 2654435761u);
+
+	for (j = 0; j < NUM_JOBS; j++) {
+		struct jqtest_job *job = &jobs[j];
+		struct jqtest_params *params;
+
+		memset(job, 0, sizeof(*job));
+		job->header.program_ea = program;
+		job->header.size = sizeof(*job);
+		job->header.dma_ea_high = (uint32_t)(mars_ptr_to_ea(in) >> 32);
+		job->header.num_in = 1;
+		job->header.num_ro = 1;
+		job->header.in_size = 16;
+		job->header.out_size = sizeof(*reports);
+		mars_job_dma_set(&MARS_JOB_DMA(job)[0], 16, mars_ptr_to_ea(in));
+		mars_job_dma_set(&MARS_JOB_DMA(job)[1], REUSE_WORDS * sizeof(uint32_t),
+				 mars_ptr_to_ea(ro));
+
+		params = MARS_JOB_USER_DATA(job);
+		params->out_ea = mars_ptr_to_ea(&reports[j]);
+		params->copy = JQTEST_RO_CHECK;
+		params->passes = 1;
+	}
+
+	CHECK(mars_jq_fence_create(&fence));
+	CHECK(mars_jq_create(mars, &jq, "reuse 1", NULL));
+	reuse_run("a queue before one made where it was", &jq, jobs, reports, ro, fence);
+	first_ea = jq.jq_ea;
+	CHECK(mars_jq_destroy(&jq));
+
+	for (k = 0; k < REUSE_WORDS; k++)
+		ro[k] = 0x22000000 ^ (k * 2654435761u);
+
+	/* the allocator hands the freed block out again: nothing else was allocated meanwhile */
+	CHECK(mars_jq_create(mars, &jq, "reuse 2", NULL));
+	if (jq.jq_ea == first_ea)
+		reuse_run("a queue made where one was", &jq, jobs, reports, ro, fence);
+	else
+		printf("  ..   a queue made where one was: made elsewhere, not checked\n");
+	CHECK(mars_jq_destroy(&jq));
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(reports);
+	free(ro);
 	free(in);
 }
 
@@ -387,11 +495,15 @@ static void test_stack(void)
 
 		if (!report->scratch_ok)
 			wrong = "the stack ran into scratch";
-		else if (!report->ro_ok)
+		else if (!report->ro_ok || report->ro_word[0] != ro->scale ||
+			 report->ro_word[1] != ro->pad[0] || report->ro_word[2] != ro->pad[1] ||
+			 report->ro_word[3] != ro->pad[2])
 			wrong = "the stack ran into ro";
 		else if (report->used != runs[k].use)
 			wrong = "the stack did not hold what the job put on it";
-		else if (report->sp >= report->ro_low || report->sp < report->ro_low - stack)
+		/* the frame it was called with, 32 bytes, holds the job's link register */
+		else if (report->sp >= report->ro_low || report->sp < report->ro_low - stack ||
+			 report->chain + 32 > report->ro_low || report->chain <= report->sp)
 			wrong = "the stack pointer lay outside the stack";
 		else if (report->ro_low - stack < report->scratch_end)
 			wrong = "scratch reaches into the stack";
@@ -679,5 +791,6 @@ void test_paths(void)
 	test_inout();
 	test_gather();
 	test_ro_cache();
+	test_queue_reuse();
 	test_stack();
 }

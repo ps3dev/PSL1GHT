@@ -537,6 +537,17 @@ static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 	expect("refuses a job too large for LS",
 	       mars_jq_submit(jq, (struct mars_job *)job, 0, 0, 0), MARS_ERROR_LIMIT);
 
+	/*
+	 * Scratch that leaves 64 KB of LS beside the job's program, buffers and ro, less the
+	 * program: it fits with the default stack, not with a stack of 64 KB.
+	 */
+	job_init(job, words, words, ro, 0);
+	job->header.stack_size = 0x10000;
+	job->header.scratch_size = MARS_JOB_LS_MAX - 0x10000 -
+				   2 * JQTEST_WORDS * sizeof(uint32_t) - 128;
+	expect("refuses a job whose stack does not fit",
+	       mars_jq_submit(jq, (struct mars_job *)job, 0, 0, 0), MARS_ERROR_LIMIT);
+
 	job_init(job, words, words, ro, 0);
 	MARS_JOB_DMA(job)[0].size = 20;
 	expect("refuses an input not a multiple of 16",

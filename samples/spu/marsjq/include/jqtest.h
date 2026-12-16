@@ -82,7 +82,9 @@ struct jqtest_stack {
 	uint32_t used;			/* the stack bytes the job used, as it counted them */
 	uint32_t scratch_end;	/* LS address past scratch */
 	uint32_t ro_low;		/* LS address of ro[0], the lowest entry */
-	uint32_t pad[2];
+	uint32_t chain;			/* the back chain of its frame: the stack pointer it was called with */
+	uint32_t pad;
+	uint32_t ro_word[4];	/* ro[0]'s first 16 bytes once the job used its stack */
 } __attribute__((aligned(16)));
 
 /* what a JQTEST_RELOC job puts to out_ea */

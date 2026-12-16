@@ -152,7 +152,7 @@ buffers and the DMA tags of other jobs.
 | File | Tests |
 |---|---|
 | `source/main.c` | jobs fanned out over every SPU; barriers; invalidation; two programs in turn; a job that leaves room for one buffer slot only; what submit refuses; a full queue; exclusive jobs; a queue waiting at a barrier beside another; speed on one SPU with and without prefetch; how bursts of jobs spread over the SPUs |
-| `source/paths.c` | jobs computing in place; four inputs; read-only entries and their cache; a stack of the job's own size; a queue on fewer SPUs than the context has; busy-waiting modules; more jobs of a group than its counters reach |
+| `source/paths.c` | jobs computing in place; four inputs; read-only entries and their cache; a queue made where a destroyed one was; a stack of the job's own size; a queue on fewer SPUs than the context has; busy-waiting modules; more jobs of a group than its counters reach |
 | `source/reloc.c` | jobs whose text and initialized data hold addresses, of two programs in turn; programs that cannot be relocated |
 | `source/threads.c` | several threads submitting to one queue and asleep on one fence; destroying a queue that still has jobs queued, or waiting at a barrier |
 | `spu/source/job.c` | the job all of them run, in a mode each test picks |
