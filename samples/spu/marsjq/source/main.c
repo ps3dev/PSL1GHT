@@ -489,6 +489,81 @@ static void test_exclusive(struct jqtest_ro *ro)
 	free(in);
 }
 
+/*
+ * Two queues on the same SPUs. The jobs of queue A wait at a barrier behind a job that holds its
+ * SPU until the host lets go, on every SPU queue A has; queue B's jobs must run meanwhile, on the
+ * SPUs A's waiting modules left. Then the host lets go, and A's jobs run.
+ */
+static void test_shared(struct jqtest_ro *ro)
+{
+	struct mars_jq_params params_b = { 0, 1, 0, 0, MARS_JQ_FLAG_NONE };
+	struct mars_jq_id a, b;
+	uint32_t j, bytes = NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t);
+	uint32_t *in = words_alloc(NUM_JOBS), *out_a = words_alloc(NUM_JOBS);
+	uint32_t *out_b = words_alloc(NUM_JOBS), *release = memalign(128, 128);
+	struct mars_job256 *jobs_a = jobs_alloc(NUM_JOBS), *jobs_b = jobs_alloc(NUM_JOBS);
+	struct mars_job256 *hold = jobs_alloc(1);
+	uint64_t fence_a, fence_b;
+	s64 start;
+	int ran;
+
+	fill(in, NUM_JOBS, 41);
+	memset(out_a, 0, bytes);
+	memset(out_b, 0, bytes);
+	memset(release, 0, 128);
+	ro->scale = 43;
+
+	CHECK(mars_jq_create(mars, &a, "shared a", NULL));
+	CHECK(mars_jq_create(mars, &b, "shared b", &params_b));
+	CHECK(mars_jq_fence_create(&fence_a));
+	CHECK(mars_jq_fence_create(&fence_b));
+
+	job_init(hold, in, release, ro, 0);
+	((struct jqtest_params *)MARS_JOB_USER_DATA(hold))->copy = JQTEST_HOLD;
+	CHECK(mars_jq_submit(&a, (struct mars_job *)hold, 1, fence_a, 0));
+	CHECK(mars_jq_barrier(&a, 1 << 1, 0));
+	for (j = 0; j < NUM_JOBS; j++) {
+		job_init(&jobs_a[j], in + j * JQTEST_WORDS, out_a + j * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&a, (struct mars_job *)&jobs_a[j], 1, fence_a, 0));
+	}
+
+	for (j = 0; j < NUM_JOBS; j++) {
+		job_init(&jobs_b[j], in + j * JQTEST_WORDS, out_b + j * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&b, (struct mars_job *)&jobs_b[j], 0, fence_b, 0));
+	}
+
+	/* 2 s for queue B, then queue A is let go either way */
+	start = sysGetSystemTime();
+	while (!(ran = mars_jq_fence_try_wait(fence_b) == MARS_SUCCESS) &&
+	       sysGetSystemTime() - start < 2000000)
+		;
+	__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
+
+	CHECK(mars_jq_fence_wait(fence_a));
+	CHECK(mars_jq_fence_wait(fence_b));
+	CHECK(mars_jq_destroy(&b));
+	CHECK(mars_jq_destroy(&a));
+
+	if (ran)
+		printf("  ok   queue B ran while queue A waited at a barrier\n");
+	else {
+		printf("  FAIL queue B did not run while queue A waited at a barrier\n");
+		failures++;
+	}
+	verify("queue A after its barrier", in, out_a, NUM_JOBS, 43, 0);
+	verify("queue B", in, out_b, NUM_JOBS, 43, 0);
+
+	mars_jq_fence_destroy(fence_b);
+	mars_jq_fence_destroy(fence_a);
+	free(hold);
+	free(jobs_b);
+	free(jobs_a);
+	free(release);
+	free(out_b);
+	free(out_a);
+	free(in);
+}
+
 /* what submit refuses */
 static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
@@ -520,7 +595,7 @@ int main(int argc, char *argv[])
 	 * Modules keep read-only data loaded by address until mars_jq_invalidate(), so each test
 	 * has entries of its own, and only test_invalidate changes one it used before.
 	 */
-	struct jqtest_ro *ro = memalign(128, 10 * sizeof(struct jqtest_ro));
+	struct jqtest_ro *ro = memalign(128, 11 * sizeof(struct jqtest_ro));
 	int ret;
 
 	printf("MARS job queue sample start\n");
@@ -562,6 +637,7 @@ int main(int argc, char *argv[])
 
 	test_full(&ro[5]);
 	test_exclusive(&ro[9]);
+	test_shared(&ro[10]);
 	test_speed(&ro[8]);
 
 	mars_job_program_destroy(program2);

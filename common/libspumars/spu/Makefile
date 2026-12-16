@@ -153,8 +153,8 @@ $(JQMODULE).elf: $(OBJS_JQ)
 			   $(LIBPATHS) $(LIBS) -L$(LIBDIR) -lspumars -o $@
 	@end=$$(spu-readelf -lW $@ | awk '$$1 == "LOAD" { print $$3 " " $$6 }' | \
 		while read vaddr memsz; do echo $$(($$vaddr + $$memsz)); done | sort -n | tail -1); \
-	if [ $$end -gt $$((0x4d80)) ]; then \
-		echo "$(notdir $@) ends at $$(printf 0x%x $$end), past MARS_JQ_LS_META (0x4d80)"; \
+	if [ $$end -gt $$((0x5180)) ]; then \
+		echo "$(notdir $@) ends at $$(printf 0x%x $$end), past MARS_JQ_LS_META (0x5180)"; \
 		rm -f $@; exit 1; \
 	fi
 

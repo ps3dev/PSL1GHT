@@ -31,7 +31,7 @@ export TASK_LDFLAGS 	:= -Wl,-Ttext-segment=0x3a00 -Wl,--gc-sections -Wl,--local-
 
 # a job of a MARS job queue: linked to run from MARS_JOB_BASE_ADDR (mars/job_types.h), entered at
 # mars_job_main, without start files (the module zeroes bss and loads data for each run)
-export JOB_BASE			:= 0x5600
+export JOB_BASE			:= 0x5a00
 export JOB_CFLAGS		:= -Os -ffast-math -ftree-vectorize -funroll-loops -fschedule-insns
 export JOB_LDFLAGS 		:= -nostartfiles -Wl,-Ttext-segment=$(JOB_BASE) -Wl,--gc-sections \
 						   -Wl,--local-store=$(JOB_BASE):0x3FFFF \

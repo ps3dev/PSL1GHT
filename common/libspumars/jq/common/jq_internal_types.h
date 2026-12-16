@@ -24,7 +24,8 @@
  *   config	written once by mars_jq_create(), read by everyone
  *   tail	submitters claim commands here
  *   head	modules take commands here, and say when they are idle or the host waits for room
- *   group	jobs of each group that finished, for barriers
+ *   group	jobs of each group that finished, for barriers, and modules waiting for them
+ *   held	per module, the jobs it took and holds while it waits for a barrier off its SPU
  *
  * then the ring of depth commands.
  *
@@ -41,6 +42,12 @@
  * after a barrier cannot start before that, so done[g] reaching gate[g] means every job of g
  * before the barrier finished. The counters are 16-bit; the ring's depth keeps the jobs of a group
  * between a gate and done well below 32768.
+ *
+ * A module whose job waits for its gate watches done for a while, then leaves its SPU: in the
+ * update that reads done it sets its bit in waiting[g] and lowers wake_at[g] to its gate, and it
+ * keeps the jobs it holds in its held area. The module whose job brings done[g] to wake_at[g]
+ * clears waiting[g] in that update and signals those modules; one whose gate is still shut waits
+ * again.
  *
  * Idle modules: a module sets its bit in idle and then looks at the ring again before it waits
  * for its workload signal; a submitter stores a command and then, after a full barrier, takes the
@@ -102,7 +109,16 @@ struct mars_jq_head {
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq_group {
-	uint16_t done[MARS_JQ_GROUPS];	/* jobs of each group that finished */
+	uint16_t done[MARS_JQ_GROUPS];		/* jobs of each group that finished */
+	uint16_t wake_at[MARS_JQ_GROUPS];	/* lowest gate of a module waiting for the group */
+	uint8_t waiting[MARS_JQ_GROUPS];	/* bit per module waiting for the group off its SPU */
+} __attribute__((aligned(MARS_JQ_LINE_SIZE)));
+
+/* what a module keeps of its jobs while it waits off its SPU: its own layout */
+#define MARS_JQ_HELD_SIZE					256
+
+struct mars_jq_held {
+	uint8_t data[MARS_JQ_HELD_SIZE];
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq {
@@ -110,6 +126,7 @@ struct mars_jq {
 	struct mars_jq_tail tail;
 	struct mars_jq_head head;
 	struct mars_jq_group group;
+	struct mars_jq_held held[MARS_JQ_SPUS_MAX];
 } __attribute__((aligned(MARS_JQ_ALIGN)));
 
 #define MARS_JQ_FENCE_SIZE					128
@@ -175,8 +192,8 @@ struct mars_job_program {
  *   top	the job's read-only data, entry 0 highest
  */
 #define MARS_JQ_LS_MODULE_STACK_SIZE		0x400
-#define MARS_JQ_LS_META						0x4d80
-#define MARS_JQ_LS_JOB						0x4e00	/* 2 * MARS_JOB_SIZE_MAX bytes */
+#define MARS_JQ_LS_META						0x5180
+#define MARS_JQ_LS_JOB						0x5200	/* 2 * MARS_JOB_SIZE_MAX bytes */
 #define MARS_JQ_LS_TOP						0x40000
 
 #define MARS_JQ_LS_ALIGN					128
