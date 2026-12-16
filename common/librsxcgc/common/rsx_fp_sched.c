@@ -72,9 +72,14 @@ typedef struct Info {
 	int skip;				/* takes nothing (NOP) */
 	KeySet reads, writes;
 	unsigned long long regs;	/* R registers read (an H register counts as its R register) */
+	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
+	int lane;				/* LANE_Z, LANE_W: what costs a cycle on SCT of the last pass (Cost) */
 	int nalts;
 	Alt alt[4];
 } Info;
+
+#define LANE_Z 1		/* computes a full-precision z */
+#define LANE_W 2		/* reads the w of an interpolated input */
 
 static int IsLookup(int op)
 {
@@ -271,6 +276,21 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	}
 	if(in->cond != RSX_FP_COND_TR)
 		KeyAdd(&f->reads, CC_KEY);
+	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
+	if(in->op == RSX_FP_NRM || ((IsPerComponent(in->op) || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) &&
+								(mask & 4) && f->dreg >= 0 && !in->dstHalf && input != 'c'))
+		f->lane |= LANE_Z;
+	if(input == 'f' || input == 'g') {
+		for(k = 0; k < in->nsrc; k++) {
+			const RsxFpSrc *s = &in->src[k];
+			int pos = IsLookup(in->op) ? (in->op == RSX_FP_TEX || in->op == RSX_FP_TXD ? 3 : 15)
+									   : ReadPositions(in->op, k, mask);
+
+			for(p = 0; p < 4 && s->type == RSX_FP_SRC_INPUT; p++)
+				if((pos & (1 << p)) && s->swz[p] == 3)
+					f->lane |= LANE_W;
+		}
+	}
 	if(in->op != RSX_FP_KIL) {
 		if(in->ccUpdate)
 			KeyAdd(&f->writes, CC_KEY);
@@ -513,6 +533,73 @@ static int CountInfo(const Info *f, const int *order, int n)
 	passes = PassCount(&s);
 	free(s.pass);
 	return passes;
+}
+
+/*
+ * The cycles code takes: its passes, and where it ends the program, one more where the last pass
+ * computes a full-precision z on SCT, reads the w of an interpolated input on SCT, or has SCB read
+ * more than two registers counting R0 (the output). Which register the z goes to does not matter.
+ * A last instruction that RsxFpFinalFence puts behind a FENCB counts on SCB.
+ */
+static int Cost(const Info *f, const int *order, int n, int tail, unsigned long long outputs)
+{
+	Sched s;
+	Place pl, pb, *at = (Place *) malloc((n ? n : 1) * sizeof(Place));
+	int i, j, passes, extra = 0, prevPass = 0, lastI = -1;
+
+	SchedInit(&s);
+	for(i = 0; i < n; i++) {
+		const Info *g = &f[order ? order[i] : i];
+
+		at[i].n = 0;
+		at[i].pass = -1;
+		if(g->skip || !Find(&s, g, &pl))
+			continue;
+		prevPass = s.curPass;
+		lastI = i;
+		at[i] = pl;
+		Commit(&s, g, &pl);
+	}
+	passes = PassCount(&s);
+	if(tail && passes && lastI == n - 1) {
+		const Info *g = &f[order ? order[n - 1] : n - 1];
+		int p = passes - 1;
+
+		if(at[n - 1].out == SCT && at[n - 1].pass > prevPass && g->dreg >= 0 && ((outputs >> g->dreg) & 1)) {
+			/* placed again, behind a FENCB, from where it stood before */
+			Info onScb = *g;
+			int a;
+
+			onScb.nalts = 0;
+			for(a = 0; a < g->nalts; a++)
+				if(g->alt[a].out == SCB)
+					onScb.alt[onScb.nalts++] = g->alt[a];
+			free(s.pass);
+			SchedInit(&s);
+			for(i = 0; i < n - 1; i++)
+				if(at[i].pass >= 0)
+					Commit(&s, &f[order ? order[i] : i], &at[i]);
+			if(onScb.nalts && Find(&s, &onScb, &pb) && pb.pass == at[n - 1].pass)
+				at[n - 1] = pb;
+			Commit(&s, g, &at[n - 1]);
+		}
+		for(i = 0; i < n && !extra; i++) {
+			const Info *h = &f[order ? order[i] : i];
+			int sct = 0;
+
+			if(at[i].pass != p)
+				continue;
+			for(j = 0; j < at[i].n; j++)
+				sct |= at[i].unit[j] == SCT && !at[i].dp[j];
+			extra = sct && (((h->lane & LANE_Z) && (at[i].out == SCT || at[i].out == SRB)) ||
+							(h->lane & LANE_W));
+		}
+		if(!extra)
+			extra = BitCount(ScbFileOf(&s, p) | 1) > 2;
+	}
+	free(s.pass);
+	free(at);
+	return passes + extra;
 }
 
 /*
@@ -1137,9 +1224,9 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 	return ok;
 }
 
-/* The passes code[0..n-1] renamed by map takes in the order perm. */
+/* The cost of code[0..n-1] renamed by map in the order perm. */
 static int CountRenamed(const RsxFpInsn *code, int n, const unsigned char *map, const int *perm, RsxFpInsn *renamed,
-						Info *f)
+						Info *f, int tail, unsigned long long outputs)
 {
 	int i;
 
@@ -1148,7 +1235,55 @@ static int CountRenamed(const RsxFpInsn *code, int n, const unsigned char *map, 
 		RenameInsn(&renamed[i], map + i * NREGS);
 		Analyse(&renamed[i], &f[i]);
 	}
-	return CountInfo(f, perm, n);
+	return Cost(f, perm, n, tail, outputs);
+}
+
+#define MOVE_UP 16		/* the most places MoveUp moves an instruction up */
+
+/* Does j have to stay on the same side of i? */
+static int Ordered(const RsxFpInsn *code, const Info *f, int i, int j)
+{
+	return KeysMeet(&f[i].writes, &f[j].reads) || KeysMeet(&f[i].writes, &f[j].writes) ||
+		   KeysMeet(&f[i].reads, &f[j].writes) || (code[i].op == RSX_FP_KIL && code[j].op == RSX_FP_KIL) ||
+		   f[i].skip || f[j].skip;
+}
+
+/* Lowers the cost of the order perm by moving single instructions up (MOVE_UP places at most),
+   the best move each time. Returns the cost. */
+static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int cost, int tail,
+				  unsigned long long outputs)
+{
+	int *try_, round, q, p, k;
+
+	try_ = (int *) malloc(n * sizeof(int));
+	for(round = 0; round < 16; round++) {
+		int bestQ = -1, bestP = -1, best = cost;
+
+		for(q = 1; q < n; q++) {
+			for(p = q - 1; p >= 0 && p >= q - MOVE_UP; p--) {
+				int c;
+
+				if(Ordered(code, f, perm[p], perm[q]))
+					break;
+				for(k = 0; k < n; k++)
+					try_[k] = k < p || k > q ? perm[k] : k == p ? perm[q] : perm[k - 1];
+				c = Cost(f, try_, n, tail, outputs);
+				if(c < best) {
+					best = c;
+					bestQ = q;
+					bestP = p;
+				}
+			}
+		}
+		if(bestQ < 0)
+			break;
+		k = perm[bestQ];
+		memmove(perm + bestP + 1, perm + bestP, (bestQ - bestP) * sizeof(int));
+		perm[bestP] = k;
+		cost = best;
+	}
+	free(try_);
+	return cost;
 }
 
 int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
@@ -1158,7 +1293,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	Info *f;
 	KeySet liveOut;
 	Segment *seg;
-	int m = b - a, i, base, result = 0, *perm2, *segOf, *color, nseg;
+	int m = b - a, i, base, result = 0, *perm2, *segOf, *color, nseg, tail = b == n;
 
 	if(m < 3 || nregs > NREGS)
 		return 0;
@@ -1173,11 +1308,11 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	f = (Info *) malloc(m * sizeof(Info));
 	for(i = 0; i < m; i++)
 		Analyse(&code[i], &f[i]);
-	base = CountInfo(f, NULL, m);
+	base = Cost(f, NULL, m, tail, fixed);
 	perm2 = (int *) malloc(m * sizeof(int));
 	ListSchedule(code, f, m, perm2);
-	if(CountInfo(f, perm2, m) < base) {
-		base = CountInfo(f, perm2, m);
+	if(Cost(f, perm2, m, tail, fixed) < base) {
+		base = Cost(f, perm2, m, tail, fixed);
 		memcpy(perm, perm2, m * sizeof(int));
 		result = 1;
 	}
@@ -1190,10 +1325,23 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	nseg = FindSegments(code, m, nregs, fixed, &liveOut, seg, segOf);
 	if(ScheduleRenaming(code, m, nregs, fixed, seg, nseg, segOf, perm2, color)) {
 		SegmentMap(m, segOf, color, map);
-		if(CountRenamed(code, m, map, perm2, renamed, f) < base) {
+		if(CountRenamed(code, m, map, perm2, renamed, f, tail, fixed) < base) {
+			base = Cost(f, perm2, m, tail, fixed);
 			memcpy(code, renamed, m * sizeof(RsxFpInsn));
 			memcpy(perm, perm2, m * sizeof(int));
 			result = 2;
+		}
+	}
+	/* where the stretch ends the program, single moves: for the last pass's extra cycle, and for
+	   passes the order leaves (elsewhere they cost about as much as they save) */
+	if(tail) {
+		for(i = 0; i < m; i++)
+			Analyse(&code[i], &f[i]);
+		memcpy(perm2, perm, m * sizeof(int));
+		if(MoveUp(code, f, m, perm2, base, tail, fixed) < base) {
+			memcpy(perm, perm2, m * sizeof(int));
+			if(!result)
+				result = 1;
 		}
 	}
 	free(seg);

@@ -15,12 +15,13 @@
 int RsxFpCountPasses(const RsxFpInsn *code, int n);
 
 /*
- * Orders instructions a..b-1 of a program of n (a straight-line stretch) for fewer passes. An
+ * Orders instructions a..b-1 of a program of n (a straight-line stretch) for fewer cycles: fewer
+ * passes, and where the stretch ends the program, no extra cycle for the last pass. An
  * instruction stays after the earlier ones touching the same value in a register (each 16-bit part
  * of a register on its own) or the condition register, and a kill after the kills before it;
  * values move to other registers below nregs where that frees the order, but those live into or
  * out of the stretch, and any in a register of fixed (outputs), keep theirs. Returns 0 if the
- * stretch stays as it is (the model gives no order fewer passes); 1 if perm gives a new order
+ * stretch stays as it is (the model gives no order fewer cycles); 1 if perm gives a new order
  * (perm[i]: the instruction that goes i-th); 2 if the registers changed as well: the instructions
  * are renamed in place, in their old order, to go in the order perm gives, and
  * map[i * RSX_FP_SCHED_NREGS + r] is the register that R register r (H registers: the R register
