@@ -74,12 +74,15 @@ typedef struct Info {
 	unsigned long long regs;	/* R registers read (an H register counts as its R register) */
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
 	int lane;				/* LANE_Z, LANE_W: what costs a cycle on SCT of the last pass (Cost) */
+	int cc;					/* sets the condition register */
 	int nalts;
 	Alt alt[4];
 } Info;
 
 #define LANE_Z 1		/* computes a full-precision z */
 #define LANE_W 2		/* reads the w of an interpolated input */
+
+#define TAIL_BRANCH 2	/* Cost's tail: the code ends before a branch on the condition register */
 
 static int IsLookup(int op)
 {
@@ -259,6 +262,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		f->skip = 1;
 		return;
 	}
+	f->cc = in->ccUpdate;
 	mask = in->op == RSX_FP_KIL ? 15 : in->mask;
 	for(k = 0; k < in->nsrc; k++) {
 		const RsxFpSrc *s = &in->src[k];
@@ -549,6 +553,9 @@ static int CountInfo(const Info *f, const int *order, int n)
  * computes a full-precision z on SCT, reads the w of an interpolated input on SCT, or has SCB read
  * more than two registers counting R0 (the output). Which register the z goes to does not matter.
  * A last instruction that RsxFpFinalFence puts behind a FENCB counts on SCB.
+ *
+ * Where code ends before a branch on the condition register (tail TAIL_BRANCH), one more where the
+ * last pass sets the condition register on SCT: the branch then waits a pass longer than for SCB.
  */
 static int Cost(const Info *f, const int *order, int n, int tail, unsigned long long outputs)
 {
@@ -570,7 +577,16 @@ static int Cost(const Info *f, const int *order, int n, int tail, unsigned long 
 		Commit(&s, g, &pl);
 	}
 	passes = PassCount(&s);
-	if(tail && passes && lastI == n - 1) {
+	if(tail == TAIL_BRANCH) {
+		for(i = n - 1; i >= 0 && !extra; i--) {
+			const Info *h = &f[order ? order[i] : i];
+
+			if(at[i].pass < 0 || !h->cc)
+				continue;
+			extra = at[i].pass == passes - 1 && at[i].out == SCT;
+			break;
+		}
+	} else if(tail && passes && lastI == n - 1) {
 		const Info *g = &f[order ? order[n - 1] : n - 1];
 		int p = passes - 1;
 
@@ -1308,6 +1324,10 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	KeySet liveOut;
 	Segment *seg;
 	int m = b - a, i, base, result = 0, *perm2, *segOf, *color, nseg, tail = b == n;
+
+	if(b < n && prog[b].flow && prog[b].cond != RSX_FP_COND_TR &&
+	   (prog[b].op == RSX_FP_BRK || prog[b].op == RSX_FP_IFE || prog[b].op == RSX_FP_RET || prog[b].op == RSX_FP_CAL))
+		tail = TAIL_BRANCH;
 
 	if(m < 3 || nregs > NREGS)
 		return 0;
