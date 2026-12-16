@@ -77,7 +77,7 @@ install: all
 	@cp -frv $(CURDIR)/lib/ppu/*.a $(PSL1GHT)/ppu/lib
 
 #---------------------------------------------------------------------------------
-$(LIBRARY).a: sprx.o sysutil_wrapper.o
+$(LIBRARY).a: sprx.o cellGame.o sceNpTrophy.o sysutil_wrapper.o
 #---------------------------------------------------------------------------------
 
 .PHONY: lib ppu install
@@ -92,6 +92,19 @@ libexport.o: libexport.c
 
 sprx.o: exports.o libexport.o
 		@$(LD) -r exports.o libexport.o -o $@
+
+# Functions of other PRX libraries: an import record each, in the same
+# archive (<lib>/config.h and <lib>/exports.h).  cellGame: the game utility
+# (sysutil/game.h); sceNpTrophy: trophies (sysutil/trophy.h).
+SUBLIBS		:=	cellGame sceNpTrophy
+
+$(addsuffix .o,$(SUBLIBS)): %.o: $(BASEDIR)/%/exports.h $(BASEDIR)/%/config.h $(BASEDIR)/../common/exports.S $(BASEDIR)/../common/libexport.c
+	@echo $*
+	@$(CC) $(MACHDEP) -mregnames -mcpu=cell -D__ASSEMBLY__ -Wa,-mcell -iquote $(BASEDIR)/$* -I$(BASEDIR)/../../include \
+		-c $(BASEDIR)/../common/exports.S -o $*-exports.o
+	@$(CC) -iquote $(BASEDIR)/$* -I$(BASEDIR)/../../include -S -m32 $(BASEDIR)/../common/libexport.c -o $*-libexport.S
+	@$(CC) -c $*-libexport.S -o $*-libexport.o
+	@$(LD) -r $*-exports.o $*-libexport.o -o $@
 #---------------------------------------------------------------------------------
 clean:
 #---------------------------------------------------------------------------------
