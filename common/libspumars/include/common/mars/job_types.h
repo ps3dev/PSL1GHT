@@ -27,9 +27,11 @@
 #define MARS_JOB_BASE_ADDR			0x5400	/* LS address job programs are linked to run from */
 #define MARS_JOB_STACK_SIZE_DEFAULT	0x2000
 
-/* tag of the job's output DMA, which the module waits for after the job returned: tags 29 to
- * 31 belong to the module and kernel, the job may use any other */
+/* first of the two tags of jobs' output DMA (mars_job_env.dma_tag), which the module waits for
+ * after the job returned: these and tags 29 to 31 belong to the module and kernel, the job may use
+ * any other */
 #define MARS_JOB_DMA_TAG			1
+#define MARS_JOB_DMA_TAGS			2
 
 /* job header flags */
 #define MARS_JOB_FLAG_NONE			0x0

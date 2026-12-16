@@ -25,8 +25,10 @@ extern "C" {
  * run.
  *
  * A job returns its results by DMA put from in or out on dma_tag. The module waits for that tag
- * before it reuses the buffers, so the job need not; DMA on any other tag must be finished
- * before the job returns. Tags 29 to 31 belong to the module and kernel.
+ * before it reuses the buffers, so the job need not: the output goes out while the next job runs,
+ * and the job counts as finished once it is in main memory. DMA on any other tag must be finished
+ * before the job returns. dma_tag is one of MARS_JOB_DMA_TAGS from MARS_JOB_DMA_TAG; those and
+ * tags 29 to 31 belong to the module and kernel.
  */
 struct mars_job_env {
 	void *in;

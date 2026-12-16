@@ -8,7 +8,7 @@
 
 #include "jq_module.h"
 
-/* tags of the module's own loads: the kernel has 31, the job MARS_JOB_DMA_TAG */
+/* tags of the module's own loads: the kernel has 31, the jobs' outputs MARS_JOB_DMA_TAG on */
 #define JQ_DMA_TAG				30
 #define JQ_PREFETCH_TAG			29		/* what comes for the next job while one runs */
 
@@ -83,6 +83,12 @@ void __module_main(void);
 static inline struct mars_job *job_desc(uint32_t slot)
 {
 	return (struct mars_job *)(MARS_JQ_LS_JOB + slot * MARS_JOB_SIZE_MAX);
+}
+
+/* a job's output tag: the job before it may still be putting on the other */
+static inline uint32_t slot_tag(uint32_t slot)
+{
+	return MARS_JOB_DMA_TAG + slot;
 }
 
 static inline void getllar(void *ls, uint64_t ea)
@@ -342,14 +348,20 @@ static int layout(const struct mars_job_header *header, const struct mars_job_dm
 	return 1;
 }
 
-static void inputs_load(void *in, const struct mars_job *job, uint32_t tag)
+/* the inputs back to back, by one list DMA of the descriptor's input entries: fenced, after
+ * what went before on tag */
+static void inputs_load(void *in, const struct mars_job *job, uint32_t tag, int fenced)
 {
 	const struct mars_job_header *header = &job->header;
+	uint32_t size = header->num_in * sizeof(struct mars_job_dma);
 
-	/* the inputs back to back, by one list DMA of the descriptor's input entries */
-	if (header->num_in)
-		mfc_getl(in, (uint64_t)header->dma_ea_high << 32, MARS_JOB_DMA(job),
-			 header->num_in * sizeof(struct mars_job_dma), tag, 0, 0);
+	if (!header->num_in)
+		return;
+
+	if (fenced)
+		mfc_getlf(in, (uint64_t)header->dma_ea_high << 32, MARS_JOB_DMA(job), size, tag, 0, 0);
+	else
+		mfc_getl(in, (uint64_t)header->dma_ea_high << 32, MARS_JOB_DMA(job), size, tag, 0, 0);
 }
 
 /*
@@ -420,10 +432,11 @@ static int job_prepare(const struct jq_taken *taken)
 	meta->num_ro = header->num_ro;
 	stack_top = top;
 
-	if (taken->prefetched)
+	if (taken->prefetched) {
 		prefetch_wait();
-	else
-		inputs_load(env.in, job, JQ_DMA_TAG);
+		mars_module_dma_wait(slot_tag(taken->slot));
+	} else
+		inputs_load(env.in, job, JQ_DMA_TAG, 0);
 
 	load_wait();
 
@@ -431,7 +444,7 @@ static int job_prepare(const struct jq_taken *taken)
 	spu_sync();
 
 	env.num_ro = header->num_ro;
-	env.dma_tag = MARS_JOB_DMA_TAG;
+	env.dma_tag = slot_tag(taken->slot);
 	env.job_ea = taken->job_ea;
 
 	return 1;
@@ -467,7 +480,11 @@ static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur
 	return gate_open(next);
 }
 
-/* the next job's descriptor arrived: start its inputs into its slot if it can run as cur did */
+/*
+ * The next job's descriptor arrived: start its inputs into its slot if it can run as cur did. The
+ * job before cur may still be putting its output from that slot: the inputs come after it, on its
+ * tag.
+ */
 static void prefetch(struct jq_taken *next, const struct jq_taken *cur)
 {
 	prefetch_wait();
@@ -476,8 +493,25 @@ static void prefetch(struct jq_taken *next, const struct jq_taken *cur)
 		return;
 
 	inputs_load((void *)((uint32_t)env.in - cur->slot * slot_stride + next->slot * slot_stride),
-		    job_desc(next->slot), JQ_PREFETCH_TAG);
+		    job_desc(next->slot), slot_tag(next->slot), 1);
 	next->prefetched = 1;
+}
+
+/*
+ * The job that ran last, its output maybe still on its way: it counts as finished once that
+ * arrived. It is finished before anything could wait for it or reuse its buffers.
+ */
+static struct jq_taken pending;
+static int pending_set;
+
+static void pending_finish(void)
+{
+	if (!pending_set)
+		return;
+
+	mars_module_dma_wait(slot_tag(pending.slot));
+	count_done(&pending);
+	pending_set = 0;
 }
 
 void __module_main(void)
@@ -509,8 +543,9 @@ void __module_main(void)
 		struct jq_taken cur, *next = 0;
 		int run;
 
-		/* the module leaves the SPU only here, with no job taken */
+		/* the module leaves the SPU only here, with no job taken or unfinished */
 		if (batch_pos == batch_count && !take(max_jobs, 0)) {
+			pending_finish();
 			idle();
 			continue;
 		}
@@ -529,6 +564,13 @@ void __module_main(void)
 			}
 		}
 
+		/*
+		 * A job that is not prefetched may be laid out elsewhere, over the buffers of the job
+		 * before; one whose gate is shut may wait for that job to count.
+		 */
+		if (!cur.prefetched || !gate_open(&cur))
+			pending_finish();
+
 		gate_wait(&cur);
 		run = job_prepare(&cur);
 
@@ -539,13 +581,14 @@ void __module_main(void)
 				prefetch_wait();
 		}
 
-		if (run) {
+		if (run)
 			jq_job_call(program.entry, &env, job_desc(cur.slot), (void *)stack_top);
 
-			/* the job's output is in main memory before it counts as finished */
-			mars_module_dma_wait(MARS_JOB_DMA_TAG);
-		}
+		/* the output of the job before went out while this one ran */
+		pending_finish();
 
-		count_done(&cur);
+		/* this job's goes out while the next runs: it counts once it is in main memory */
+		pending = cur;
+		pending_set = 1;
 	}
 }
