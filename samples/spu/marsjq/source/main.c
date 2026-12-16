@@ -4,6 +4,9 @@
 #include <malloc.h>
 
 #include <sys/spu.h>
+#include <sys/thread.h>
+#include <sys/systime.h>
+#include <lv2/process.h>
 #include <lv2/systime.h>
 
 #include <mars/context.h>
@@ -578,6 +581,31 @@ static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 	free(words);
 }
 
+/*
+ * A module that hangs or crashes its SPU leaves the host waiting on a fence, or in destroy, for
+ * good, and the context unusable. The watchdog ends the sample then: the last check printed is
+ * where it hung. It runs ahead of the tests' threads, which may busy-wait.
+ */
+#define WATCHDOG_SECONDS	120
+#define WATCHDOG_PRIORITY	500
+#define WATCHDOG_STACK		0x1000
+
+static s64 run_start;
+
+static void watchdog(void *arg)
+{
+	(void)arg;
+
+	while (sysGetSystemTime() - run_start < WATCHDOG_SECONDS * 1000000LL)
+		sysSleep(1);
+
+	printf("  FAIL the sample did not finish in %u s: it hung after the last check above\n",
+	       WATCHDOG_SECONDS);
+	printf("MARS job queue sample FAILED\n");
+	fflush(stdout);
+	sysProcessExit(1);
+}
+
 int main(int argc, char *argv[])
 {
 	struct mars_jq_id jq;
@@ -586,9 +614,15 @@ int main(int argc, char *argv[])
 	 * has entries of its own, and only test_invalidate changes one it used before.
 	 */
 	struct jqtest_ro *ro = memalign(128, 13 * sizeof(struct jqtest_ro));
+	sys_ppu_thread_t watchdog_id;
 	int ret;
 
 	printf("MARS job queue sample start\n");
+
+	run_start = sysGetSystemTime();
+	if (sysThreadCreate(&watchdog_id, watchdog, NULL, WATCHDOG_PRIORITY, WATCHDOG_STACK, 0,
+			    "watchdog") != 0)
+		printf("  ..   no watchdog: a hang will not end the sample\n");
 
 	sysSpuInitialize(6, 0);
 
@@ -640,7 +674,8 @@ int main(int argc, char *argv[])
 	mars_context_destroy(mars);
 	free(ro);
 
-	printf("MARS job queue sample %s\n", failures ? "FAILED" : "PASSED");
+	printf("MARS job queue sample %s in %lld s\n", failures ? "FAILED" : "PASSED",
+	       (long long)((sysGetSystemTime() - run_start) / 1000000));
 
 	return failures ? 1 : 0;
 }

@@ -7,7 +7,9 @@ program and inputs, run it and put its output back. While a job runs, a module l
 job's descriptor and inputs, and the output of the job before goes out.
 
 This sample tests the job queue on the PPU and SPU side and times it. It prints one line per
-check and `MARS job queue sample PASSED` at the end.
+check and `MARS job queue sample PASSED` at the end, with the seconds it took. A sample that
+has not finished after 120 s hung, in a module most likely: a watchdog then prints a `FAIL` and
+ends it, and the last check above is where it hung.
 
 Build it with `make`, and `make run` sends it to the PS3 with `ps3load`. It builds against the
 installed libspumars: after changing the library, `make install` in `common/libspumars`, then
@@ -135,7 +137,7 @@ Options of a queue, in `struct mars_jq_params`:
 | `jobs_per_take` | jobs a module takes at once, and ahead while one runs (default 2) |
 | `MARS_JQ_FLAG_BUSY_WAIT` | modules keep their SPUs while the queue is empty, yielding them only to other workloads |
 | `MARS_JQ_FLAG_NO_PREFETCH` | a module loads a job only once the one before finished |
-| `program_area` | LS bytes, a multiple of 128, kept for programs made side by side with `mars_job_program_create_at`: a module keeps up to 4 of them loaded, every job's buffers start after the area, and a job whose program does not lie within it is refused; 0 (the default) starts each job's buffers after its own program |
+| `program_area` | LS bytes, a multiple of 128, kept for programs made side by side with `mars_job_program_create_at`: a module keeps up to 4 of them loaded (five or more whose jobs take turns load their text for every job), every job's buffers start after the area, and a job whose program does not lie within it is refused; 0 (the default) starts each job's buffers after its own program |
 
 Options of a submit: `MARS_JQ_SUBMIT_TRY` returns `MARS_ERROR_BUSY` at once when the queue is
 full; `MARS_JQ_SUBMIT_EXCLUSIVE` runs the job alone on its SPU, with the local storage beyond its
