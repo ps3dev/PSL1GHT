@@ -33,8 +33,16 @@
 /* LS a job's image and bss may take at most; submit checks it with the job's buffers */
 #define MARS_JOB_PROGRAM_SIZE_MAX	MARS_JQ_LS_JOB_MAX
 
-static int elf_check(const Elf32_Ehdr *ehdr)
+/* whether count entries of entsize bytes from offset lie in a file of size bytes */
+static int in_file(uint32_t size, uint32_t offset, uint32_t count, uint32_t entsize)
 {
+	return offset <= size && (uint64_t)count * entsize <= size - offset;
+}
+
+static int elf_check(const Elf32_Ehdr *ehdr, uint32_t size)
+{
+	if (size < sizeof(Elf32_Ehdr))
+		return MARS_ERROR_FORMAT;
 	if (memcmp(ehdr->e_ident, "\177ELF", 4) ||
 	    ehdr->e_ident[EI_CLASS] != ELFCLASS32)
 		return MARS_ERROR_FORMAT;
@@ -42,7 +50,8 @@ static int elf_check(const Elf32_Ehdr *ehdr)
 		return MARS_ERROR_FORMAT;
 	if (ehdr->e_type != ET_EXEC && ehdr->e_type != ET_DYN)
 		return MARS_ERROR_FORMAT;
-	if (!ehdr->e_phnum || ehdr->e_phentsize < sizeof(Elf32_Phdr))
+	if (!ehdr->e_phnum || ehdr->e_phentsize < sizeof(Elf32_Phdr) ||
+	    !in_file(size, ehdr->e_phoff, ehdr->e_phnum, ehdr->e_phentsize))
 		return MARS_ERROR_FORMAT;
 
 	return MARS_SUCCESS;
@@ -145,14 +154,17 @@ static int reloc_encode(uint32_t type, uint32_t value, uint32_t *field)
 /*
  * Moves the program from LS address 0, as linked, to base: adds base to every address in it the
  * relocations the link kept (JOB_LDFLAGS links with --emit-relocs) name. The image holds the
- * loadable segments from address 0, its first file_size bytes from the file.
+ * loadable segments from address 0, its first file_size bytes from the file; the ELF is
+ * elf_size bytes.
  */
-static int relocate(const Elf32_Ehdr *ehdr, uint8_t *image, uint32_t file_size, uint32_t base)
+static int relocate(const Elf32_Ehdr *ehdr, uint32_t elf_size, uint8_t *image, uint32_t file_size,
+		    uint32_t base)
 {
 	const Elf32_Shdr *symtab = 0;
 	uint32_t i, j;
 
-	if (!ehdr->e_shoff || !ehdr->e_shnum || ehdr->e_shentsize < sizeof(Elf32_Shdr))
+	if (!ehdr->e_shoff || !ehdr->e_shnum || ehdr->e_shentsize < sizeof(Elf32_Shdr) ||
+	    !in_file(elf_size, ehdr->e_shoff, ehdr->e_shnum, ehdr->e_shentsize))
 		return MARS_ERROR_FORMAT;
 
 	/* without its symbols a program has lost its relocations too, if it ever had them */
@@ -160,7 +172,8 @@ static int relocate(const Elf32_Ehdr *ehdr, uint8_t *image, uint32_t file_size, 
 		if (shdr_get(ehdr, i)->sh_type == SHT_SYMTAB)
 			symtab = shdr_get(ehdr, i);
 	}
-	if (!symtab || symtab->sh_entsize < sizeof(Elf32_Sym))
+	if (!symtab || symtab->sh_entsize < sizeof(Elf32_Sym) ||
+	    !in_file(elf_size, symtab->sh_offset, 1, symtab->sh_size))
 		return MARS_ERROR_FORMAT;
 
 	for (i = 0; i < ehdr->e_shnum; i++) {
@@ -179,7 +192,8 @@ static int relocate(const Elf32_Ehdr *ehdr, uint8_t *image, uint32_t file_size, 
 
 		/* the SPU's are all with addends */
 		if (rel->sh_type != SHT_RELA || rel->sh_entsize < sizeof(Elf32_Rela) ||
-		    shdr_get(ehdr, rel->sh_link) != symtab)
+		    rel->sh_link >= ehdr->e_shnum || shdr_get(ehdr, rel->sh_link) != symtab ||
+		    !in_file(elf_size, rel->sh_offset, 1, rel->sh_size))
 			return MARS_ERROR_FORMAT;
 
 		for (j = 0; j < rel->sh_size / rel->sh_entsize; j++) {
@@ -237,7 +251,7 @@ static int relocate(const Elf32_Ehdr *ehdr, uint8_t *image, uint32_t file_size, 
 	return MARS_SUCCESS;
 }
 
-int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
+int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *program_ea_ret)
 {
 	int ret, i, found = 0;
 	uint32_t file_end = 0, mem_end = 0, text_end = ~0u, start = ~0u, image_size, bss_size;
@@ -249,7 +263,7 @@ int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
 	if (!elf_image || !program_ea_ret)
 		return MARS_ERROR_NULL;
 
-	ret = elf_check(ehdr);
+	ret = elf_check(ehdr, elf_size);
 	if (ret != MARS_SUCCESS)
 		return ret;
 
@@ -260,7 +274,8 @@ int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
 
 		if (phdr->p_type != PT_LOAD || !phdr->p_memsz)
 			continue;
-		if (phdr->p_filesz > phdr->p_memsz)
+		if (phdr->p_filesz > phdr->p_memsz ||
+		    !in_file(elf_size, phdr->p_offset, 1, phdr->p_filesz))
 			return MARS_ERROR_FORMAT;
 		offset = phdr->p_vaddr;
 		if (offset > MARS_JOB_PROGRAM_SIZE_MAX ||
@@ -307,7 +322,7 @@ int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret)
 	}
 
 	/* the program runs where the modules load it */
-	ret = relocate(ehdr, image, file_end, MARS_JQ_LS_PROGRAM);
+	ret = relocate(ehdr, elf_size, image, file_end, MARS_JQ_LS_PROGRAM);
 	if (ret != MARS_SUCCESS) {
 		mars_ea_free(program_ea);
 		return ret;

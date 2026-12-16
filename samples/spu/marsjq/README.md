@@ -86,7 +86,7 @@ struct mars_jq_id jq;
 struct my_job job;
 struct my_params *params;
 
-mars_job_program_create(job_bin, &program);	/* copies the job's program from its ELF */
+mars_job_program_create(job_bin, job_bin_size, &program);	/* copies and relocates the job's program */
 mars_jq_create(mars, &jq, "my queue", NULL);	/* a module on every SPU of the context */
 mars_jq_fence_create(&fence);
 

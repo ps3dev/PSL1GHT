@@ -77,15 +77,20 @@ static struct elf_rela *rela_find(uint8_t *elf, uint32_t type)
 	return 0;
 }
 
-/* what mars_job_program_create returns for the program as changed */
-static void expect_program(const char *what, uint8_t *elf, int want)
+/* what mars_job_program_create returns for the program as changed, of size bytes */
+static void expect_program_size(const char *what, uint8_t *elf, uint32_t size, int want)
 {
 	uint64_t made = 0;
-	int ret = mars_job_program_create(elf, &made);
+	int ret = mars_job_program_create(elf, size, &made);
 
 	expect(what, ret, want);
 	if (ret == MARS_SUCCESS)
 		mars_job_program_destroy(made);
+}
+
+static void expect_program(const char *what, uint8_t *elf, int want)
+{
+	expect_program_size(what, elf, job_bin_size, want);
 }
 
 /* programs mars_job_program_create cannot relocate */
@@ -95,6 +100,32 @@ static void test_refused_programs(void)
 	struct elf_rela *rela;
 	uint8_t *elf;
 	uint32_t i;
+
+	/* cut short in the middle of each part that is read: refused before anything past it is */
+	elf = elf_copy();
+	ehdr = (struct elf_ehdr *)elf;
+	expect_program_size("refuses a program whose section headers are cut short", elf,
+			    ehdr->shoff + ehdr->shnum * ehdr->shentsize - 4, MARS_ERROR_FORMAT);
+	for (i = 0; i < ehdr->shnum; i++) {
+		if (shdr(elf, i)->type == ELF_SHT_SYMTAB)
+			expect_program_size("refuses a program whose symbols are cut short", elf,
+					    shdr(elf, i)->offset + shdr(elf, i)->size - 4,
+					    MARS_ERROR_FORMAT);
+	}
+	for (i = 0; i < ehdr->phnum; i++) {
+		struct elf_phdr *phdr = (struct elf_phdr *)(elf + ehdr->phoff + i * ehdr->phentsize);
+
+		if (phdr->type == ELF_PT_LOAD && phdr->filesz) {
+			expect_program_size("refuses a program whose segments are cut short", elf,
+					    phdr->offset + phdr->filesz - 4, MARS_ERROR_FORMAT);
+			break;
+		}
+	}
+	expect_program_size("refuses a program of its ELF header only", elf, 52, MARS_ERROR_FORMAT);
+	expect_program_size("refuses a program shorter than an ELF header", elf, 16,
+			    MARS_ERROR_FORMAT);
+	expect_program("makes the program from all of it", elf, MARS_SUCCESS);
+	free(elf);
 
 	/* the old way: linked to run from where the modules load it */
 	elf = elf_copy();

@@ -587,12 +587,12 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
-	ret = mars_job_program_create(job_bin, &program);
+	ret = mars_job_program_create(job_bin, job_bin_size, &program);
 	if (ret != MARS_SUCCESS) {
 		printf("FAIL mars_job_program_create returned %d\n", ret);
 		return 1;
 	}
-	ret = mars_job_program_create(job_bin, &program2);
+	ret = mars_job_program_create(job_bin, job_bin_size, &program2);
 	if (ret != MARS_SUCCESS) {
 		printf("FAIL mars_job_program_create returned %d\n", ret);
 		return 1;

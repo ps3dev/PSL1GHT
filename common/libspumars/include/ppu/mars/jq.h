@@ -112,7 +112,10 @@ int mars_jq_fence_try_wait(uint64_t fence_ea);
  * JOB_LDFLAGS in spu_rules links it: not stripped. Any code can be relocated, addresses in
  * initialized data included; addresses in main memory cannot.
  *
+ * Nothing outside the elf_size bytes from elf_image is read: an ELF cut short is refused.
+ *
  * \param[in] elf_image		- the job's ELF
+ * \param[in] elf_size		- its size in bytes
  * \param[out] program_ea_ret	- the program
  * \return
  *	MARS_SUCCESS		- the program can run
@@ -120,7 +123,7 @@ int mars_jq_fence_try_wait(uint64_t fence_ea);
  * \n	MARS_ERROR_FORMAT	- not an SPU ELF a job can run, or one that cannot be relocated
  * \n	MARS_ERROR_MEMORY	- not enough memory for the program
  */
-int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret);
+int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *program_ea_ret);
 
 /**
  * \brief <b>[host]</b> Frees a job program. No job running it may still be in a queue.
