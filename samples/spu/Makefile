@@ -1,4 +1,4 @@
-TARGETS := marsbench spuchain spudma spumars spuparallel spurs sputest sputhread
+TARGETS := marsbench marsjq spuchain spudma spumars spuparallel spurs sputest sputhread
 
 .PHONY: all clean $(TARGETS)
 

@@ -9,6 +9,7 @@
 *.so
 *.dll
 *.task
+*.job
 *.elf.map
 *.fpo*
 *.vpo*
