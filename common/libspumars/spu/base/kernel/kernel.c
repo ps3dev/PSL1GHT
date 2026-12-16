@@ -796,7 +796,7 @@ static int __attribute__((noinline)) block_try_lock(uint64_t block_ea, int queue
  * MARS_KERNEL_SEARCH_READY_NOWAIT, -2 for a block busy or taken by another kernel first, without
  * waiting for it. A waiting workload another kernel took the block for first counts as made
  * ready, for a look again. With MARS_KERNEL_SEARCH_READY it queues for a block the host holds
- * with no one waiting for it, else gives -1, for a look again.
+ * with no one waiting for it, else waits until the block is free and looks.
  */
 static int search_block(int block, int ready)
 {
@@ -808,13 +808,10 @@ static int search_block(int block, int ready)
 
 	/* waiting for a busy block with a ready workload: queue for it if the host holds it and no
 	 * one else waits yet, so as to come in right after the host while it schedules, or take it
-	 * if it is free by now; else look again from the queue header: after another kernel's turn
-	 * the workload is taken */
-	if (ready == MARS_KERNEL_SEARCH_READY) {
-		if (!block_try_lock(block_ea, 1))
-			goto locked;
-		return -1;
-	}
+	 * if it is free by now; else wait until it is free and look, which finds the workload taken
+	 * after another kernel's turn, without locking, and reads the block only as it changes */
+	if (ready == MARS_KERNEL_SEARCH_READY && !block_try_lock(block_ea, 1))
+		goto locked;
 
 	/* look without the lock first, as locking writes the block back and so disturbs every other
 	 * kernel that reads it */
@@ -851,8 +848,8 @@ static int search_block(int block, int ready)
 			return -1;
 	}
 
-	/* lock the queue block unless another kernel took it first, which gives 0 for a wait over
-	 * and -2 for a ready block passed over */
+	/* lock the queue block unless another kernel took it first, which gives 0 for a wait over,
+	 * -1 after waiting for a busy block and -2 for one passed over */
 	if (block_try_lock(block_ea, 0))
 		return -ready;
 
@@ -1031,7 +1028,7 @@ scan:
 
 	if (block < 0) {
 		/* every ready block was busy or had none: queue for the first busy one if the host
-		 * holds it and no one else waits for it */
+		 * holds it and no one else waits for it, else wait until it is free */
 		if (busy >= 0) {
 			block = busy;
 			index = search_block(block, MARS_KERNEL_SEARCH_READY);
