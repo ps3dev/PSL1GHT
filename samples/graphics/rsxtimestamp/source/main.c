@@ -186,7 +186,7 @@ static int finishFrame(u32 label)
 
 	start = sysGetSystemTime();
 	while(gcmGetFlipStatus()!=0) {
-		if(sysGetSystemTime() - start>WAIT_TIMEOUT_US)
+		if(gfx_exceptions || sysGetSystemTime() - start>WAIT_TIMEOUT_US)
 			return 0;
 		usleep(200);
 	}
@@ -267,6 +267,7 @@ int main(int argc,const char *argv[])
 			frame - 1,failures,(failures || gfx_exceptions) ? "FAIL" : "PASS");
 	}
 
+	ioPadEnd();
 	if(log_file) fclose(log_file);
 	return 0;
 }
