@@ -497,8 +497,10 @@ static uint64_t program_marked(uint32_t mark, uint32_t ls_offset)
 }
 
 /*
- * Runs jobs that check their addresses, job j of programs[j % count], on jq, and checks each
- * read the mark of its own program, marks[j % count] in the upper 16 bits. Each job adds 1 to
+ * Runs jobs that check their addresses, job j of programs[j % count], on jq, then hold if given,
+ * and lets go of the job holding the module once its jobs are queued if release is given. Checks
+ * each
+ * job read the mark of its own program, marks[j % count] in the upper 16 bits. Each job adds 1 to
  * the mark in its text: with held, a job finds the jobs of its program before it counted there,
  * as the module kept the text; without, it finds the mark as made, as the text was loaded
  * again. MARKS_ANY checks only the upper 16 bits. Prints what as passed or failed.
@@ -509,7 +511,7 @@ enum marks_count { MARKS_ANY, MARKS_LOADED, MARKS_HELD };
 
 static void marks_run(const char *what, const struct mars_jq_id *jq, const struct jqtest_ro *ro,
 		      const uint64_t *programs, const uint32_t *marks, uint32_t count,
-		      enum marks_count counting)
+		      enum marks_count counting, struct jqtest_job *hold, uint32_t *release)
 {
 	struct jqtest_job *jobs = jobs_alloc(HELD_JOBS);
 	uint32_t *in = words_alloc(HELD_JOBS), *out = words_alloc(HELD_JOBS), j, bad = 0;
@@ -529,6 +531,11 @@ static void marks_run(const char *what, const struct mars_jq_id *jq, const struc
 		params->arg = j + 10;
 		CHECK(mars_jq_submit(jq, (struct mars_job *)&jobs[j], 0, fence, 0));
 	}
+	/* queued before the jobs finish, so the module does not leave its SPU after them */
+	if (hold)
+		CHECK(mars_jq_submit(jq, (struct mars_job *)hold, 0, 0, 0));
+	if (release)
+		__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
 	CHECK(mars_jq_fence_wait(fence));
 	mars_jq_fence_destroy(fence);
 
@@ -559,38 +566,56 @@ static void marks_run(const char *what, const struct mars_jq_id *jq, const struc
 
 /*
  * Modules keep the text of programs loaded where they run. On one busy-waiting SPU, so each
- * module holds what the jobs before left: a program is kept for its next job; a program made
+ * module holds what the jobs before left, as long as it does not leave its SPU: a program is kept for its next job; a program made
  * where a destroyed one was is not taken for it; two programs side by side are both kept in a
  * program area, and only the last without one; programs that overlap overwrite each other; more
  * programs than a module holds run in turn.
  */
-static void test_programs_held(const struct jqtest_ro *ro)
+static void test_programs_held(const struct jqtest_ro *ro, uint64_t program_at)
 {
-	struct mars_jq_params params = { 0, 1, 0, 0, MARS_JQ_FLAG_BUSY_WAIT, 0 };
+	struct mars_jq_params params = { 0, 1, 0, 0, MARS_JQ_FLAG_BUSY_WAIT, AT_AREA };
 	struct mars_jq_id jq;
+	struct jqtest_job *hold = jobs_alloc(1);
+	uint32_t *release = memalign(128, 128), *hold_in = words_alloc(1);
 	uint64_t programs[5], first;
 	uint32_t marks[5], k;
 
-	/* the same job, made again where it was, holds another mark */
+	/*
+	 * The same job, made again where it was, holds another mark. A module that leaves its SPU
+	 * may come back on another, where it holds nothing: a job of the program 4 KB in, which
+	 * the job's does not overlap, keeps it on its SPU while one is destroyed and the other
+	 * made.
+	 */
+	memset(hold_in, 0, JQTEST_WORDS * sizeof(uint32_t));
+	memset(release, 0, 128);
+	job_init(hold, hold_in, release, ro, 0);
+	hold->header.program_ea = program_at;
+	((struct jqtest_params *)MARS_JOB_USER_DATA(hold))->copy = JQTEST_HOLD;
+
 	CHECK(mars_jq_create(mars, &jq, "held", &params));
 	marks[0] = 0x11110000;
 	programs[0] = program_marked(marks[0], 0);
 	if (programs[0]) {
 		marks_run("a program kept for its next jobs", &jq, ro, programs, marks, 1,
-			  MARKS_HELD);
+			  MARKS_HELD, hold, NULL);
 		first = programs[0];
 		mars_job_program_destroy(programs[0]);
 		marks[0] = 0x22220000;
 		programs[0] = program_marked(marks[0], 0);
 		if (programs[0] == first)
 			marks_run("a program made where one was", &jq, ro, programs, marks, 1,
-				  MARKS_HELD);
+				  MARKS_HELD, NULL, release);
 		else
 			printf("  ..   a program made where one was: made elsewhere, not checked\n");
 		if (programs[0])
 			mars_job_program_destroy(programs[0]);
 	}
+	__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
 	mars_jq_destroy(&jq);
+	free(hold_in);
+	free(release);
+	free(hold);
+	params.program_area = 0;
 
 	/* 4 KB apart: both kept in an area of 8 KB, only the last without one */
 	for (k = 0; k < 2; k++) {
@@ -601,13 +626,13 @@ static void test_programs_held(const struct jqtest_ro *ro)
 		params.program_area = 0;
 		CHECK(mars_jq_create(mars, &jq, "no area", &params));
 		marks_run("two programs in turn, without an area only the last kept", &jq, ro,
-			  programs, marks, 2, MARKS_LOADED);
+			  programs, marks, 2, MARKS_LOADED, NULL, NULL);
 		mars_jq_destroy(&jq);
 
 		params.program_area = 0x2000;
 		CHECK(mars_jq_create(mars, &jq, "area", &params));
 		marks_run("two programs in turn, both kept in an area", &jq, ro, programs, marks, 2,
-			  MARKS_HELD);
+			  MARKS_HELD, NULL, NULL);
 		mars_jq_destroy(&jq);
 	}
 	for (k = 0; k < 2; k++)
@@ -623,7 +648,7 @@ static void test_programs_held(const struct jqtest_ro *ro)
 	}
 	if (programs[0] && programs[1])
 		marks_run("two programs that overlap, in turn", &jq, ro, programs, marks, 2,
-			  MARKS_LOADED);
+			  MARKS_LOADED, NULL, NULL);
 	for (k = 0; k < 2; k++)
 		if (programs[k])
 			mars_job_program_destroy(programs[k]);
@@ -638,7 +663,7 @@ static void test_programs_held(const struct jqtest_ro *ro)
 	}
 	if (programs[0] && programs[1] && programs[2] && programs[3] && programs[4])
 		marks_run("five programs side by side, in turn", &jq, ro, programs, marks, 5,
-			  MARKS_ANY);
+			  MARKS_ANY, NULL, NULL);
 	for (k = 0; k < 5; k++)
 		if (programs[k])
 			mars_job_program_destroy(programs[k]);
@@ -648,7 +673,8 @@ static void test_programs_held(const struct jqtest_ro *ro)
 /*
  * Jobs of two programs in turn on one SPU, computing, timed beside those of one program: without
  * a program area each loads its program; with one, both stay, and a job's inputs come while the
- * one before runs.
+ * one before runs. All are queued behind a job that holds the SPU, so the module takes them
+ * ahead and the time is the SPU's, not that of the submits.
  */
 #define TURN_JOBS		1024
 
@@ -663,14 +689,16 @@ static void test_programs_in_turn(const struct jqtest_ro *ro, uint64_t program_a
 		{ "two programs in turn, no program area", 0, 1 },
 		{ "two programs in turn, a program area", AT_AREA, 1 },
 	};
-	struct jqtest_job *jobs = jobs_alloc(TURN_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(TURN_JOBS), *hold = jobs_alloc(1);
 	uint32_t *in = words_alloc(TURN_JOBS), *out = words_alloc(TURN_JOBS), j, k;
+	uint32_t *release = memalign(128, 128);
 	uint64_t fence, start, took;
 
 	fill(in, TURN_JOBS, 0x300);
 	CHECK(mars_jq_fence_create(&fence));
 	for (k = 0; k < sizeof(runs) / sizeof(runs[0]); k++) {
-		struct mars_jq_params params = { 0, 1, 0, 0, MARS_JQ_FLAG_NONE, runs[k].area };
+		struct mars_jq_params params = { 2 * TURN_JOBS, 1, 0, 0, MARS_JQ_FLAG_NONE,
+						 runs[k].area };
 		struct mars_jq_id jq;
 
 		memset(out, 0, TURN_JOBS * JQTEST_WORDS * sizeof(uint32_t));
@@ -679,10 +707,16 @@ static void test_programs_in_turn(const struct jqtest_ro *ro, uint64_t program_a
 			jobs[j].header.program_ea = (runs[k].two && (j & 1)) ? program_at : program;
 		}
 
+		job_init(hold, in, release, ro, 0);
+		((struct jqtest_params *)MARS_JOB_USER_DATA(hold))->copy = JQTEST_HOLD;
+		memset(release, 0, 128);
+
 		CHECK(mars_jq_create(mars, &jq, "in turn", &params));
-		start = sysGetSystemTime();
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, 0, 0));
 		for (j = 0; j < TURN_JOBS; j++)
 			CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		start = sysGetSystemTime();
+		__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
 		CHECK(mars_jq_fence_wait(fence));
 		took = sysGetSystemTime() - start;
 		CHECK(mars_jq_destroy(&jq));
@@ -694,6 +728,93 @@ static void test_programs_in_turn(const struct jqtest_ro *ro, uint64_t program_a
 	}
 
 	mars_jq_fence_destroy(fence);
+	free(release);
+	free(hold);
+	free(out);
+	free(in);
+	free(jobs);
+}
+
+/*
+ * Whether jobs of two programs in turn are prefetched, told by where their inputs lie: a job that
+ * is not prefetched has the first in and out slot after its program, or after the area; one that
+ * is, the slot after the job before it. Jobs queued behind one that holds the SPU, which differs
+ * in size so the first is not prefetched behind it. Without a program area no job of another
+ * program may be prefetched, as its slots lie elsewhere; with one, they are.
+ */
+#define SLOT_JOBS		16
+
+static void test_prefetch_slots(const struct jqtest_ro *ro, uint64_t program_at)
+{
+	struct jqtest_job *jobs = jobs_alloc(SLOT_JOBS), *hold = jobs_alloc(1);
+	uint32_t *in = words_alloc(SLOT_JOBS), *out = words_alloc(SLOT_JOBS), j, k;
+	uint32_t *release = memalign(128, 128);
+	uint64_t fence;
+
+	memset(in, 0, SLOT_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	CHECK(mars_jq_fence_create(&fence));
+	for (k = 0; k < 2; k++) {
+		struct mars_jq_params params = { 64, 1, 0, 0, MARS_JQ_FLAG_NONE, k ? AT_AREA : 0 };
+		struct mars_jq_id jq;
+		uint32_t first[2] = { 0, 0 }, other = 0, low = ~0u;
+
+		memset(out, 0, SLOT_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+		for (j = 0; j < SLOT_JOBS; j++) {
+			struct jqtest_params *p;
+
+			job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, 0);
+			jobs[j].header.program_ea = (j & 1) ? program_at : program;
+			p = MARS_JOB_USER_DATA(&jobs[j]);
+			p->copy = JQTEST_RELOC;
+			p->arg = j + 10;
+		}
+		job_init(hold, in, release, ro, 0);
+		hold->header.out_size = 128;
+		((struct jqtest_params *)MARS_JOB_USER_DATA(hold))->copy = JQTEST_HOLD;
+		memset(release, 0, 128);
+
+		CHECK(mars_jq_create(mars, &jq, "slots", &params));
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, 0, 0));
+		for (j = 0; j < SLOT_JOBS; j++)
+			CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
+		CHECK(mars_jq_fence_wait(fence));
+		CHECK(mars_jq_destroy(&jq));
+
+		/* jobs not in the first slot of their program, or of the area */
+		for (j = 0; j < SLOT_JOBS; j++) {
+			const struct jqtest_reloc *report =
+				(const struct jqtest_reloc *)(out + j * JQTEST_WORDS);
+			uint32_t slot0 = k ? LS_START + AT_AREA : first[j & 1];
+
+			if (!k && !first[j & 1])
+				slot0 = first[j & 1] = report->in;
+			if (report->in != slot0)
+				other++;
+			if (report->in < low)
+				low = report->in;
+		}
+
+		if (!k) {
+			if (other) {
+				printf("  FAIL without an area, %u of %u jobs of two programs in turn "
+				       "were prefetched\n", other, SLOT_JOBS);
+				failures++;
+			} else
+				printf("  ok   without an area, no job of another program was "
+				       "prefetched: %u jobs\n", SLOT_JOBS);
+		} else if (low < LS_START + AT_AREA || !other) {
+			printf("  FAIL in an area, %u of %u jobs of two programs in turn were "
+			       "prefetched, inputs from 0x%x\n", other, SLOT_JOBS, low);
+			failures++;
+		} else
+			printf("  ok   in an area, jobs of two programs in turn were prefetched: "
+			       "%u of %u\n", other, SLOT_JOBS);
+	}
+
+	mars_jq_fence_destroy(fence);
+	free(release);
+	free(hold);
 	free(out);
 	free(in);
 	free(jobs);
@@ -713,8 +834,8 @@ void test_reloc(const struct jqtest_ro *ro)
 	CHECK(mars_job_program_create_at(job_bin, job_bin_size, AT_OFFSET, &program_at));
 	test_program_at(ro, program_at);
 	test_program_area(ro, program_at);
+	test_prefetch_slots(ro, program_at);
 	test_programs_in_turn(ro, program_at);
+	test_programs_held(ro, program_at);
 	mars_job_program_destroy(program_at);
-
-	test_programs_held(ro);
 }
