@@ -820,9 +820,12 @@ static void test_prefetch_slots(const struct jqtest_ro *ro, uint64_t program_at)
 	free(jobs);
 }
 
-void test_reloc(const struct jqtest_ro *ro)
+void test_reloc(struct jqtest_ro *ro)
 {
 	uint64_t program_at;
+
+	/* not 0: the jobs of two programs in turn are checked to have computed on their own inputs */
+	ro->scale = 59;
 
 	test_refused_programs();
 	test_relocated(ro);

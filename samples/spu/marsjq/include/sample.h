@@ -61,6 +61,6 @@ void test_queue_options(void);
 void test_threads(void);
 
 /* the tests of reloc.c: programs relocated to where they run, and ones that cannot be */
-void test_reloc(const struct jqtest_ro *ro);
+void test_reloc(struct jqtest_ro *ro);
 
 #endif /* __SAMPLE_H__ */
