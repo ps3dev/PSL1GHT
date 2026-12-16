@@ -20,6 +20,13 @@ static uint32_t reloc_target = 5;
 uint32_t (*reloc_calls[2])(uint32_t) = { reloc_one, reloc_two };
 uint32_t *reloc_ptr = &reloc_target;
 
+/*
+ * Read-only data, in the program's text, which modules keep loaded: the host makes programs of
+ * the same job that hold another value here, to tell which one a module ran. JQTEST_RELOC jobs
+ * add 1 to it.
+ */
+const uint32_t job_mark = JQTEST_MARK;
+
 /* the LS address of the instruction after the call */
 static inline uint32_t pc_here(void)
 {
@@ -97,6 +104,12 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 
 		report->pc = pc;
 		report->in = (uint32_t)env->in;
+		report->mark = *(const volatile uint32_t *)&job_mark;
+		/*
+		 * A job must not write its text: this one does, to count the jobs that found the
+		 * text a module kept. One that finds it loaded again reads the mark as made.
+		 */
+		*(volatile uint32_t *)&job_mark = report->mark + 1;
 		report->text_ok = pc - main < 0x1000;
 		report->data_ok = report->text_ok && reloc_calls[0] == reloc_one &&
 				  reloc_calls[1] == reloc_two && reloc_ptr == &reloc_target &&

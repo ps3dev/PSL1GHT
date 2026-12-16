@@ -87,6 +87,9 @@ struct jqtest_stack {
 	uint32_t ro_word[4];	/* ro[0]'s first 16 bytes once the job used its stack */
 } __attribute__((aligned(16)));
 
+/* job_mark as linked: the host makes programs that hold another value in its place */
+#define JQTEST_MARK				0x6d61726b
+
 /* what a JQTEST_RELOC job puts to out_ea */
 struct jqtest_reloc {
 	uint32_t text_ok;		/* 1 when an address its code built lay where it ran */
@@ -94,7 +97,9 @@ struct jqtest_reloc {
 	uint32_t calls;			/* arg + 1 + arg * 2, through the table, when both were */
 	uint32_t pc;			/* LS address it ran at */
 	uint32_t in;			/* LS address of its input */
-	uint32_t pad[3];
+	uint32_t mark;			/* job_mark as the job found it: read-only data in the
+					   program's text, to which it adds 1 */
+	uint32_t pad[2];
 } __attribute__((aligned(16)));
 
 #endif /* __JQTEST_H__ */

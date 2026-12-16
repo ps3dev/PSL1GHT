@@ -17,24 +17,36 @@
 #define JQ_GATE_SPIN_TICKS		1596
 
 /*
- * What the module keeps in LS across runs, at MARS_JQ_LS_META: the text of the last program at
- * MARS_JQ_LS_PROGRAM and the read-only entries at the top of LS. It holds only while no other
- * module ran on the SPU, and only for the queue and generation it was loaded for.
+ * What the module keeps in LS across runs, at MARS_JQ_LS_META: the text of up to
+ * JQ_PROGRAMS_HELD programs, each where it runs, and the read-only entries at the top of LS. It
+ * holds only while no other module ran on the SPU, and only for the queue and generation it was
+ * loaded for. A program is held by its address and stamp: one made later at the same address is
+ * another. Without a program area a job's buffers follow its program, over any other.
  */
+#define JQ_PROGRAMS_HELD		4
+
 struct jq_meta {
 	uint64_t jq_ea;				/* queue the rest is for, 0 for nothing held */
-	uint64_t program_ea;		/* program whose text is loaded, or 0 */
 	uint32_t generation;
 	uint32_t num_ro;			/* read-only entries loaded */
-	uint64_t pad;
 	struct {
 		uint64_t ea;
 		uint32_t size;
 		uint32_t pad;
 	} ro[MARS_JOB_RO_MAX];
+	uint32_t program_next;		/* the entry a program takes when none is free */
+	uint32_t pad[3];
+	struct {
+		vec_uint4 id;			/* address and stamp, as jq_program_id() makes them: 0 for none */
+		uint32_t base;			/* the LS it takes, image and bss */
+		uint32_t end;
+		uint32_t pad[2];
+	} programs[JQ_PROGRAMS_HELD];
 };
 
 #define meta					((struct jq_meta *)MARS_JQ_LS_META)
+
+typedef char jq_meta_fits[sizeof(struct jq_meta) <= MARS_JQ_LS_META_SIZE ? 1 : -1];
 
 /*
  * A job taken from the ring, with what it was handed when taken. Jobs run in the order taken, and
@@ -66,6 +78,7 @@ static union {
 	struct mars_jq_tail tail;
 } line __attribute__((aligned(128)));
 static struct mars_job_program program __attribute__((aligned(128)));
+static uint64_t program_ea;		/* whose header program holds, 0 for none */
 
 static struct jq_taken batch[MARS_JQ_BATCH_MAX];
 static uint32_t batch_pos, batch_count, slot_next;
@@ -519,6 +532,37 @@ static void inputs_load(void *in, const struct mars_job *job, uint32_t tag, int 
 }
 
 /*
+ * Whether the program whose header is loaded, at program_ea, is held with its text where it
+ * runs. Either way it is held from now on: an entry is made for it, and those of programs it or,
+ * without a program area, the job's buffers overwrite are dropped.
+ */
+static int __attribute__((noinline)) program_hold(uint64_t program_ea)
+{
+	vec_uint4 id = { program_ea >> 32, program_ea, program.stamp, 0 }, none = spu_splats(0u);
+	uint32_t end = program.base + program.image_size + program.bss_size;
+	uint32_t i, held = JQ_PROGRAMS_HELD, empty = JQ_PROGRAMS_HELD;
+
+	for (i = 0; i < JQ_PROGRAMS_HELD; i++) {
+		if (spu_extract(spu_gather(spu_cmpeq(meta->programs[i].id, id)), 0) == 0xf)
+			held = i;
+		else if (!config.program_area ||
+			 (meta->programs[i].base < end && program.base < meta->programs[i].end))
+			meta->programs[i].id = none;
+		if (spu_extract(spu_gather(spu_cmpeq(meta->programs[i].id, none)), 0) == 0xf)
+			empty = i;
+	}
+	if (held < JQ_PROGRAMS_HELD)
+		return 1;
+
+	if (empty == JQ_PROGRAMS_HELD)
+		empty = meta->program_next++ % JQ_PROGRAMS_HELD;
+	meta->programs[empty].id = id;
+	meta->programs[empty].base = program.base;
+	meta->programs[empty].end = end;
+	return 0;
+}
+
+/*
  * Loads what the job needs but its inputs when they were prefetched: its descriptor, program and
  * read-only data, and lays out its buffers. Returns 0 when the job does not fit, and is not run.
  */
@@ -535,10 +579,11 @@ static int job_prepare(const struct jq_taken *taken)
 	}
 	dma = MARS_JOB_DMA(job);
 
-	/* a prefetched job runs the program the last job ran */
-	if (!taken->prefetched) {
+	/* a prefetched job of the program the last job ran finds its header loaded */
+	if (!taken->prefetched || header->program_ea != program_ea) {
 		load(&program, header->program_ea, sizeof(program));
 		load_wait();
+		program_ea = header->program_ea;
 	}
 
 	if (!layout(header, dma + header->num_in, taken->buf, taken->exclusive))
@@ -548,13 +593,12 @@ static int job_prepare(const struct jq_taken *taken)
 	if (meta->jq_ea != jq_ea || meta->generation != taken->generation) {
 		meta->jq_ea = jq_ea;
 		meta->generation = taken->generation;
-		meta->program_ea = 0;
 		meta->num_ro = 0;
+		for (i = 0; i < JQ_PROGRAMS_HELD; i++)
+			meta->programs[i].id = spu_splats(0u);
 	}
 
-	/* the program: its text stays while the same program runs again */
-	keep = meta->program_ea == header->program_ea ? program.text_size : 0;
-	meta->program_ea = header->program_ea;
+	keep = program_hold(header->program_ea) ? program.text_size : 0;
 	if (program.image_size > keep)
 		load((void *)(program.base + keep), program.image_ea + keep,
 		     program.image_size - keep);
@@ -620,8 +664,10 @@ static int job_prepare(const struct jq_taken *taken)
 
 /*
  * Whether next, laid out as the job prepared last, finds everything but its inputs as that job
- * leaves it: the same program, read-only data and buffer sizes, of the same generation, with two
- * slots laid out, and its gate open, so its inputs are final.
+ * leaves it: the same read-only data and buffer sizes, of the same generation, with two slots
+ * laid out, and its gate open, so its inputs are final. Without a program area its buffers
+ * follow its program, which must be the same; with one they follow the area, and its program
+ * loads once the job before finished.
  */
 static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur)
 {
@@ -632,7 +678,7 @@ static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur
 
 	if (buf_count < 2 || next->exclusive || next->generation != cur->generation)
 		return 0;
-	if (h->program_ea != c->program_ea || h->flags != c->flags ||
+	if ((h->program_ea != c->program_ea && !config.program_area) || h->flags != c->flags ||
 	    h->in_size != c->in_size || h->out_size != c->out_size ||
 	    h->scratch_size != c->scratch_size || h->stack_size != c->stack_size ||
 	    h->num_ro != c->num_ro)

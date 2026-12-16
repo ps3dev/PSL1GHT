@@ -207,7 +207,8 @@ struct mars_job_program {
 #define MARS_JQ_LS_TOP						0x40000
 #define MARS_JQ_LS_PROGRAM					(MARS_JQ_LS_TOP - MARS_JOB_LS_MAX)
 #define MARS_JQ_LS_JOB						(MARS_JQ_LS_PROGRAM - 2 * MARS_JOB_SIZE_MAX)
-#define MARS_JQ_LS_META						(MARS_JQ_LS_JOB - 0x80)
+#define MARS_JQ_LS_META						(MARS_JQ_LS_JOB - MARS_JQ_LS_META_SIZE)
+#define MARS_JQ_LS_META_SIZE				0x100
 
 #define MARS_JQ_LS_ALIGN					128
 #define MARS_JQ_LS_ROUND(size)				(((size) + MARS_JQ_LS_ALIGN - 1) & ~(MARS_JQ_LS_ALIGN - 1))

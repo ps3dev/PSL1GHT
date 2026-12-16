@@ -17,7 +17,8 @@ extern "C" {
  * \brief <b>[host]</b> Creates a job queue and starts the modules that run its jobs.
  *
  * Each of params->num_spus modules is a workload of the context: a module runs on one MPU at a
- * time, so the jobs of a queue spread over as many MPUs as it has modules.
+ * time, so the jobs of a queue spread over as many MPUs as it has modules. A module keeps the
+ * text of up to 4 programs loaded where they run: without a program area only the last.
  *
  * With a program area (params->program_area) every job's buffers start after it, whatever its
  * program, and only programs made to lie within it run: programs made at offsets side by side
@@ -162,8 +163,8 @@ int mars_job_program_create_at(const void *elf_image, uint32_t elf_size, uint32_
 /**
  * \brief <b>[host]</b> Frees a job program. No job running it may still be in a queue.
  *
- * Modules keep a program's text loaded for later jobs, by its address: before jobs of a program
- * made later at the same address run in a queue that ran this one, call mars_jq_invalidate().
+ * Modules keep a program's text loaded for later jobs, by its address and when it was made: a
+ * program made later at the same address is not taken for this one.
  */
 int mars_job_program_destroy(uint64_t program_ea);
 
