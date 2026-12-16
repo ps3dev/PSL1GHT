@@ -18,7 +18,10 @@ extern "C" {
  *
  * Each of params->num_spus modules is a workload of the context: a module runs on one MPU at a
  * time, so the jobs of a queue spread over as many MPUs as it has modules. A module keeps the
- * text of up to 4 programs loaded where they run: without a program area only the last.
+ * text of up to 4 programs loaded where they run: without a program area only the last. For
+ * a fifth it forgets one of them, taking them in turn, so five or more programs whose jobs take
+ * turns load their text again for every job. For text of a few KB that costs next to nothing;
+ * it costs more the larger the text.
  *
  * With a program area (params->program_area) every job's buffers start after it, whatever its
  * program, and only programs made to lie within it run: programs made at offsets side by side
