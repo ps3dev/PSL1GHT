@@ -53,9 +53,9 @@ s32 rsxVertexProgramGetAttribIndex(const rsxVertexProgram *vp,const char *name)
 	const rsxShaderParameter *p = __rsxGetParam(vp,name);
 
 	if(!p) return -1;
-	if(p->var==RSX_CG_VARYING && p->direction==RSX_CG_IN && p->res>=RSX_CG_ATTR0 && p->res<RSX_CG_ATTR0 + 16)
-		return p->res - RSX_CG_ATTR0;
-	if(p->res>=RSX_CG_TEXUNIT0 && p->res<RSX_CG_TEXUNIT0 + 16)
-		return p->res - RSX_CG_TEXUNIT0;
+	if(p->var==RSX_SHADER_VARYING && !(p->flags&RSX_SHADER_PARAM_OUTPUT) && p->res==RSX_SHADER_RES_ATTR)
+		return p->resIndex;
+	if(p->res==RSX_SHADER_RES_TEXUNIT)
+		return p->resIndex;
 	return -1;
 }

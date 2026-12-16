@@ -13,27 +13,6 @@ container maps directly onto the PPU: a pointer to the file's first byte is the 
 /* installed next to this file; in the source tree it is common/librsxcgc/common's */
 #include "rsx_shader_program.h"
 
-/*! \brief Cg runtime enumerants the container's parameters use (rsxShaderParameter). */
-#define RSX_CG_FLOAT			1045	/*!< \brief float; float2..float4 follow */
-#define RSX_CG_FLOAT1x1			1049	/*!< \brief floatRxC = RSX_CG_FLOAT1x1 + (R-1)*4 + (C-1) */
-#define RSX_CG_FLOAT4x4			1064
-#define RSX_CG_SAMPLER1D		1065
-#define RSX_CG_SAMPLER2D		1066
-#define RSX_CG_SAMPLER3D		1067
-#define RSX_CG_SAMPLERRECT		1068
-#define RSX_CG_SAMPLERCUBE		1069
-#define RSX_CG_FLOAT1			1091
-#define RSX_CG_TEXUNIT0			2048	/*!< \brief res of a sampler: texture unit n is RSX_CG_TEXUNIT0 + n */
-#define RSX_CG_ATTR0			2113	/*!< \brief res of a vertex program input: ATTRn is RSX_CG_ATTR0 + n */
-#define RSX_CG_C				2178	/*!< \brief res of a vertex program uniform: resIndex is its constant register */
-#define RSX_CG_TEXCOORD0		3220
-#define RSX_CG_UNDEFINED		3256	/*!< \brief res of a parameter the program doesn't use */
-#define RSX_CG_IN				4097
-#define RSX_CG_OUT				4098
-#define RSX_CG_VARYING			4101
-#define RSX_CG_UNIFORM			4102
-#define RSX_CG_CONSTANT			4103	/*!< \brief var of a literal constant the program needs loaded */
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -44,7 +23,7 @@ typedef rsxShaderProgram rsxVertexProgram;
 /*! \brief Fragment program: an rsxShaderProgram container with a fragment program. */
 typedef rsxShaderProgram rsxFragmentProgram;
 
-/*! \brief A program parameter: uniform, varying input or output, or literal constant.
+/*! \brief A program parameter: uniform, or varying input or output.
 
 A matrix is listed whole, its rows following it as "m[0]", "m[1]", ...; an array is listed per
 element, "a[0]", "a[1]", ...; a struct per member, "s.member". */
@@ -176,10 +155,11 @@ rsxProgramAttrib* rsxFragmentProgramGetAttrib(const rsxFragmentProgram *fp,const
 /*! \brief Get where a fragment program uniform's value goes in the microcode.
 \param fp Pointer the to fragment program structure.
 \param param The uniform (a vector, or a row of a matrix).
+\param count Pointer to receive the number of offsets.
 \return The offsets, from the start of the microcode, of the 16-byte slots that take the value;
-NULL if the program does not read the uniform.
+NULL (and a count of 0) if the program does not read the uniform.
 */
-rsxShaderEmbeddedConstant* rsxFragmentProgramGetEmbeddedConstant(const rsxFragmentProgram *fp,const rsxProgramConst *param);
+const u32* rsxFragmentProgramGetConstOffsets(const rsxFragmentProgram *fp,const rsxProgramConst *param,u32 *count);
 
 #ifdef __cplusplus
 	}

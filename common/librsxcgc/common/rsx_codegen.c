@@ -61,6 +61,7 @@
 #include "rsx_vp_ucode.h"
 #include "rsx_fp_ucode.h"
 #include "rsx_cgbin.h"
+#include "rsx_shader_program.h"
 
 /*
  * memory.h maps these to the current scope's pool, where free() does nothing. This file owns
@@ -8462,10 +8463,11 @@ static void FreeState(void)
 /*
  * The rsxShaderProgram container (rsx_cgbin.c) with the microcode and the parameter table the PS3
  * runtime looks parameters up in. The table lists main's parameters,
- * then global uniforms, then the members of the returned struct ("main.member"), then the literal
- * constants ("internal-constant-N", which the runtime uploads from their default values). Matrices
- * get a record for the whole matrix and one per row, arrays one per element. A uniform the code
- * does not read is listed with resource UNDEFINED.
+ * then global uniforms, then the members of the returned struct ("main.member"). Matrices get a
+ * record for the whole matrix and one per row, arrays one per element. A uniform the code does not
+ * read is listed with resource UNDEFINED. A vertex program's literal constants
+ * ("internal-constant-N", var CONSTANT here) go to the container's constant table, which the
+ * runtime loads with the program.
  */
 
 /* CGtype of a float/int/bool scalar, vector or matrix, or of a sampler; 0 if there is none. */
@@ -8864,10 +8866,7 @@ static void CollectParameters(RsxCgBinary *bin, Symbol *program)
 		AddVarying(bin, GetAtomString(atable, program->name), program->details.fun.retVar, RSX_CG_PARAMNO_GLOBAL);
 	}
 	if(G.fp) {
-		/* literals are stored in the instructions; a program that discards lists this */
-		if(G.kill)
-			RsxCgAddParam(bin, "$kill_0000", NULL, RSX_CG_FLOAT + 3, RSX_CG_UNDEFINED, RSX_CG_VARYING, -1,
-						  RSX_CG_OUT, RSX_CG_PARAMNO_GLOBAL, 0);
+		/* literals are stored in the instructions */
 		SyncParamReg(bin);
 		return;
 	}
@@ -9462,13 +9461,12 @@ static int FpInputComps(const RsxFpInsn *in, int k)
 }
 
 /* The fragment program header, from the registers the microcode reads and writes. */
-static void FpProgramHeader(RsxCgFpHeader *h, int nwords)
+static void FpProgramHeader(RsxCgFpHeader *h)
 {
 	unsigned int notOnly2D = 0;
 	int i, k, regs = 2, tex;
 
 	memset(h, 0, sizeof(*h));
-	h->instructionCount = nwords / 4;
 	for(i = 0; i < G.nfucode; i++) {
 		const RsxFpInsn *in = &G.fucode[i];
 
@@ -9491,7 +9489,7 @@ static void FpProgramHeader(RsxCgFpHeader *h, int nwords)
 				if(in->input >= REG_FPIN_TEX0 && in->input <= REG_FPIN_TEX9) {
 					tex = in->input - REG_FPIN_TEX0;
 					h->attributeInputMask |= 1u << (tex < 8 ? 14 + tex : 12 + tex - 8);
-					h->texCoords |= 1u << (16 + tex);
+					h->texCoordsInputMask |= 1u << tex;
 					if(FpInputComps(in, k) & 0xc)		/* z or w */
 						notOnly2D |= 1u << tex;
 				}
@@ -9499,12 +9497,12 @@ static void FpProgramHeader(RsxCgFpHeader *h, int nwords)
 			}
 		}
 	}
-	h->texCoords |= 0xffff & ~notOnly2D;
-	h->registerCount = (unsigned int) regs << 8;
+	h->texCoords2D = 0xffff & ~notOnly2D;
+	h->registerCount = (unsigned int) regs;
 	if(G.kill)
-		h->flags |= 1u << 16;
+		h->flags |= RSX_SHADER_FP_KILL;
 	if((G.reserved & TBIT(REG_FPOUT_DEPTH)) && OutputWritten(REG_FPOUT_DEPTH, 1 << RSX_FP_DEPTH_COMPONENT))
-		h->flags |= 1u << 24;
+		h->flags |= RSX_SHADER_FP_DEPTH;
 }
 
 static int WriteFpBinary(FILE *out, Symbol *program)
@@ -9547,7 +9545,7 @@ static int WriteFpBinary(FILE *out, Symbol *program)
 				RsxCgAddConstOffset(&bin.params[j], (offset[i] + 4) * 4);
 		}
 	}
-	FpProgramHeader(&header, n);
+	FpProgramHeader(&header);
 	ok = RsxCgWriteFragmentProgram(out, &bin, &header, words, n);
 	RsxCgFree(&bin);
 	free(words);

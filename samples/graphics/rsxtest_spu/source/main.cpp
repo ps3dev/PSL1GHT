@@ -353,8 +353,9 @@ int main(int argc,const char *argv[])
 	donut = createDonut(3.0f,1.5f,32,32);
 	cube = createCube(5.0f);
 
-	rsxShaderEmbeddedConstant *ec = rsxFragmentProgramGetEmbeddedConstant(fpo,litColor);
-	u32 const_addr = (u32)((u64)fp_buffer + ec->ucodeOffset[0]);
+	u32 count;
+	const u32 *ucodeOffsets = rsxFragmentProgramGetConstOffsets(fpo,litColor,&count);
+	u32 const_addr = (u32)((u64)fp_buffer + ucodeOffsets[0]);
 	setup_shared_buffer(const_addr,(u32)(u64)mem_align(128,128),(u32)(u64)gcmGetLabelAddress(64));
 	signal_spu_ppu();
 	signal_spu_rsx();

@@ -1,11 +1,11 @@
 /*
  * rsx_cgbin.h
  *
- * Writer for the rsxShaderProgram container that the PS3 runtime loads (.vpo / .fpo): a header,
- * the parameter table, its strings, default values and constant slot offsets, the profile's
- * program header and the microcode. All words are big-endian.
+ * Writer for the rsxShaderProgram container that the PS3 runtime loads (.vpo / .fpo); its layout
+ * is rsx_shader_program.h. All words are big-endian.
  *
- * Enumerant values are those of the public Cg runtime API (CGtype, CGresource, CGenum).
+ * The code generator describes parameters with the codes below, the enumerants of the public Cg
+ * runtime API (CGtype, CGresource, CGenum); the writer turns them into the container's own.
  */
 
 #ifndef RSX_CGBIN_H_
@@ -13,12 +13,7 @@
 
 #include <stdio.h>
 
-#define RSX_CGBIN_PROFILE_VP		7003
-#define RSX_CGBIN_PROFILE_FP		7004
-#define RSX_CGBIN_REVISION			6
-
 /* CGtype */
-#define RSX_CG_HALF					1025	/* HALF2..4 follow, then HALF1x1..HALF4x4 */
 #define RSX_CG_FLOAT				1045	/* FLOAT2..4 follow */
 #define RSX_CG_FLOAT1x1				1049	/* FLOATRxC = FLOAT1x1 + (R-1)*4 + (C-1) */
 #define RSX_CG_SAMPLER1D			1065
@@ -26,15 +21,13 @@
 #define RSX_CG_SAMPLER3D			1067
 #define RSX_CG_SAMPLERRECT			1068
 #define RSX_CG_SAMPLERCUBE			1069
-#define RSX_CG_FIXED				1070
 #define RSX_CG_FLOAT1				1091
-#define RSX_CG_INT					1093
-#define RSX_CG_BOOL					1114
+#define RSX_CG_INT					1093	/* INT1..4 follow */
+#define RSX_CG_BOOL					1114	/* BOOL1..4 follow */
 
 /* CGresource */
 #define RSX_CG_TEXUNIT0				2048
 #define RSX_CG_ATTR0				2113
-#define RSX_CG_B					2177	/* boolean constant registers, resIndex = register */
 #define RSX_CG_C					2178	/* float constant registers, resIndex = register */
 #define RSX_CG_FACE					2199
 #define RSX_CG_HPOS					2243
@@ -66,7 +59,7 @@ typedef struct RsxCgParam {
 	char *name, *semantic;		/* owned copies; semantic may be NULL */
 	int hasDefault;
 	float defaultValue[4];
-	int direction, paramno, isReferenced, isShared;
+	int direction, paramno, isReferenced;
 	int *constOffsets;			/* fragment programs: byte offsets of the uniform's constant slots */
 	int nconst, maxconst;
 } RsxCgParam;
@@ -86,7 +79,7 @@ RsxCgParam *RsxCgAddParam(RsxCgBinary *bin, const char *name, const char *semant
 /* Records that the uniform's value goes into the constant slot at this ucode byte offset. */
 void RsxCgAddConstOffset(RsxCgParam *p, int offset);
 
-/* Vertex program header (CgBinaryVertexProgram). */
+/* Vertex program header (rsxShaderVertexProgram). */
 typedef struct RsxCgVpHeader {
 	unsigned int instructionCount, instructionSlot, registerCount;
 	unsigned int attributeInputMask, attributeOutputMask, userClipMask;
@@ -96,14 +89,12 @@ typedef struct RsxCgVpHeader {
 int RsxCgWriteVertexProgram(FILE *out, const RsxCgBinary *bin, const RsxCgVpHeader *header,
 							const unsigned int *ucode, int nwords);
 
-/* Fragment program header (CgBinaryFragmentProgram). */
+/* Fragment program header (rsxShaderFragmentProgram). */
 typedef struct RsxCgFpHeader {
-	unsigned int instructionCount;		/* in 16-byte units, constant slots included */
 	unsigned int attributeInputMask;
-	unsigned int partialTexType;
-	unsigned int texCoords;				/* high 16 bits: texcoords read; low 16 bits: 2D-only mask */
-	unsigned int registerCount;			/* bits 8-15: registers; bit 0: output from H0 */
-	unsigned int flags;					/* bit 16: pixel kill; bit 24: depth replace */
+	unsigned int texCoordsInputMask, texCoords2D, texCoordsCentroid;
+	unsigned int registerCount;
+	unsigned int flags;					/* RSX_SHADER_FP_* */
 } RsxCgFpHeader;
 
 /* Writes a fragment program container. Returns 0 on a write error. */
