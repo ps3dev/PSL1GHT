@@ -52,5 +52,6 @@ void expect(const char *what, int ret, int want);
 
 /* the tests of paths.c: options the tests of main.c leave out */
 void test_paths(void);
+void test_queue_options(void);
 
 #endif /* __SAMPLE_H__ */

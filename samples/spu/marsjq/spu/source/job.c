@@ -143,8 +143,13 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 		return;
 	}
 
-	/* keeps the SPU until the host let go: the jobs behind it are queued by then */
+	/*
+	 * Keeps the SPU until the host let go: the jobs behind it are queued by then. Says it started
+	 * first, in the 16 bytes after the word it watches.
+	 */
 	if (params->copy == JQTEST_HOLD) {
+		out[1] = spu_splats(1u);
+		mfc_put(&out[1], params->out_ea + 16, 16, env->dma_tag, 0, 0);
 		do {
 			mfc_get(out, params->out_ea, 16, env->dma_tag, 0, 0);
 			mfc_write_tag_mask(1 << env->dma_tag);

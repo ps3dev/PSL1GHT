@@ -18,7 +18,8 @@ struct jqtest_ro {
 /* jqtest_params.copy */
 #define JQTEST_COMPUTE			0
 #define JQTEST_COPY				1	/* the input put to out_ea as it came */
-#define JQTEST_HOLD				2	/* wait until the word at out_ea is not 0 */
+#define JQTEST_HOLD				2	/* put 1 to out_ea + 16, then wait until the word at out_ea
+					   is not 0: out_ea is a 128-byte line of its own */
 #define JQTEST_FILL				3	/* exclusive: fill env->free, DMA on every job tag, report */
 #define JQTEST_RO_CHECK			4	/* report what each read-only entry holds */
 #define JQTEST_STACK			5	/* use arg bytes of stack, report whether scratch and ro survived */

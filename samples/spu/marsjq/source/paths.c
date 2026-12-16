@@ -3,6 +3,8 @@
 #include <string.h>
 #include <malloc.h>
 
+#include <lv2/systime.h>
+
 #include <mars/context.h>
 #include <mars/jq.h>
 
@@ -11,7 +13,8 @@
 
 /*
  * Options the tests of main.c leave out: jobs that compute in place, jobs with several inputs,
- * read-only entries beyond the first and their cache, and a stack of a size of the job's own.
+ * read-only entries beyond the first and their cache, and a stack of a size of the job's own;
+ * queues on fewer SPUs than the context has, and queues whose modules busy-wait.
  */
 
 static void pass_or_fail(const char *what, uint32_t bad)
@@ -406,6 +409,216 @@ static void test_stack(void)
 	free(ro);
 	free(report);
 	free(in);
+}
+
+/* lines of 128 bytes a JQTEST_HOLD job watches and says it started in: one per job */
+#define HOLD_LINE_WORDS	32
+
+static void hold_init(struct mars_job256 *job, const uint32_t *in, uint32_t *line,
+		      const struct jqtest_ro *ro)
+{
+	job_init(job, in, line, ro, 0);
+	params_of(job)->copy = JQTEST_HOLD;
+}
+
+static int hold_started(const uint32_t *line)
+{
+	return __atomic_load_n(&line[4], __ATOMIC_SEQ_CST) != 0;
+}
+
+static void hold_release(uint32_t *line)
+{
+	__atomic_store_n(&line[0], 1, __ATOMIC_SEQ_CST);
+}
+
+static void wait_us(s64 us)
+{
+	s64 start = sysGetSystemTime();
+
+	while (sysGetSystemTime() - start < us)
+		;
+}
+
+/*
+ * A queue of 2 modules on a context of 6 MPUs, at a priority not the default: of 3 jobs that
+ * hold their SPU, 2 start, and the third only once one of them finished. Each module takes one
+ * job at a time and none ahead, so which job waits does not depend on how they were taken. That
+ * jobs of a higher priority queue run first is not tested: modules give up their SPU only when
+ * they wait or yield, so the order would depend on timing.
+ */
+#define SPUS_HOLDS		3
+
+static void test_spus(void)
+{
+	struct mars_jq_params params = { 0, 2, 50, 1, MARS_JQ_FLAG_NO_PREFETCH };
+	struct mars_jq_id jq;
+	uint32_t j, started, at_once, *in = words_alloc(1);
+	uint32_t *lines = memalign(128, SPUS_HOLDS * HOLD_LINE_WORDS * sizeof(uint32_t));
+	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
+	struct mars_job256 *jobs = jobs_alloc(SPUS_HOLDS);
+	uint64_t fence;
+	int third;
+	s64 start;
+
+	fill(in, 1, 0);
+	memset(lines, 0, SPUS_HOLDS * HOLD_LINE_WORDS * sizeof(uint32_t));
+	ro->scale = 1;
+
+	CHECK(mars_jq_fence_create(&fence));
+	CHECK(mars_jq_create(mars, &jq, "2 spus", &params));
+	for (j = 0; j < SPUS_HOLDS; j++) {
+		hold_init(&jobs[j], in, lines + j * HOLD_LINE_WORDS, ro);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	}
+
+	/* 2 start within 1 s, and the third does not in the 20 ms after */
+	start = sysGetSystemTime();
+	do {
+		for (j = 0, started = 0; j < SPUS_HOLDS; j++)
+			started += hold_started(lines + j * HOLD_LINE_WORDS);
+	} while (started < 2 && sysGetSystemTime() - start < 1000000);
+	wait_us(20000);
+	for (j = 0, at_once = 0; j < SPUS_HOLDS; j++)
+		at_once += hold_started(lines + j * HOLD_LINE_WORDS);
+
+	/* let one go: the third starts within 1 s */
+	for (j = 0; j < SPUS_HOLDS && !hold_started(lines + j * HOLD_LINE_WORDS); j++)
+		;
+	if (j < SPUS_HOLDS)
+		hold_release(lines + j * HOLD_LINE_WORDS);
+	start = sysGetSystemTime();
+	do {
+		for (j = 0, started = 0; j < SPUS_HOLDS; j++)
+			started += hold_started(lines + j * HOLD_LINE_WORDS);
+	} while (started < SPUS_HOLDS && sysGetSystemTime() - start < 1000000);
+	third = started == SPUS_HOLDS;
+
+	for (j = 0; j < SPUS_HOLDS; j++)
+		hold_release(lines + j * HOLD_LINE_WORDS);
+	CHECK(mars_jq_fence_wait(fence));
+	CHECK(mars_jq_destroy(&jq));
+
+	if (at_once == 2)
+		printf("  ok   a queue of 2 SPUs ran 2 jobs at once\n");
+	else {
+		printf("  FAIL a queue of 2 SPUs ran %u jobs at once\n", at_once);
+		failures++;
+	}
+	if (third)
+		printf("  ok   its third job ran once one of them finished\n");
+	else {
+		printf("  FAIL its third job did not run once one of them finished\n");
+		failures++;
+	}
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(ro);
+	free(lines);
+	free(in);
+}
+
+/*
+ * MARS_JQ_FLAG_BUSY_WAIT: the modules keep their SPUs while the queue is empty and while a job
+ * waits at a barrier, yielding them only to workloads that want them. On every SPU: jobs fanned
+ * out; jobs behind a barrier that stays shut for 1 ms; jobs after the queue sat empty for 10 ms;
+ * destroy while it is empty. Then a second queue must run its jobs while a busy-waiting queue
+ * sits empty on every SPU.
+ */
+static void test_busy_wait(void)
+{
+	struct mars_jq_params params = { 0, 0, 0, 0, MARS_JQ_FLAG_BUSY_WAIT };
+	struct mars_jq_params params_b = { 0, 1, 0, 0, MARS_JQ_FLAG_NONE };
+	struct mars_jq_id jq, b;
+	uint32_t j, bytes = NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t), early;
+	uint32_t *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
+	uint32_t *line = memalign(128, HOLD_LINE_WORDS * sizeof(uint32_t));
+	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
+	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS), *hold = jobs_alloc(1);
+	uint64_t fence;
+	s64 start;
+	int ran;
+
+	fill(in, NUM_JOBS, 71);
+	ro->scale = 73;
+
+	CHECK(mars_jq_fence_create(&fence));
+	CHECK(mars_jq_create(mars, &jq, "busy", &params));
+
+	memset(out, 0, bytes);
+	for (j = 0; j < NUM_JOBS; j++) {
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	}
+	CHECK(mars_jq_fence_wait(fence));
+	verify("busy-wait: fan out", in, out, NUM_JOBS, 73, 0);
+
+	/* none of the jobs behind the barrier may run while the hold job holds it shut */
+	memset(out, 0, bytes);
+	memset(line, 0, HOLD_LINE_WORDS * sizeof(uint32_t));
+	hold_init(hold, in, line, ro);
+	CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, fence, 0));
+	CHECK(mars_jq_barrier(&jq, 1 << 0, 0));
+	for (j = 0; j < NUM_JOBS; j++)
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	wait_us(1000);
+	for (j = 0, early = 0; j < NUM_JOBS * JQTEST_WORDS; j++)
+		early += out[j] != 0;
+	hold_release(line);
+	CHECK(mars_jq_fence_wait(fence));
+	if (!early)
+		printf("  ok   busy-wait: nothing ran past a shut barrier\n");
+	else {
+		printf("  FAIL busy-wait: %u words written past a shut barrier\n", early);
+		failures++;
+	}
+	verify("busy-wait: jobs behind a barrier", in, out, NUM_JOBS, 73, 0);
+
+	wait_us(10000);
+	memset(out, 0, bytes);
+	for (j = 0; j < NUM_JOBS; j++)
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	CHECK(mars_jq_fence_wait(fence));
+	verify("busy-wait: jobs after the queue sat empty", in, out, NUM_JOBS, 73, 0);
+
+	wait_us(10000);
+	expect("busy-wait: destroy while empty", mars_jq_destroy(&jq), MARS_SUCCESS);
+
+	/* 2 s for queue B beside an empty busy-waiting queue on every SPU */
+	CHECK(mars_jq_create(mars, &jq, "busy", &params));
+	CHECK(mars_jq_create(mars, &b, "beside busy", &params_b));
+	wait_us(10000);
+	memset(out, 0, bytes);
+	for (j = 0; j < NUM_JOBS; j++)
+		CHECK(mars_jq_submit(&b, (struct mars_job *)&jobs[j], 0, fence, 0));
+	start = sysGetSystemTime();
+	while (!(ran = mars_jq_fence_try_wait(fence) == MARS_SUCCESS) &&
+	       sysGetSystemTime() - start < 2000000)
+		;
+	CHECK(mars_jq_destroy(&jq));
+	CHECK(mars_jq_fence_wait(fence));
+	CHECK(mars_jq_destroy(&b));
+	if (ran)
+		printf("  ok   a queue ran beside a busy-waiting one\n");
+	else {
+		printf("  FAIL a queue did not run beside a busy-waiting one\n");
+		failures++;
+	}
+	verify("jobs beside a busy-waiting queue", in, out, NUM_JOBS, 73, 0);
+
+	mars_jq_fence_destroy(fence);
+	free(hold);
+	free(jobs);
+	free(ro);
+	free(line);
+	free(out);
+	free(in);
+}
+
+void test_queue_options(void)
+{
+	test_spus();
+	test_busy_wait();
 }
 
 void test_paths(void)
