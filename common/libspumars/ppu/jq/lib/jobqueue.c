@@ -285,7 +285,7 @@ static void wake_idle(struct mars_jq *jq)
 }
 
 static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
-		uint64_t job_ea, uint64_t fence_ea, uint32_t flags)
+		uint64_t job_ea, uint32_t job_size, uint64_t fence_ea, uint32_t flags)
 {
 	int ret;
 	uint32_t pos, mask = jq->config.depth - 1;
@@ -330,7 +330,8 @@ static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_
 	command->group = group;
 	command->job_ea = job_ea;
 	command->fence_ea = fence_ea;
-	command->reserved = 0;
+	command->job_size = job_size;
+	command->pad = 0;
 
 	/* counted before a module can finish the job, so a wait for it never misses it */
 	if (fence_ea) {
@@ -351,6 +352,7 @@ static int job_check(const struct mars_job *job)
 {
 	const struct mars_job_header *header = &job->header;
 	const struct mars_job_dma *dma = MARS_JOB_DMA(job);
+	const struct mars_job_program *program;
 	uint32_t i, in_size = 0;
 
 	if (header->size < MARS_JOB_SIZE_MIN || header->size > MARS_JOB_SIZE_MAX ||
@@ -370,21 +372,29 @@ static int job_check(const struct mars_job *job)
 	if ((header->in_size | header->out_size | header->scratch_size | header->stack_size) & 0xf)
 		return MARS_ERROR_FORMAT;
 
+	/* inputs land back to back by one list DMA: each a multiple of 16 bytes, at most 16 KB */
 	for (i = 0; i < header->num_in; i++) {
-		struct mars_job_dma check;
-
-		if (mars_job_dma_set(&check, dma[i].size, dma[i].eal))
+		if (!dma[i].size || dma[i].size > MARS_JOB_DMA_SIZE_MAX ||
+		    ((dma[i].size | dma[i].eal) & 0xf))
 			return MARS_ERROR_FORMAT;
-		in_size += (dma[i].size + 15) & ~15;
+		in_size += dma[i].size;
 	}
 	if (in_size > header->in_size)
 		return MARS_ERROR_FORMAT;
 
 	/* read-only data is moved in 16-byte blocks of any number */
 	for (; i < header->num_in + header->num_ro; i++) {
-		if ((dma[i].size | dma[i].eal) & 0xf)
+		if (!dma[i].size || ((dma[i].size | dma[i].eal) & 0xf))
 			return MARS_ERROR_FORMAT;
 	}
+
+	if (header->program_ea & (MARS_JOB_PROGRAM_ALIGN - 1))
+		return MARS_ERROR_ALIGN;
+
+	/* a module runs only what fits in its LS */
+	program = mars_ea_to_ptr(header->program_ea);
+	if (mars_jq_ls_job_need(program, header, dma + header->num_in) > MARS_JQ_LS_JOB_MAX)
+		return MARS_ERROR_LIMIT;
 
 	return MARS_SUCCESS;
 }
@@ -413,7 +423,7 @@ int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 
 	return push(jq_get(id), MARS_JQ_COMMAND_JOB,
 		    (flags & MARS_JQ_SUBMIT_EXCLUSIVE) ? MARS_JQ_COMMAND_FLAG_EXCLUSIVE : 0,
-		    group, mars_ptr_to_ea(job), fence_ea, flags);
+		    group, mars_ptr_to_ea(job), job->header.size, fence_ea, flags);
 }
 
 int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t flags)
@@ -427,7 +437,7 @@ int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t f
 	if (flags & ~MARS_JQ_SUBMIT_TRY)
 		return MARS_ERROR_PARAMS;
 
-	return push(jq_get(id), MARS_JQ_COMMAND_BARRIER, 0, group_mask, 0, 0, flags);
+	return push(jq_get(id), MARS_JQ_COMMAND_BARRIER, 0, group_mask, 0, 0, 0, flags);
 }
 
 int mars_jq_invalidate(const struct mars_jq_id *id, uint32_t flags)
@@ -439,5 +449,5 @@ int mars_jq_invalidate(const struct mars_jq_id *id, uint32_t flags)
 	if (flags & ~MARS_JQ_SUBMIT_TRY)
 		return MARS_ERROR_PARAMS;
 
-	return push(jq_get(id), MARS_JQ_COMMAND_INVALIDATE, 0, 0, 0, 0, flags);
+	return push(jq_get(id), MARS_JQ_COMMAND_INVALIDATE, 0, 0, 0, 0, 0, flags);
 }

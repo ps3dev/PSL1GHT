@@ -12,11 +12,16 @@ extern "C" {
 /*
  * What a job finds when it starts. Its buffers are in LS, each 128-byte aligned:
  *
- *   in		the inputs of the descriptor, back to back, each rounded up to 16 bytes
+ *   in		the inputs of the descriptor, back to back; the rest of in_size bytes holds
+ *		whatever was there
  *   out	out_size bytes for the results, or in itself for MARS_JOB_FLAG_INOUT
  *   scratch	scratch_size bytes, contents undefined
- *   ro		the read-only entries, each in a buffer of its own; shared with other jobs, so
+ *   ro		the read-only entries, each in a buffer of its own; kept for later jobs, so
  *		never written to
+ *
+ * Below the read-only data is the job's stack, of stack_size bytes. Nothing in LS outlives the
+ * job but the read-only data and the program's text: bss is zeroed and data loaded again for each
+ * run.
  *
  * A job returns its results by DMA put from in or out on dma_tag. The module waits for that tag
  * before it reuses the buffers, so the job need not; DMA on any other tag must be finished

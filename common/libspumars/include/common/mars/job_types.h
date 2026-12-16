@@ -8,9 +8,10 @@
  * in main memory: a 48-byte header, then the job's DMA entries (inputs first, read-only data
  * after them), then data of the job's own, which the job reads from its descriptor.
  *
- * The program comes from mars_job_program_create(). Before the job starts its inputs are in one
- * LS buffer, each entry rounded up to 16 bytes, and each read-only entry is in a buffer of its own.
- * Read-only data stays cached on the SPU for jobs that name the same address and size, until
+ * The program comes from mars_job_program_create(), made from an SPU ELF linked to run from
+ * MARS_JOB_BASE_ADDR with mars_job_main as its entry. Before the job starts its inputs are in one
+ * LS buffer, back to back, and each read-only entry is in a buffer of its own. Read-only data
+ * stays cached on the SPU for jobs that name the same addresses and sizes, until
  * mars_jq_invalidate().
  */
 
@@ -22,6 +23,13 @@
 
 #define MARS_JOB_RO_MAX				4	/* read-only entries per job */
 #define MARS_JOB_DMA_SIZE_MAX		16384	/* bytes per input entry */
+
+#define MARS_JOB_BASE_ADDR			0x4880	/* LS address job programs are linked to run from */
+#define MARS_JOB_STACK_SIZE_DEFAULT	0x2000
+
+/* tag of the job's output DMA, which the module waits for after the job returned: tags 30 and
+ * 31 belong to the module and kernel, the job may use any other */
+#define MARS_JOB_DMA_TAG			1
 
 /* job header flags */
 #define MARS_JOB_FLAG_NONE			0x0
@@ -44,10 +52,10 @@ struct mars_job_header {
 	uint32_t dma_ea_high;	/* upper 32 bits of every input and read-only address */
 	uint16_t num_in;		/* input entries, first in the descriptor's data */
 	uint16_t num_ro;		/* read-only entries, after the inputs */
-	uint32_t in_size;		/* LS input buffer bytes: the inputs, each rounded up to 16 */
+	uint32_t in_size;		/* LS input buffer bytes: at least the inputs' sizes together */
 	uint32_t out_size;		/* LS output buffer bytes, multiple of 16 */
 	uint32_t scratch_size;	/* LS scratch buffer bytes, multiple of 16 */
-	uint32_t stack_size;	/* LS stack bytes, multiple of 16: 0 for the default */
+	uint32_t stack_size;	/* LS stack bytes, multiple of 16: 0 for MARS_JOB_STACK_SIZE_DEFAULT */
 	uint32_t reserved[2];
 } __attribute__((aligned(MARS_JOB_ALIGN)));
 
@@ -76,19 +84,13 @@ MARS_JOB_TYPE(mars_job256, 256);
 	((void *)&(job)->data[(job)->header.num_in + (job)->header.num_ro])
 
 /*
- * Fills a DMA entry. The MFC moves 1, 2, 4 or 8 bytes from an address of that alignment, or a
- * multiple of 16 bytes up to MARS_JOB_DMA_SIZE_MAX from a 16-byte aligned address.
+ * Fills a DMA entry: a multiple of 16 bytes from a 16-byte aligned address. An input entry is
+ * also at most MARS_JOB_DMA_SIZE_MAX bytes; a read-only entry may be larger.
  * Returns 0, or -1 when size or address break those rules.
  */
 static inline int mars_job_dma_set(struct mars_job_dma *dma, uint32_t size, uint64_t ea)
 {
-	uint32_t align = size < 16 ? size : 16;
-
-	if (size > MARS_JOB_DMA_SIZE_MAX)
-		return -1;
-	if (size < 16 ? (size & (size - 1)) : (size & 0xf))
-		return -1;
-	if (size && (ea & (align - 1)))
+	if ((size | (uint32_t)ea) & 0xf)
 		return -1;
 
 	dma->size = size;

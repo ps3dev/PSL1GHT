@@ -54,8 +54,10 @@ int mars_jq_destroy(struct mars_jq_id *id);
  * \return
  *	MARS_SUCCESS		- the job is in the queue
  * \n	MARS_ERROR_BUSY		- the queue is full and MARS_JQ_SUBMIT_TRY was given
- * \n	MARS_ERROR_ALIGN	- the descriptor or the fence is not aligned
- * \n	MARS_ERROR_FORMAT	- the descriptor's header is not valid
+ * \n	MARS_ERROR_ALIGN	- the descriptor, its program or the fence is not aligned
+ * \n	MARS_ERROR_FORMAT	- the descriptor's header or DMA entries are not valid
+ * \n	MARS_ERROR_LIMIT	- the program and buffers do not fit in an SPU's LS
+ * \n	MARS_ERROR_STATE	- the queue is being destroyed
  */
 int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 		   uint8_t group, uint64_t fence_ea, uint32_t flags);

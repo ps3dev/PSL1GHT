@@ -8,7 +8,7 @@
 #define MARS_JQ_SPUS_MAX				8		/* modules one job queue runs on */
 
 #define MARS_JQ_DEPTH_MIN				16
-#define MARS_JQ_DEPTH_MAX				32768
+#define MARS_JQ_DEPTH_MAX				16384
 #define MARS_JQ_DEPTH_DEFAULT			256
 
 /*
@@ -26,7 +26,8 @@
 /* flags of mars_jq_submit(), mars_jq_barrier() and mars_jq_invalidate() */
 #define MARS_JQ_SUBMIT_NONE				0x00
 #define MARS_JQ_SUBMIT_TRY				0x01	/* MARS_ERROR_BUSY at once when the queue is full */
-#define MARS_JQ_SUBMIT_EXCLUSIVE		0x02	/* the job runs alone on its SPU */
+#define MARS_JQ_SUBMIT_EXCLUSIVE		0x02	/* the job runs alone on its SPU: every job does so
+						   while a module runs one job at a time */
 
 #ifdef __cplusplus
 extern "C" {

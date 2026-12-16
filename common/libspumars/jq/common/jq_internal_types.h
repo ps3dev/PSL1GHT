@@ -5,6 +5,7 @@
 
 #include "mars/workload_types.h"
 #include "mars/jq_types.h"
+#include "mars/job_types.h"
 
 #define MARS_JQ_MODULE_NAME					"MARS JOB"
 
@@ -13,16 +14,17 @@
 
 #define MARS_JQ_LINE_SIZE					128
 #define MARS_JQ_ALIGN						128
-#define MARS_JQ_MAX_JOBS_PER_SPU_DEFAULT	4
+#define MARS_JQ_BATCH_MAX					4	/* jobs a module takes at once, at most */
+#define MARS_JQ_MAX_JOBS_PER_SPU_DEFAULT	2
 
 /*
  * The job queue lives in main memory, one cache line per party that writes it, so that a
  * module's lock-line reservation on one is not lost to writes meant for another:
  *
  *   config	written once by mars_jq_create(), read by everyone
- *   tail	submitters reserve commands here
+ *   tail	submitters claim commands here
  *   head	modules take commands here, and say when they are idle or the host waits for room
- *   group	jobs of each group taken and finished, for barriers
+ *   group	jobs of each group that finished, for barriers
  *
  * then the ring of depth commands.
  *
@@ -30,8 +32,20 @@
  * carries a sequence number. A command at position pos is free for a submitter when its seq is
  * pos, holds a command for the modules when its seq is pos + 1, and is free again for the
  * submitter one lap later when a module has set its seq to pos + depth. A submitter claims pos by
- * moving tail from pos to pos + 1, writes the command, and only then stores seq; a module
- * likewise claims a command by moving head. Positions are 32-bit and wrap.
+ * moving tail from pos to pos + 1, writes the command, and only then stores seq; a module claims
+ * the commands it read by moving head in one lock-line update. Positions are 32-bit and wrap.
+ *
+ * Barriers: the module that takes a job of group g counts it in taken[g] and hands it the gate
+ * gate[g], in the same update that moves head, so in the order of the ring. A barrier sets gate[g]
+ * to taken[g] for its groups. A job starts once done[g] reached its gate: the jobs of g taken
+ * after a barrier cannot start before that, so done[g] reaching gate[g] means every job of g
+ * before the barrier finished. The counters are 16-bit; the ring's depth keeps the jobs of a group
+ * between a gate and done well below 32768.
+ *
+ * Idle modules: a module sets its bit in idle and then looks at the ring again before it waits
+ * for its workload signal; a submitter stores a command and then, after a full barrier, takes the
+ * idle bits and signals those modules. A module that finds a command after setting its bit clears
+ * the bit itself; a signal it then receives as well only makes it look at the ring once more.
  */
 
 /* mars_jq_command.type */
@@ -56,7 +70,8 @@ struct mars_jq_command {
 	uint16_t group;			/* JOB: its group; BARRIER: mask of groups */
 	uint64_t job_ea;		/* JOB: the job descriptor */
 	uint64_t fence_ea;		/* JOB: fence to count the job on when it finished, or 0 */
-	uint64_t reserved;
+	uint32_t job_size;		/* JOB: the descriptor's size */
+	uint32_t pad;
 } __attribute__((aligned(16)));
 
 struct mars_jq_config {
@@ -80,11 +95,14 @@ struct mars_jq_head {
 	uint32_t idle;			/* bit per module waiting for a command to come */
 	uint32_t host_wait;		/* host threads asleep on head for room in the ring */
 	uint32_t exit;			/* MARS_JQ_EXIT_*: modules finish once the ring is empty */
+	uint32_t generation;	/* invalidations taken: cached programs and data of an older are void */
+	uint32_t pad[3];
+	uint16_t taken[MARS_JQ_GROUPS];	/* jobs of each group taken */
+	uint16_t gate[MARS_JQ_GROUPS];	/* done count a job of the group taken now waits for */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq_group {
-	uint32_t taken[MARS_JQ_GROUPS];	/* jobs of the group modules took */
-	uint32_t done[MARS_JQ_GROUPS];	/* jobs of the group that finished */
+	uint16_t done[MARS_JQ_GROUPS];	/* jobs of each group that finished */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq {
@@ -120,8 +138,10 @@ struct mars_jq_context {
 } __attribute__((aligned(MARS_JQ_CONTEXT_ALIGN)));
 
 /*
- * A job program: its image is the program's loadable segments as linked from LS address 0, in
- * the allocation after this header. bss_size bytes after the image are zeroed before each run.
+ * A job program: its image is the program's loadable segments as linked from MARS_JOB_BASE_ADDR,
+ * in the allocation after this header. The first text_size bytes are never written by the job,
+ * so a module that still holds them loads only the rest. bss_size bytes after the image are
+ * zeroed before each run.
  */
 #define MARS_JOB_PROGRAM_HEADER_SIZE		128
 #define MARS_JOB_PROGRAM_ALIGN				128
@@ -129,9 +149,52 @@ struct mars_jq_context {
 struct mars_job_program {
 	uint64_t image_ea;
 	uint32_t image_size;	/* multiple of 16 */
-	uint32_t bss_size;
-	uint32_t entry;			/* LS offset of mars_job_main from the image's start */
-	uint8_t pad[MARS_JOB_PROGRAM_HEADER_SIZE - sizeof(uint64_t) - 3 * sizeof(uint32_t)];
+	uint32_t text_size;		/* multiple of 16, at most image_size */
+	uint32_t bss_size;		/* multiple of 16 */
+	uint32_t entry;			/* LS address of mars_job_main */
+	uint8_t pad[MARS_JOB_PROGRAM_HEADER_SIZE - sizeof(uint64_t) - 4 * sizeof(uint32_t)];
 } __attribute__((aligned(MARS_JOB_PROGRAM_ALIGN)));
+
+/*
+ * Local storage of a module:
+ *
+ *   0x00000	kernel
+ *   0x02a00	module text, data and bss, its stack a part of the bss: spu/Makefile fails the
+ *		build when the module reaches META
+ *   META	what the module keeps loaded across runs: survives as long as no other module ran
+ *   JOB		the descriptor of the running job
+ *   MARS_JOB_BASE_ADDR	the job's program, bss, then its in, out and scratch buffers
+ *   ...	free
+ *		the job's stack
+ *   top	the job's read-only data, entry 0 highest
+ */
+#define MARS_JQ_LS_MODULE_STACK_SIZE		0x400
+#define MARS_JQ_LS_META						0x4400
+#define MARS_JQ_LS_JOB						0x4480	/* MARS_JOB_SIZE_MAX bytes */
+#define MARS_JQ_LS_TOP						0x40000
+
+#define MARS_JQ_LS_ALIGN					128
+#define MARS_JQ_LS_ROUND(size)				(((size) + MARS_JQ_LS_ALIGN - 1) & ~(MARS_JQ_LS_ALIGN - 1))
+
+/* what a job takes of LS from MARS_JOB_BASE_ADDR on: a module runs only jobs it fits in */
+static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *program,
+					   const struct mars_job_header *header,
+					   const struct mars_job_dma *ro)
+{
+	uint32_t i, need;
+
+	need = MARS_JQ_LS_ROUND(program->image_size + program->bss_size) +
+	       MARS_JQ_LS_ROUND(header->in_size) +
+	       MARS_JQ_LS_ROUND(header->out_size) +
+	       MARS_JQ_LS_ROUND(header->scratch_size) +
+	       (header->stack_size ? header->stack_size : MARS_JOB_STACK_SIZE_DEFAULT);
+
+	for (i = 0; i < header->num_ro; i++)
+		need += MARS_JQ_LS_ROUND(ro[i].size);
+
+	return need;
+}
+
+#define MARS_JQ_LS_JOB_MAX					(MARS_JQ_LS_TOP - MARS_JOB_BASE_ADDR)
 
 #endif /* __MARS_JQ_INTERNAL_TYPES_H__ */
