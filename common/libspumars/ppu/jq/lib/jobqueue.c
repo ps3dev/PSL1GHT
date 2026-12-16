@@ -8,6 +8,7 @@
 #include "mars/jq.h"
 
 #include "jq_internal_types.h"
+#include "../../base/lib/context_internal.h"
 
 extern const unsigned char mars_jq_module_entry[];
 
@@ -103,8 +104,17 @@ static void module_remove(struct mars_context *mars, uint16_t workload_id)
 static int modules_end(struct mars_context *mars, struct mars_jq *jq, int num_added,
 		       int num_scheduled)
 {
-	int i, ret = MARS_SUCCESS;
+	int i, ret = MARS_SUCCESS, spins = 0;
 	uint64_t workload_ea;
+
+	/*
+	 * Refuse new submits, then let those that got past the refusal store their command: the
+	 * modules end only once the ring is empty after exit is set, and must not end before a
+	 * command they have yet to run.
+	 */
+	__atomic_store_n(&jq->tail.closing, 1, __ATOMIC_SEQ_CST);
+	while (__atomic_load_n(&jq->tail.submitting, __ATOMIC_SEQ_CST))
+		mars_spin_wait(&spins);
 
 	__atomic_store_n(&jq->head.exit, MARS_JQ_EXIT_ON, __ATOMIC_SEQ_CST);
 
@@ -293,16 +303,13 @@ static void wake_idle(struct mars_jq *jq)
 	}
 }
 
-static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
-		uint64_t job_ea, uint32_t job_size, uint64_t fence_ea, uint32_t flags)
+static int push_command(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
+			uint64_t job_ea, uint32_t job_size, uint64_t fence_ea, uint32_t flags)
 {
 	int ret;
 	uint32_t pos, mask = jq->config.depth - 1;
 	struct mars_jq_command *ring = mars_ea_to_ptr(jq->config.ring_ea);
 	struct mars_jq_command *command;
-
-	if (__atomic_load_n(&jq->head.exit, __ATOMIC_ACQUIRE) != MARS_JQ_EXIT_OFF)
-		return MARS_ERROR_STATE;
 
 	pos = __atomic_load_n(&jq->tail.tail, __ATOMIC_RELAXED);
 	for (;;) {
@@ -355,6 +362,25 @@ static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_
 	wake_idle(jq);
 
 	return MARS_SUCCESS;
+}
+
+/*
+ * Counts the submit in submitting before it looks at closing, as destroy sets closing before it
+ * looks at submitting: one of the two sees the other, so a submit is either refused or waited
+ * for, and destroy frees nothing a submit still writes to.
+ */
+static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
+		uint64_t job_ea, uint32_t job_size, uint64_t fence_ea, uint32_t flags)
+{
+	int ret = MARS_ERROR_STATE;
+
+	__atomic_add_fetch(&jq->tail.submitting, 1, __ATOMIC_SEQ_CST);
+	if (!__atomic_load_n(&jq->tail.closing, __ATOMIC_SEQ_CST))
+		ret = push_command(jq, type, command_flags, group, job_ea, job_size, fence_ea,
+				   flags);
+	__atomic_sub_fetch(&jq->tail.submitting, 1, __ATOMIC_SEQ_CST);
+
+	return ret;
 }
 
 static int job_check(const struct mars_job *job)

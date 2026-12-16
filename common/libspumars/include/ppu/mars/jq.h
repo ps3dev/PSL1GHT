@@ -37,7 +37,9 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
  * \brief <b>[host]</b> Lets the modules run the jobs left in the queue, ends them and frees it.
  *
  * Wait on the fences of the jobs first if their results are needed: destroy does not report
- * them. No job may be submitted once destroy was called.
+ * them. Submits, barriers and invalidations that come while destroy runs are refused with
+ * MARS_ERROR_STATE; one already under way is finished first, and its job runs. Once destroy
+ * returned the queue is gone: id must not be used again.
  */
 int mars_jq_destroy(struct mars_jq_id *id);
 

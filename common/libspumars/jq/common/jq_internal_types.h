@@ -100,6 +100,8 @@ struct mars_jq_config {
 
 struct mars_jq_tail {
 	uint32_t tail;			/* next position a submitter claims */
+	uint32_t closing;		/* set by destroy: submits are refused */
+	uint32_t submitting;	/* submits between their look at closing and their command stored */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq_head {
