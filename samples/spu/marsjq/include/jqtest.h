@@ -20,6 +20,8 @@ struct jqtest_ro {
 #define JQTEST_COPY				1	/* the input put to out_ea as it came */
 #define JQTEST_HOLD				2	/* wait until the word at out_ea is not 0 */
 #define JQTEST_FILL				3	/* exclusive: fill env->free, DMA on every job tag, report */
+#define JQTEST_RO_CHECK			4	/* report what each read-only entry holds */
+#define JQTEST_STACK			5	/* use arg bytes of stack, report whether scratch and ro survived */
 
 /* what a JQTEST_FILL job puts to out_ea: 16 bytes */
 #define JQTEST_FILL_OK			0x600df111
@@ -39,7 +41,45 @@ struct jqtest_params {
 	uint32_t add;
 	uint32_t copy;
 	uint32_t passes;		/* at least 1 */
-	uint32_t pad[3];
+	uint32_t arg;			/* JQTEST_STACK: stack bytes to use */
+	uint32_t pad[2];
 };
+
+/* what a JQTEST_RO_CHECK job puts to out_ea */
+struct jqtest_ro_entry {
+	uint32_t addr;			/* LS address */
+	uint32_t first;			/* first word */
+	uint32_t last;			/* last word */
+	uint32_t sum;			/* jqtest_ro_sum() of its words */
+};
+
+struct jqtest_ro_report {
+	uint32_t num_ro;
+	uint32_t aligned;		/* 1 when every entry was 128-byte aligned */
+	uint32_t pad[2];
+	struct jqtest_ro_entry entry[4];
+} __attribute__((aligned(16)));
+
+/* a sum that tells words apart by their place */
+static inline uint32_t jqtest_ro_sum(const uint32_t *words, uint32_t n)
+{
+	uint32_t k, sum = 0;
+
+	for (k = 0; k < n; k++)
+		sum = sum * 31 + words[k];
+
+	return sum;
+}
+
+/* what a JQTEST_STACK job puts to out_ea */
+struct jqtest_stack {
+	uint32_t scratch_ok;	/* 1 when scratch kept the pattern the job filled it with */
+	uint32_t ro_ok;			/* 1 when ro[0] stayed as it was */
+	uint32_t sp;			/* the job's stack pointer on entry */
+	uint32_t used;			/* the stack bytes the job used, as it counted them */
+	uint32_t scratch_end;	/* LS address past scratch */
+	uint32_t ro_low;		/* LS address of ro[0], the lowest entry */
+	uint32_t pad[2];
+} __attribute__((aligned(16)));
 
 #endif /* __JQTEST_H__ */

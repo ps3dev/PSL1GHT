@@ -31,6 +31,33 @@ static void mul_add(vec_uint4 *out, const vec_uint4 *in, uint32_t n, vec_uint4 s
 		out[i] = in[i] * scale + add;
 }
 
+/* fills bytes of stack and reads them back: the stack must have room for them */
+static uint32_t __attribute__((noinline)) stack_use(uint32_t bytes)
+{
+	vec_uint4 *p = __builtin_alloca(bytes), sum = spu_splats(0u);
+	uint32_t i;
+
+	for (i = 0; i < bytes / 16; i++)
+		p[i] = spu_splats(0x37373737u);
+	for (i = 0; i < bytes / 16; i++)
+		sum = spu_add(sum, spu_and(p[i], spu_splats(1u)));
+
+	return spu_extract(sum, 0) * 16;
+}
+
+/* whether n quadwords of p all hold pattern */
+static int all_are(const vec_uint4 *p, uint32_t n, vec_uint4 pattern)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (spu_extract(spu_gather(spu_cmpeq(p[i], pattern)), 0) != 0xf)
+			return 0;
+	}
+
+	return 1;
+}
+
 void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 {
 	const struct jqtest_params *params = MARS_JOB_USER_DATA(job);
@@ -69,6 +96,50 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 			   (uint32_t)env->free + env->free_size <= sp ? JQTEST_FILL_OK : 0;
 		fill->free_size = env->free_size;
 		mfc_put(fill, params->out_ea, sizeof(*fill), env->dma_tag, 0, 0);
+		return;
+	}
+
+	if (params->copy == JQTEST_RO_CHECK) {
+		struct jqtest_ro_report *report = env->out;
+		const struct mars_job_dma *dma = MARS_JOB_DMA(job) + job->header.num_in;
+
+		report->num_ro = env->num_ro;
+		report->aligned = 1;
+		for (p = 0; p < env->num_ro; p++) {
+			const uint32_t *w = env->ro[p];
+			uint32_t n = dma[p].size / sizeof(uint32_t);
+
+			if ((uint32_t)w & 127)
+				report->aligned = 0;
+			report->entry[p].addr = (uint32_t)w;
+			report->entry[p].first = w[0];
+			report->entry[p].last = w[n - 1];
+			report->entry[p].sum = jqtest_ro_sum(w, n);
+		}
+		mfc_put(report, params->out_ea, sizeof(*report), env->dma_tag, 0, 0);
+		return;
+	}
+
+	/*
+	 * Scratch lies right below the stack when it takes all the LS the job has: a stack smaller
+	 * than stack_size, or placed too low, runs into it, and one placed too high into ro.
+	 */
+	if (params->copy == JQTEST_STACK) {
+		struct jqtest_stack *report = env->out;
+		const vec_uint4 *ro0 = env->ro[0];
+		vec_uint4 ro_was = ro0[0], pattern = spu_splats(0x5c5c5c5cu);
+		vec_uint4 *scratch = env->scratch;
+		uint32_t n = job->header.scratch_size / 16;
+
+		for (p = 0; p < n; p++)
+			scratch[p] = pattern;
+		report->sp = (uint32_t)__builtin_frame_address(0);
+		report->used = stack_use(params->arg);
+		report->scratch_ok = all_are(scratch, n, pattern);
+		report->ro_ok = all_are(ro0, 1, ro_was);
+		report->scratch_end = (uint32_t)env->scratch + job->header.scratch_size;
+		report->ro_low = (uint32_t)env->ro[0];
+		mfc_put(report, params->out_ea, sizeof(*report), env->dma_tag, 0, 0);
 		return;
 	}
 

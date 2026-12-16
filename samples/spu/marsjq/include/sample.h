@@ -1,0 +1,56 @@
+#ifndef __SAMPLE_H__
+#define __SAMPLE_H__
+
+#include <stdint.h>
+
+#include <mars/context.h>
+#include <mars/jq.h>
+
+#include "jqtest.h"
+
+/* what the tests of main.c and paths.c share */
+
+#define NUM_JOBS		64
+
+/* LS the sample's job program takes, image and bss: the tests that fill LS leave this for it */
+#define PROGRAM_LS_MAX	0x1000
+
+extern struct mars_context *mars;
+extern uint64_t program, program2;	/* the same job, made twice: two programs to a module */
+extern int failures;
+
+/* fails the test and returns from it when call does not return MARS_SUCCESS */
+#define CHECK(call)															\
+	do {																	\
+		int ret_ = (call);													\
+		if (ret_ != MARS_SUCCESS) {											\
+			printf("  FAIL %s:%d: %s returned %d\n", __FILE__, __LINE__,	\
+			       #call, ret_);											\
+			failures++;														\
+			return;															\
+		}																	\
+	} while (0)
+
+uint32_t *words_alloc(uint32_t jobs);
+struct mars_job256 *jobs_alloc(uint32_t jobs);
+
+/* a job of mode JQTEST_COMPUTE, one pass, on words words from in to out with ro */
+void job_init_words(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
+		    const struct jqtest_ro *ro, uint32_t add, uint32_t words);
+void job_init(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
+	      const struct jqtest_ro *ro, uint32_t add);
+
+/* out of job j must be in * scale + add + j, done passes times over its own result */
+void verify_passes(const char *what, const uint32_t *in, const uint32_t *out,
+		   uint32_t jobs, uint32_t scale, uint32_t add, uint32_t words, uint32_t passes);
+void verify_words(const char *what, const uint32_t *in, const uint32_t *out, uint32_t jobs,
+		  uint32_t scale, uint32_t add, uint32_t words);
+void verify(const char *what, const uint32_t *in, const uint32_t *out, uint32_t jobs,
+	    uint32_t scale, uint32_t add);
+void fill(uint32_t *words, uint32_t jobs, uint32_t base);
+void expect(const char *what, int ret, int want);
+
+/* the tests of paths.c: options the tests of main.c leave out */
+void test_paths(void);
+
+#endif /* __SAMPLE_H__ */
