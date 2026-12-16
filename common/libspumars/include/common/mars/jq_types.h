@@ -45,8 +45,8 @@ struct mars_jq_params {
 	uint32_t depth;				/* commands the queue holds: power of 2, 0 for the default */
 	uint8_t num_spus;			/* modules running jobs: 0 for every MPU of the context */
 	uint8_t priority;			/* workload priority of the modules */
-	uint8_t max_jobs_per_spu;	/* jobs a module takes at once, and ahead while one
-					   runs: 0 for the default */
+	uint8_t jobs_per_take;		/* jobs a module takes from the queue at once, and ahead
+					   while one runs: 0 for the default */
 	uint8_t flags;				/* MARS_JQ_FLAG_* */
 };
 

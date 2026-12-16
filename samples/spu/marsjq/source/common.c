@@ -18,12 +18,12 @@ uint32_t *words_alloc(uint32_t jobs)
 	return memalign(128, jobs * JQTEST_WORDS * sizeof(uint32_t));
 }
 
-struct mars_job256 *jobs_alloc(uint32_t jobs)
+struct jqtest_job *jobs_alloc(uint32_t jobs)
 {
-	return memalign(128, jobs * sizeof(struct mars_job256));
+	return memalign(128, jobs * sizeof(struct jqtest_job));
 }
 
-void job_init_words(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
+void job_init_words(struct jqtest_job *job, const uint32_t *in, uint32_t *out,
 		    const struct jqtest_ro *ro, uint32_t add, uint32_t words)
 {
 	struct jqtest_params *params;
@@ -47,7 +47,7 @@ void job_init_words(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
 	params->passes = 1;
 }
 
-void job_init(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
+void job_init(struct jqtest_job *job, const uint32_t *in, uint32_t *out,
 	      const struct jqtest_ro *ro, uint32_t add)
 {
 	job_init_words(job, in, out, ro, add, JQTEST_WORDS);

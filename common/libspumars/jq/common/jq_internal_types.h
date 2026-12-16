@@ -15,7 +15,7 @@
 #define MARS_JQ_LINE_SIZE					128
 #define MARS_JQ_ALIGN						128
 #define MARS_JQ_BATCH_MAX					4	/* jobs a module takes at once, at most */
-#define MARS_JQ_MAX_JOBS_PER_SPU_DEFAULT	2
+#define MARS_JQ_JOBS_PER_TAKE_DEFAULT		2
 
 /*
  * The job queue lives in main memory, one cache line per party that writes it, so that a
@@ -91,7 +91,7 @@ struct mars_jq_config {
 	uint64_t ring_ea;
 	uint32_t depth;
 	uint8_t num_spus;
-	uint8_t max_jobs_per_spu;
+	uint8_t jobs_per_take;
 	uint8_t flags;			/* MARS_JQ_FLAG_* */
 	uint8_t pad;
 	uint16_t workload_id[MARS_JQ_SPUS_MAX];

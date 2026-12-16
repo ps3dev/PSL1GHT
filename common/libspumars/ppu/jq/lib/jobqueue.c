@@ -38,8 +38,8 @@ static int params_get(struct mars_context *mars, const struct mars_jq_params *pa
 	if (out->num_spus > MARS_JQ_SPUS_MAX || out->num_spus > num_mpus)
 		return MARS_ERROR_PARAMS;
 
-	if (!out->max_jobs_per_spu)
-		out->max_jobs_per_spu = MARS_JQ_MAX_JOBS_PER_SPU_DEFAULT;
+	if (!out->jobs_per_take)
+		out->jobs_per_take = MARS_JQ_JOBS_PER_TAKE_DEFAULT;
 
 	if (out->flags & ~(MARS_JQ_FLAG_BUSY_WAIT | MARS_JQ_FLAG_NO_PREFETCH))
 		return MARS_ERROR_PARAMS;
@@ -180,7 +180,7 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 	jq->config.ring_ea = jq_ea + sizeof(struct mars_jq);
 	jq->config.depth = p.depth;
 	jq->config.num_spus = p.num_spus;
-	jq->config.max_jobs_per_spu = p.max_jobs_per_spu;
+	jq->config.jobs_per_take = p.jobs_per_take;
 	jq->config.flags = p.flags;
 	if (name)
 		strcpy((char *)jq->config.name, name);

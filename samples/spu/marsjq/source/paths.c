@@ -26,7 +26,7 @@ static void pass_or_fail(const char *what, uint32_t bad)
 		printf("  ok   %s\n", what);
 }
 
-static struct jqtest_params *params_of(struct mars_job256 *job)
+static struct jqtest_params *params_of(struct jqtest_job *job)
 {
 	return MARS_JOB_USER_DATA(job);
 }
@@ -51,7 +51,7 @@ static void test_inout(void)
 	uint32_t bytes = NUM_JOBS * INOUT_WORDS * sizeof(uint32_t);
 	uint32_t j, k, *in = memalign(128, bytes), *out = memalign(128, bytes);
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 
 	for (j = 0; j < NUM_JOBS * INOUT_WORDS; j++)
@@ -97,7 +97,7 @@ static void test_inout(void)
 static const uint32_t gather_words[GATHER_IN] = { 4, 512, 1024, 1536 };
 static const uint32_t gather_offset[GATHER_IN] = { 2112, 1568, 2144, 0 };
 
-static void job_init_gather(struct mars_job256 *job, const uint32_t *pool, uint32_t *out,
+static void job_init_gather(struct jqtest_job *job, const uint32_t *pool, uint32_t *out,
 			    const struct jqtest_ro *ro, uint32_t add)
 {
 	struct jqtest_params *params;
@@ -138,7 +138,7 @@ static void test_gather(void)
 	uint32_t *out = memalign(128, bytes);
 	uint32_t j, e, k, at;
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 
 	for (k = 0; k < NUM_JOBS * GATHER_STRIDE; k++)
@@ -255,7 +255,7 @@ static void test_ro_cache(void)
 	uint32_t *bufs[RO_BUFS], *in = memalign(128, 128);
 	uint32_t b, j, k, i, bad;
 	struct jqtest_ro_report *reports = memalign(128, RO_JOBS * sizeof(*reports));
-	struct mars_job256 *jobs = jobs_alloc(RO_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(RO_JOBS);
 	uint64_t fence;
 
 	memset(in, 0, 128);
@@ -266,7 +266,7 @@ static void test_ro_cache(void)
 	}
 
 	for (j = 0; j < RO_JOBS; j++) {
-		struct mars_job256 *job = &jobs[j];
+		struct jqtest_job *job = &jobs[j];
 		struct jqtest_params *params;
 		uint32_t s = j % RO_SETS;
 
@@ -340,7 +340,7 @@ static void test_stack(void)
 	uint32_t k, *in = memalign(128, 128);
 	struct jqtest_stack *report = memalign(128, sizeof(*report));
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
-	struct mars_job256 *job = jobs_alloc(1);
+	struct jqtest_job *job = jobs_alloc(1);
 	uint64_t fence;
 
 	memset(in, 0, 128);
@@ -414,7 +414,7 @@ static void test_stack(void)
 /* lines of 128 bytes a JQTEST_HOLD job watches and says it started in: one per job */
 #define HOLD_LINE_WORDS	32
 
-static void hold_init(struct mars_job256 *job, const uint32_t *in, uint32_t *line,
+static void hold_init(struct jqtest_job *job, const uint32_t *in, uint32_t *line,
 		      const struct jqtest_ro *ro)
 {
 	job_init(job, in, line, ro, 0);
@@ -455,7 +455,7 @@ static void test_spus(void)
 	uint32_t j, started, at_once, *in = words_alloc(1);
 	uint32_t *lines = memalign(128, SPUS_HOLDS * HOLD_LINE_WORDS * sizeof(uint32_t));
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
-	struct mars_job256 *jobs = jobs_alloc(SPUS_HOLDS);
+	struct jqtest_job *jobs = jobs_alloc(SPUS_HOLDS);
 	uint64_t fence;
 	int third;
 	s64 start;
@@ -534,7 +534,7 @@ static void test_busy_wait(void)
 	uint32_t *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
 	uint32_t *line = memalign(128, HOLD_LINE_WORDS * sizeof(uint32_t));
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS), *hold = jobs_alloc(1);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS), *hold = jobs_alloc(1);
 	uint64_t fence;
 	s64 start;
 	int ran;
@@ -628,7 +628,7 @@ static void test_many_jobs(void)
 	uint32_t j, bytes = NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t);
 	uint32_t *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 	s64 start;
 	int ret;

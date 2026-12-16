@@ -702,8 +702,8 @@ void __module_main(void)
 					MARS_WORKLOAD_QUERY_IS_MODULE_CACHED))
 		meta->jq_ea = 0;
 
-	max_jobs = config.max_jobs_per_spu < MARS_JQ_BATCH_MAX ?
-		config.max_jobs_per_spu : MARS_JQ_BATCH_MAX;
+	max_jobs = config.jobs_per_take < MARS_JQ_BATCH_MAX ?
+		config.jobs_per_take : MARS_JQ_BATCH_MAX;
 
 	/* back from waiting off the SPU for a gate: the jobs held then come first */
 	held_restore();

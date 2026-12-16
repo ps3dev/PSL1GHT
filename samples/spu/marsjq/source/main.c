@@ -17,7 +17,7 @@
 static void test_fan_out(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
 	uint32_t j, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 
 	fill(in, NUM_JOBS, 1);
@@ -48,8 +48,8 @@ static void test_barrier(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
 	uint32_t j, *in = words_alloc(NUM_JOBS), *mid = words_alloc(NUM_JOBS);
 	uint32_t *out = words_alloc(NUM_JOBS), *other = words_alloc(NUM_JOBS);
-	struct mars_job256 *stage1 = jobs_alloc(NUM_JOBS), *stage2 = jobs_alloc(NUM_JOBS);
-	struct mars_job256 *group2 = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *stage1 = jobs_alloc(NUM_JOBS), *stage2 = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *group2 = jobs_alloc(NUM_JOBS);
 	struct jqtest_ro *ro1 = ro, *ro2 = ro + 1;	/* two entries of its own */
 	uint64_t fence;
 
@@ -101,7 +101,7 @@ static void test_full(struct jqtest_ro *ro)
 	struct mars_jq_params params = { 16, 1, 0, 0, MARS_JQ_FLAG_NONE };
 	struct mars_jq_id jq;
 	uint32_t j, busy = 0, *in = words_alloc(NUM_JOBS * 4), *out = words_alloc(NUM_JOBS * 4);
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS * 4);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS * 4);
 	uint64_t fence;
 
 	fill(in, NUM_JOBS * 4, 7);
@@ -138,7 +138,7 @@ static void test_full(struct jqtest_ro *ro)
 static void test_invalidate(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
 	uint32_t j, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 
 	fill(in, NUM_JOBS, 3);
@@ -169,7 +169,7 @@ static void test_invalidate(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 static void test_programs(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
 	uint32_t j, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 
 	fill(in, NUM_JOBS, 11);
@@ -200,7 +200,7 @@ static void test_one_slot(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
 	uint32_t j, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
 	uint32_t slot = 2 * JQTEST_WORDS * sizeof(uint32_t), margin = PROGRAM_LS_MAX;
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 
 	fill(in, NUM_JOBS, 17);
@@ -247,7 +247,7 @@ static void test_speed(struct jqtest_ro *ro)
 	};
 	uint32_t bytes = SPEED_JOBS * SPEED_WORDS * sizeof(uint32_t);
 	uint32_t r, j, k, *in = memalign(128, bytes), *out = memalign(128, bytes);
-	struct mars_job256 *jobs = jobs_alloc(SPEED_JOBS), *hold = jobs_alloc(1);
+	struct jqtest_job *jobs = jobs_alloc(SPEED_JOBS), *hold = jobs_alloc(1);
 	uint32_t *release = memalign(128, 128);
 	uint64_t fence;
 
@@ -324,7 +324,7 @@ static void test_exclusive(struct jqtest_ro *ro)
 	/* LS for a job, less the program, a slot, the stack and ro */
 	uint32_t free_min = 0x40000 - MARS_JOB_BASE_ADDR - PROGRAM_LS_MAX - slot -
 			    MARS_JOB_STACK_SIZE_DEFAULT - 128;
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 
 	fill(in, NUM_JOBS, 31);
@@ -395,8 +395,8 @@ static void test_shared(struct jqtest_ro *ro)
 	uint32_t j, bytes = NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t);
 	uint32_t *in = words_alloc(NUM_JOBS), *out_a = words_alloc(NUM_JOBS);
 	uint32_t *out_b = words_alloc(NUM_JOBS), *release = memalign(128, 128);
-	struct mars_job256 *jobs_a = jobs_alloc(NUM_JOBS), *jobs_b = jobs_alloc(NUM_JOBS);
-	struct mars_job256 *hold = jobs_alloc(1);
+	struct jqtest_job *jobs_a = jobs_alloc(NUM_JOBS), *jobs_b = jobs_alloc(NUM_JOBS);
+	struct jqtest_job *hold = jobs_alloc(1);
 	uint64_t fence_a, fence_b;
 	s64 start;
 	int ran;
@@ -470,7 +470,7 @@ static void test_spread(struct jqtest_ro *ro)
 {
 	static const struct {
 		const char *name;
-		uint8_t max_jobs;
+		uint8_t jobs_per_take;
 		uint8_t flags;
 	} queues[] = {
 		{ "2 per take, taking ahead", 2, MARS_JQ_FLAG_NONE },
@@ -481,7 +481,7 @@ static void test_spread(struct jqtest_ro *ro)
 	static const uint32_t bursts[] = { 1, 6, 12 };
 	uint32_t bytes = 12 * SPEED_WORDS * sizeof(uint32_t);
 	uint32_t q, k, r, j, *in = memalign(128, bytes), *out = memalign(128, bytes);
-	struct mars_job256 *jobs = jobs_alloc(12);
+	struct jqtest_job *jobs = jobs_alloc(12);
 	uint64_t fence;
 
 	for (j = 0; j < 12 * SPEED_WORDS; j++)
@@ -495,7 +495,7 @@ static void test_spread(struct jqtest_ro *ro)
 
 	CHECK(mars_jq_fence_create(&fence));
 	for (q = 0; q < sizeof(queues) / sizeof(queues[0]); q++) {
-		struct mars_jq_params params = { 0, 0, 0, queues[q].max_jobs, queues[q].flags };
+		struct mars_jq_params params = { 0, 0, 0, queues[q].jobs_per_take, queues[q].flags };
 		struct mars_jq_id jq;
 		s64 best[3];
 
@@ -530,7 +530,7 @@ static void test_spread(struct jqtest_ro *ro)
 static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
 	uint32_t *words = words_alloc(1);
-	struct mars_job256 *job = jobs_alloc(1);
+	struct jqtest_job *job = jobs_alloc(1);
 
 	job_init(job, words, words, ro, 0);
 	job->header.scratch_size = 0x3c000;

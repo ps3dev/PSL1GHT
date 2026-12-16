@@ -12,6 +12,9 @@
 
 #define NUM_JOBS		64
 
+/* the descriptors of the sample's jobs: 256 bytes, room for a few DMA entries and the params */
+MARS_JOB_TYPE(jqtest_job, 256);
+
 /* LS the sample's job program takes, image and bss: the tests that fill LS leave this for it */
 #define PROGRAM_LS_MAX	0x1000
 
@@ -32,12 +35,12 @@ extern int failures;
 	} while (0)
 
 uint32_t *words_alloc(uint32_t jobs);
-struct mars_job256 *jobs_alloc(uint32_t jobs);
+struct jqtest_job *jobs_alloc(uint32_t jobs);
 
 /* a job of mode JQTEST_COMPUTE, one pass, on words words from in to out with ro */
-void job_init_words(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
+void job_init_words(struct jqtest_job *job, const uint32_t *in, uint32_t *out,
 		    const struct jqtest_ro *ro, uint32_t add, uint32_t words);
-void job_init(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
+void job_init(struct jqtest_job *job, const uint32_t *in, uint32_t *out,
 	      const struct jqtest_ro *ro, uint32_t add);
 
 /* out of job j must be in * scale + add + j, done passes times over its own result */

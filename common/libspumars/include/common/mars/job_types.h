@@ -70,16 +70,15 @@ struct mars_job {
 	uint64_t data[];
 } __attribute__((aligned(MARS_JOB_ALIGN)));
 
-/* a job descriptor type of a fixed size, e.g. MARS_JOB_TYPE(mars_job128, 128) */
+/*
+ * Declares a job descriptor type of a fixed size, a multiple of 16 bytes from MARS_JOB_SIZE_MIN to
+ * MARS_JOB_SIZE_MAX: MARS_JOB_TYPE(my_job, 192) declares struct my_job.
+ */
 #define MARS_JOB_TYPE(name, bytes)										\
 	struct name {														\
 		struct mars_job_header header;									\
 		uint64_t data[((bytes) - MARS_JOB_HEADER_SIZE) / 8];			\
 	} __attribute__((aligned(MARS_JOB_ALIGN)))
-
-MARS_JOB_TYPE(mars_job64, 64);
-MARS_JOB_TYPE(mars_job128, 128);
-MARS_JOB_TYPE(mars_job256, 256);
 
 /* the DMA entries of a job descriptor: inputs from 0, read-only data from header.num_in */
 #define MARS_JOB_DMA(job)		((struct mars_job_dma *)(job)->data)

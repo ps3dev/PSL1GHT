@@ -31,7 +31,7 @@ static void wait_us(s64 us)
 		;
 }
 
-static void hold_init(struct mars_job256 *job, const uint32_t *in, uint32_t *line,
+static void hold_init(struct jqtest_job *job, const uint32_t *in, uint32_t *line,
 		      const struct jqtest_ro *ro)
 {
 	job_init(job, in, line, ro, 0);
@@ -58,7 +58,7 @@ static int thread_start(sys_ppu_thread_t *id, void (*entry)(void *), void *arg, 
 
 struct submitter {
 	const struct mars_jq_id *jq;
-	struct mars_job256 *jobs;
+	struct jqtest_job *jobs;
 	uint32_t *in;
 	uint32_t *out;
 	const struct jqtest_ro *ro;
@@ -188,7 +188,7 @@ static void test_sleepers(void)
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
 	uint32_t t, early, first, second, late, *in = words_alloc(1), *spare = words_alloc(1);
 	uint32_t *lines = memalign(128, 2 * LINE_WORDS * sizeof(uint32_t));
-	struct mars_job256 *holds = jobs_alloc(2);
+	struct jqtest_job *holds = jobs_alloc(2);
 	uint64_t fence;
 	u64 retval;
 
@@ -284,7 +284,7 @@ static void test_destroy_pending(void)
 	uint32_t j, *in = memalign(128, bytes), *out = memalign(128, bytes);
 	uint32_t *line = memalign(128, LINE_WORDS * sizeof(uint32_t));
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
-	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS), *hold = jobs_alloc(1);
+	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS), *hold = jobs_alloc(1);
 	uint64_t fence;
 	u64 retval;
 	int finished, waited, refused;
