@@ -117,6 +117,9 @@ int mars_job_program_create(const void *elf_image, uint64_t *program_ea_ret);
 
 /**
  * \brief <b>[host]</b> Frees a job program. No job running it may still be in a queue.
+ *
+ * Modules keep a program's text loaded for later jobs, by its address: before jobs of a program
+ * made later at the same address run in a queue that ran this one, call mars_jq_invalidate().
  */
 int mars_job_program_destroy(uint64_t program_ea);
 

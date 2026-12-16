@@ -157,6 +157,13 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 	jq = mars_ea_to_ptr(jq_ea);
 	memset(jq, 0, sizeof(struct mars_jq));
 
+	/*
+	 * Modules keep programs and read-only data for the queue and generation they loaded them
+	 * for. A queue made where a destroyed one was must not find those: start from a generation
+	 * of its own.
+	 */
+	jq->head.generation = mars_get_ticks();
+
 	jq->config.mars_context_ea = mars_ptr_to_ea(mars);
 	jq->config.ring_ea = jq_ea + sizeof(struct mars_jq);
 	jq->config.depth = p.depth;

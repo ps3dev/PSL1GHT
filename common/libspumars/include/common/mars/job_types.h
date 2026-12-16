@@ -39,11 +39,14 @@
 extern "C" {
 #endif
 
-/* one DMA entry, in the MFC list element format: the upper 32 bits come from dma_ea_high */
+/*
+ * One DMA entry, in the MFC list element format: the upper 32 bits come from dma_ea_high. The
+ * entries live in a descriptor's uint64_t data, so they may alias it.
+ */
 struct mars_job_dma {
 	uint32_t size;
 	uint32_t eal;
-};
+} __attribute__((may_alias));
 
 struct mars_job_header {
 	uint64_t program_ea;	/* from mars_job_program_create() */
