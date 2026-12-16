@@ -143,7 +143,7 @@ static int ring_ready(uint32_t pos)
 static int take(uint32_t max_jobs, int ahead)
 {
 	for (;;) {
-		uint32_t pos, first, n, i, jobs;
+		uint32_t pos, first, n, i, jobs, slot;
 		uint64_t line_ea;
 
 		getllar(&head, head_ea);
@@ -173,6 +173,8 @@ static int take(uint32_t max_jobs, int ahead)
 		if (head.head != pos)
 			continue;
 
+		/* slots are handed out for good only once head moved: this try may be lost */
+		slot = slot_next;
 		batch_pos = 0;
 		batch_count = 0;
 		for (i = 0; i < n; i++) {
@@ -188,10 +190,10 @@ static int take(uint32_t max_jobs, int ahead)
 				batch[batch_count].generation = head.generation;
 				batch[batch_count].group = g;
 				batch[batch_count].gate = head.gate[g];
-				batch[batch_count].slot = slot_next;
+				batch[batch_count].slot = slot;
 				batch[batch_count].loading = 0;
 				batch[batch_count].prefetched = 0;
-				slot_next ^= 1;
+				slot ^= 1;
 				batch_count++;
 				head.taken[g]++;
 				break;
@@ -210,6 +212,7 @@ static int take(uint32_t max_jobs, int ahead)
 
 		if (!putllc(&head, head_ea))
 			continue;
+		slot_next = slot;
 
 		/* the commands are copied: free them for the submitters, a lap later */
 		do {
