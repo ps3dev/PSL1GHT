@@ -474,13 +474,13 @@ static uint32_t slot_size(const struct mars_job_header *header)
 
 /*
  * Lays out the buffers of a job of the loaded program in its in and out slot: as many slots of in
- * and out buffers after the program as fit, up to 3, then scratch. Returns 0 when the job does not
- * fit.
+ * and out buffers after the program, or the queue's program area, as fit, up to 3, then scratch.
+ * Returns 0 when the job does not fit.
  */
 static int layout(const struct mars_job_header *header, const struct mars_job_dma *ro,
 		  uint32_t buf, int exclusive)
 {
-	uint32_t ls, need = mars_jq_ls_job_need(&program, header, ro);
+	uint32_t ls, need = mars_jq_ls_job_need(&program, config.program_area, header, ro);
 
 	/* submit refused jobs that do not fit: one that still does not is not run */
 	if (need > MARS_JQ_LS_JOB_MAX)
@@ -493,7 +493,7 @@ static int layout(const struct mars_job_header *header, const struct mars_job_dm
 			buf_count++;
 	}
 
-	ls = MARS_JQ_LS_ROUND(program.base + program.image_size + program.bss_size);
+	ls = MARS_JQ_LS_PROGRAM + mars_jq_ls_programs(&program, config.program_area);
 	env.in = (void *)(ls + buf * slot_stride);
 	env.out = (header->flags & MARS_JOB_FLAG_INOUT) ? env.in :
 		  (void *)((uint32_t)env.in + MARS_JQ_LS_ROUND(header->in_size));

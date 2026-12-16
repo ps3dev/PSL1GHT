@@ -48,6 +48,10 @@ struct mars_jq_params {
 	uint8_t jobs_per_take;		/* jobs a module takes from the queue at once, and ahead
 					   while one runs: 0 for the default */
 	uint8_t flags;				/* MARS_JQ_FLAG_* */
+	uint32_t program_area;		/* LS bytes from the start of a job's LS kept for programs, a
+					   multiple of 128: every job's buffers start after them, and
+					   only programs that lie within them run. 0 to start each
+					   job's buffers after its own program */
 };
 
 #ifdef __cplusplus

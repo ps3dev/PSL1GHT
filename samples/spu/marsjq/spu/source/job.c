@@ -96,6 +96,7 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 		uint32_t pc = pc_here(), main = (uint32_t)mars_job_main;
 
 		report->pc = pc;
+		report->in = (uint32_t)env->in;
 		report->text_ok = pc - main < 0x1000;
 		report->data_ok = report->text_ok && reloc_calls[0] == reloc_one &&
 				  reloc_calls[1] == reloc_two && reloc_ptr == &reloc_target &&

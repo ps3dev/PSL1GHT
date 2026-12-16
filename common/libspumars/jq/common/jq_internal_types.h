@@ -90,6 +90,7 @@ struct mars_jq_config {
 	uint64_t mars_context_ea;
 	uint64_t ring_ea;
 	uint32_t depth;
+	uint32_t program_area;	/* mars_jq_params.program_area */
 	uint8_t num_spus;
 	uint8_t jobs_per_take;
 	uint8_t flags;			/* MARS_JQ_FLAG_* */
@@ -195,8 +196,9 @@ struct mars_job_program {
  *		build when the module reaches META, and prints the room left below it
  *   META	what the module keeps loaded across runs: survives as long as no other module ran
  *   JOB	two descriptor slots, MARS_JOB_SIZE_MAX bytes each: the running job's and the next's
- *   PROGRAM	the job's program and bss, then up to 3 slots of in and out buffers,
- *		as many as fit (see mars_jq_ls_job_need), then scratch
+ *   PROGRAM	the job's program and bss at its offset, or the queue's program area, then
+ *		up to 3 slots of in and out buffers, as many as fit (see
+ *		mars_jq_ls_job_need), then scratch
  *   ...	free
  *		the job's stack
  *   top	the job's read-only data, entry 0 highest
@@ -210,15 +212,31 @@ struct mars_job_program {
 #define MARS_JQ_LS_ALIGN					128
 #define MARS_JQ_LS_ROUND(size)				(((size) + MARS_JQ_LS_ALIGN - 1) & ~(MARS_JQ_LS_ALIGN - 1))
 
+/*
+ * The LS from MARS_JQ_LS_PROGRAM on that a job's buffers start after: the queue's program area,
+ * or without one the end of the job's program. A program past the area is refused by a size
+ * past what a job has.
+ */
+static inline uint32_t mars_jq_ls_programs(const struct mars_job_program *program,
+					   uint32_t program_area)
+{
+	uint32_t end = MARS_JQ_LS_ROUND(program->base - MARS_JQ_LS_PROGRAM + program->image_size +
+					program->bss_size);
+
+	if (!program_area)
+		return end;
+	return end <= program_area ? program_area : MARS_JOB_LS_MAX + 1;
+}
+
 /* what a job takes of LS from MARS_JQ_LS_PROGRAM on: a module runs only jobs it fits in */
 static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *program,
+					   uint32_t program_area,
 					   const struct mars_job_header *header,
 					   const struct mars_job_dma *ro)
 {
 	uint32_t i, need;
 
-	need = MARS_JQ_LS_ROUND(program->base - MARS_JQ_LS_PROGRAM + program->image_size +
-				program->bss_size) +
+	need = mars_jq_ls_programs(program, program_area) +
 	       MARS_JQ_LS_ROUND(header->in_size) +
 	       MARS_JQ_LS_ROUND(header->out_size) +
 	       MARS_JQ_LS_ROUND(header->scratch_size) +

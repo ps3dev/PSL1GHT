@@ -44,6 +44,9 @@ static int params_get(struct mars_context *mars, const struct mars_jq_params *pa
 	if (out->flags & ~(MARS_JQ_FLAG_BUSY_WAIT | MARS_JQ_FLAG_NO_PREFETCH))
 		return MARS_ERROR_PARAMS;
 
+	if ((out->program_area & (MARS_JQ_LS_ALIGN - 1)) || out->program_area > MARS_JOB_LS_MAX)
+		return MARS_ERROR_PARAMS;
+
 	return MARS_SUCCESS;
 }
 
@@ -179,6 +182,7 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 	jq->config.mars_context_ea = mars_ptr_to_ea(mars);
 	jq->config.ring_ea = jq_ea + sizeof(struct mars_jq);
 	jq->config.depth = p.depth;
+	jq->config.program_area = p.program_area;
 	jq->config.num_spus = p.num_spus;
 	jq->config.jobs_per_take = p.jobs_per_take;
 	jq->config.flags = p.flags;
@@ -383,7 +387,7 @@ static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_
 	return ret;
 }
 
-static int job_check(const struct mars_job *job)
+static int job_check(const struct mars_job *job, uint32_t program_area)
 {
 	const struct mars_job_header *header = &job->header;
 	const struct mars_job_dma *dma = MARS_JOB_DMA(job);
@@ -435,7 +439,8 @@ static int job_check(const struct mars_job *job)
 
 	/* a module runs only what fits in its LS */
 	program = mars_ea_to_ptr(header->program_ea);
-	if (mars_jq_ls_job_need(program, header, dma + header->num_in) > MARS_JQ_LS_JOB_MAX)
+	if (mars_jq_ls_job_need(program, program_area, header, dma + header->num_in) >
+	    MARS_JQ_LS_JOB_MAX)
 		return MARS_ERROR_LIMIT;
 
 	return MARS_SUCCESS;
@@ -459,7 +464,7 @@ int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 	if (fence_ea & MARS_JQ_FENCE_ALIGN_MASK)
 		return MARS_ERROR_ALIGN;
 
-	ret = job_check(job);
+	ret = job_check(job, jq_get(id)->config.program_area);
 	if (ret != MARS_SUCCESS)
 		return ret;
 

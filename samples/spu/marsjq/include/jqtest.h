@@ -93,6 +93,8 @@ struct jqtest_reloc {
 	uint32_t data_ok;		/* 1 when the addresses in its initialized data were those too */
 	uint32_t calls;			/* arg + 1 + arg * 2, through the table, when both were */
 	uint32_t pc;			/* LS address it ran at */
+	uint32_t in;			/* LS address of its input */
+	uint32_t pad[3];
 } __attribute__((aligned(16)));
 
 #endif /* __JQTEST_H__ */

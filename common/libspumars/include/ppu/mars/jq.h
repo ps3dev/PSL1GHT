@@ -19,6 +19,10 @@ extern "C" {
  * Each of params->num_spus modules is a workload of the context: a module runs on one MPU at a
  * time, so the jobs of a queue spread over as many MPUs as it has modules.
  *
+ * With a program area (params->program_area) every job's buffers start after it, whatever its
+ * program, and only programs made to lie within it run: programs made at offsets side by side
+ * in it (mars_job_program_create_at()) share it.
+ *
  * \param[in] mars		- context to run the jobs in
  * \param[out] id_ret		- the job queue's id
  * \param[in] name		- name of up to MARS_JQ_NAME_LEN_MAX characters, or NULL
@@ -58,7 +62,8 @@ int mars_jq_destroy(struct mars_jq_id *id);
  * \n	MARS_ERROR_BUSY		- the queue is full and MARS_JQ_SUBMIT_TRY was given
  * \n	MARS_ERROR_ALIGN	- the descriptor, its program or the fence is not aligned
  * \n	MARS_ERROR_FORMAT	- the descriptor's header or DMA entries are not valid
- * \n	MARS_ERROR_LIMIT	- the program and buffers do not fit in an SPU's LS
+ * \n	MARS_ERROR_LIMIT	- the program and buffers do not fit in an SPU's LS, or the queue has
+ *				  a program area the program does not lie within
  * \n	MARS_ERROR_STATE	- the queue is being destroyed
  */
 int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
@@ -136,7 +141,7 @@ int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *
  * As mars_job_program_create(), but the program runs ls_offset bytes into the MARS_JOB_LS_MAX
  * bytes of LS a job has: a job's buffers, scratch, stack and read-only data share what the
  * program leaves from ls_offset on. Programs made at offsets where they do not overlap can lie
- * side by side.
+ * side by side, in the program area of a queue (see mars_jq_create()).
  *
  * \param[in] elf_image		- the job's ELF
  * \param[in] elf_size		- its size in bytes
