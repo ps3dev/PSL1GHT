@@ -756,6 +756,13 @@ void __module_main(void)
 				prefetch_wait();
 		}
 
+		/* the job before counts now if its output is out, not only once this one returned */
+		if (pending_set) {
+			mfc_write_tag_mask(1 << slot_tag(pending.slot));
+			if (mfc_read_tag_status_immediate())
+				pending_finish();
+		}
+
 		if (run)
 			jq_job_call(program.entry, &env, job_desc(cur.slot), (void *)stack_top);
 

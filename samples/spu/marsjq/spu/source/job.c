@@ -145,7 +145,8 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 
 	/*
 	 * Keeps the SPU until the host let go: the jobs behind it are queued by then. Says it started
-	 * first, in the 16 bytes after the word it watches.
+	 * first, in the 16 bytes after the word it watches. It waits for the host, which jobs must
+	 * not: the tests let it go without waiting for anything the queue does first.
 	 */
 	if (params->copy == JQTEST_HOLD) {
 		out[1] = spu_splats(1u);

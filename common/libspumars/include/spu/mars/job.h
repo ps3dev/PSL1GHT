@@ -30,6 +30,10 @@ extern "C" {
  * before the job returns. dma_tag is one of MARS_JOB_DMA_TAGS from MARS_JOB_DMA_TAG; those and
  * tags 29 to 31 belong to the module and kernel.
  *
+ * A job runs to its end without waiting for the host or for other jobs. Its fence and group may
+ * count the job that ran before it on the SPU only once it returned: a job that waits for a host
+ * thread that waits for those can deadlock.
+ *
  * A job submitted with MARS_JQ_SUBMIT_EXCLUSIVE runs alone on its SPU: no other job's output or
  * inputs move while it runs. It may use any tag but 29 to 31, and free_size bytes of LS from
  * free, which lie between its scratch and its stack; contents undefined. Other jobs find free 0.
