@@ -179,6 +179,10 @@ static int take(uint32_t max_jobs, int ahead)
 		uint32_t pos, first, n, i, jobs, slot;
 		uint64_t line_ea;
 
+		/* a try that lost head leaves nothing behind: the next may find the ring empty */
+		batch_pos = 0;
+		batch_count = 0;
+
 		getllar(&head, head_ea);
 		pos = head.head;
 		first = pos & (MARS_JQ_COMMANDS_PER_LINE - 1);
@@ -208,8 +212,6 @@ static int take(uint32_t max_jobs, int ahead)
 
 		/* slots are handed out for good only once head moved: this try may be lost */
 		slot = slot_next;
-		batch_pos = 0;
-		batch_count = 0;
 		for (i = 0; i < n; i++) {
 			const struct mars_jq_command *command = &ring_line[first + i];
 			uint32_t g;
