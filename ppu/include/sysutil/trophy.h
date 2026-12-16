@@ -8,7 +8,7 @@
   queries and sysTrophyUnlockTrophy.
 
   Contexts and handles are small numbers; 0 is never a valid one.  Functions
-  return 0 or a SYS_TROPHY_ERROR_* code.  Link with -lnptrophy.
+  return 0 or a SYS_TROPHY_ERROR_* code.  Link with -lsystrophy.
 */
 
 #ifndef __LV2_SYSUTIL_TROPHY_H__

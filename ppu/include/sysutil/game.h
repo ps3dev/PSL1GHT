@@ -1,5 +1,5 @@
 /* Game utility (the cellGame library): load it with
-   sysModuleLoad(SYSMODULE_SYSUTIL_GAME) and link with -lsysutil_game.
+   sysModuleLoad(SYSMODULE_SYSUTIL_GAME) and link with -lsysgame.
    sysGameRegisterDiscChangeCallback and sysGameUnregisterDiscChangeCallback
    are cellSysutil's (-lsysutil). */
 
