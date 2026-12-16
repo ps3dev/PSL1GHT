@@ -31,13 +31,15 @@ struct jqtest_fill {
 };
 
 /*
- * The job's own data in its descriptor: out[i] = in[i] * ro->scale + add, put to out_ea, or what
- * copy says.
+ * The job's own data in its descriptor: out[i] = in[i] * ro->scale + add, done passes times over
+ * its own result, put to out_ea, or what copy says.
  */
 struct jqtest_params {
 	uint64_t out_ea;
 	uint32_t add;
 	uint32_t copy;
+	uint32_t passes;		/* at least 1 */
+	uint32_t pad[3];
 };
 
 #endif /* __JQTEST_H__ */

@@ -60,6 +60,7 @@ static void job_init_words(struct mars_job256 *job, const uint32_t *in, uint32_t
 	params = MARS_JOB_USER_DATA(job);
 	params->out_ea = mars_ptr_to_ea(out);
 	params->add = add;
+	params->passes = 1;
 }
 
 static void job_init(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
@@ -68,16 +69,19 @@ static void job_init(struct mars_job256 *job, const uint32_t *in, uint32_t *out,
 	job_init_words(job, in, out, ro, add, JQTEST_WORDS);
 }
 
-/* out of job j must be in * scale + add + j */
-static void verify_words(const char *what, const uint32_t *in, const uint32_t *out, uint32_t jobs,
-			 uint32_t scale, uint32_t add, uint32_t words)
+/* out of job j must be in * scale + add + j, done passes times over its own result */
+static void verify_passes(const char *what, const uint32_t *in, const uint32_t *out,
+			  uint32_t jobs, uint32_t scale, uint32_t add, uint32_t words, uint32_t passes)
 {
-	uint32_t j, i, bad = 0;
+	uint32_t j, i, p, bad = 0;
 
 	for (j = 0; j < jobs; j++) {
 		for (i = 0; i < words; i++) {
 			uint32_t k = j * words + i;
-			uint32_t want = in[k] * scale + add + j;
+			uint32_t want = in[k];
+
+			for (p = 0; p < passes; p++)
+				want = want * scale + add + j;
 
 			if (out[k] != want) {
 				if (!bad)
@@ -95,6 +99,12 @@ static void verify_words(const char *what, const uint32_t *in, const uint32_t *o
 		failures++;
 	} else
 		printf("  ok   %s\n", what);
+}
+
+static void verify_words(const char *what, const uint32_t *in, const uint32_t *out, uint32_t jobs,
+			 uint32_t scale, uint32_t add, uint32_t words)
+{
+	verify_passes(what, in, out, jobs, scale, add, words, 1);
 }
 
 static void verify(const char *what, const uint32_t *in, const uint32_t *out, uint32_t jobs,
@@ -300,15 +310,17 @@ static void test_programs(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 	free(in);
 }
 
+/* LS the sample's job program takes, image and bss: the tests that fill LS leave this for it */
+#define PROGRAM_LS_MAX	0x800
+
 /*
  * Jobs whose scratch leaves LS for one slot of in and out buffers, not two: they load one after
- * another. The margin holds the program's image and bss, a few hundred bytes, but not that and a
- * second slot of 2 KB.
+ * another. The margin holds the program's image and bss, but not that and a second slot of 2 KB.
  */
 static void test_one_slot(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
 	uint32_t j, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
-	uint32_t slot = 2 * JQTEST_WORDS * sizeof(uint32_t), margin = 0x600;
+	uint32_t slot = 2 * JQTEST_WORDS * sizeof(uint32_t), margin = PROGRAM_LS_MAX;
 	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
 
@@ -369,7 +381,7 @@ static void test_speed(struct jqtest_ro *ro)
 		struct mars_jq_params params = { 2 * SPEED_JOBS * SPEED_ROUNDS, 1, 0, 0,
 						 runs[k].flags };
 		struct mars_jq_id jq;
-		s64 start;
+		s64 start, t;
 		char what[64];
 
 		for (j = 0; j < SPEED_JOBS; j++) {
@@ -394,8 +406,11 @@ static void test_speed(struct jqtest_ro *ro)
 		start = sysGetSystemTime();
 		__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
 		CHECK(mars_jq_fence_wait(fence));
-		printf("  ..   %s: %u jobs of 16 KB on 1 SPU in %lld us\n", runs[k].name,
-		       SPEED_JOBS * SPEED_ROUNDS, (long long)(sysGetSystemTime() - start));
+		t = sysGetSystemTime() - start;
+		printf("  ..   %s: %u jobs of 16 KB on 1 SPU in %lld us, %lld.%02lld us a job\n",
+		       runs[k].name, SPEED_JOBS * SPEED_ROUNDS, (long long)t,
+		       (long long)(t / (SPEED_JOBS * SPEED_ROUNDS)),
+		       (long long)(t * 100 / (SPEED_JOBS * SPEED_ROUNDS) % 100));
 
 		CHECK(mars_jq_destroy(&jq));
 		snprintf(what, sizeof(what), "jobs of %s", runs[k].name);
@@ -427,8 +442,8 @@ static void test_exclusive(struct jqtest_ro *ro)
 	struct mars_jq_id jq;
 	uint32_t j, i, bad = 0, *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS);
 	uint32_t slot = 2 * JQTEST_WORDS * sizeof(uint32_t);
-	/* LS for a job, less a program of at most 0x600 bytes, a slot, the stack and ro */
-	uint32_t free_min = 0x40000 - MARS_JOB_BASE_ADDR - 0x600 - slot -
+	/* LS for a job, less the program, a slot, the stack and ro */
+	uint32_t free_min = 0x40000 - MARS_JOB_BASE_ADDR - PROGRAM_LS_MAX - slot -
 			    MARS_JOB_STACK_SIZE_DEFAULT - 128;
 	struct mars_job256 *jobs = jobs_alloc(NUM_JOBS);
 	uint64_t fence;
@@ -570,6 +585,7 @@ static void test_shared(struct jqtest_ro *ro)
  * as long as 1, and 12 as long as 2.
  */
 #define SPREAD_RUNS		10
+#define SPREAD_PASSES	12		/* a job of some 60 us: long beside the time to start it */
 
 static void test_spread(struct jqtest_ro *ro)
 {
@@ -592,9 +608,11 @@ static void test_spread(struct jqtest_ro *ro)
 	for (j = 0; j < 12 * SPEED_WORDS; j++)
 		in[j] = 47 + j;
 	ro->scale = 53;
-	for (j = 0; j < 12; j++)
+	for (j = 0; j < 12; j++) {
 		job_init_words(&jobs[j], in + j * SPEED_WORDS, out + j * SPEED_WORDS, ro, j,
 			       SPEED_WORDS);
+		((struct jqtest_params *)MARS_JOB_USER_DATA(&jobs[j]))->passes = SPREAD_PASSES;
+	}
 
 	CHECK(mars_jq_fence_create(&fence));
 	for (q = 0; q < sizeof(queues) / sizeof(queues[0]); q++) {
@@ -621,7 +639,7 @@ static void test_spread(struct jqtest_ro *ro)
 		printf("  ..   %s: 1 job %lld us, 6 jobs %lld us, 12 jobs %lld us\n",
 		       queues[q].name, (long long)best[0], (long long)best[1], (long long)best[2]);
 	}
-	verify_words("spread jobs", in, out, 12, 53, 0, SPEED_WORDS);
+	verify_passes("spread jobs", in, out, 12, 53, 0, SPEED_WORDS, SPREAD_PASSES);
 
 	mars_jq_fence_destroy(fence);
 	free(jobs);
