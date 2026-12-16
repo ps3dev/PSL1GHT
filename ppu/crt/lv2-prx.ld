@@ -107,8 +107,15 @@ SECTIONS
 	.gcc_except_table   : ONLY_IF_RO { *(.gcc_except_table .gcc_except_table.*) }
 
 	/* --- import metadata (PSL1GHT stub archives) --------------------------- */
-	.rodata.sceResident : { KEEP (*(.rodata.sceResident)) }
-	.rodata.sceFNID     : { KEEP (*(.rodata.sceFNID .rodata.sceFNID.*)) }
+	/* Stub libraries from ppu/sprx/common/exports.S put each function in
+	 * sections of its own, so --gc-sections keeps only the functions called,
+	 * and a library's import record (.lib.stub.gc) only when one of its
+	 * functions is: no KEEP for them.  Their FNIDs and import slots
+	 * (.data.sceFStub) are sorted by name, which keeps each library's runs
+	 * together and in the same order.  The unsuffixed sections come from
+	 * stub objects built before this layout. */
+	.rodata.sceResident : { *(.rodata.sceResident) }
+	.rodata.sceFNID     : { KEEP (*(.rodata.sceFNID)) *(SORT(.rodata.sceFNID.*)) }
 	.rodata.sceVNID     : { KEEP (*(.rodata.sceVNID .rodata.sceVNID.*)) }
 	.rodata.sceTNID     : { KEEP (*(.rodata.sceTNID .rodata.sceTNID.*)) }
 	.rodata.sceVStub    : { KEEP (*(.rodata.sceVStub)) KEEP (*(SORT(.rodata.sceVStub.*))) }
@@ -129,7 +136,7 @@ SECTIONS
 	. = ALIGN(4);
 	PROVIDE (__libstubstart = .);
 	.lib.stub.top : { KEEP (*(.lib.stub.top)) }
-	.lib.stub	  : { KEEP (*(.lib.stub)) }
+	.lib.stub	  : { KEEP (*(.lib.stub)) *(.lib.stub.gc) }
 	.lib.stub.btm : { KEEP (*(.lib.stub.btm)) }
 	PROVIDE (__libstubend = .);
 
@@ -191,7 +198,7 @@ SECTIONS
 	.data.rel.ro : { *(.data.rel.ro.local*) *(.data.rel.ro*) }
 	.dynamic        : { *(.dynamic) }
 
-	.data.sceFStub      : { KEEP (*(.data.sceFStub)) KEEP (*(SORT(.data.sceFStub.*))) }
+	.data.sceFStub      : { KEEP (*(.data.sceFStub)) *(SORT(.data.sceFStub.*)) }
 
 	.toc1		  : ALIGN(8) { *(.toc1) }
 	/* 24-byte ELFv1 descriptors.  prxgen fills the third doubleword of each
