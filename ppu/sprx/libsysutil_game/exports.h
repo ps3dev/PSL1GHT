@@ -1,10 +1,9 @@
 #ifndef __EXPORTS_H__
 #define __EXPORTS_H__
 
-/* game utility support: the cellGame library (sysutil/game.h), built into
-   libsysutil.a as an import record of its own.  sysGameRegisterDiscChange-
-   CallbackEx and sysGameUnregisterDiscChangeCallback are cellSysutil's
-   (../exports.h). */
+/* Game utility: the cellGame library (sysutil/game.h).  NIDs from the
+   cellGame* names.  sysGameRegisterDiscChangeCallbackEx and
+   sysGameUnregisterDiscChangeCallback are cellSysutil's (libsysutil). */
 EXPORT(sysGameDataCheck, 0xdb9819f3);
 EXPORT(sysGameBootCheck, 0xf52639ea);
 EXPORT(sysGamePatchCheck, 0xce4374f6);

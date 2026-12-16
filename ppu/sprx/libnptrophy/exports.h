@@ -1,9 +1,8 @@
 #ifndef __EXPORTS_H__
 #define __EXPORTS_H__
 
-/* trophy utility support: the sceNpTrophy library (sysutil/trophy.h).
-   Built into libsysutil.a as an import record of its own; the game must load
-   SYSMODULE_SYSUTIL_NP_TROPHY first.  NIDs from the sceNpTrophy* names. */
+/* Trophies: the sceNpTrophy library (sysutil/trophy.h).  NIDs from the
+   sceNpTrophy* names. */
 EXPORT(sysTrophyInit, 0x39567781);                  /* sceNpTrophyInit */
 EXPORT(sysTrophyTerm, 0xa7fabf4d);                  /* sceNpTrophyTerm */
 EXPORT(sysTrophyCreateContext, 0xe3bf9a28);         /* sceNpTrophyCreateContext */

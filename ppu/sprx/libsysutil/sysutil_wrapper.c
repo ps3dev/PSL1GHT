@@ -8,7 +8,6 @@
 #include <sysutil/game.h>
 #include <sysutil/disc.h>
 #include <sysutil/video.h>
-#include <sysutil/trophy.h>
 
 /* sysUtil functions */
 extern s32 sysUtilRegisterCallbackEx(s32 slot,opd32 *opd,void *usrdata);
@@ -66,7 +65,6 @@ extern s32 sysSaveUserFixedDeleteEx(u32 userId, sysSaveListSettings *listSetting
 
 
 /* sysGame functions */
-extern s32 sysGameThemeInstallFromBufferEx(u32 fileSize, u32 bufSize, void *buf, opd32 *themeCb, u32 option);
 extern s32 sysGameDiscRegisterDiscChangeCallbackEx(sysGameDiscEjectCallback cbEject,sysGameDiscInsertCallback cbInsert);
 
 /* Disc utility support */
@@ -74,10 +72,6 @@ extern s32 sysDiscRegisterDiscChangeCallbackEx(opd32 *cbEject,opd32 *cbInsert);
 
 /* video system function */
 extern s32 videoRegisterCallbackEx(u32 slot, opd32 *cbVideo, void *userData);
-
-/* trophy functions */
-extern s32 sysTrophyRegisterContextEx(sysTrophyContext context, sysTrophyHandle handle,
-                                      opd32 *cb, void *arg, u64 options);
 
 /* sysUtil wrapper functions */
 s32 sysUtilRegisterCallback(s32 slot,sysutilCallback cb,void *usrdata)
@@ -320,11 +314,6 @@ s32 sysSaveUserFixedDelete(u32 userId, sysSaveListSettings *listSettings, sysSav
 
 
 /* game utility support */
-s32 sysGameThemeInstallFromBuffer(u32 fileSize, u32 bufSize, void *buf, sysGameThemeInstallCallback themeCb, u32 option)
-{
-	return sysGameThemeInstallFromBufferEx(fileSize,bufSize,buf,(opd32*)__get_opd32(themeCb),option);
-}
-
 s32 sysGameDiscRegisterDiscChangeCallback(sysDiscEjectCallback cbEject,sysDiscInsertCallback cbInsert)
 {
         return sysDiscRegisterDiscChangeCallbackEx((opd32*)__get_opd32(cbEject),(opd32*)__get_opd32(cbInsert));
@@ -340,11 +329,4 @@ s32 sysDiscRegisterDiscChangeCallback(sysDiscEjectCallback cbEject,sysDiscInsert
 s32 videoRegisterCallback(u32 slot, videoCallback cbVideo, void *userData)
 {
     return videoRegisterCallbackEx(slot, (opd32*)__get_opd32(cbVideo), userData);
-}
-
-/* trophy wrapper functions */
-s32 sysTrophyRegisterContext(sysTrophyContext context, sysTrophyHandle handle,
-                             sysTrophyStatusCallback cb, void *arg, u64 options)
-{
-	return sysTrophyRegisterContextEx(context, handle, (opd32*)__get_opd32(cb), arg, options);
 }

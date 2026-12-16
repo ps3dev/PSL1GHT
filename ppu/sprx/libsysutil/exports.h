@@ -81,7 +81,7 @@ EXPORT(sysSaveAutoLoad2Ex, 0xfbd5c856);
 EXPORT(sysSaveAutoSave2Ex, 0x8b7ed64b);
 EXPORT(sysSaveDelete2, 0xedadd797);
 
-/* Game Content utility support: the rest is in cellGame/exports.h (library cellGame) */
+/* Game Content utility support: the rest is in the cellGame library (../libsysutil_game) */
 EXPORT(sysGameRegisterDiscChangeCallbackEx, 0xf8115d69);
 EXPORT(sysGameUnregisterDiscChangeCallback, 0x21fc0c71);
 
@@ -89,6 +89,6 @@ EXPORT(sysGameUnregisterDiscChangeCallback, 0x21fc0c71);
 EXPORT(sysDiscRegisterDiscChangeCallbackEx, 0xdfdd302e);
 EXPORT(sysDiscUnregisterDiscChangeCallback, 0xedc34e1a);
 
-/* trophy utility support: in sceNpTrophy/exports.h (library sceNpTrophy) */
+/* trophy utility support: the sceNpTrophy library (../libnptrophy) */
 
 #endif
