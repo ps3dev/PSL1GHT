@@ -65,7 +65,6 @@ extern s32 sysSaveUserFixedDeleteEx(u32 userId, sysSaveListSettings *listSetting
 
 
 /* sysGame functions */
-extern s32 sysGameThemeInstallFromBufferEx(u32 fileSize, u32 bufSize, void *buf, opd32 *themeCb, u32 option);
 extern s32 sysGameDiscRegisterDiscChangeCallbackEx(sysGameDiscEjectCallback cbEject,sysGameDiscInsertCallback cbInsert);
 
 /* Disc utility support */
@@ -315,11 +314,6 @@ s32 sysSaveUserFixedDelete(u32 userId, sysSaveListSettings *listSettings, sysSav
 
 
 /* game utility support */
-s32 sysGameThemeInstallFromBuffer(u32 fileSize, u32 bufSize, void *buf, sysGameThemeInstallCallback themeCb, u32 option)
-{
-	return sysGameThemeInstallFromBufferEx(fileSize,bufSize,buf,(opd32*)__get_opd32(themeCb),option);
-}
-
 s32 sysGameDiscRegisterDiscChangeCallback(sysDiscEjectCallback cbEject,sysDiscInsertCallback cbInsert)
 {
         return sysDiscRegisterDiscChangeCallbackEx((opd32*)__get_opd32(cbEject),(opd32*)__get_opd32(cbInsert));
