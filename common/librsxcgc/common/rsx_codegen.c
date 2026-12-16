@@ -12104,6 +12104,233 @@ static void DropDeadResultsFp(void)
 	} while(changed);
 }
 
+/* Fragment programs: rewrites the swizzle of source k in instruction i's listing line from the
+   instruction. */
+static void FpSetLineSwz(int i, int k)
+{
+	const RsxFpSrc *s = &G.fucode[i].src[k];
+	char *line = G.lines[G.fline[i]], *a, *b, *e, buf[256], swz[8];
+	int t;
+
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	for(t = 0; t <= k; t++) {
+		if(!(a = strstr(a, ", ")))
+			return;
+		a += 2;
+	}
+	for(b = a; *b && *b != ',' && *b != ';'; b++)
+		;
+	e = b;
+	if(e > a && e[-1] == '|')
+		e--;
+	/* the end of the register's name: past a closing bracket, or the letters and digits */
+	{
+		char *d = e;
+
+		while(d > a && strchr("xyzw", d[-1]))
+			d--;
+		if(d > a && d[-1] == '.')
+			e = d - 1;
+	}
+	SwizzleText(swz, s->swz);
+	snprintf(buf, sizeof(buf), "%.*s%s%s", (int) (e - line), line, swz, e + (b > e && *e == '.' ? (int) strspn(e + 1, "xyzw") + 1 : 0));
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/* Does an instruction computing element c alone compute it in element e, each source read where
+   the result goes (a per-element operation) or where it was (a dot product, a scalar
+   operation)? */
+static int FpMovesElement(const RsxFpInsn *in, int c, int e)
+{
+	int k, a, b;
+
+	for(k = 0; k < in->nsrc; k++) {
+		a = RsxFpReadPositions(in->op, k, 1 << c);
+		b = RsxFpReadPositions(in->op, k, 1 << e);
+		if(!(a == 1 << c && b == 1 << e) && a != b)
+			return 0;
+	}
+	return 1;
+}
+
+/* Can instruction i write its one element to another element of its register, its sources
+   following? */
+static int FpMovableDef(const RsxFpInsn *in)
+{
+	if(in->flow || in->ccUpdate || in->cond != RSX_FP_COND_TR || in->dstHalf || in->dst == RSX_FP_NO_DST ||
+	   (in->mask & (in->mask - 1)) || !in->mask)
+		return 0;
+	switch(in->op) {
+	case RSX_FP_MOV: case RSX_FP_MUL: case RSX_FP_ADD: case RSX_FP_MAD: case RSX_FP_MIN: case RSX_FP_MAX:
+	case RSX_FP_SLT: case RSX_FP_SGE: case RSX_FP_SLE: case RSX_FP_SGT: case RSX_FP_SNE: case RSX_FP_SEQ:
+	case RSX_FP_FRC: case RSX_FP_FLR: case RSX_FP_LRP: case RSX_FP_DIV: case RSX_FP_DIVSQ:
+	case RSX_FP_DP2: case RSX_FP_DP3: case RSX_FP_DP4: case RSX_FP_DP2A:
+	case RSX_FP_RCP: case RSX_FP_RSQ: case RSX_FP_EX2: case RSX_FP_LG2: case RSX_FP_SIN: case RSX_FP_COS:
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * Fragment programs: values read together in one register. SCB of a pass and SCT of the next
+ * read at most two registers together, so an instruction reading two registers costs more
+ * than one reading two elements of one (the reference compiler keeps a loop's scalars in the
+ * elements of one register). A scalar value written and read within one straight run moves to
+ * a free element of a register its readers read anyway, where that element holds nothing all
+ * along the value's life, within the registers the program has. Its write moves to that element
+ * (a per-element operation's sources follow); its readers read only it of its register.
+ */
+static void PackScalarsFp(void)
+{
+	int n = G.nfucode, i, t, k, p, c, any = 0, moved;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2, nuse;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *d = &G.fucode[i];
+		int r, last = -1, ok = 1, best = -1, bestC = -1, bestScore, score, rr, cc, cur;
+
+		if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS || ((G.reserved >> d->dst) & 1))
+			continue;
+		r = d->dst;
+		for(c = 0; !((d->mask >> c) & 1); c++)
+			;
+		/* its readers, up to where the element is written again or dead */
+		nuse = 0;
+		for(t = i + 1; t < n && ok; t++) {
+			const RsxFpInsn *q = &G.fucode[t];
+
+			if(q->flow) {
+				ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + c);
+				break;
+			}
+			for(k = 0; k < q->nsrc; k++) {
+				const RsxFpSrc *s = &q->src[k];
+				int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask), reads = 0;
+
+				if(s->type != RSX_FP_SRC_TEMP || FpRegOf(s->index, s->half) != r)
+					continue;
+				for(p = 0; p < 4; p++)
+					if((pos >> p) & 1)
+						reads |= 1 << (s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p]);
+				if(!(reads & (1 << c)))
+					continue;
+				if(s->half || reads != 1 << c || G.fline[t] < 0) {
+					ok = 0;			/* read with other elements of its register */
+					break;
+				}
+				use[nuse] = t;
+				useK[nuse++] = k;
+				last = t;
+			}
+			if(FpWritesReg(t, r, c) || !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c))
+				break;
+		}
+		if(!ok || t == n || !nuse || G.fucode[t].flow)
+			continue;
+		if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c) &&
+		   (!FpWritesReg(t, r, c) || G.fucode[t].cond != RSX_FP_COND_TR || G.fucode[t].dstHalf))
+			continue;			/* a write keeping it where it does not run: read later */
+		/* the registers its readers read besides it */
+		cur = 0;
+		for(k = 0; k < nuse; k++) {
+			const RsxFpInsn *q = &G.fucode[use[k]];
+			int j;
+
+			for(j = 0; j < q->nsrc; j++)
+				if(j != useK[k] && q->src[j].type == RSX_FP_SRC_TEMP && FpRegOf(q->src[j].index, q->src[j].half) == r)
+					cur++;
+		}
+		bestScore = cur;
+		for(rr = 0; rr < G.maxTemp && rr < FP_LIVE_REGS; rr++) {
+			if(rr == r)
+				continue;
+			score = 0;
+			for(k = 0; k < nuse; k++) {
+				const RsxFpInsn *q = &G.fucode[use[k]];
+				int j;
+
+				for(j = 0; j < q->nsrc; j++)
+					if(j != useK[k] && q->src[j].type == RSX_FP_SRC_TEMP && FpRegOf(q->src[j].index, q->src[j].half) == rr) {
+						score++;
+						break;
+					}
+			}
+			if(score <= bestScore)
+				continue;
+			for(cc = 0; cc < 4; cc++) {
+				int e = (c + cc) & 3, free_ = 1;
+
+				if(e != c && !FpMovesElement(d, c, e))
+					continue;
+				/* free from the write to the last read: nothing live in it, nothing writes it */
+				for(t = i; t <= last && free_; t++) {
+					if(t > i && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, rr * 4 + e))
+						free_ = 0;
+					if(t > i && t < last && FpWritesReg(t, rr, e))
+						free_ = 0;
+					if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, rr * 4 + e) && t < last)
+						free_ = 0;
+				}
+				if(free_) {
+					best = rr;
+					bestC = e;
+					bestScore = score;
+					break;
+				}
+			}
+		}
+		if(best < 0)
+			continue;
+		/* move: the write, then the reads */
+		if(bestC != c) {
+			for(k = 0; k < d->nsrc; k++)
+				if(RsxFpReadPositions(d->op, k, 1 << c) == 1 << c) {
+					d->src[k].swz[bestC] = d->src[k].swz[c];		/* follows the result */
+					if(d->src[k].type == RSX_FP_SRC_TEMP || d->src[k].type == RSX_FP_SRC_INPUT ||
+					   d->src[k].type == RSX_FP_SRC_CONST)
+						FpSetLineSwz(i, k);
+				}
+			d->mask = 1 << bestC;
+		}
+		d->dst = best;
+		{
+			char *l = G.lines[G.fline[i]], *a = strchr(l, ' '), *b, buf[256];
+
+			if(a) {
+				while(*a == ' ')
+					a++;
+				for(b = a; *b && *b != ',' && *b != '('; b++)
+					;
+				snprintf(buf, sizeof(buf), "%.*sR%d.%c%s", (int) (a - l), l, best, "xyzw"[bestC], b);
+				free(G.lines[G.fline[i]]);
+				G.lines[G.fline[i]] = strdup(buf);
+			}
+		}
+		for(k = 0; k < nuse; k++) {
+			RsxFpSrc *s = &G.fucode[use[k]].src[useK[k]];
+
+			s->index = best;
+			for(p = 0; p < 4; p++)
+				s->swz[p] = (unsigned char) bestC;
+			FpSetLineSrc(use[k], useK[k]);
+		}
+		any = 1;
+		FpLiveness(lv, lo);
+	}
+	(void) moved;
+	(void) any;
+	free(lv);
+	free(lo);
+	free(use);
+}
+
 /* Fragment programs: removes the instructions gone marks, with their listing lines. */
 static void RemoveFpInsns(const char *gone)
 {
@@ -12393,6 +12620,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		DropDeadResultsFp();
 		ReallocateTemps();
 		RemoveSelfMoves();
+		PackScalarsFp();
 		SchedulePassesFp();
 		FenceOutputFp();
 	}
