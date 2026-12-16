@@ -136,9 +136,10 @@ static int ring_ready(uint32_t pos)
 
 /*
  * Takes the commands ready at head, up to the end of their ring line and max_jobs jobs, into
- * batch, which must be empty. Barriers and invalidations are done by taking them. Taking ahead,
- * while a job runs, stops at any command but a job: a job behind a barrier is left for a module
- * that can start it. Returns the number of commands taken, 0 when there was none to take.
+ * batch, which must be empty, and which then holds only the jobs among them. Barriers and
+ * invalidations are done by taking them. Taking ahead, while a job runs, stops at any command but
+ * a job: a job behind a barrier is left for a module that can start it. Returns the number of
+ * commands taken, 0 when there was none to take: the batch may be empty even when some were.
  */
 static int take(uint32_t max_jobs, int ahead)
 {
@@ -547,10 +548,15 @@ void __module_main(void)
 		struct jq_taken cur, *next = 0;
 		int run;
 
-		/* the module leaves the SPU only here, with no job taken or unfinished */
-		if (batch_pos == batch_count && !take(max_jobs, 0)) {
-			pending_finish();
-			idle();
+		/*
+		 * The module leaves the SPU only here, with no job taken or unfinished. A take may
+		 * bring only barriers and invalidations: take again until a job came.
+		 */
+		if (batch_pos == batch_count) {
+			if (!take(max_jobs, 0)) {
+				pending_finish();
+				idle();
+			}
 			continue;
 		}
 
