@@ -7,8 +7,8 @@ program and inputs, run it and put its output back. While a job runs, a module l
 job's descriptor and inputs, and the output of the job before goes out.
 
 This sample tests the job queue on the PPU and SPU side and times it. It prints one line per
-check and `MARS job queue sample PASSED` at the end, with the seconds it took. A sample that
-has not finished after 120 s hung, in a module most likely: a watchdog then prints a `FAIL` and
+check and `MARS job queue sample PASSED` at the end, with how long it took. A sample that
+has not finished after 30 s hung, in a module most likely: a watchdog then prints a `FAIL` and
 ends it, and the last check above is where it hung.
 
 Build it with `make`, and `make run` sends it to the PS3 with `ps3load`. It builds against the

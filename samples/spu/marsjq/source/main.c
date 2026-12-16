@@ -586,7 +586,7 @@ static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
  * good, and the context unusable. The watchdog ends the sample then: the last check printed is
  * where it hung. It runs ahead of the tests' threads, which may busy-wait.
  */
-#define WATCHDOG_SECONDS	120
+#define WATCHDOG_SECONDS	30
 #define WATCHDOG_PRIORITY	500
 #define WATCHDOG_STACK		0x1000
 
@@ -674,8 +674,8 @@ int main(int argc, char *argv[])
 	mars_context_destroy(mars);
 	free(ro);
 
-	printf("MARS job queue sample %s in %lld s\n", failures ? "FAILED" : "PASSED",
-	       (long long)((sysGetSystemTime() - run_start) / 1000000));
+	printf("MARS job queue sample %s in %lld ms\n", failures ? "FAILED" : "PASSED",
+	       (long long)((sysGetSystemTime() - run_start) / 1000));
 
 	return failures ? 1 : 0;
 }
