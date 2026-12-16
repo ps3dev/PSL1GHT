@@ -1,0 +1,33 @@
+/*
+ * rsx_fp_sched.h
+ *
+ * Instruction scheduling for RSX fragment programs: a model of how the hardware issues a
+ * program into passes, and a list scheduler that orders straight-line code for fewer passes,
+ * renaming registers as it goes.
+ */
+
+#ifndef RSX_FP_SCHED_H_
+#define RSX_FP_SCHED_H_
+
+#include "rsx_fp_ucode.h"
+
+/* The passes the model gives n straight-line instructions (no flow control) in their order. */
+int RsxFpCountPasses(const RsxFpInsn *code, int n);
+
+/*
+ * Orders instructions a..b-1 of a program of n (a straight-line stretch) for fewer passes. An
+ * instruction stays after the earlier ones touching the same value in a register (each 16-bit part
+ * of a register on its own) or the condition register, and a kill after the kills before it;
+ * values move to other registers below nregs where that frees the order, but those live into or
+ * out of the stretch, and any in a register of fixed (outputs), keep theirs. Returns 0 if the
+ * stretch stays as it is (the model gives no order fewer passes); 1 if perm gives a new order
+ * (perm[i]: the instruction that goes i-th); 2 if the registers changed as well: the instructions
+ * are renamed in place, in their old order, to go in the order perm gives, and
+ * map[i * RSX_FP_SCHED_NREGS + r] is the register that R register r (H registers: the R register
+ * they are half of) of instruction a + i became.
+ */
+#define RSX_FP_SCHED_NREGS 64
+int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
+					  unsigned char *map);
+
+#endif /* RSX_FP_SCHED_H_ */

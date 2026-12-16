@@ -48,9 +48,9 @@ VPATH :=	$(BASEDIR) \
 OBJS		:= \
 			atom.o binding.o cgcmain.o cgstruct.o check.o compile.o constfold.o cpp.o \
 			generic_hal.o hal.o inline.o memory.o parser.o printutils.o rsx_cgbin.o \
-			rsx_codegen.o rsx_fp_hal.o rsx_fp_ucode.o rsx_types.o rsx_vp_hal.o rsx_vp_ucode.o \
-			rsxcgc.o scanner.o semantic.o stdlib.o support.o support_iter.o symbols.o tokens.o \
-			unroll.o rsxcgc_ppu.o
+			rsx_codegen.o rsx_fp_hal.o rsx_fp_sched.o rsx_fp_ucode.o rsx_types.o rsx_vp_hal.o \
+			rsx_vp_ucode.o rsxcgc.o scanner.o semantic.o stdlib.o support.o support_iter.o \
+			symbols.o tokens.o unroll.o rsxcgc_ppu.o
 
 all: ppu
 

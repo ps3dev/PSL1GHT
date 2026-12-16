@@ -60,6 +60,7 @@
 #include "rsx_codegen.h"
 #include "rsx_vp_ucode.h"
 #include "rsx_fp_ucode.h"
+#include "rsx_fp_sched.h"
 #include "rsx_cgbin.h"
 #include "rsx_shader_program.h"
 
@@ -7125,6 +7126,7 @@ static void EmitKill(int n)
 	} else {
 		Line("KIL     TR;");
 	}
+	G.fline[G.nfucode - 1] = G.nlines - 1;
 	G.kill = 1;
 	CountInsn();
 }
@@ -11430,6 +11432,108 @@ static void RemoveSelfMoves(void)
 	free(gone);
 }
 
+/* Fragment programs: renames the registers of a listing line (map: rsx_fp_sched.h). */
+static void RenameLineRegs(int line, const unsigned char *map)
+{
+	char buf[512], *l = G.lines[line], *q = buf;
+	int r;
+
+	while(*l && q < buf + sizeof(buf) - 8) {
+		if((l[0] == 'R' || l[0] == 'H') && l[1] >= '0' && l[1] <= '9' && l > G.lines[line] &&
+		   !(isalnum((unsigned char) l[-1]) || l[-1] == '_')) {
+			char kind = l[0];
+
+			r = (int) strtol(l + 1, &l, 10);
+			if(kind == 'H' && r / 2 < RSX_FP_SCHED_NREGS)
+				r = 2 * map[r / 2] + (r & 1);
+			else if(kind == 'R' && r < RSX_FP_SCHED_NREGS)
+				r = map[r];
+			q += sprintf(q, "%c%d", kind, r);
+		} else {
+			*q++ = *l++;
+		}
+	}
+	*q = '\0';
+	free(G.lines[line]);
+	G.lines[line] = strdup(buf);
+}
+
+/*
+ * Fragment programs: orders each straight-line stretch of the finished code for fewer passes
+ * (rsx_fp_sched.c), moving values to other registers where that helps, within the registers
+ * reallocation gave the program. A stretch ends at flow instructions and their targets, as for
+ * ScheduleFp; one whose listing lines are not in step with the code keeps its order.
+ */
+static void SchedulePassesFp(void)
+{
+	char *boundary = (char *) calloc(G.nfucode + 1, 1);
+	int i, a, b, k, m, nregs = 0;
+
+	for(i = 0; i < G.nfucode; i++) {
+		RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow || G.fline[i] < 0) {
+			boundary[i] = boundary[i + 1] = 1;
+			if(in->flow) {
+				if(in->elseTarget >= 0 && in->elseTarget <= G.nfucode)
+					boundary[in->elseTarget] = 1;
+				if(in->endTarget >= 0 && in->endTarget <= G.nfucode)
+					boundary[in->endTarget] = 1;
+			}
+			continue;
+		}
+		if(in->dst != RSX_FP_NO_DST && in->op != RSX_FP_KIL && (in->dstHalf ? in->dst / 2 : in->dst) + 1 > nregs)
+			nregs = (in->dstHalf ? in->dst / 2 : in->dst) + 1;
+		for(k = 0; k < in->nsrc; k++) {
+			if(in->src[k].type == RSX_FP_SRC_TEMP &&
+			   (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) + 1 > nregs)
+				nregs = (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) + 1;
+		}
+	}
+	for(a = 0; a < G.nfucode; a = b) {
+		int *perm, contiguous = 1, how;
+		unsigned char *map;
+		RsxFpInsn *code;
+		char **lines;
+
+		if(G.fucode[a].flow || G.fline[a] < 0) {
+			b = a + 1;
+			continue;
+		}
+		for(b = a + 1; b < G.nfucode && !boundary[b]; b++)
+			;
+		m = b - a;
+		for(i = a; i + 1 < b; i++)
+			contiguous &= G.fline[i + 1] == G.fline[i] + 1;
+		if(m < 3 || !contiguous)
+			continue;
+		perm = (int *) malloc(m * sizeof(int));
+		map = (unsigned char *) malloc((size_t) m * RSX_FP_SCHED_NREGS);
+		how = RsxFpRenamePasses(G.fucode, G.nfucode, a, b, nregs, (unsigned long long) G.reserved, perm, map);
+		if(how == 2) {
+			for(k = 0; k < m; k++)
+				RenameLineRegs(G.fline[a + k], map + (size_t) k * RSX_FP_SCHED_NREGS);
+		}
+		if(how) {
+			code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
+			lines = (char **) malloc(m * sizeof(char *));
+			for(k = 0; k < m; k++) {
+				code[k] = G.fucode[a + perm[k]];
+				lines[k] = G.lines[G.fline[a + perm[k]]];
+			}
+			for(k = 0; k < m; k++) {
+				G.fucode[a + k] = code[k];
+				G.lines[G.fline[a] + k] = lines[k];
+			}
+			free(code);
+			free(lines);
+		}
+		free(map);
+		free(perm);
+	}
+	free(boundary);
+}
+
 static void FinishFp(void)
 {
 	RsxFpInsn *in;
@@ -11542,6 +11646,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	if(!G.failed && fp) {
 		ReallocateTemps();
 		RemoveSelfMoves();
+		SchedulePassesFp();
 	}
 	if(!G.failed && !fp)
 		VpReallocate();
