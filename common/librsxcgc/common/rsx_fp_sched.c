@@ -752,6 +752,11 @@ static int LiveReadPositions(int op, int k, int mask)
 	return ReadPositions(op, k, mask);
 }
 
+int RsxFpReadPositions(int op, int k, int mask)
+{
+	return LiveReadPositions(op, k, mask);
+}
+
 /* The parts an instruction reads (a conditional write keeps what it does not overwrite: it reads
    what it writes) and those it overwrites. */
 static void LiveSets(const RsxFpInsn *in, KeySet *use, KeySet *def)

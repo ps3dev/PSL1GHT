@@ -3837,12 +3837,16 @@ static int SameOperand(const Operand *a, const Operand *b)
 static int SetLineCC(int l)
 {
 	char *line = G.lines[l], *sp, buf[256];
+	int n;
 
 	if(!(sp = strchr(line, ' ')) || sp - line > 16)
 		return 0;
 	if(sp - line > 4 && !strncmp(sp - 4, "_SAT", 4))
 		sp -= 4;
-	snprintf(buf, sizeof(buf), "%.*sC%s", (int) (sp - line), line, sp);
+	n = (int) (sp - line);
+	sp += strspn(sp, "_SAT");		/* past the opcode */
+	snprintf(buf, sizeof(buf), "%.*sC%.*s%s", n, line, (int) (sp - line - n), line + n,
+			 sp[0] == ' ' && sp[1] == ' ' ? sp + 1 : sp);	/* the operands stay in their column */
 	free(G.lines[l]);
 	G.lines[l] = strdup(buf);
 	return 1;
@@ -11538,10 +11542,11 @@ static int FpCCFree(int from, int k, int skip, const int *test, int ntest, const
 }
 
 /* Fragment programs: makes the instruction of a listing line write the condition register
-   element c alone ("DP2C R4.x, ..." to "DP2C RC.y, ..."). */
-static void FpSetLineCCDst(int l, int c)
+   elements mask alone ("DP2C R4.x, ..." to "DP2C RC.y, ..."), keeping a condition test. */
+static void FpSetLineCCMask(int l, int mask)
 {
-	char *line = G.lines[l], *a, *b, buf[256];
+	char *line = G.lines[l], *a, *b, *paren, buf[256], m[6];
+	int c, k = 0;
 
 	if(!(a = strchr(line, ' ')))
 		return;
@@ -11549,7 +11554,38 @@ static void FpSetLineCCDst(int l, int c)
 		a++;
 	if(!(b = strchr(a, ',')))
 		return;
-	snprintf(buf, sizeof(buf), "%.*sRC.%c%s", (int) (a - line), line, "xyzw"[c], b);
+	if((paren = strchr(a, '(')) && paren < b)
+		b = paren;
+	m[k++] = '.';
+	for(c = 0; c < 4; c++)
+		if((mask >> c) & 1)
+			m[k++] = "xyzw"[c];
+	m[k] = '\0';
+	snprintf(buf, sizeof(buf), "%.*sRC%s%s", (int) (a - line), line, mask == 15 ? "" : m, b);
+	free(G.lines[l]);
+	G.lines[l] = strdup(buf);
+}
+
+static void FpSetLineCCDst(int l, int c)
+{
+	FpSetLineCCMask(l, 1 << c);
+}
+
+/* Fragment programs: makes the instruction of a listing line one that leaves the condition
+   register alone ("SGEC" to "SGE"). */
+static void FpClearLineCC(int l)
+{
+	char *line = G.lines[l], *sp, buf[256];
+
+	if(!(sp = strchr(line, ' ')))
+		return;
+	if(sp - line > 5 && !strncmp(sp - 4, "_SAT", 4))
+		sp -= 4;
+	if(sp[-1] != 'C')
+		return;
+	snprintf(buf, sizeof(buf), "%.*s%s", (int) (sp - 1 - line), line, sp);
+	if((sp = strchr(buf, ' ')) && sp - buf < 8 && strlen(buf) < sizeof(buf) - 1)
+		memmove(sp + 1, sp, strlen(sp) + 1);		/* the operands stay in their column */
 	free(G.lines[l]);
 	G.lines[l] = strdup(buf);
 }
@@ -11717,6 +11753,355 @@ static void FoldZeroComparesFp(void)
 	free(bound);
 	free(ifEnd);
 	free(test);
+}
+
+/*
+ * Fragment program liveness, per element of each R register (bit r * 4 + c of FP_LIVE_WORDS words;
+ * an H register counts as the elements of the R register it is half of) and of the condition
+ * register (bits FP_LIVE_CC + c). live[i * FP_LIVE_WORDS ..] receives what is live where
+ * instruction i begins. Flow is structured: an IFE's then part runs from it to its
+ * elseTarget and then on at its endTarget, a loop's body goes back to its start, a BRK leaves the
+ * loop around it, a RET the program; the output registers are live where it ends.
+ */
+#define FP_LIVE_REGS	64
+#define FP_LIVE_CC		(FP_LIVE_REGS * 4)
+#define FP_LIVE_WORDS	5
+#define FP_LIVE_BIT(set, b)	(((set)[(b) >> 6] >> ((b) & 63)) & 1)
+#define FP_LIVE_ADD(set, b)	((set)[(b) >> 6] |= 1ull << ((b) & 63))
+
+static void FpLiveSets(int i, unsigned long long *use, unsigned long long *def)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, p, c, r;
+
+	memset(use, 0, FP_LIVE_WORDS * sizeof(*use));
+	memset(def, 0, FP_LIVE_WORDS * sizeof(*def));
+	if(in->cond != RSX_FP_COND_TR)		/* the condition register elements it tests */
+		for(c = 0; c < 4; c++)
+			if(in->flow || in->op == RSX_FP_KIL || (in->mask >> c) & 1)
+				FP_LIVE_ADD(use, FP_LIVE_CC + in->ccSwz[c]);
+	if(in->flow)
+		return;
+	if(in->ccUpdate && in->op != RSX_FP_KIL)
+		for(c = 0; c < 4; c++)
+			if((in->mask >> c) & 1) {
+				if(in->cond != RSX_FP_COND_TR)
+					FP_LIVE_ADD(use, FP_LIVE_CC + c);
+				else
+					FP_LIVE_ADD(def, FP_LIVE_CC + c);
+			}
+	for(k = 0; k < in->nsrc; k++) {
+		const RsxFpSrc *s = &in->src[k];
+		int pos = RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : in->mask);
+
+		if(s->type != RSX_FP_SRC_TEMP)
+			continue;
+		r = FpRegOf(s->index, s->half);
+		for(p = 0; p < 4 && r < FP_LIVE_REGS; p++) {
+			if(!((pos >> p) & 1))
+				continue;
+			c = s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p];
+			FP_LIVE_ADD(use, r * 4 + c);
+		}
+	}
+	if(in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST || (r = FpRegOf(in->dst, in->dstHalf)) >= FP_LIVE_REGS)
+		return;
+	for(c = 0; c < 4; c++) {
+		int e = in->dstHalf ? (in->dst & 1) * 2 + (c >> 1) : c;
+
+		if(!((in->mask >> c) & 1))
+			continue;
+		if(in->cond != RSX_FP_COND_TR || in->dstHalf)
+			FP_LIVE_ADD(use, r * 4 + e);	/* keeps what it does not write */
+		else
+			FP_LIVE_ADD(def, r * 4 + e);
+	}
+}
+
+static void FpLiveness(unsigned long long *live, unsigned long long *liveOut)
+{
+	int n = G.nfucode, i, j, w, changed, nsucc, succ[4];
+	unsigned long long use[FP_LIVE_WORDS], def[FP_LIVE_WORDS], out[FP_LIVE_WORDS], exitLive[FP_LIVE_WORDS];
+	int *loopOf = (int *) malloc((n + 1) * sizeof(int));	/* the innermost loop instruction around i */
+	int *nextOf = (int *) malloc((n + 1) * sizeof(int));	/* where i goes on without a jump */
+
+	memset(exitLive, 0, sizeof(exitLive));
+	for(i = 0; i < FP_LIVE_REGS && i < 32; i++)
+		if((G.reserved >> i) & 1)
+			exitLive[(i * 4) >> 6] |= 15ull << ((i * 4) & 63);	/* (never across a word) */
+	for(i = 0; i < n; i++) {
+		loopOf[i] = -1;
+		nextOf[i] = i + 1;
+	}
+	/* the end of a then part goes on past the else part (and past an outer one it ends too) */
+	do {
+		changed = 0;
+		for(i = 0; i < n; i++) {
+			const RsxFpInsn *f = &G.fucode[i];
+
+			if(!f->flow || f->op != RSX_FP_IFE || f->elseTarget >= f->endTarget || f->elseTarget <= i + 1)
+				continue;
+			for(j = i + 1; j < f->elseTarget; j++) {
+				if(nextOf[j] == f->elseTarget) {
+					nextOf[j] = f->endTarget;
+					changed = 1;
+				}
+			}
+		}
+	} while(changed);
+	for(i = 0; i < n; i++)
+		if(G.fucode[i].flow && (G.fucode[i].op == RSX_FP_LOOP || G.fucode[i].op == RSX_FP_REP))
+			for(j = i + 1; j < G.fucode[i].endTarget && j < n; j++)
+				loopOf[j] = i;
+	memset(live, 0, (size_t) n * FP_LIVE_WORDS * sizeof(*live));
+	do {
+		changed = 0;
+		for(i = n - 1; i >= 0; i--) {
+			const RsxFpInsn *in = &G.fucode[i];
+			int next = nextOf[i], a;
+
+			/* where it goes on; the end of a loop's body goes back to its start as well */
+			nsucc = 0;
+			if(in->flow && in->op == RSX_FP_BRK) {
+				if(loopOf[i] >= 0)
+					succ[nsucc++] = G.fucode[loopOf[i]].endTarget;
+				if(in->cond == RSX_FP_COND_TR)
+					next = -1;
+			} else if(in->flow && in->op == RSX_FP_RET) {
+				succ[nsucc++] = n;
+				if(in->cond == RSX_FP_COND_TR)
+					next = -1;
+			} else if(in->flow && in->op == RSX_FP_IFE) {
+				succ[nsucc++] = in->elseTarget;
+			} else if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
+				succ[nsucc++] = in->endTarget;
+			}
+			for(a = loopOf[i]; next >= 0 && a >= 0; a = loopOf[a])
+				if(next == G.fucode[a].endTarget)
+					succ[nsucc++] = a + 1;		/* back to the body's start */
+			if(next >= 0)
+				succ[nsucc++] = next;
+			memset(out, 0, sizeof(out));
+			for(j = 0; j < nsucc; j++)
+				for(w = 0; w < FP_LIVE_WORDS; w++)
+					out[w] |= succ[j] >= n || succ[j] < 0 ? exitLive[w] : live[succ[j] * FP_LIVE_WORDS + w];
+			FpLiveSets(i, use, def);
+			if(liveOut)
+				memcpy(liveOut + i * FP_LIVE_WORDS, out, sizeof(out));
+			for(w = 0; w < FP_LIVE_WORDS; w++) {
+				unsigned long long v = use[w] | (out[w] & ~def[w]);
+
+				if(v != live[i * FP_LIVE_WORDS + w]) {
+					live[i * FP_LIVE_WORDS + w] = v;
+					changed = 1;
+				}
+			}
+		}
+	} while(changed);
+	free(loopOf);
+	free(nextOf);
+}
+
+/* Fragment programs: replaces source k of instruction i's listing line. */
+static void FpSetLineSrc(int i, int k)
+{
+	const RsxFpSrc *s = &G.fucode[i].src[k];
+	char *line = G.lines[G.fline[i]], *a, *b, buf[256], name[16], swz[8];
+	int t;
+
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	for(t = 0; t <= k; t++) {		/* past the destination and the sources before */
+		if(!(a = strstr(a, ", ")))
+			return;
+		a += 2;
+	}
+	for(b = a; *b && *b != ',' && *b != ';'; b++)
+		;
+	snprintf(name, sizeof(name), "%c%d", s->half ? 'H' : 'R', s->index);
+	SwizzleText(swz, s->swz);
+	if(s->abs)
+		snprintf(buf, sizeof(buf), "%.*s%s|%s%s|%s", (int) (a - line), line, s->neg ? "-" : "", name, swz, b);
+	else
+		snprintf(buf, sizeof(buf), "%.*s%s%s%s%s", (int) (a - line), line, s->neg ? "-" : "", name, swz, b);
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/*
+ * Fragment programs: "MOV R6, R5.z; MUL R8, R7.x, R6" becomes "MUL R8, R7.x, R5.z". A plain copy
+ * of a temp (to a temp of the same precision) is read in its place by the instructions of the
+ * same straight run that read it, where the copy holds all they read and its source is still
+ * as it was; the copy goes where nothing reads it after that. Code generation copies a value
+ * into a variable's register each time a loop unrolled into copies of its body assigns it
+ * (PropagateCopies leaves loops alone).
+ */
+static void ForwardMovesFp(void)
+{
+	int n = G.nfucode, i, t, k, p, live, srcGone, ok, any = 0, nuse;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *useT = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = useT + (n + 1) * 2;
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, NULL);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *m = &G.fucode[i];
+		const RsxFpSrc *ms = &m->src[0];
+		int d, sr, readMask = 0;
+
+		if(gone[i] || m->flow || m->op != RSX_FP_MOV || m->nsrc != 1 || m->sat || m->scale || m->bx2 ||
+		   m->ccUpdate || m->cond != RSX_FP_COND_TR || m->dst == RSX_FP_NO_DST || G.fline[i] < 0 ||
+		   ms->type != RSX_FP_SRC_TEMP || ms->half != m->dstHalf || m->prec == 2 || (m->prec && !m->dstHalf) ||
+		   FpRegOf(m->dst, m->dstHalf) >= FP_LIVE_REGS || ((G.reserved >> FpRegOf(m->dst, m->dstHalf)) & 1) ||
+		   FpRegOf(ms->index, ms->half) == FpRegOf(m->dst, m->dstHalf))
+			continue;
+		d = m->dst;
+		sr = ms->index;
+		for(k = 0; k < 4; k++)
+			if((m->mask >> k) & 1)
+				readMask |= 1 << ms->swz[k];
+		live = m->mask;		/* the elements of d still holding the copy */
+		srcGone = 0;
+		ok = 1;
+		nuse = 0;
+		for(t = i + 1; t < n && live && ok; t++) {
+			RsxFpInsn *q = &G.fucode[t];
+
+			if(gone[t])
+				continue;
+			if(q->flow)
+				break;
+			for(k = 0; k < q->nsrc && ok; k++) {
+				const RsxFpSrc *s = &q->src[k];
+				int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask);
+
+				if(s->type != RSX_FP_SRC_TEMP || FpRegOf(s->index, s->half) != FpRegOf(d, m->dstHalf))
+					continue;
+				if(s->half != m->dstHalf || (s->half && s->index != d) || srcGone || G.fline[t] < 0) {
+					ok = 0;
+					break;
+				}
+				for(p = 0; p < 4; p++)
+					if(((pos >> p) & 1) && !((live >> s->swz[p]) & 1))
+						ok = 0;
+				useT[nuse] = t;
+				useK[nuse++] = k;
+			}
+			if(!ok)
+				break;
+			if(!q->flow && q->op != RSX_FP_KIL && q->dst != RSX_FP_NO_DST) {
+				if(FpRegOf(q->dst, q->dstHalf) == FpRegOf(d, m->dstHalf)) {
+					if(q->dstHalf != m->dstHalf || (q->dstHalf && q->dst != d) || (q->cond != RSX_FP_COND_TR && (q->mask & live))) {
+						ok = 0;
+						break;
+					}
+					live &= ~q->mask;
+				}
+				if(FpRegOf(q->dst, q->dstHalf) == FpRegOf(sr, ms->half) &&
+				   (q->dstHalf != ms->half || (q->mask & readMask)))
+					srcGone = 1;		/* reads after this one cannot take the source */
+			}
+		}
+		if(!ok || !nuse)
+			continue;
+		if(live) {
+			/* what is left of the copy: read nowhere after */
+			int r = FpRegOf(d, m->dstHalf), c;
+
+			for(c = 0; c < 4 && ok; c++) {
+				int e = m->dstHalf ? (d & 1) * 2 + (c >> 1) : c;
+
+				if(((live >> c) & 1) && t < n && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + e))
+					ok = 0;
+			}
+			if(!ok)
+				continue;
+		}
+		for(k = 0; k < nuse; k++) {
+			RsxFpSrc *s = &G.fucode[useT[k]].src[useK[k]];
+
+			s->index = sr;
+			for(p = 0; p < 4; p++)
+				s->swz[p] = ms->swz[s->swz[p]];
+			if(s->abs) {
+				/* |x| of the copy: |source| */
+			} else {
+				s->abs = ms->abs;
+				s->neg ^= ms->neg;
+			}
+			FpSetLineSrc(useT[k], useK[k]);
+		}
+		gone[i] = 1;
+		any = 1;
+		FpLiveness(lv, NULL);
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(useT);
+	free(gone);
+}
+
+/*
+ * Fragment programs: results nothing reads. An instruction that sets the condition register and
+ * whose register result is dead writes the condition register alone ("MAXC R5.x" to "MAXC
+ * RC.x"), as the reference compiler writes it: the register no longer ties it to the other
+ * values of that register. One whose condition register elements are overwritten before any
+ * test leaves the condition register alone; one with neither result goes.
+ */
+static void DropDeadResultsFp(void)
+{
+	int n, i, c, changed;
+	unsigned long long *lv, *lo;
+	char *gone;
+
+	do {
+		n = G.nfucode;
+		changed = 0;
+		lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+		lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+		gone = (char *) calloc(n + 1, 1);
+		FpLiveness(lv, lo);
+		for(i = 0; i < n; i++) {
+			RsxFpInsn *in = &G.fucode[i];
+			const unsigned long long *out = lo + i * FP_LIVE_WORDS;
+			int regLive = 0, ccLive = 0, r;
+
+			if(in->flow || in->op == RSX_FP_KIL || G.fline[i] < 0)
+				continue;
+			if(in->dst != RSX_FP_NO_DST) {
+				r = FpRegOf(in->dst, in->dstHalf);
+				if(r >= FP_LIVE_REGS)
+					continue;
+				for(c = 0; c < 4; c++)
+					if((in->mask >> c) & 1)
+						regLive |= (int) FP_LIVE_BIT(out, r * 4 + (in->dstHalf ? (in->dst & 1) * 2 + (c >> 1) : c));
+			}
+			if(in->ccUpdate)
+				for(c = 0; c < 4; c++)
+					if((in->mask >> c) & 1)
+						ccLive |= (int) FP_LIVE_BIT(out, FP_LIVE_CC + c);
+			if(!regLive && !ccLive) {
+				gone[i] = 1;
+				changed = 1;
+			} else if(in->ccUpdate && !ccLive) {
+				in->ccUpdate = 0;
+				FpClearLineCC(G.fline[i]);
+				changed = 1;
+			} else if(in->dst != RSX_FP_NO_DST && !regLive && in->ccUpdate && !in->dstHalf) {
+				in->dst = RSX_FP_NO_DST;
+				FpSetLineCCMask(G.fline[i], in->mask);
+				changed = 1;
+			}
+		}
+		if(changed)
+			RemoveFpInsns(gone);
+		free(lv);
+		free(lo);
+		free(gone);
+	} while(changed);
 }
 
 /* Fragment programs: removes the instructions gone marks, with their listing lines. */
@@ -12004,6 +12389,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	G.loc = loc;
 	if(!G.failed && fp) {
 		FoldZeroComparesFp();
+		ForwardMovesFp();
+		DropDeadResultsFp();
 		ReallocateTemps();
 		RemoveSelfMoves();
 		SchedulePassesFp();

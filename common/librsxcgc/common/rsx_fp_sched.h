@@ -14,6 +14,10 @@
 /* The passes the model gives n straight-line instructions (no flow control) in their order. */
 int RsxFpCountPasses(const RsxFpInsn *code, int n);
 
+/* The positions of source k's swizzle an instruction with op and write mask mask reads (a bit
+   mask; all four where it is not sure). */
+int RsxFpReadPositions(int op, int k, int mask);
+
 /*
  * Orders instructions a..b-1 of a program of n (a straight-line stretch) for fewer cycles: fewer
  * passes, and where the stretch ends the program, no extra cycle for the last pass. An
