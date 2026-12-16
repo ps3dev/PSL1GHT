@@ -564,6 +564,71 @@ static void test_shared(struct jqtest_ro *ro)
 	free(in);
 }
 
+/*
+ * How evenly bursts of long jobs spread over the SPUs: 1, 6 and 12 jobs of 16 KB at once on every
+ * SPU, on a queue that takes jobs ahead and on one that does not. Spread evenly, 6 jobs take about
+ * as long as 1, and 12 as long as 2.
+ */
+#define SPREAD_RUNS		10
+
+static void test_spread(struct jqtest_ro *ro)
+{
+	static const struct {
+		const char *name;
+		uint8_t max_jobs;
+		uint8_t flags;
+	} queues[] = {
+		{ "2 per take, taking ahead", 2, MARS_JQ_FLAG_NONE },
+		{ "2 per take, not taking ahead", 2, MARS_JQ_FLAG_NO_PREFETCH },
+		{ "1 per take, taking ahead", 1, MARS_JQ_FLAG_NONE },
+		{ "1 per take, not taking ahead", 1, MARS_JQ_FLAG_NO_PREFETCH },
+	};
+	static const uint32_t bursts[] = { 1, 6, 12 };
+	uint32_t bytes = 12 * SPEED_WORDS * sizeof(uint32_t);
+	uint32_t q, k, r, j, *in = memalign(128, bytes), *out = memalign(128, bytes);
+	struct mars_job256 *jobs = jobs_alloc(12);
+	uint64_t fence;
+
+	for (j = 0; j < 12 * SPEED_WORDS; j++)
+		in[j] = 47 + j;
+	ro->scale = 53;
+	for (j = 0; j < 12; j++)
+		job_init_words(&jobs[j], in + j * SPEED_WORDS, out + j * SPEED_WORDS, ro, j,
+			       SPEED_WORDS);
+
+	CHECK(mars_jq_fence_create(&fence));
+	for (q = 0; q < sizeof(queues) / sizeof(queues[0]); q++) {
+		struct mars_jq_params params = { 0, 0, 0, queues[q].max_jobs, queues[q].flags };
+		struct mars_jq_id jq;
+		s64 best[3];
+
+		CHECK(mars_jq_create(mars, &jq, "spread", &params));
+		for (k = 0; k < 3; k++) {
+			best[k] = 0;
+			for (r = 0; r < SPREAD_RUNS; r++) {
+				s64 start = sysGetSystemTime(), t;
+
+				for (j = 0; j < bursts[k]; j++)
+					CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+				CHECK(mars_jq_fence_wait(fence));
+				t = sysGetSystemTime() - start;
+				if (!r || t < best[k])
+					best[k] = t;
+			}
+		}
+		CHECK(mars_jq_destroy(&jq));
+
+		printf("  ..   %s: 1 job %lld us, 6 jobs %lld us, 12 jobs %lld us\n",
+		       queues[q].name, (long long)best[0], (long long)best[1], (long long)best[2]);
+	}
+	verify_words("spread jobs", in, out, 12, 53, 0, SPEED_WORDS);
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(out);
+	free(in);
+}
+
 /* what submit refuses */
 static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
@@ -595,7 +660,7 @@ int main(int argc, char *argv[])
 	 * Modules keep read-only data loaded by address until mars_jq_invalidate(), so each test
 	 * has entries of its own, and only test_invalidate changes one it used before.
 	 */
-	struct jqtest_ro *ro = memalign(128, 11 * sizeof(struct jqtest_ro));
+	struct jqtest_ro *ro = memalign(128, 12 * sizeof(struct jqtest_ro));
 	int ret;
 
 	printf("MARS job queue sample start\n");
@@ -639,6 +704,7 @@ int main(int argc, char *argv[])
 	test_exclusive(&ro[9]);
 	test_shared(&ro[10]);
 	test_speed(&ro[8]);
+	test_spread(&ro[11]);
 
 	mars_job_program_destroy(program2);
 	mars_job_program_destroy(program);

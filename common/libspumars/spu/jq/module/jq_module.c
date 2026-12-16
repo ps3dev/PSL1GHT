@@ -63,6 +63,7 @@ static struct mars_jq_command ring_line[MARS_JQ_COMMANDS_PER_LINE] __attribute__
 static union {
 	struct mars_jq_group group;
 	struct mars_jq_fence fence;
+	struct mars_jq_tail tail;
 } line __attribute__((aligned(128)));
 static struct mars_job_program program __attribute__((aligned(128)));
 
@@ -170,7 +171,9 @@ static int ring_ready(uint32_t pos)
  * Takes the commands ready at head, up to the end of their ring line and max_jobs jobs, into
  * batch, which must be empty, and which then holds only the jobs among them. Barriers and
  * invalidations are done by taking them. Taking ahead, while a job runs, stops at any command but
- * a job: a job behind a barrier is left for a module that can start it. Returns the number of
+ * a job: a job behind a barrier is left for a module that can start it. A module takes a second
+ * job, or one ahead, only when the ring still holds one for each other module: the last jobs of a
+ * burst go one to a module. Returns the number of
  * commands taken, 0 when there was none to take: the batch may be empty even when some were.
  */
 static int take(uint32_t max_jobs, int ahead)
@@ -186,6 +189,14 @@ static int take(uint32_t max_jobs, int ahead)
 		getllar(&head, head_ea);
 		pos = head.head;
 		first = pos & (MARS_JQ_COMMANDS_PER_LINE - 1);
+
+		/* commands claimed by submitters: some may not be stored yet */
+		getllar(&line, head_ea - offsetof(struct mars_jq, head) + offsetof(struct mars_jq, tail));
+		if (line.tail.tail - pos + ahead <= config.num_spus) {
+			if (ahead)
+				return 0;
+			max_jobs = 1;
+		}
 		line_ea = ring_line_ea(pos);
 
 		/* the commands at pos stay as read until head moves past them */
