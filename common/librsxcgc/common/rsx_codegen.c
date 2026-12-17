@@ -47,6 +47,7 @@
 
 #include <assert.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2103,6 +2104,42 @@ static expr *WholeOfElements(expr *e)
 	return v;
 }
 
+/*
+ * "(1 - f) * a" (or "a * (1 - f)"), a a variable, as "a - f * a": one MAD ("MAD -f, a, a") where
+ * the sum it is in adds another product, a lerp written out ("(1 - f) * a + f * b"), as the
+ * reference compiler computes it. (Not otherwise: scaled again or added to a sum, the subtraction
+ * would not join the instruction after it.)
+ */
+static void OneMinusTimes(expr **pe, int n)
+{
+	expr *e = *pe, *a, *y, *f, *m;
+	float one[4], k[4];
+	int i, j, sub, nk, nf, base = GetBase(e->common.type);
+
+	if(!IsMul(e) || TypeLen(e->common.type) != n)
+		return;
+	for(i = 0; i < 2; i++) {
+		a = i ? e->bin.left : e->bin.right;
+		y = i ? e->bin.right : e->bin.left;
+		if(!IsAddSub(y, &sub) || !sub || TypeLen(a->common.type) != n ||
+		   !(PlainRef(a) || (a->common.kind == UNARY_N && a->un.op == SWIZZLE_Z_OP && PlainRef(a->un.arg))) ||
+		   (nk = ConstEval(y->bin.left, one)) < 1 || ConstEval(y->bin.right, k))
+			continue;
+		for(j = 0; j < nk && one[j] == 1.0f; j++)
+			;
+		f = y->bin.right;
+		nf = TypeLen(f->common.type);
+		if(j < nk || (nf != n && nf != 1))
+			continue;
+		m = (expr *) NewBinopSubNode(n == 1 ? MUL_OP : nf == 1 ? MUL_SV_OP : MUL_V_OP,
+									 n == 1 ? SUBOP_S(base) : SUBOP_V(n, base), f, a);
+		m->bin.type = e->common.type;
+		*pe = (expr *) NewBinopSubNode(n == 1 ? SUB_OP : SUB_V_OP, n == 1 ? SUBOP_S(base) : SUBOP_V(n, base), a, m);
+		(*pe)->bin.type = e->common.type;
+		return;
+	}
+}
+
 static int foldStmt = -1, foldDef;		/* FoldConstExprs: the statement folded; one it read through */
 
 /* Does e compute the same at statement t as at statement s < t: reads only inputs, uniforms and
@@ -2256,6 +2293,13 @@ static void FoldConstExprs(expr **pe)
 				return;
 			}
 		}
+	}
+	/* (1 - f) * a + g * b: a - f * a + g * b (OneMinusTimes) */
+	if(IsAddSub(e, &sub) && !sub && TypeLen(e->bin.left->common.type) == n && TypeLen(e->bin.right->common.type) == n) {
+		if(IsMul(e->bin.right))
+			OneMinusTimes(&e->bin.left, n);
+		if(IsMul(e->bin.left))
+			OneMinusTimes(&e->bin.right, n);
 	}
 	if(e->common.kind == BINARY_N && IsBuiltinCall(e, RSX_BI_SATURATE, &x, &y) && x && ConstEval(x, val) == n) {
 		for(i = 0; i < n; i++)
@@ -4541,9 +4585,80 @@ static Operand GenSwizMat(expr *e)
 	return OpTemp(t, n);
 }
 
+static int IsBuiltinCall(expr *e, int index, expr **a0, expr **a1);
+
+/*
+ * A call of a math builtin on constants (ConstEval): its value, n elements, as the reference
+ * compiler folds "normalize(float3(0.56, 0.56, 0.56))". 0 if it is not one, or the value is not
+ * a number.
+ */
+static int ConstEvalBuiltin(expr *e, int n, float *val)
+{
+	static const int one[] = { RSX_BI_RSQRT, RSX_BI_SQRT, RSX_BI_ABS, RSX_BI_FLOOR, RSX_BI_FRAC, RSX_BI_SATURATE,
+							   RSX_BI_EXP2, RSX_BI_LOG2, RSX_BI_SIN, RSX_BI_COS, RSX_BI_NORMALIZE };
+	static const int two[] = { RSX_BI_DOT, RSX_BI_MAX, RSX_BI_MIN, RSX_BI_POW };
+	expr *x, *y;
+	float a[4], b[4], d = 0.0f;
+	int na, nb = 0, i, k, op = RSX_BI_NONE;
+
+	for(k = 0; k < (int) (sizeof(one) / sizeof(one[0])) && op == RSX_BI_NONE; k++)
+		if(IsBuiltinCall(e, one[k], &x, &y) && x && !y)
+			op = one[k];
+	for(k = 0; k < (int) (sizeof(two) / sizeof(two[0])) && op == RSX_BI_NONE; k++)
+		if(IsBuiltinCall(e, two[k], &x, &y) && x && y)
+			op = two[k];
+	if(op == RSX_BI_NONE || !IsFloatLikeBase(GetBase(e->common.type)) || (na = ConstEval(x, a)) == 0)
+		return 0;
+	if(y && (nb = ConstEval(y, b)) == 0)
+		return 0;
+	if(op == RSX_BI_DOT) {
+		if(n != 1 || na != nb)
+			return 0;
+		for(i = 0; i < na; i++)
+			d += a[i] * b[i];
+		val[0] = d;
+	} else if(op == RSX_BI_NORMALIZE) {
+		if(na != n)
+			return 0;
+		for(i = 0; i < n; i++)
+			d += a[i] * a[i];
+		if(!(d > 0.0f))
+			return 0;
+		for(i = 0; i < n; i++)
+			val[i] = a[i] / sqrtf(d);
+	} else {
+		if((na != n && na != 1) || (y && nb != n && nb != 1))
+			return 0;
+		for(i = 0; i < n; i++) {
+			float p = a[na == 1 ? 0 : i], q = y ? b[nb == 1 ? 0 : i] : 0.0f;
+
+			switch(op) {
+			case RSX_BI_RSQRT: val[i] = 1.0f / sqrtf(p); break;
+			case RSX_BI_SQRT: val[i] = sqrtf(p); break;
+			case RSX_BI_ABS: val[i] = fabsf(p); break;
+			case RSX_BI_FLOOR: val[i] = floorf(p); break;
+			case RSX_BI_FRAC: val[i] = p - floorf(p); break;
+			case RSX_BI_SATURATE: val[i] = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p; break;
+			case RSX_BI_EXP2: val[i] = exp2f(p); break;
+			case RSX_BI_LOG2: val[i] = log2f(p); break;
+			case RSX_BI_SIN: val[i] = sinf(p); break;
+			case RSX_BI_COS: val[i] = cosf(p); break;
+			case RSX_BI_MAX: val[i] = p > q ? p : q; break;
+			case RSX_BI_MIN: val[i] = p < q ? p : q; break;
+			default: val[i] = powf(p, q); break;
+			}
+		}
+	}
+	for(i = 0; i < n; i++)
+		if(val[i] != val[i] || val[i] - val[i] != 0.0f)
+			return 0;			/* NaN or infinite: left to the hardware */
+	return n;
+}
+
 /*
  * The value of e if it is made of literals, variables that stand for constant expressions,
- * vector constructors, swizzles, negation, + - * / and conversions; else 0. Returns the length.
+ * vector constructors, swizzles, negation, + - * /, conversions and math builtins (above); else
+ * 0. Returns the length.
  */
 static int ConstEval(expr *e, float *val)
 {
@@ -4617,6 +4732,8 @@ static int ConstEval(expr *e, float *val)
 		case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP:
 		case DIV_OP: case DIV_V_OP: case DIV_SV_OP: case DIV_VS_OP:
 			break;
+		case FUN_BUILTIN_OP:
+			return ConstEvalBuiltin(e, n, val);
 		default:
 			return 0;
 		}
