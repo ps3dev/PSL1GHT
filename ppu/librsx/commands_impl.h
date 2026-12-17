@@ -759,12 +759,12 @@ static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetVertexPro
 	if(param->res!=RSX_SHADER_RES_CONST)
 		return;
 	if(cols==4) {
-		RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->resIndex,1,value);
+		RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->index,1,value);
 		return;
 	}
 	for(c=0;c<cols;c++)
 		params[c] = value[c];
-	RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->resIndex,1,params);
+	RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->index,1,params);
 }
 
 /* a vector, or a matrix whole: value holds its rows, each as many floats as it has columns */

@@ -51,9 +51,9 @@ s32 rsxFragmentProgramGetAttribIndex(const rsxFragmentProgram *fp,const char *na
 
 	if(!p) return -1;
 	if(p->res==RSX_SHADER_RES_TEXUNIT)
-		return p->resIndex;
+		return p->index;
 	if(p->var==RSX_SHADER_VARYING && !(p->flags&RSX_SHADER_PARAM_OUTPUT) && p->res==RSX_SHADER_RES_TEXCOORD)
-		return p->resIndex;
+		return p->index;
 	return -1;
 }
 

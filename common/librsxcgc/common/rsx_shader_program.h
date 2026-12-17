@@ -40,11 +40,11 @@
 #define RSX_SHADER_TYPE_SAMPLERRECT	7
 #define RSX_SHADER_TYPE_SAMPLERCUBE	8
 
-/* rsxShaderParameter.res: where the parameter lives; resIndex numbers it within the kind */
+/* rsxShaderParameter.res: where the parameter lives; index numbers it within the kind */
 #define RSX_SHADER_RES_NONE			0			/* the program doesn't use it */
-#define RSX_SHADER_RES_CONST		1			/* vertex program constant register resIndex */
-#define RSX_SHADER_RES_TEXUNIT		2			/* texture unit resIndex */
-#define RSX_SHADER_RES_ATTR			3			/* vertex program input ATTRresIndex */
+#define RSX_SHADER_RES_CONST		1			/* vertex program constant register index */
+#define RSX_SHADER_RES_TEXUNIT		2			/* texture unit index */
+#define RSX_SHADER_RES_ATTR			3			/* vertex program input ATTRindex */
 #define RSX_SHADER_RES_HPOS			4			/* vertex program output: the position */
 #define RSX_SHADER_RES_COL			5			/* vertex program output COL0, COL1 */
 #define RSX_SHADER_RES_BCOL			6			/* vertex program output BCOL0, BCOL1 */
@@ -125,7 +125,7 @@ typedef struct rsxShaderParameter {
 	rsxShaderOffset defaultValue;		/* float[4] */
 	rsxShaderOffset ucodeOffsets;		/* fragment program uniforms: uint32_t[ucodeOffsetCount] */
 	uint16_t ucodeOffsetCount;
-	uint16_t resIndex;					/* register, unit or number within res */
+	uint16_t index;						/* register, unit or number within res */
 	uint8_t type;						/* RSX_SHADER_TYPE_* */
 	uint8_t rows;						/* a matrix's rows; 0: a scalar or vector */
 	uint8_t cols;						/* components, or a matrix's columns; 0: no shape */
