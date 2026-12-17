@@ -90,7 +90,7 @@ jobs:
             # a group of samples, each in a folder of its own: they name
             # their .self as they like, so look for one in each
             for n in $nested; do
-              selfs=$(find "${dir}/${n}" -maxdepth 1 -name '*.self' 2>/dev/null || true)
+              selfs=$(find "${dir}/${n}" -maxdepth 1 -name '*.self' ! -name '*.fake.self' 2>/dev/null || true)
               if [ -n "$selfs" ]; then
                 echo "ok      $selfs"
               else
