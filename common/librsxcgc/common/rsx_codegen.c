@@ -12115,6 +12115,59 @@ static void FpSetLineDst(int i)
 }
 
 /*
+ * Fragment programs: a scalar lookup whose result only half-precision instructions read, all in
+ * its straight run, may write an H register (halfOut): they compute with half values anyway.
+ * Two such lookups then share an R register as H2n.x and H2n+1.x, as the reference compiler
+ * keeps them, and fewer registers hide more of the lookups' latency. (Not lookups of vectors:
+ * their H registers measured as many cycles worse as better.)
+ */
+static int FpReadMask(int i, int r);
+
+static void HalfReadLookupsFp(void)
+{
+	int n = G.nfucode, i, j, c;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i];
+		int r, left, ok = 1, readers = 0;
+
+		if(x->flow || !IsFpLookup(x->op) || x->dst == RSX_FP_NO_DST || x->dstHalf || x->cond != RSX_FP_COND_TR ||
+		   x->ccUpdate || x->sat || x->scale || x->bx2 || x->halfOut || G.fline[i] < 0 ||
+		   x->dst >= FP_LIVE_REGS || ((G.reserved >> x->dst) & 1) || (x->mask & (x->mask - 1)))
+			continue;
+		r = x->dst;
+		left = x->mask;		/* the elements still holding its result */
+		for(j = i + 1; j < n && left && ok; j++) {
+			const RsxFpInsn *q = &G.fucode[j];
+
+			if(q->flow) {
+				ok = 0;
+				break;
+			}
+			if(FpReadMask(j, r) & left) {
+				readers++;
+				if(q->prec != 1 || IsFpLookup(q->op) || q->op == RSX_FP_KIL)
+					ok = 0;
+			}
+			for(c = 0; c < 4; c++)
+				if(((left >> c) & 1) && FpWritesReg(j, r, c) && q->cond == RSX_FP_COND_TR && !q->dstHalf)
+					left &= ~(1 << c);
+		}
+		if(ok && left)		/* still holding it where the run ends: read there? */
+			for(c = 0; c < 4; c++)
+				if(((left >> c) & 1) && FP_LIVE_BIT(lo + (j - 1) * FP_LIVE_WORDS, r * 4 + c))
+					ok = 0;
+		if(ok && readers)
+			x->halfOut = 1;
+	}
+	free(lv);
+	free(lo);
+}
+
+/*
  * Fragment programs: "TEX R1.xyz, ...; MOVH R2.xyz, R1" (a half vector of lookups: "half3x3 m =
  * half3x3(h3tex2D(...).rgb, ...)") becomes "TEX R2.xyz, ..." where nothing else reads the lookup:
  * the lookup may then write an H register (halfOut), as the reference compiler's "TEXR H0.xyz",
@@ -13330,6 +13383,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		ForwardMovesFp();
 		DropDeadResultsFp();
 		LookupsIntoHalvesFp();
+		HalfReadLookupsFp();
 		CombineScalarsFp();
 		ReallocateTemps();
 		RemoveSelfMoves();
