@@ -14,6 +14,10 @@
 /* The passes the model gives n straight-line instructions (no flow control) in their order. */
 int RsxFpCountPasses(const RsxFpInsn *code, int n);
 
+/* The passes the model gives instructions a..b-1 of prog (straight-line code), counting what follows
+   a flow instruction just before them. */
+int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b);
+
 /* The positions of source k's swizzle an instruction with op and write mask mask reads (a bit
    mask; all four where it is not sure). */
 int RsxFpReadPositions(int op, int k, int mask);

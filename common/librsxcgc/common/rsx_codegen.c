@@ -13058,26 +13058,19 @@ static int FpMovableDef(const RsxFpInsn *in)
  * along the value's life, within the registers the program has. Its write moves to that element
  * (a per-element operation's sources follow); its readers read only it of its register.
  */
-static void PackScalarsFp(void)
+/*
+ * The readers of the one element c that instruction i writes to R register r, in its straight
+ * run, up to where the element is written again or dead (use[k], reading it as source useK[k]),
+ * each reading that element alone of r; their number, -1 if the value cannot move (read some
+ * other way, or past the run). *last: the last reader.
+ */
+static int FpScalarReaders(int i, int r, int c, const unsigned long long *lv, const unsigned long long *lo,
+						   int *use, int *useK, int *last)
 {
-	int n = G.nfucode, i, t, k, p, c, any = 0, moved;
-	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2, nuse;
+	int n = G.nfucode, t, k, p, ok = 1, nuse = 0;
 
-	FpLiveness(lv, lo);
-	for(i = 0; i < n; i++) {
-		RsxFpInsn *d = &G.fucode[i];
-		int r, last = -1, ok = 1, best = -1, bestC = -1, bestScore, score, rr, cc, cur;
-
-		if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS || ((G.reserved >> d->dst) & 1))
-			continue;
-		r = d->dst;
-		for(c = 0; !((d->mask >> c) & 1); c++)
-			;
-		/* its readers, up to where the element is written again or dead */
-		nuse = 0;
-		for(t = i + 1; t < n && ok; t++) {
+	*last = -1;
+	for(t = i + 1; t < n && ok; t++) {
 			const RsxFpInsn *q = &G.fucode[t];
 
 			if(q->flow) {
@@ -13101,16 +13094,99 @@ static void PackScalarsFp(void)
 				}
 				use[nuse] = t;
 				useK[nuse++] = k;
-				last = t;
+				*last = t;
 			}
 			if(FpWritesReg(t, r, c) || !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c))
 				break;
+	}
+	if(!ok || t == n || !nuse || G.fucode[t].flow)
+		return -1;
+	if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c) &&
+	   (!FpWritesReg(t, r, c) || G.fucode[t].cond != RSX_FP_COND_TR || G.fucode[t].dstHalf))
+		return -1;			/* a write keeping it where it does not run: read later */
+	return nuse;
+}
+
+/* Is element e of R register rr free from instruction i's write to its reader last: nothing live
+   in it, nothing writing it? */
+static int FpElementFree(int i, int last, int rr, int e, const unsigned long long *lv, const unsigned long long *lo)
+{
+	int t;
+
+	for(t = i; t <= last; t++) {
+		if(t > i && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, rr * 4 + e))
+			return 0;
+		if(t > i && t < last && FpWritesReg(t, rr, e))
+			return 0;
+		if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, rr * 4 + e) && t < last)
+			return 0;
+	}
+	return 1;
+}
+
+/* Moves the one element c instruction i writes to element e of R register rr, and its readers
+   use[0..nuse-1] (source useK[k]) along (in code, and in the listing where lines). */
+static void FpMoveScalar(RsxFpInsn *code, int i, int c, int rr, int e, const int *use, const int *useK, int nuse,
+						 int lines)
+{
+	RsxFpInsn *d = &code[i];
+	int k, p;
+
+	if(e != c) {
+		for(k = 0; k < d->nsrc; k++)
+			if(RsxFpReadPositions(d->op, k, 1 << c) == 1 << c) {
+				d->src[k].swz[e] = d->src[k].swz[c];		/* follows the result */
+				if(lines && (d->src[k].type == RSX_FP_SRC_TEMP || d->src[k].type == RSX_FP_SRC_INPUT ||
+							 d->src[k].type == RSX_FP_SRC_CONST))
+					FpSetLineSwz(i, k);
+			}
+		d->mask = 1 << e;
+	}
+	d->dst = rr;
+	if(lines) {
+		char *l = G.lines[G.fline[i]], *a = strchr(l, ' '), *b, buf[256];
+
+		if(a) {
+			while(*a == ' ')
+				a++;
+			for(b = a; *b && *b != ',' && *b != '('; b++)
+				;
+			snprintf(buf, sizeof(buf), "%.*sR%d.%c%s", (int) (a - l), l, rr, "xyzw"[e], b);
+			free(G.lines[G.fline[i]]);
+			G.lines[G.fline[i]] = strdup(buf);
 		}
-		if(!ok || t == n || !nuse || G.fucode[t].flow)
+	}
+	for(k = 0; k < nuse; k++) {
+		RsxFpSrc *s = &code[use[k]].src[useK[k]];
+
+		s->index = rr;
+		for(p = 0; p < 4; p++)
+			s->swz[p] = (unsigned char) e;
+		if(lines)
+			FpSetLineSrc(use[k], useK[k]);
+	}
+}
+
+static void PackScalarsFp(void)
+{
+	int n = G.nfucode, i, t, k, c, any = 0, moved;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2, nuse;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *d = &G.fucode[i];
+		int r, last = -1, best = -1, bestC = -1, bestScore, score, rr, cc, cur;
+
+		if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS || ((G.reserved >> d->dst) & 1))
 			continue;
-		if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c) &&
-		   (!FpWritesReg(t, r, c) || G.fucode[t].cond != RSX_FP_COND_TR || G.fucode[t].dstHalf))
-			continue;			/* a write keeping it where it does not run: read later */
+		r = d->dst;
+		for(c = 0; !((d->mask >> c) & 1); c++)
+			;
+		nuse = FpScalarReaders(i, r, c, lv, lo, use, useK, &last);
+		if(nuse < 0)
+			continue;
 		/* the registers its readers read besides it */
 		cur = 0;
 		for(k = 0; k < nuse; k++) {
@@ -13139,20 +13215,11 @@ static void PackScalarsFp(void)
 			if(score <= bestScore)
 				continue;
 			for(cc = 0; cc < 4; cc++) {
-				int e = (c + cc) & 3, free_ = 1;
+				int e = (c + cc) & 3;
 
 				if(e != c && !FpMovesElement(d, c, e))
 					continue;
-				/* free from the write to the last read: nothing live in it, nothing writes it */
-				for(t = i; t <= last && free_; t++) {
-					if(t > i && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, rr * 4 + e))
-						free_ = 0;
-					if(t > i && t < last && FpWritesReg(t, rr, e))
-						free_ = 0;
-					if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, rr * 4 + e) && t < last)
-						free_ = 0;
-				}
-				if(free_) {
+				if(FpElementFree(i, last, rr, e, lv, lo)) {
 					best = rr;
 					bestC = e;
 					bestScore = score;
@@ -13162,39 +13229,7 @@ static void PackScalarsFp(void)
 		}
 		if(best < 0)
 			continue;
-		/* move: the write, then the reads */
-		if(bestC != c) {
-			for(k = 0; k < d->nsrc; k++)
-				if(RsxFpReadPositions(d->op, k, 1 << c) == 1 << c) {
-					d->src[k].swz[bestC] = d->src[k].swz[c];		/* follows the result */
-					if(d->src[k].type == RSX_FP_SRC_TEMP || d->src[k].type == RSX_FP_SRC_INPUT ||
-					   d->src[k].type == RSX_FP_SRC_CONST)
-						FpSetLineSwz(i, k);
-				}
-			d->mask = 1 << bestC;
-		}
-		d->dst = best;
-		{
-			char *l = G.lines[G.fline[i]], *a = strchr(l, ' '), *b, buf[256];
-
-			if(a) {
-				while(*a == ' ')
-					a++;
-				for(b = a; *b && *b != ',' && *b != '('; b++)
-					;
-				snprintf(buf, sizeof(buf), "%.*sR%d.%c%s", (int) (a - l), l, best, "xyzw"[bestC], b);
-				free(G.lines[G.fline[i]]);
-				G.lines[G.fline[i]] = strdup(buf);
-			}
-		}
-		for(k = 0; k < nuse; k++) {
-			RsxFpSrc *s = &G.fucode[use[k]].src[useK[k]];
-
-			s->index = best;
-			for(p = 0; p < 4; p++)
-				s->swz[p] = (unsigned char) bestC;
-			FpSetLineSrc(use[k], useK[k]);
-		}
+		FpMoveScalar(G.fucode, i, c, best, bestC, use, useK, nuse, 1);
 		any = 1;
 		FpLiveness(lv, lo);
 	}
@@ -13203,6 +13238,55 @@ static void PackScalarsFp(void)
 	free(lv);
 	free(lo);
 	free(use);
+}
+
+/*
+ * Fragment programs: scalars in the other half. A pass runs one instruction on half 0 (xyz) and
+ * one on half 1 (w) of each unit together, so two scalars of x, y or z computed side by side
+ * take two passes where one in w would share one (the reference compiler puts a loop's
+ * comparison results in x and w). A scalar value written and read within one straight run moves
+ * to w (or from w to x) of its register where that element holds nothing all along its life, if
+ * the pass model gives its run fewer passes that way.
+ */
+static void SplitHalvesFp(void)
+{
+	int n = G.nfucode, i, a, b, c, e, k, nuse, last, before;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	RsxFpInsn *run = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *d = &G.fucode[i];
+
+		if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS || ((G.reserved >> d->dst) & 1))
+			continue;
+		for(c = 0; !((d->mask >> c) & 1); c++)
+			;
+		e = c == 3 ? 0 : 3;
+		if(!FpMovesElement(d, c, e))
+			continue;
+		nuse = FpScalarReaders(i, d->dst, c, lv, lo, use, useK, &last);
+		if(nuse < 0 || !FpElementFree(i, last, d->dst, e, lv, lo))
+			continue;
+		/* its straight run, and a copy of the program to try the move in */
+		for(a = i; a > 0 && !G.fucode[a - 1].flow && G.fline[a - 1] >= 0; a--)
+			;
+		for(b = i + 1; b < n && !G.fucode[b].flow && G.fline[b] >= 0; b++)
+			;
+		memcpy(run, G.fucode, n * sizeof(RsxFpInsn));
+		before = RsxFpCountStretch(run, a, b);
+		FpMoveScalar(run, i, c, d->dst, e, use, useK, nuse, 0);
+		if(RsxFpCountStretch(run, a, b) >= before)
+			continue;
+		FpMoveScalar(G.fucode, i, c, d->dst, e, use, useK, nuse, 1);
+		FpLiveness(lv, lo);
+	}
+	free(lv);
+	free(lo);
+	free(use);
+	free(run);
 }
 
 /* The condition register elements instruction i tests (0: none). */
@@ -13625,7 +13709,7 @@ static int FpCodeCost(void)
 		}
 		for(i = a; i < n && !G.fucode[i].flow; i++)
 			;
-		cost += RsxFpCountPasses(G.fucode + a, i - a) * (inLoop[a] ? 8 : 1);
+		cost += RsxFpCountStretch(G.fucode, a, i) * (inLoop[a] ? 8 : 1);
 	}
 	(void) depth;
 	free(inLoop);
@@ -13682,6 +13766,7 @@ static void AllocateAndScheduleFp(void)
 		RemoveSelfMoves();
 		ForwardMovesFp(1);		/* copies in place the registers made ("MOVH H0, |H0|") */
 		PackScalarsFp();
+		SplitHalvesFp();
 		SpreadCCFp();
 		SchedulePassesFp();
 		cost = FpCodeCost();

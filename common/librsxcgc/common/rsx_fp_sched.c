@@ -345,6 +345,15 @@ typedef struct Place {
 	int unit[5], halves[5], dp[5];
 } Place;
 
+/*
+ * Code just after a flow instruction (a branch, the start or end of a loop or an if) issues
+ * nothing on SCT of its first pass: the hardware's schedules put the first instructions there
+ * on SCB alone, an instruction that needs SCT waiting for the next pass.
+ */
+static int afterFlow;
+
+static Pass *GetPass(Sched *s, int p);
+
 static void SchedInit(Sched *s)
 {
 	int k;
@@ -352,6 +361,8 @@ static void SchedInit(Sched *s)
 	memset(s, 0, sizeof(*s));
 	for(k = 0; k < NKEYS; k++)
 		s->readyPass[k] = -1;
+	if(afterFlow)
+		GetPass(s, 0)->used[SCT] = 3;
 }
 
 static Pass *GetPass(Sched *s, int p)
@@ -688,6 +699,16 @@ int RsxFpCountPasses(const RsxFpInsn *code, int n)
 		Analyse(&code[i], &f[i]);
 	passes = CountInfo(f, NULL, n);
 	free(f);
+	return passes;
+}
+
+int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b)
+{
+	int passes;
+
+	afterFlow = a > 0 && prog[a - 1].flow;
+	passes = RsxFpCountPasses(prog + a, b - a);
+	afterFlow = 0;
 	return passes;
 }
 
@@ -1351,6 +1372,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 		if(code[i].flow || (nregs < NREGS && (named >> nregs)))
 			return 0;
 	}
+	afterFlow = a > 0 && prog[a - 1].flow;
 	for(i = 0; i < m; i++)
 		perm[i] = i;
 	f = (Info *) malloc(m * sizeof(Info));
@@ -1392,6 +1414,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 				result = 1;
 		}
 	}
+	afterFlow = 0;
 	free(seg);
 	free(segOf);
 	free(color);
