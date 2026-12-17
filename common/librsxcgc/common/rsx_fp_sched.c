@@ -396,8 +396,9 @@ typedef struct Pass {
 typedef struct Sched {
 	Pass *pass;
 	int npass, cap;
-	int readyPass[NKEYS], readyStage[NKEYS];	/* readyPass -1: not written yet */
 	int curPass, curStage;
+	int hi;					/* the register parts from hi on, up to the condition register, not written */
+	int ready[NKEYS];		/* where each part is there: pass * 4 + stage + 1; 0: not written yet */
 } Sched;
 
 typedef struct Place {
@@ -417,11 +418,7 @@ static Pass *GetPass(Sched *s, int p);
 
 static void SchedInit(Sched *s)
 {
-	int k;
-
 	memset(s, 0, sizeof(*s));
-	for(k = 0; k < NKEYS; k++)
-		s->readyPass[k] = -1;
 	if(afterFlow)
 		GetPass(s, 0)->used[SCT] = 3;
 }
@@ -429,7 +426,7 @@ static void SchedInit(Sched *s)
 static Pass *GetPass(Sched *s, int p)
 {
 	if(p >= s->cap) {
-		int cap = s->cap ? s->cap * 2 : 64;
+		int cap = s->cap ? s->cap * 2 : 16;
 
 		while(cap <= p)
 			cap *= 2;
@@ -499,14 +496,10 @@ static int Find(Sched *s, const Info *f, Place *best)
 					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
 			}
 			for(j = 0; j < f->nReadKeys && ok; j++) {
-				int wp, wu;
-
 				k = f->readKey[j];
-				if(s->readyPass[k] < 0 && !alt->fwd)
+				if(!s->ready[k] && !alt->fwd)
 					continue;		/* (forwarding needs every part read from SCT of the pass) */
-				wp = s->readyPass[k];
-				wu = s->readyStage[k];
-				ok = alt->fwd ? wp == p && wu == 0 : wp < p || (wp == p && wu < rs);
+				ok = alt->fwd ? s->ready[k] == p * 4 + 1 : s->ready[k] <= p * 4 + rs;
 			}
 			if(ok && f->dreg >= 0 && f->dreg < 64)		/* (the hardware's passes write two registers at most) */
 				ok = BitCount(GetPass(s, p)->written | 1ull << f->dreg) <= 2;
@@ -520,7 +513,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 				int any = 0;
 
 				for(j = 0; j < f->nReadKeys && !any; j++)
-					any = s->readyPass[f->readKey[j]] == p && s->readyStage[f->readKey[j]] == 0;
+					any = s->ready[f->readKey[j]] == p * 4 + 1;
 				ok = any;
 			}
 			rp = p;
@@ -587,8 +580,9 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind | (f->sctMix ? 1 << f->sctMix : 0);
 	}
 	for(i = 0; i < f->nWriteKeys; i++) {
-		s->readyPass[f->writeKey[i]] = p;
-		s->readyStage[f->writeKey[i]] = Stage[pl->out];
+		s->ready[f->writeKey[i]] = p * 4 + Stage[pl->out] + 1;
+		if(f->writeKey[i] < CC_KEY && f->writeKey[i] >= s->hi)
+			s->hi = f->writeKey[i] + 1;
 	}
 	u = GetPass(s, p);
 	if(f->dreg >= 0 && f->dreg < 64)
@@ -694,19 +688,29 @@ static void RunFree(Run *r)
 	free(r->at);
 }
 
-/* to becomes a copy of from (its passes its own) */
+/* to becomes a copy of from (its passes its own). Passes from npass on are empty (only GetPass
+   gives out passes), and so are the register parts from hi on: what neither has stays empty. */
 static void SchedCopy(Sched *to, const Sched *from)
 {
 	Pass *pass = to->pass;
-	int cap = to->cap;
+	int cap = to->cap, n = from->npass;
 
-	if(cap < from->cap) {
+	if(cap < n) {
 		pass = (Pass *) realloc(pass, from->cap * sizeof(Pass));
+		memset(pass + cap, 0, (from->cap - cap) * sizeof(Pass));
 		cap = from->cap;
 	}
-	memcpy(pass, from->pass, from->cap * sizeof(Pass));
-	memset(pass + from->cap, 0, (cap - from->cap) * sizeof(Pass));
-	*to = *from;
+	memcpy(pass, from->pass, n * sizeof(Pass));
+	if(to->npass > n)
+		memset(pass + n, 0, (to->npass - n) * sizeof(Pass));
+	memcpy(to->ready, from->ready, from->hi * sizeof(int));
+	if(to->hi > from->hi)
+		memset(to->ready + from->hi, 0, (to->hi - from->hi) * sizeof(int));
+	memcpy(to->ready + CC_KEY, from->ready + CC_KEY, 4 * sizeof(int));
+	to->npass = from->npass;
+	to->curPass = from->curPass;
+	to->curStage = from->curStage;
+	to->hi = from->hi;
 	to->pass = pass;
 	to->cap = cap;
 }
@@ -719,8 +723,8 @@ static int SchedSame(const Sched *a, const Sched *b)
 	int p, n = a->npass > b->npass ? a->npass : b->npass;
 
 	if(a->curPass != b->curPass || a->curStage != b->curStage ||
-	   memcmp(a->readyPass, b->readyPass, sizeof(a->readyPass)) ||
-	   memcmp(a->readyStage, b->readyStage, sizeof(a->readyStage)))
+	   memcmp(a->ready, b->ready, (a->hi > b->hi ? a->hi : b->hi) * sizeof(int)) ||
+	   memcmp(a->ready + CC_KEY, b->ready + CC_KEY, 4 * sizeof(int)))
 		return 0;
 	for(p = 0; p < n; p++)
 		if(memcmp(p < a->npass ? &a->pass[p] : &none, p < b->npass ? &b->pass[p] : &none, sizeof(Pass)))
@@ -757,11 +761,11 @@ static int Cost(const Info *f, const int *order, int n, int tail, unsigned long 
 /* Cost of the instructions r placed: its passes and the extra cycle. */
 static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, unsigned long long outputs)
 {
-	Sched s = r->s;		/* (its passes r's: rebuilt below, r->s then follows) */
+	Sched *s = &r->s;
 	Place pb, *at = r->at;
 	int i, j, passes, extra = 0, prevPass = r->prevPass, lastI = r->lastI;
 
-	passes = PassCount(&s);
+	passes = PassCount(s);
 	if(tail == TAIL_BRANCH) {
 		for(i = n - 1; i >= 0 && !extra; i--) {
 			const Info *h = &f[order ? order[i] : i];
@@ -785,17 +789,17 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 				if(g->alt[a].out == SCB)
 					onScb.alt[onScb.nalts++] = g->alt[a];
 			if(r->beforeOf)
-				SchedCopy(&s, r->beforeOf);		/* (what the commits below give) */
+				SchedCopy(s, r->beforeOf);		/* (what the commits below give) */
 			else {
-				free(s.pass);
-				SchedInit(&s);
+				free(s->pass);
+				SchedInit(s);
 				for(i = 0; i < n - 1; i++)
 					if(at[i].pass >= 0)
-						Commit(&s, &f[order ? order[i] : i], &at[i]);
+						Commit(s, &f[order ? order[i] : i], &at[i]);
 			}
-			if(onScb.nalts && Find(&s, &onScb, &pb) && pb.pass == at[n - 1].pass)
+			if(onScb.nalts && Find(s, &onScb, &pb) && pb.pass == at[n - 1].pass)
 				at[n - 1] = pb;
-			Commit(&s, g, &at[n - 1]);
+			Commit(s, g, &at[n - 1]);
 		}
 		for(i = 0; i < n && !extra; i++) {
 			const Info *h = &f[order ? order[i] : i];
@@ -809,9 +813,8 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 							(h->lane & LANE_W));
 		}
 		if(!extra)
-			extra = BitCount(ScbFileOf(&s, p) | 1) > 2;
+			extra = BitCount(ScbFileOf(s, p) | 1) > 2;
 	}
-	r->s = s;
 	return passes + extra;
 }
 
