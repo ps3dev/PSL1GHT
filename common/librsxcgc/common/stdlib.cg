@@ -122,6 +122,11 @@ half dot(half1 a, half1 b) { return a.x*b.x; }
 __internal half dot(half2 a, half2 b);
 __internal half dot(half3 a, half3 b);
 __internal half dot(half4 a, half4 b);
+fixed dot(fixed a, fixed b) { return a*b; }
+fixed dot(fixed1 a, fixed1 b) { return a.x*b.x; }
+__internal fixed dot(fixed2 a, fixed2 b);
+__internal fixed dot(fixed3 a, fixed3 b);
+__internal fixed dot(fixed4 a, fixed4 b);
 #else
 float dot(float a, float b) { return a*b; }
 float dot(float1 a, float1 b) { return a.x*b.x; }
@@ -370,10 +375,17 @@ float1 normalize(float1 v) { return rsqrt(dot(v, v)) * v; }
 float2 normalize(float2 v) { return rsqrt(dot(v, v)) * v; }
 float3 normalize(float3 v) { return rsqrt(dot(v, v)) * v; }
 float4 normalize(float4 v) { return rsqrt(dot(v, v)) * v; }
+half1 normalize(half1 v) { return rsqrt(dot(v, v)) * v; }
+half2 normalize(half2 v) { return rsqrt(dot(v, v)) * v; }
+half4 normalize(half4 v) { return rsqrt(dot(v, v)) * v; }
+fixed1 normalize(fixed1 v) { return rsqrt(dot(v, v)) * v; }
+fixed2 normalize(fixed2 v) { return rsqrt(dot(v, v)) * v; }
+fixed4 normalize(fixed4 v) { return rsqrt(dot(v, v)) * v; }
 #if defined(PROFILE_RSX_FP)
 __internal half3 normalize(half3 v);		// NRMH
 #elif defined(PROFILE_RSX_VP)
 half3 normalize(half3 v) { return rsqrt(dot(v, v)) * v; }
+fixed3 normalize(fixed3 v) { return rsqrt(dot(v, v)) * v; }
 #endif
 
 
@@ -391,6 +403,26 @@ __internal float1 min(float1 a, float1 b);
 __internal float2 min(float2 a, float2 b);
 __internal float3 min(float3 a, float3 b);
 __internal float4 min(float4 a, float4 b);
+__internal half  max(half  a, half  b);
+__internal half1 max(half1 a, half1 b);
+__internal half2 max(half2 a, half2 b);
+__internal half3 max(half3 a, half3 b);
+__internal half4 max(half4 a, half4 b);
+__internal half  min(half  a, half  b);
+__internal half1 min(half1 a, half1 b);
+__internal half2 min(half2 a, half2 b);
+__internal half3 min(half3 a, half3 b);
+__internal half4 min(half4 a, half4 b);
+__internal fixed  max(fixed  a, fixed  b);
+__internal fixed1 max(fixed1 a, fixed1 b);
+__internal fixed2 max(fixed2 a, fixed2 b);
+__internal fixed3 max(fixed3 a, fixed3 b);
+__internal fixed4 max(fixed4 a, fixed4 b);
+__internal fixed  min(fixed  a, fixed  b);
+__internal fixed1 min(fixed1 a, fixed1 b);
+__internal fixed2 min(fixed2 a, fixed2 b);
+__internal fixed3 min(fixed3 a, fixed3 b);
+__internal fixed4 min(fixed4 a, fixed4 b);
 __internal float  abs(float  x);
 __internal float1 abs(float1 x);
 __internal float2 abs(float2 x);
@@ -497,6 +529,32 @@ float1 clamp(float1 x, float1 a, float1 b) { return max(a, min(x, b)); }
 float2 clamp(float2 x, float2 a, float2 b) { return max(a, min(x, b)); }
 float3 clamp(float3 x, float3 a, float3 b) { return max(a, min(x, b)); }
 float4 clamp(float4 x, float4 a, float4 b) { return max(a, min(x, b)); }
+half  lerp(half  a, half  b, half  t) { return a + t*(b - a); }
+half1 lerp(half1 a, half1 b, half1 t) { return a + t*(b - a); }
+half2 lerp(half2 a, half2 b, half2 t) { return a + t*(b - a); }
+half3 lerp(half3 a, half3 b, half3 t) { return a + t*(b - a); }
+half4 lerp(half4 a, half4 b, half4 t) { return a + t*(b - a); }
+half2 lerp(half2 a, half2 b, half  t) { return a + t*(b - a); }
+half3 lerp(half3 a, half3 b, half  t) { return a + t*(b - a); }
+half4 lerp(half4 a, half4 b, half  t) { return a + t*(b - a); }
+half  clamp(half  x, half  a, half  b) { return max(a, min(x, b)); }
+half1 clamp(half1 x, half1 a, half1 b) { return max(a, min(x, b)); }
+half2 clamp(half2 x, half2 a, half2 b) { return max(a, min(x, b)); }
+half3 clamp(half3 x, half3 a, half3 b) { return max(a, min(x, b)); }
+half4 clamp(half4 x, half4 a, half4 b) { return max(a, min(x, b)); }
+fixed  lerp(fixed  a, fixed  b, fixed  t) { return a + t*(b - a); }
+fixed1 lerp(fixed1 a, fixed1 b, fixed1 t) { return a + t*(b - a); }
+fixed2 lerp(fixed2 a, fixed2 b, fixed2 t) { return a + t*(b - a); }
+fixed3 lerp(fixed3 a, fixed3 b, fixed3 t) { return a + t*(b - a); }
+fixed4 lerp(fixed4 a, fixed4 b, fixed4 t) { return a + t*(b - a); }
+fixed2 lerp(fixed2 a, fixed2 b, fixed  t) { return a + t*(b - a); }
+fixed3 lerp(fixed3 a, fixed3 b, fixed  t) { return a + t*(b - a); }
+fixed4 lerp(fixed4 a, fixed4 b, fixed  t) { return a + t*(b - a); }
+fixed  clamp(fixed  x, fixed  a, fixed  b) { return max(a, min(x, b)); }
+fixed1 clamp(fixed1 x, fixed1 a, fixed1 b) { return max(a, min(x, b)); }
+fixed2 clamp(fixed2 x, fixed2 a, fixed2 b) { return max(a, min(x, b)); }
+fixed3 clamp(fixed3 x, fixed3 a, fixed3 b) { return max(a, min(x, b)); }
+fixed4 clamp(fixed4 x, fixed4 a, fixed4 b) { return max(a, min(x, b)); }
 #if defined(PROFILE_RSX_VP) || defined(PROFILE_RSX_FP)
 float  length(float  v) { return abs(v); }
 float  length(float1 v) { return sqrt(dot(v, v)); }
@@ -508,8 +566,31 @@ float  distance(float1 a, float1 b) { return length(b - a); }
 float  distance(float2 a, float2 b) { return length(b - a); }
 float  distance(float3 a, float3 b) { return length(b - a); }
 float  distance(float4 a, float4 b) { return length(b - a); }
+// the same in half precision (computed in half, as the reference compiler does)
+half   length(half  v) { return abs(v); }
+half   length(half1 v) { return sqrt(dot(v, v)); }
+half   length(half2 v) { return sqrt(dot(v, v)); }
+half   length(half3 v) { return sqrt(dot(v, v)); }
+half   length(half4 v) { return sqrt(dot(v, v)); }
+half   distance(half  a, half  b) { return abs(b - a); }
+half   distance(half1 a, half1 b) { return length(b - a); }
+half   distance(half2 a, half2 b) { return length(b - a); }
+half   distance(half3 a, half3 b) { return length(b - a); }
+half   distance(half4 a, half4 b) { return length(b - a); }
+fixed  length(fixed  v) { return abs(v); }
+fixed  length(fixed1 v) { return sqrt(dot(v, v)); }
+fixed  length(fixed2 v) { return sqrt(dot(v, v)); }
+fixed  length(fixed3 v) { return sqrt(dot(v, v)); }
+fixed  length(fixed4 v) { return sqrt(dot(v, v)); }
+fixed  distance(fixed  a, fixed  b) { return abs(b - a); }
+fixed  distance(fixed1 a, fixed1 b) { return length(b - a); }
+fixed  distance(fixed2 a, fixed2 b) { return length(b - a); }
+fixed  distance(fixed3 a, fixed3 b) { return length(b - a); }
+fixed  distance(fixed4 a, fixed4 b) { return length(b - a); }
 #endif
 float3 cross(float3 a, float3 b) { return a.yzx*b.zxy - a.zxy*b.yzx; }
+half3 cross(half3 a, half3 b) { return a.yzx*b.zxy - a.zxy*b.yzx; }
+fixed3 cross(fixed3 a, fixed3 b) { return a.yzx*b.zxy - a.zxy*b.yzx; }
 #if defined(PROFILE_RSX_VP) || defined(PROFILE_RSX_FP)
 bool any(bool  b) { return b; }
 bool any(bool1 b) { return b.x; }
@@ -564,6 +645,56 @@ float1 round(float1 x) { return floor(x + 0.5); }
 float2 round(float2 x) { return floor(x + 0.5); }
 float3 round(float3 x) { return floor(x + 0.5); }
 float4 round(float4 x) { return floor(x + 0.5); }
+half step(half a, half x) { return (half)(x >= a); }
+half1 step(half1 a, half1 x) { return (half1)(x >= a); }
+half2 step(half2 a, half2 x) { return (half2)(x >= a); }
+half3 step(half3 a, half3 x) { return (half3)(x >= a); }
+half4 step(half4 a, half4 x) { return (half4)(x >= a); }
+half smoothstep(half a, half b, half x) { half t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+half1 smoothstep(half1 a, half1 b, half1 x) { half1 t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+half2 smoothstep(half2 a, half2 b, half2 x) { half2 t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+half3 smoothstep(half3 a, half3 b, half3 x) { half3 t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+half4 smoothstep(half4 a, half4 b, half4 x) { half4 t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+half fmod(half a, half b) { half c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+half1 fmod(half1 a, half1 b) { half1 c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+half2 fmod(half2 a, half2 b) { half2 c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+half3 fmod(half3 a, half3 b) { half3 c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+half4 fmod(half4 a, half4 b) { half4 c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+half ceil(half x) { return -floor(-x); }
+half1 ceil(half1 x) { return -floor(-x); }
+half2 ceil(half2 x) { return -floor(-x); }
+half3 ceil(half3 x) { return -floor(-x); }
+half4 ceil(half4 x) { return -floor(-x); }
+half round(half x) { return floor(x + 0.5); }
+half1 round(half1 x) { return floor(x + 0.5); }
+half2 round(half2 x) { return floor(x + 0.5); }
+half3 round(half3 x) { return floor(x + 0.5); }
+half4 round(half4 x) { return floor(x + 0.5); }
+fixed step(fixed a, fixed x) { return (fixed)(x >= a); }
+fixed1 step(fixed1 a, fixed1 x) { return (fixed1)(x >= a); }
+fixed2 step(fixed2 a, fixed2 x) { return (fixed2)(x >= a); }
+fixed3 step(fixed3 a, fixed3 x) { return (fixed3)(x >= a); }
+fixed4 step(fixed4 a, fixed4 x) { return (fixed4)(x >= a); }
+fixed smoothstep(fixed a, fixed b, fixed x) { fixed t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+fixed1 smoothstep(fixed1 a, fixed1 b, fixed1 x) { fixed1 t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+fixed2 smoothstep(fixed2 a, fixed2 b, fixed2 x) { fixed2 t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+fixed3 smoothstep(fixed3 a, fixed3 b, fixed3 x) { fixed3 t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+fixed4 smoothstep(fixed4 a, fixed4 b, fixed4 x) { fixed4 t = saturate((x - a) / (b - a)); return t*t*(3.0 - 2.0*t); }
+fixed fmod(fixed a, fixed b) { fixed c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+fixed1 fmod(fixed1 a, fixed1 b) { fixed1 c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+fixed2 fmod(fixed2 a, fixed2 b) { fixed2 c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+fixed3 fmod(fixed3 a, fixed3 b) { fixed3 c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+fixed4 fmod(fixed4 a, fixed4 b) { fixed4 c = frac(abs(a / b)) * abs(b); return a < 0 ? -c : c; }
+fixed ceil(fixed x) { return -floor(-x); }
+fixed1 ceil(fixed1 x) { return -floor(-x); }
+fixed2 ceil(fixed2 x) { return -floor(-x); }
+fixed3 ceil(fixed3 x) { return -floor(-x); }
+fixed4 ceil(fixed4 x) { return -floor(-x); }
+fixed round(fixed x) { return floor(x + 0.5); }
+fixed1 round(fixed1 x) { return floor(x + 0.5); }
+fixed2 round(fixed2 x) { return floor(x + 0.5); }
+fixed3 round(fixed3 x) { return floor(x + 0.5); }
+fixed4 round(fixed4 x) { return floor(x + 0.5); }
 float degrees(float x) { return x * 57.295779513; }
 float1 degrees(float1 x) { return x * 57.295779513; }
 float2 degrees(float2 x) { return x * 57.295779513; }
@@ -604,6 +735,16 @@ float1 trunc(float1 x) { float1 c = floor(abs(x)); return x < 0 ? -c : c; }
 float2 trunc(float2 x) { float2 c = floor(abs(x)); return x < 0 ? -c : c; }
 float3 trunc(float3 x) { float3 c = floor(abs(x)); return x < 0 ? -c : c; }
 float4 trunc(float4 x) { float4 c = floor(abs(x)); return x < 0 ? -c : c; }
+half trunc(half x) { half c = floor(abs(x)); return x < 0 ? -c : c; }
+half1 trunc(half1 x) { half1 c = floor(abs(x)); return x < 0 ? -c : c; }
+half2 trunc(half2 x) { half2 c = floor(abs(x)); return x < 0 ? -c : c; }
+half3 trunc(half3 x) { half3 c = floor(abs(x)); return x < 0 ? -c : c; }
+half4 trunc(half4 x) { half4 c = floor(abs(x)); return x < 0 ? -c : c; }
+fixed trunc(fixed x) { fixed c = floor(abs(x)); return x < 0 ? -c : c; }
+fixed1 trunc(fixed1 x) { fixed1 c = floor(abs(x)); return x < 0 ? -c : c; }
+fixed2 trunc(fixed2 x) { fixed2 c = floor(abs(x)); return x < 0 ? -c : c; }
+fixed3 trunc(fixed3 x) { fixed3 c = floor(abs(x)); return x < 0 ? -c : c; }
+fixed4 trunc(fixed4 x) { fixed4 c = floor(abs(x)); return x < 0 ? -c : c; }
 float modf(float x, out float ip) { ip = trunc(x); return x - ip; }
 float1 modf(float1 x, out float1 ip) { ip = trunc(x); return x - ip; }
 float2 modf(float2 x, out float2 ip) { ip = trunc(x); return x - ip; }
@@ -949,11 +1090,25 @@ bool4 isfinite(float4 x) { return abs(x) <= 3.402823466e+38; }
 float2 faceforward(float2 n, float2 i, float2 ng) { return dot(ng, i) < 0 ? n : -n; }
 float3 faceforward(float3 n, float3 i, float3 ng) { return dot(ng, i) < 0 ? n : -n; }
 float4 faceforward(float4 n, float4 i, float4 ng) { return dot(ng, i) < 0 ? n : -n; }
+half2 faceforward(half2 n, half2 i, half2 ng) { return dot(ng, i) < 0 ? n : -n; }
+half3 faceforward(half3 n, half3 i, half3 ng) { return dot(ng, i) < 0 ? n : -n; }
+half4 faceforward(half4 n, half4 i, half4 ng) { return dot(ng, i) < 0 ? n : -n; }
+fixed2 faceforward(fixed2 n, fixed2 i, fixed2 ng) { return dot(ng, i) < 0 ? n : -n; }
+fixed3 faceforward(fixed3 n, fixed3 i, fixed3 ng) { return dot(ng, i) < 0 ? n : -n; }
+fixed4 faceforward(fixed4 n, fixed4 i, fixed4 ng) { return dot(ng, i) < 0 ? n : -n; }
 #endif
 float1 reflect(float1 i, float1 n) { return i - n*(2.0*dot(n, i)); }
 float2 reflect(float2 i, float2 n) { return i - n*(2.0*dot(n, i)); }
 float3 reflect(float3 i, float3 n) { return i - n*(2.0*dot(n, i)); }
 float4 reflect(float4 i, float4 n) { return i - n*(2.0*dot(n, i)); }
+half1 reflect(half1 i, half1 n) { return i - n*(2.0*dot(n, i)); }
+half2 reflect(half2 i, half2 n) { return i - n*(2.0*dot(n, i)); }
+half3 reflect(half3 i, half3 n) { return i - n*(2.0*dot(n, i)); }
+half4 reflect(half4 i, half4 n) { return i - n*(2.0*dot(n, i)); }
+fixed1 reflect(fixed1 i, fixed1 n) { return i - n*(2.0*dot(n, i)); }
+fixed2 reflect(fixed2 i, fixed2 n) { return i - n*(2.0*dot(n, i)); }
+fixed3 reflect(fixed3 i, fixed3 n) { return i - n*(2.0*dot(n, i)); }
+fixed4 reflect(fixed4 i, fixed4 n) { return i - n*(2.0*dot(n, i)); }
 
 #ifdef PROFILE_RSX_VP
 // texture lookups, all TXL: level 0, or w for *lod and *bias (a vertex program has no bias);

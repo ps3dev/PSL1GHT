@@ -36,7 +36,8 @@ derived from NVIDIA files:
 
 - The RSX profiles: `rsx_vp_hal.c`, `rsx_vp_hal.h`, `rsx_fp_hal.c`, `rsx_fp_hal.h`, the shared code
   generator `rsx_codegen.c` and `rsx_codegen.h`, and the microcode encoders `rsx_vp_ucode.c`,
-  `rsx_vp_ucode.h`, `rsx_fp_ucode.c` and `rsx_fp_ucode.h`.
+  `rsx_vp_ucode.h`, `rsx_fp_ucode.c` and `rsx_fp_ucode.h`, and the fragment program scheduler
+  `rsx_fp_sched.c` and `rsx_fp_sched.h`.
 - The rsxShaderProgram writer `rsx_cgbin.c` and `rsx_cgbin.h`, and its layout header
   `rsx_shader_program.h`.
 - The library interface: `rsxcgc.c` and `rsxcgc.h`.

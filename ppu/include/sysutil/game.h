@@ -1,3 +1,8 @@
+/* Game utility (the cellGame library): load it with
+   sysModuleLoad(SYSMODULE_SYSUTIL_GAME) and link with -lsysgame.
+   sysGameRegisterDiscChangeCallback and sysGameUnregisterDiscChangeCallback
+   are cellSysutil's (-lsysutil). */
+
 #ifndef __LV2_SYSUTIL_GAME_H__
 #define __LV2_SYSUTIL_GAME_H__
 

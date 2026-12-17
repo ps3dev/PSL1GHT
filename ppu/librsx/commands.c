@@ -26,8 +26,8 @@ static __inline__ u32 __rsxFragmentProgramControl(const rsxFragmentProgram *prog
 	const rsxShaderFragmentProgram *fp = __rsxFragmentProgramHeader(program);
 	u32 num_regs = fp->registerCount > 2 ? fp->registerCount : 2;
 
-	return (fp->outputFromH0 ? 0 : 0x40) | (fp->depthReplace ? 0xe : 0) | (fp->pixelKill ? 0x80 : 0) |
-		   (num_regs << NV40TCL_FP_CONTROL_TEMP_COUNT_SHIFT) | (1<<10);
+	return ((fp->flags&RSX_SHADER_FP_COLOR_H0) ? 0 : 0x40) | ((fp->flags&RSX_SHADER_FP_DEPTH) ? 0xe : 0) |
+		   ((fp->flags&RSX_SHADER_FP_KILL) ? 0x80 : 0) | (num_regs << NV40TCL_FP_CONTROL_TEMP_COUNT_SHIFT) | (1<<10);
 }
 
 #define RSX_UNSAFE	1

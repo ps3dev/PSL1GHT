@@ -68,6 +68,280 @@ static int (*RegistrationFunctions[])(void) = {
 
 int CommandLineArgs(int argc, char **argv, int pass);
 
+///////////////////////////////////// The library, as needed: //////////////////////////////////
+
+/*
+ * StdlibStream() - The library's tokens a compilation needs: of its functions (StdlibChunk),
+ *         only those the program's text names, and those these call; the rest, which would cost
+ *         most of a small program's compilation, are left out (their newlines kept, so that the
+ *         library's lines stay). Any name the program can reach is a word of its text: stream
+ *         in (rewound after), else file fileName; the files that #includes; the -D options of
+ *         argv. Where that can't be told (the program from stdin, "##" in it), the whole library.
+ */
+
+typedef struct lUse {
+    unsigned char *need;            // stdlib_cg_names marked
+    int *queue, numQueue;           // marked, their chunks not looked at yet
+    int all;
+} lUse;
+
+static int lNameOf(const char *w, int len)
+{
+    int lo = 0, hi = stdlib_cg_numnames - 1;
+
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, d = strncmp(stdlib_cg_names[mid].name, w, len);
+
+        if (!d && stdlib_cg_names[mid].name[len])
+            d = 1;
+        if (!d)
+            return mid;
+        if (d < 0)
+            lo = mid + 1;
+        else
+            hi = mid - 1;
+    }
+    return -1;
+} // lNameOf
+
+static void lNeed(lUse *u, int name)
+{
+    if (name >= 0 && !u->need[name]) {
+        u->need[name] = 1;
+        u->queue[u->numQueue++] = name;
+    }
+} // lNeed
+
+static int lWordChar(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+} // lWordChar
+
+/* all of an open stream (the C library's allocation, not memory.h's), its size in *n */
+static char *lReadAll(FILE *f, size_t *n)
+{
+    size_t max = 4096, got;
+    char *buf = (malloc)(max);
+
+    *n = 0;
+    while (buf && (got = fread(buf + *n, 1, max - *n, f)) > 0) {
+        *n += got;
+        if (*n == max) {
+            char *more = (realloc)(buf, max * 2);
+
+            if (!more)
+                (free)(buf);
+            buf = more;
+            max *= 2;
+        }
+    }
+    return buf;
+} // lReadAll
+
+static void lUseFile(lUse *u, const char *name, int depth);
+
+static void lUseText(lUse *u, const char *t, size_t n, int depth)
+{
+    size_t i = 0, j;
+
+    while (i < n && !u->all) {
+        if (lWordChar(t[i])) {
+            for (j = i; j < n && lWordChar(t[j]); j++)
+                ;
+            if (t[i] < '0' || t[i] > '9')
+                lNeed(u, lNameOf(t + i, (int) (j - i)));
+            // f1tex2D .. x4texRECTproj: declared from the lookup (TypedLookup, support.c)
+            if (j - i > 5 && strchr("fhx", t[i]) && t[i + 1] >= '1' && t[i + 1] <= '4' &&
+                !strncmp(t + i + 2, "tex", 3))
+                lNeed(u, lNameOf(t + i + 2, (int) (j - i - 2)));
+            i = j;
+            continue;
+        }
+        if (t[i] == '#') {
+            if (i + 1 < n && t[i + 1] == '#') {
+                u->all = 1;         // (a name pasted together)
+                break;
+            }
+            for (j = i + 1; j < n && (t[j] == ' ' || t[j] == '\t'); j++)
+                ;
+            if (n - j > 7 && !strncmp(t + j, "include", 7) && !lWordChar(t[j + 7])) {
+                char file[1024], last;
+                size_t k, len;
+
+                for (j += 7; j < n && (t[j] == ' ' || t[j] == '\t'); j++)
+                    ;
+                if (j < n && (t[j] == '"' || t[j] == '<')) {
+                    last = t[j] == '"' ? '"' : '>';
+                    for (k = ++j; k < n && t[k] != last && t[k] != '\n'; k++)
+                        ;
+                    len = k - j;
+                    if (k < n && t[k] == last && len < sizeof(file)) {
+                        memcpy(file, t + j, len);
+                        file[len] = 0;
+                        lUseFile(u, file, depth + 1);
+                    }
+                }
+            }
+        }
+        i++;
+    }
+} // lUseText
+
+/* file name, as cpp opens it (SetInputFile); none there, no names */
+static void lUseFile(lUse *u, const char *name, int depth)
+{
+    FILE *f;
+    char *text;
+    size_t n;
+
+    if (depth > 32 || !(f = fopen(name, "rb")))
+        return;                     // (the compilation reports what is wrong)
+    text = lReadAll(f, &n);
+    fclose(f);
+    if (!text) {
+        u->all = 1;
+        return;
+    }
+    lUseText(u, text, n, depth);
+    (free)(text);
+} // lUseFile
+
+static TokenStream lStdlib;
+static TokenBlock *lStdlibBlocks;
+
+static void FreeStdlibStream(void);
+
+static TokenStream *StdlibStream(FILE *in, const char *fileName, int argc, char **argv)
+{
+    static unsigned char newlines[256];
+    unsigned char *inc;
+    TokenBlock *b = NULL;
+    lUse u;
+    int i, k, lines, end = -1;
+
+    FreeStdlibStream();
+    memset(&u, 0, sizeof(u));
+    for (i = lines = 0; i < stdlib_cg_numchunks; i++)
+        lines += stdlib_cg_chunks[i].lines;
+    u.need = (calloc)(stdlib_cg_numnames + stdlib_cg_numchunks, 1);
+    u.queue = (malloc)((stdlib_cg_numnames + 1) * sizeof(int));
+    // a block a chunk, and one of newlines before each, more for many of them
+    lStdlibBlocks = (malloc)((2 * stdlib_cg_numchunks + lines / sizeof(newlines) + 1) *
+                             sizeof(TokenBlock));
+    if (!u.need || !u.queue || !lStdlibBlocks) {
+        (free)(u.need);
+        (free)(u.queue);
+        (free)(lStdlibBlocks);
+        lStdlibBlocks = NULL;
+        return &stdlib_cg_stream;
+    }
+    inc = u.need + stdlib_cg_numnames;
+    for (i = 1; i < argc; i++)
+        if (argv[i][0] == '-' && argv[i][1] == 'D')
+            lUseText(&u, argv[i] + 2, strlen(argv[i] + 2), 0);
+    if (in) {
+        size_t n;
+        char *text = fseek(in, 0, SEEK_CUR) ? NULL : lReadAll(in, &n);
+
+        if (!text || fseek(in, 0, SEEK_SET))
+            u.all = 1;              // (not rewound: the compilation then reports an empty program)
+        else
+            lUseText(&u, text, n, 0);
+        (free)(text);
+    } else if (fileName) {
+        lUseFile(&u, fileName, 0);
+    } else {
+        u.all = 1;
+    }
+    // the chunks: those always fed, those filed under the names needed, and what they read
+    // (inc 1: fed, 2: what it reads needed too)
+    for (i = 0; i < stdlib_cg_numchunks; i++) {
+        const StdlibChunk *c = &stdlib_cg_chunks[i];
+
+        if (c->always || u.all)
+            inc[i] = 1;
+        if (c->always == 1 && !u.all) {
+            inc[i] = 2;
+            for (k = 0; k < c->numRefs; k++)
+                lNeed(&u, stdlib_cg_refs[c->firstRef + k]);
+        }
+    }
+    while (u.numQueue > 0 && !u.all) {
+        const StdlibName *nm = &stdlib_cg_names[u.queue[--u.numQueue]];
+
+        for (i = 0; i < nm->num; i++) {
+            int ci = stdlib_cg_namechunks[nm->first + i];
+            const StdlibChunk *c = &stdlib_cg_chunks[ci];
+
+            if (inc[ci] < 2) {
+                inc[ci] = 2;
+                for (k = 0; k < c->numRefs; k++)
+                    lNeed(&u, stdlib_cg_refs[c->firstRef + k]);
+            }
+        }
+    }
+    // blocks: runs of the token data, and newlines for the chunks between
+    if (!newlines[0])
+        memset(newlines, '\n', sizeof(newlines));
+    memset(&lStdlib, 0, sizeof(lStdlib));
+    lStdlib.name = stdlib_cg_stream.name;
+    for (i = lines = 0; i <= stdlib_cg_numchunks; i++) {
+        const StdlibChunk *c = i < stdlib_cg_numchunks ? &stdlib_cg_chunks[i] : NULL;
+
+        if (c && !inc[i]) {
+            lines += c->lines;
+            continue;
+        }
+        while (lines > 0) {
+            TokenBlock *nb = &lStdlibBlocks[b ? b - lStdlibBlocks + 1 : 0];
+
+            nb->count = nb->max = lines < (int) sizeof(newlines) ? lines : (int) sizeof(newlines);
+            nb->data = newlines;
+            lines -= nb->count;
+            end = -1;
+            if (b)
+                b->next = nb;
+            else
+                lStdlib.head = nb;
+            b = nb;
+        }
+        if (!c || !c->size)
+            continue;
+        if (end == c->start) {
+            b->count += c->size;    // (continues the last run)
+            b->max = b->count;
+        } else {
+            TokenBlock *nb = &lStdlibBlocks[b ? b - lStdlibBlocks + 1 : 0];
+
+            nb->count = nb->max = c->size;
+            nb->data = stdlib_cg_stream.head->data + c->start;
+            nb->current = 0;
+            if (b)
+                b->next = nb;
+            else
+                lStdlib.head = nb;
+            b = nb;
+        }
+        end = c->start + c->size;
+    }
+    if (b)
+        b->next = NULL;
+    lStdlib.current = lStdlib.head;
+    (free)(u.need);
+    (free)(u.queue);
+    return &lStdlib;
+} // StdlibStream
+
+/*
+ * FreeStdlibStream() - Frees what the last StdlibStream allocated, once the parser has read it.
+ */
+
+static void FreeStdlibStream(void)
+{
+    (free)(lStdlibBlocks);
+    lStdlibBlocks = NULL;
+} // FreeStdlibStream
+
 #if !defined(RSXCGC_LIBRARY)
 
 int main(int argc, char **argv)
@@ -157,7 +431,10 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
             goto done;
         PrintOptions(argc, argv);
         if (!Cg->options.NoStdlib) {
-            if (!ReadFromTokenStream(&stdlib_cg_stream,
+            // (the functions of the library the program can call: StdlibStream)
+            if (!ReadFromTokenStream(StdlibStream(library ? inStream : NULL,
+                                                  library ? NULL : Cg->options.sourceFileName,
+                                                  argc, argv),
                                      LookUpAddString(atable, "<stdlib>"),
                                      StartGlobalScope))
             {
@@ -174,6 +451,7 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
                 FatalError("*** exception during compilation ***");
             }
         #endif
+        FreeStdlibStream();
         CompileProgram(Cg, Cg->tokenLoc, CurrentScope);
         numerrors = FreeScanner(Cg);
         while (CurrentScope) {
@@ -190,6 +468,7 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
     }
     CloseOutputFiles("End of program");
 done:
+    FreeStdlibStream();
     if (library) {
         Cg->fatalJump = NULL;
         if (inputSet)
