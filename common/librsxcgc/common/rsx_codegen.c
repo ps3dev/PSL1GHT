@@ -12118,7 +12118,32 @@ static void FpSetLineSrc(int i, int k)
  * into a variable's register each time a loop unrolled into copies of its body assigns it
  * (PropagateCopies leaves loops alone).
  */
-static void ForwardMovesFp(void)
+/* Do the elements source s of instruction i reads hold values rounded to half already: written
+   last, in i's straight run, by unconditional half-precision instructions? (A copy rounding them
+   to half changes nothing then.) */
+static int FpReadMask(int i, int r);
+static int FpWriteMask(int i, int r);
+static int IsFpLookup(int op);
+
+static int FpHalfValue(int i, const RsxFpSrc *s)
+{
+	int r = FpRegOf(s->index, s->half), need = FpReadMask(i, r), t, w;
+
+	for(t = i - 1; t >= 0 && need; t--) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(q->flow || G.fline[t] < 0)
+			return 0;
+		if(!(w = FpWriteMask(t, r) & need))
+			continue;
+		if(q->prec != 1 || q->cond != RSX_FP_COND_TR || IsFpLookup(q->op))
+			return 0;
+		need &= ~w;
+	}
+	return !need;
+}
+
+static void ForwardMovesFp(int inPlaceOnly)
 {
 	int n = G.nfucode, i, t, k, p, live, srcGone, ok, any = 0, nuse;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
@@ -12133,9 +12158,23 @@ static void ForwardMovesFp(void)
 
 		if(gone[i] || m->flow || m->op != RSX_FP_MOV || m->nsrc != 1 || m->sat || m->scale || m->bx2 ||
 		   m->ccUpdate || m->cond != RSX_FP_COND_TR || m->dst == RSX_FP_NO_DST || G.fline[i] < 0 ||
-		   ms->type != RSX_FP_SRC_TEMP || ms->half != m->dstHalf || m->prec == 2 || (m->prec && !m->dstHalf) ||
-		   FpRegOf(m->dst, m->dstHalf) >= FP_LIVE_REGS || ((G.reserved >> FpRegOf(m->dst, m->dstHalf)) & 1) ||
-		   FpRegOf(ms->index, ms->half) == FpRegOf(m->dst, m->dstHalf))
+		   ms->type != RSX_FP_SRC_TEMP || ms->half != m->dstHalf || m->prec == 2 ||
+		   (m->prec && !m->dstHalf && !FpHalfValue(i, ms)) ||
+		   FpRegOf(m->dst, m->dstHalf) >= FP_LIVE_REGS)
+			continue;
+		if(inPlaceOnly && FpRegOf(ms->index, ms->half) != FpRegOf(m->dst, m->dstHalf))
+			continue;
+		if(FpRegOf(ms->index, ms->half) == FpRegOf(m->dst, m->dstHalf)) {
+			/* in place, "MOVH H0.xyz, |H0|": its readers may take |H0| themselves (also in an
+			   output register: the elements must be dead after the readers, see below) */
+			if(ms->index != m->dst || !(ms->abs || ms->neg))
+				continue;
+			for(k = 0; k < 4 && (!((m->mask >> k) & 1) || ms->swz[k] == k); k++)
+				;
+			if(k < 4)
+				continue;
+		}
+		else if((G.reserved >> FpRegOf(m->dst, m->dstHalf)) & 1)
 			continue;
 		d = m->dst;
 		sr = ms->index;
@@ -12159,6 +12198,17 @@ static void ForwardMovesFp(void)
 
 				if(s->type != RSX_FP_SRC_TEMP || FpRegOf(s->index, s->half) != FpRegOf(d, m->dstHalf))
 					continue;
+				if(sr == d && s->half == m->dstHalf && s->index == d) {
+					/* in place: an operand reading none of the copy's elements reads what was
+					   there all along */
+					int hits = 0;
+
+					for(p = 0; p < 4; p++)
+						if(((pos >> p) & 1) && ((live >> s->swz[p]) & 1))
+							hits = 1;
+					if(!hits)
+						continue;
+				}
 				if(s->half != m->dstHalf || (s->half && s->index != d) || srcGone || G.fline[t] < 0) {
 					ok = 0;
 					break;
@@ -12173,11 +12223,27 @@ static void ForwardMovesFp(void)
 				break;
 			if(!q->flow && q->op != RSX_FP_KIL && q->dst != RSX_FP_NO_DST) {
 				if(FpRegOf(q->dst, q->dstHalf) == FpRegOf(d, m->dstHalf)) {
-					if(q->dstHalf != m->dstHalf || (q->dstHalf && q->dst != d) || (q->cond != RSX_FP_COND_TR && (q->mask & live))) {
+					int over = q->mask, c;
+
+					if(q->dstHalf != m->dstHalf) {
+						/* the other precision: the elements of the copy it overlaps */
+						int rw = FpWriteMask(t, FpRegOf(d, m->dstHalf));
+
+						if(q->dstHalf) {
+							ok = 0;		/* an H register written over an R copy */
+							break;
+						}
+						over = 0;
+						for(c = 0; c < 4; c++)
+							if((rw >> ((d & 1) * 2 + (c >> 1))) & 1)
+								over |= 1 << c;
+					} else if(q->dstHalf && q->dst != d)
+						over = 0;
+					if(q->cond != RSX_FP_COND_TR && (over & live)) {
 						ok = 0;
 						break;
 					}
-					live &= ~q->mask;
+					live &= ~over;
 				}
 				if(FpRegOf(q->dst, q->dstHalf) == FpRegOf(sr, ms->half) &&
 				   (q->dstHalf != ms->half || (q->mask & readMask)))
@@ -12765,7 +12831,7 @@ static void DropDeadResultsFp(void)
 {
 	int n, i, c, changed;
 	unsigned long long *lv, *lo;
-	char *gone;
+	char *gone, *inLoop;
 
 	do {
 		n = G.nfucode;
@@ -12773,6 +12839,14 @@ static void DropDeadResultsFp(void)
 		lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 		lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 		gone = (char *) calloc(n + 1, 1);
+		inLoop = (char *) calloc(n + 1, 1);
+		for(i = 0; i < n; i++) {
+			const RsxFpInsn *in = &G.fucode[i];
+
+			if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP))
+				for(c = i; c < n && c <= in->endTarget; c++)
+					inLoop[c] = 1;
+		}
 		FpLiveness(lv, lo);
 		for(i = 0; i < n; i++) {
 			RsxFpInsn *in = &G.fucode[i];
@@ -12796,6 +12870,22 @@ static void DropDeadResultsFp(void)
 			if(!regLive && !ccLive) {
 				gone[i] = 1;
 				changed = 1;
+			} else if(regLive && !in->ccUpdate && !in->dstHalf && in->cond == RSX_FP_COND_TR &&
+					  IsFpLookup(in->op) && !inLoop[i]) {
+				/* elements nothing reads: not written ("TEX R1.z" for a lookup read in z), as the
+				   reference compiler writes them. (Not in a loop: the elements freed take other
+				   values there, which measured as tying the lookups down.) */
+				int live = 0;
+
+				r = FpRegOf(in->dst, 0);
+				for(c = 0; c < 4; c++)
+					if(((in->mask >> c) & 1) && FP_LIVE_BIT(out, r * 4 + c))
+						live |= 1 << c;
+				if(live != in->mask && !((G.reserved >> r) & 1)) {
+					in->mask = live;
+					FpSetLineDst(i);
+					changed = 1;
+				}
 			} else if(in->ccUpdate && !ccLive) {
 				in->ccUpdate = 0;
 				FpClearLineCC(G.fline[i]);
@@ -12811,6 +12901,7 @@ static void DropDeadResultsFp(void)
 		free(lv);
 		free(lo);
 		free(gone);
+		free(inLoop);
 	} while(changed);
 }
 
@@ -13528,13 +13619,14 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	G.loc = loc;
 	if(!G.failed && fp) {
 		FoldZeroComparesFp();
-		ForwardMovesFp();
+		ForwardMovesFp(0);
 		DropDeadResultsFp();
 		LookupsIntoHalvesFp();
 		HalfReadLookupsFp();
 		CombineScalarsFp();
 		ReallocateTemps();
 		RemoveSelfMoves();
+		ForwardMovesFp(1);		/* copies in place the registers made ("MOVH H0, |H0|") */
 		PackScalarsFp();
 		SpreadCCFp();
 		SchedulePassesFp();
