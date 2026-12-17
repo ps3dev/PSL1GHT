@@ -2071,6 +2071,72 @@ static int SplitConstSide(expr *e, int n, expr **x, float *k, int *sx)
 	return 1;
 }
 
+static int foldStmt = -1, foldDef;		/* FoldConstExprs: the statement folded; one it read through */
+
+/* Does e compute the same at statement t as at statement s < t: reads only inputs, uniforms and
+   locals written once, before s, and assigns nothing? */
+static int SameValueLater(expr *e, int s)
+{
+	VarInfo *y;
+	expr *li;
+
+	if(!e)
+		return 1;
+	if((y = PlainRef(e)) != NULL) {
+		y = Resolve(y);
+		return y->cls == VC_INPUT || y->cls == VC_UNIFORM || (y->cls == VC_LOCAL && y->defs == 1 && y->lastDef < s);
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		return 1;
+	case UNARY_N:
+		return SameValueLater(e->un.arg, s);
+	case BINARY_N:
+		if(IsAssignOp(e->bin.op) || e->bin.op == ARRAY_INDEX_OP || e->bin.op == MEMBER_SELECTOR_OP)
+			return 0;
+		if(e->bin.op == FUN_CALL_OP || e->bin.op == FUN_BUILTIN_OP) {
+			for(li = e->bin.right; li; li = li->bin.right)
+				if(li->common.kind != BINARY_N || li->bin.op != EXPR_LIST_OP || !SameValueLater(li->bin.left, s))
+					return 0;
+			return 1;
+		}
+		return SameValueLater(e->bin.left, s) && SameValueLater(e->bin.right, s);
+	case TRINARY_N:
+		return !IsCondAssignOp(e->tri.op) && SameValueLater(e->tri.arg1, s) && SameValueLater(e->tri.arg2, s) &&
+			SameValueLater(e->tri.arg3, s);
+	default:
+		return 0;
+	}
+}
+
+/* The expression a reference to a local read once stands for, where folding may see through it
+   ("v = a * 32; ... 0.5 * v"): copy propagation substituted it, or the local is assigned once by
+   an earlier statement of the straight run of foldStmt (foldDef then names it). */
+static expr *SubstOnce(expr *e)
+{
+	VarInfo *v = PlainRef(e);
+	expr *d;
+	int k;
+
+	foldDef = -1;
+	if(!v || v->uses != 1 || v->defs != 1 || v->inLoop || v->alias || v->cls != VC_LOCAL)
+		return e;
+	if(v->subst)
+		return TypeLen(v->subst->common.type) == TypeLen(e->common.type) ? v->subst : e;
+	if(foldStmt < 0 || v->lastDef < 0 || v->lastDef >= foldStmt || G.removed[v->lastDef])
+		return e;
+	for(k = v->lastDef; k <= foldStmt; k++)
+		if(G.info[k].kind != SK_STMT || G.info[k].depth != 0)
+			return e;
+	d = StmtExpr(v->lastDef);
+	if(!d || d->common.kind != BINARY_N || (d->bin.op != ASSIGN_OP && d->bin.op != ASSIGN_V_OP) ||
+	   PlainRef(d->bin.left) != v || TypeLen(d->bin.right->common.type) != TypeLen(e->common.type) ||
+	   !SameValueLater(d->bin.right, v->lastDef))
+		return e;
+	foldDef = v->lastDef;
+	return d->bin.right;
+}
+
 /*
  * Folds the constant parts of e: an operation on constants (literals, and locals copy
  * propagation found to hold one, "z * two") becomes its value, and a constant added to a sum
@@ -2161,9 +2227,13 @@ static void FoldConstExprs(expr **pe)
 		*pe = ConstNodeOf(e, val, n);
 		return;
 	}
-	/* (x op k1) op k2, k2 op (x op k1): x op k */
-	if(!SplitConstSide(e, n, &y, k2, &s2) || TypeLen(y->common.type) != n ||
-	   !SplitConstSide(y, n, &x, k1, &s1) || TypeLen(x->common.type) != n)
+	/* (x op k1) op k2, k2 op (x op k1): x op k (also through a variable read only here) */
+	if(!SplitConstSide(e, n, &y, k2, &s2) || TypeLen(y->common.type) != n)
+		return;
+	y = SubstOnce(y);
+	if(!SplitConstSide(y, n, &x, k1, &s1) || TypeLen(x->common.type) != n)
+		return;
+	if(foldDef >= 0 && !SameValueLater(x, foldDef))
 		return;
 	add = IsAddSub(e, &sub);
 	if(add != IsAddSub(y, &sub))
@@ -2180,6 +2250,8 @@ static void FoldConstExprs(expr **pe)
 			val[i] = k1[i] * k2[i];
 	}
 	k = ConstNodeOf(e, val, n);
+	if(foldDef >= 0)
+		G.removed[foldDef] = 1;		/* read only here: computed here now */
 	if(!add) {
 		*pe = (expr *) NewBinopSubNode(n == 1 ? MUL_OP : MUL_V_OP, n == 1 ? SUBOP_S(GetBase(e->common.type))
 									   : SUBOP_V(n, GetBase(e->common.type)), x, k);
@@ -2199,10 +2271,24 @@ static int FoldConstConds(void)
 	int s;
 
 	foldedZero = 0;
+	/* the expressions uses regenerate first: a statement may then fold through one */
 	for(s = 0; s < G.nstmts; s++) {
+		VarInfo *x;
+
+		e = G.stmts[s]->commonst.kind == EXPR_STMT ? G.stmts[s]->exprst.exp : NULL;
+		if(G.removed[s] && e && e->common.kind == BINARY_N && IsAssignOp(e->bin.op) &&
+		   (x = PlainRef(e->bin.left)) != NULL && x->subst && x->subst == e->bin.right) {
+			foldStmt = s;
+			FoldConstExprs(&e->bin.right);
+			x->subst = e->bin.right;
+		}
+	}
+	for(s = 0; s < G.nstmts; s++) {
+		foldStmt = s;
 		if(!G.removed[s] && G.info[s].kind == SK_STMT && G.stmts[s]->commonst.kind == EXPR_STMT)
 			FoldConstExprs(&G.stmts[s]->exprst.exp);
 	}
+	foldStmt = -1;
 
 	for(s = 0; s < G.nstmts; s++) {
 		if(!G.removed[s] && G.info[s].kind == SK_STMT && G.stmts[s]->commonst.kind == EXPR_STMT)
