@@ -12300,19 +12300,216 @@ static int FpWriteMask(int i, int r)
 	return m;
 }
 
+/* A copy m as the add of a literal 0 shaped like a, an add of a literal: "MOV R2.y, R1.y" as "ADD
+   R2.y, R1.y, 0", the register in the operand where a has its register. 0 where m or a is not
+   such. */
+static int FpCopyAsAdd(const RsxFpInsn *m, const RsxFpInsn *a, RsxFpInsn *out)
+{
+	int kc;
+
+	if(m->op != RSX_FP_MOV || a->op != RSX_FP_ADD || a->nsrc != 2 || !a->poolReg || m->nsrc != 1 ||
+	   m->src[0].type == RSX_FP_SRC_CONST)
+		return 0;
+	kc = a->src[0].type == RSX_FP_SRC_CONST ? 0 : 1;
+	if(a->src[1 - kc].type == RSX_FP_SRC_CONST)
+		return 0;
+	*out = *m;
+	out->op = RSX_FP_ADD;
+	out->nsrc = 2;
+	out->src[1 - kc] = m->src[0];
+	memset(&out->src[kc], 0, sizeof(out->src[kc]));
+	out->src[kc].type = RSX_FP_SRC_CONST;
+	memset(out->constVal, 0, sizeof(out->constVal));
+	out->poolReg = a->poolReg;		/* (a literal; the joined instruction gets its own) */
+	return 1;
+}
+
+/* The listing line of instruction i, a copy made an add (FpCopyAsAdd), as an add: "MOV_SAT R2.x,
+   R1.x;" becomes "ADD_SAT R2.x, R1.x, 0;" (or "0, R1.x"), the operands then rewritten. */
+static void FpLineCopyToAdd(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	char *line = G.lines[G.fline[i]], *op, *a, *e, buf[256];
+
+	for(op = line; *op == ' ' || *op == '\t'; op++)
+		;
+	if(strncmp(op, "MOV", 3) || !(a = strstr(op, ", ")) || !(e = strchr(a, ';')))
+		return;
+	if(in->src[0].type == RSX_FP_SRC_CONST)
+		snprintf(buf, sizeof(buf), "%.*sADD%.*s, 0, %.*s%s", (int) (op - line), line, (int) (a - op - 3), op + 3,
+				 (int) (e - a - 2), a + 2, e);
+	else
+		snprintf(buf, sizeof(buf), "%.*sADD%.*s, 0%s", (int) (op - line), line, (int) (e - op - 3), op + 3, e);
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/* Where in (instruction i or j of a straight run, or a copy of it) reads an input as operand k
+   and other reads a temp there, reads instead the R register a "MOV Rn, f[...]" ahead of i copied
+   all of that input into, if nothing up to j writes it again: the two then read the same. */
+static void FpInputAsCopy(int i, int j, RsxFpInsn *in, const RsxFpInsn *other)
+{
+	int k, t, c, r;
+
+	for(k = 0; k < in->nsrc; k++) {
+		RsxFpSrc *s = &in->src[k];
+
+		if(s->type != RSX_FP_SRC_INPUT || other->src[k].type != RSX_FP_SRC_TEMP || other->src[k].half)
+			continue;
+		r = FpRegOf(other->src[k].index, 0);
+		for(t = i - 1; t >= 0; t--) {
+			const RsxFpInsn *m = &G.fucode[t];
+
+			if(m->flow)
+				break;
+			if(!FpWriteMask(t, r))
+				continue;
+			if(m->op == RSX_FP_MOV && m->dst == r && !m->dstHalf && !m->halfOut && m->prec == 0 &&
+			   m->mask == 15 && m->cond == RSX_FP_COND_TR && !m->sat && !m->scale &&
+			   m->src[0].type == RSX_FP_SRC_INPUT && m->input == in->input && m->noPersp == in->noPersp &&
+			   !m->src[0].neg && !m->src[0].abs) {
+				for(c = 0; c < 4 && m->src[0].swz[c] == c; c++)
+					;
+				if(c == 4)
+					break;
+			}
+			t = -1;
+			break;
+		}
+		if(t < 0)
+			continue;
+		for(c = t + 1; c <= j; c++)
+			if(c != i && c != j && FpWriteMask(c, r))
+				break;
+		if(c <= j)
+			continue;
+		s->type = RSX_FP_SRC_TEMP;
+		s->index = r;
+		s->half = 0;
+	}
+}
+
+/* Joins instruction j (as y) into instruction i (as x; either may be a copy made an add, see
+   CombineScalarsFp); 0 if it may not join. */
+static int JoinScalars(int i, int j, const RsxFpInsn *x, const RsxFpInsn *y, char *gone)
+{
+	int d = x->dst, k, c, t, both, ok = 1, nconst = 0, copyWas;
+	RsxFpInsn *z;
+
+	if(y->op != x->op || y->dst != d || y->dstHalf || (y->mask & x->mask) || y->prec != x->prec ||
+	   y->sat != x->sat || y->scale != x->scale || y->bx2 != x->bx2 || y->cond != RSX_FP_COND_TR ||
+	   y->ccUpdate || y->nsrc != x->nsrc || G.fline[j] < 0 || y->halfOut != x->halfOut)
+		return 0;
+	both = x->mask | y->mask;
+	if(!FpPerElement(y, y->mask) || !FpPerElement(x, both))
+		return 0;
+	for(k = 0; k < x->nsrc && ok; k++) {
+		const RsxFpSrc *a = &x->src[k], *b = &y->src[k];
+
+		if(a->type != b->type)
+			ok = 0;
+		else if(a->type == RSX_FP_SRC_CONST) {
+			nconst++;
+			if((x->poolReg != 0) != (y->poolReg != 0) ||
+			   (!x->poolReg && (x->constParam != y->constParam || a->neg != b->neg || a->abs != b->abs)))
+				ok = 0;
+		} else if(a->neg != b->neg || a->abs != b->abs || a->half != b->half ||
+				  (a->type == RSX_FP_SRC_TEMP && a->index != b->index) ||
+				  (a->type == RSX_FP_SRC_INPUT && (x->input != y->input || x->noPersp != y->noPersp)))
+			ok = 0;
+	}
+	if(!ok || nconst > 1)
+		return 0;
+	/* the second moves up to the first */
+	for(t = i + 1; t < j && ok; t++) {
+		int r;
+
+		if(gone[t])
+			continue;
+		if(G.fucode[t].flow || (FpReadMask(t, d) | FpWriteMask(t, d)) & y->mask)
+			ok = 0;
+		for(k = 0; k < y->nsrc && ok; k++)
+			if(y->src[k].type == RSX_FP_SRC_TEMP) {
+				r = FpRegOf(y->src[k].index, y->src[k].half);
+				if(FpWriteMask(t, r) & FpReadMask(j, r))
+					ok = 0;
+			}
+	}
+	if(!ok)
+		return 0;
+	/* one instruction */
+	z = &G.fucode[i];
+	copyWas = z->op == RSX_FP_MOV && x->op == RSX_FP_ADD;
+	*z = *x;
+	for(k = 0; k < z->nsrc; k++) {
+		RsxFpSrc *a = &z->src[k];
+		const RsxFpSrc *b = &y->src[k];
+
+		if(a->type == RSX_FP_SRC_CONST && z->poolReg) {
+			float val[4], v;
+			int el[4], m = 0;
+			Operand o;
+
+			for(c = 0; c < 4; c++) {
+				const RsxFpInsn *from = (z->mask >> c) & 1 ? z : (y->mask >> c) & 1 ? y : NULL;
+				const RsxFpSrc *fs;
+
+				if(!from)
+					continue;
+				fs = &from->src[k];
+				v = from->constVal[fs->swz[c]];
+				if(fs->abs && v < 0)
+					v = -v;
+				if(fs->neg)
+					v = -v;
+				val[m] = v;
+				el[m++] = c;
+			}
+			o = OpConst(val, m);
+			for(c = 0; c < m; c++)
+				a->swz[el[c]] = (unsigned char) o.swz[c];
+			a->neg = a->abs = 0;
+			z->poolReg = o.index - G.firstConst + 1;
+			memcpy(z->constVal, G.pool[o.index - G.firstConst].v, sizeof(z->constVal));
+		} else {
+			for(c = 0; c < 4; c++)
+				if((y->mask >> c) & 1)
+					a->swz[c] = b->swz[c];
+		}
+	}
+	z->mask = both;
+	if(copyWas)
+		FpLineCopyToAdd(i);
+	for(k = 0; k < z->nsrc; k++) {
+		int last = -1;
+
+		/* the positions it does not write repeat the last one it does ("R1.xyyy") */
+		for(c = 0; c < 4; c++)
+			if((both >> c) & 1)
+				last = z->src[k].swz[c];
+			else if(last >= 0)
+				z->src[k].swz[c] = (unsigned char) last;
+		FpSetLineAnySrc(i, k);
+	}
+	FpSetLineDst(i);
+	gone[j] = 1;
+	return 1;
+}
+
 /*
  * Fragment programs: "ADDH R2.x, R1.x, -c[3].y; ADDH R2.y, R1.y, c[3].y" becomes "ADDH R2.xy, R1,
  * c[3].zy" (c[3].z now -1). Two instructions of a straight run computing other elements of one
  * register the same way (one operation, the same modifiers, each source the same register or
  * input with the same sign, or a constant) become one: the second's elements join the first,
  * where nothing between writes what the second reads, nor reads or writes what it writes, and
- * the second does not read the first's result. Code generation computes a vector constructor
- * ("half2(uv.x - 1, uv.y + 1)") an element at a time; the reference compiler computes it at once,
- * in one ALU slot.
+ * the second does not read the first's result. A copy joins an add of a literal as the add of 0
+ * ("MOV R2.x, R1.x; ADD R2.y, R1.y, -1" becomes "ADD R2.xy, R1, {0, -1}"). Code generation
+ * computes a vector constructor ("half2(uv.x - 1, uv.y + 1)") an element at a time; the reference
+ * compiler computes it at once, in one ALU slot.
  */
 static void CombineScalarsFp(void)
 {
-	int n = G.nfucode, i, j, t, k, c, any = 0;
+	int n = G.nfucode, i, j, any = 0;
 	char *gone = (char *) calloc(n + 1, 1);
 
 	for(i = 0; i < n; i++) {
@@ -12325,8 +12522,7 @@ static void CombineScalarsFp(void)
 			continue;
 		d = x->dst;
 		for(j = i + 1; j < n; j++) {
-			RsxFpInsn *y = &G.fucode[j];
-			int ok = 1, both, nconst = 0, ck = -1;
+			RsxFpInsn *y = &G.fucode[j], xc, yc;
 
 			if(gone[j])
 				continue;
@@ -12340,100 +12536,15 @@ static void CombineScalarsFp(void)
 			/* a write to the register: it joins, or nothing later may */
 			if(FpReadMask(j, d) & x->mask)
 				break;
-			if(y->op != x->op || y->dst != d || y->dstHalf || (y->mask & x->mask) || y->prec != x->prec ||
-			   y->sat != x->sat || y->scale != x->scale || y->bx2 != x->bx2 || y->cond != RSX_FP_COND_TR ||
-			   y->ccUpdate || y->nsrc != x->nsrc || G.fline[j] < 0 || y->halfOut != x->halfOut)
+			/* (on copies: JoinScalars changes the program only where they join) */
+			xc = *x;
+			yc = *y;
+			if(xc.op != yc.op && !FpCopyAsAdd(&xc, &yc, &xc))
+				FpCopyAsAdd(&yc, &xc, &yc);
+			FpInputAsCopy(i, j, &xc, &yc);
+			FpInputAsCopy(i, j, &yc, &xc);
+			if(!JoinScalars(i, j, &xc, &yc, gone))
 				break;
-			both = x->mask | y->mask;
-			if(!FpPerElement(y, y->mask) || !FpPerElement(x, both))
-				break;
-			for(k = 0; k < x->nsrc && ok; k++) {
-				const RsxFpSrc *a = &x->src[k], *b = &y->src[k];
-
-				if(a->type != b->type)
-					ok = 0;
-				else if(a->type == RSX_FP_SRC_CONST) {
-					nconst++;
-					ck = k;
-					if((x->poolReg != 0) != (y->poolReg != 0) ||
-					   (!x->poolReg && (x->constParam != y->constParam || a->neg != b->neg || a->abs != b->abs)))
-						ok = 0;
-				} else if(a->neg != b->neg || a->abs != b->abs || a->half != b->half ||
-						  (a->type == RSX_FP_SRC_TEMP && a->index != b->index) ||
-						  (a->type == RSX_FP_SRC_INPUT && (x->input != y->input || x->noPersp != y->noPersp)))
-					ok = 0;
-			}
-			if(!ok || nconst > 1)
-				break;
-			/* the second moves up to the first */
-			for(t = i + 1; t < j && ok; t++) {
-				int r;
-
-				if(gone[t])
-					continue;
-				if(G.fucode[t].flow || (FpReadMask(t, d) | FpWriteMask(t, d)) & y->mask)
-					ok = 0;
-				for(k = 0; k < y->nsrc && ok; k++)
-					if(y->src[k].type == RSX_FP_SRC_TEMP) {
-						r = FpRegOf(y->src[k].index, y->src[k].half);
-						if(FpWriteMask(t, r) & FpReadMask(j, r))
-							ok = 0;
-					}
-			}
-			if(!ok)
-				break;
-			/* one instruction */
-			for(k = 0; k < x->nsrc; k++) {
-				RsxFpSrc *a = &x->src[k];
-				const RsxFpSrc *b = &y->src[k];
-
-				if(a->type == RSX_FP_SRC_CONST && x->poolReg) {
-					float val[4], v;
-					int el[4], m = 0;
-					Operand o;
-
-					for(c = 0; c < 4; c++) {
-						const RsxFpInsn *from = (x->mask >> c) & 1 ? x : (y->mask >> c) & 1 ? y : NULL;
-						const RsxFpSrc *fs;
-
-						if(!from)
-							continue;
-						fs = &from->src[k];
-						v = from->constVal[fs->swz[c]];
-						if(fs->abs && v < 0)
-							v = -v;
-						if(fs->neg)
-							v = -v;
-						val[m] = v;
-						el[m++] = c;
-					}
-					o = OpConst(val, m);
-					for(c = 0; c < m; c++)
-						a->swz[el[c]] = (unsigned char) o.swz[c];
-					a->neg = a->abs = 0;
-					x->poolReg = o.index - G.firstConst + 1;
-					memcpy(x->constVal, G.pool[o.index - G.firstConst].v, sizeof(x->constVal));
-				} else {
-					for(c = 0; c < 4; c++)
-						if((y->mask >> c) & 1)
-							a->swz[c] = b->swz[c];
-				}
-			}
-			x->mask = both;
-			for(k = 0; k < x->nsrc; k++) {
-				int last = -1;
-
-				/* the positions it does not write repeat the last one it does ("R1.xyyy") */
-				for(c = 0; c < 4; c++)
-					if((both >> c) & 1)
-						last = x->src[k].swz[c];
-					else if(last >= 0)
-						x->src[k].swz[c] = (unsigned char) last;
-				FpSetLineAnySrc(i, k);
-			}
-			FpSetLineDst(i);
-			(void) ck;
-			gone[j] = 1;
 			any = 1;
 		}
 	}
