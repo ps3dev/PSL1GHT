@@ -10513,8 +10513,9 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	int *lineSlot, *tmp;
 	unsigned *anc = NULL;
 	char **lines;
-	struct Ev { int i, g, write; } *ev;
-	int nev, *grp;
+	struct Ev { int i, g, write, prev; } *ev;
+	int nev, *grp, *evHead, *evComp, words = (m + 31) / 32, *gu, *uOff, *uList, *dstG, *potOf;
+	unsigned *doneBits;
 
 	if(m < 3)
 		return;
@@ -10534,10 +10535,41 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	grp = (int *) calloc((size_t) m * 5, sizeof(int));
 	for(i = 0; i < m; i++)
 		grp[i * 5] = InsnGroups(w, dstWeb, srcWeb, a + i, grp + i * 5 + 1);
+	/* for the list scheduling: each group's units; the instructions naming it, in order
+	   (uList[uOff[g] .. uOff[g + 1]]); the group each instruction writes; which have run */
+	gu = (int *) malloc(nw * sizeof(int));
+	uOff = (int *) calloc(nw + 1, sizeof(int));
+	uList = (int *) malloc((size_t) m * 4 * sizeof(int));
+	dstG = (int *) malloc(m * sizeof(int));
+	potOf = (int *) calloc(m, sizeof(int));
+	doneBits = (unsigned *) calloc(words, sizeof(unsigned));
+	for(g = 0; g < nw; g++)
+		gu[g] = GroupUnits(w, g);
+	for(i = 0; i < m; i++) {
+		for(k = 0; k < grp[i * 5]; k++)
+			uOff[grp[i * 5 + 1 + k] + 1]++;
+		dstG[i] = dstWeb[a + i] >= 0 ? WebFind(w, dstWeb[a + i]) : -1;
+	}
+	for(g = 0; g < nw; g++)
+		uOff[g + 1] += uOff[g];
+	{
+		int *fill = (int *) malloc(nw * sizeof(int));
+
+		memcpy(fill, uOff, nw * sizeof(int));
+		for(i = 0; i < m; i++)
+			for(k = 0; k < grp[i * 5]; k++)
+				uList[fill[grp[i * 5 + 1 + k]]++] = i;
+		free(fill);
+	}
 	/* dependences: per component, events of one group with a write between them. Per group, not
 	   per register the code names: a group may span several of them (a copy joined with its
 	   source, a sum with what it adds to), all one register in the end ("MOV R3, c[3]; MOV R4.w,
 	   R3.x; MOV R7.x, R0.w" with R7 joined to R3: R7.x is written after R3.x is read) */
+	/* evHead[g]: the last event of group g in component evComp[g]; ev[].prev: the one before */
+	evHead = (int *) malloc(nw * sizeof(int));
+	evComp = (int *) malloc(nw * sizeof(int));
+	for(g = 0; g < nw; g++)
+		evComp[g] = -1;
 	nev = 0;
 	for(c = 0; c < 4; c++) {
 		int first = nev;
@@ -10561,14 +10593,17 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 					web = srcWeb[i * 3 + k];
 				}
 				g = WebFind(w, web);
-				for(j = nev - 1; j >= first; j--) {
-					if(ev[j].g == g && (ev[j].write || write) && ev[j].i != i)
+				for(j = evComp[g] == c ? evHead[g] : -1; j >= first; j = ev[j].prev) {
+					if((ev[j].write || write) && ev[j].i != i)
 						edge[(ev[j].i - a) * m + (i - a)] = 1;
 				}
 				if(nev < m * 16) {
 					ev[nev].i = i;
 					ev[nev].g = g;
 					ev[nev].write = write;
+					ev[nev].prev = evComp[g] == c ? evHead[g] : -1;
+					evHead[g] = nev;
+					evComp[g] = c;
 					nev++;
 				}
 			}
@@ -10694,17 +10729,13 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 			live += GroupUnits(w, g);
 	peak = live;
 	/* anc[t]: the instructions t waits for, directly or not (the original order is a schedule) */
-	{
-		int words = (m + 31) / 32;
-
-		anc = (unsigned *) calloc((size_t) m * words, sizeof(unsigned));
-		for(i = 0; i < m; i++) {
-			for(j = 0; j < i; j++) {
-				if(edge[j * m + i]) {
-					for(k = 0; k < words; k++)
-						anc[i * words + k] |= anc[j * words + k];
-					anc[i * words + j / 32] |= 1u << (j % 32);
-				}
+	anc = (unsigned *) calloc((size_t) m * words, sizeof(unsigned));
+	for(i = 0; i < m; i++) {
+		for(j = 0; j < i; j++) {
+			if(edge[j * m + i]) {
+				for(k = 0; k < words; k++)
+					anc[i * words + k] |= anc[j * words + k];
+				anc[i * words + j / 32] |= 1u << (j % 32);
 			}
 		}
 	}
@@ -10722,9 +10753,9 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 			for(k = 0; k < ng; k++) {
 				g = gs[k];
 				if(!isLive[g])
-					score -= GroupUnits(w, g);
+					score -= gu[g];
 				if(refs[g] == 1 && !later[g])
-					score += GroupUnits(w, g);
+					score += gu[g];
 			}
 			if(best < 0 || score > bestScore) {
 				best = i;
@@ -10739,22 +10770,18 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 			/* everything adds a value: work towards the instruction that frees the most for the
 			   fewest instructions still to run before it ("s += v3 * v7" once v3 and v7 are
 			   there), and run the first of those that is ready */
-			int words = (m + 31) / 32, t, bestT = -1, q, partT = -1, *potOf = (int *) calloc(m, sizeof(int));
+			int t, bestT = -1, q, partT = -1;
 			double bestRatio = 0.0, partRatio = 0.0;
 
 			for(t = 0; t < m; t++) {
-				int cost = 0, pot = 0, ngt, gt[4], q2;
+				const unsigned *at = anc + t * words;
+				int cost = 0, pot = 0, ngt, gt[4], u;
 				double part = 0.0;
 
 				if(done[t])
 					continue;
-				for(k = 0; k < words; k++) {
-					unsigned bits = anc[t * words + k];
-
-					for(q = 0; q < 32; q++)
-						if((bits >> q) & 1 && !done[k * 32 + q])
-							cost++;
-				}
+				for(k = 0; k < words; k++)
+					cost += __builtin_popcount(at[k] & ~doneBits[k]);
 				ngt = SegGroups(grp, t, gt);
 				for(k = 0; k < ngt; k++) {
 					int in2 = 0;
@@ -10762,27 +10789,26 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 					if(later[gt[k]] || refs[gt[k]] <= 0)
 						continue;
 					/* every remaining reference of the group is t or comes before it */
-					for(q = 0; q < m; q++) {
-						int ngq, gq[4];
-
-						if(done[q] || !(q == t || (anc[t * words + q / 32] >> (q % 32)) & 1))
-							continue;
-						ngq = SegGroups(grp, q, gq);
-						for(q2 = 0; q2 < ngq; q2++)
-							in2 += gq[q2] == gt[k];
+					for(u = uOff[gt[k]]; u < uOff[gt[k] + 1]; u++) {
+						q = uList[u];
+						if(!done[q] && (q == t || (at[q / 32] >> (q % 32)) & 1))
+							in2++;
 					}
 					if(in2 == refs[gt[k]])
-						pot += GroupUnits(w, gt[k]);
-					part += (double) GroupUnits(w, gt[k]) * in2 / refs[gt[k]];
+						pot += gu[gt[k]];
+					part += (double) gu[gt[k]] * in2 / refs[gt[k]];
 				}
-				/* less the value t starts: "MUL R1, c[0], R0" frees R0 for an R1 as large */
-				if((FpSchedRule & FP_SCHED_NET) && dstWeb[a + t] >= 0) {
-					g = WebFind(w, dstWeb[a + t]);
-					for(q = 0; q < m && (done[q] || q == t || !((anc[t * words + q / 32] >> (q % 32)) & 1) ||
-										 dstWeb[a + q] < 0 || WebFind(w, dstWeb[a + q]) != g); q++)
-						;
-					if(!isLive[g] && q == m && (later[g] || refs[g] > 1))
-						pot -= GroupUnits(w, g);
+				/* less the value t starts: "MUL R1, c[0], R0" frees R0 for an R1 as large; not if
+				   an instruction before it writes the group */
+				if((FpSchedRule & FP_SCHED_NET) && dstG[t] >= 0) {
+					g = dstG[t];
+					for(u = uOff[g]; u < uOff[g + 1]; u++) {
+						q = uList[u];
+						if(!done[q] && q != t && (at[q / 32] >> (q % 32)) & 1 && dstG[q] == g)
+							break;
+					}
+					if(!isLive[g] && u == uOff[g + 1] && (later[g] || refs[g] > 1))
+						pot -= gu[g];
 				}
 				potOf[t] = pot;
 				if(pot > 0 && (bestT < 0 || (double) pot / (cost + 1) > bestRatio)) {
@@ -10815,16 +10841,22 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 					ng = SegGroups(grp, i, gs);
 					for(k = 0; k < ng; k++) {
 						if(!isLive[gs[k]])
-							add += GroupUnits(w, gs[k]);
+							add += gu[gs[k]];
 						if(refs[gs[k]] == 1 && !later[gs[k]])
-							add -= GroupUnits(w, gs[k]);
+							add -= gu[gs[k]];
 					}
-					for(q = 0; q < m; q++) {
-						if(!done[q] && q != bestT && (anc[bestT * words + q / 32] >> (q % 32)) & 1 &&
-						   (anc[q * words + i / 32] >> (i % 32)) & 1) {
-							desc = 1;
-							if(potOf[q] > way)
-								way = potOf[q];
+					/* the instructions still to run before the target that wait for i */
+					for(k = 0; k < words; k++) {
+						unsigned bits = anc[bestT * words + k] & ~doneBits[k];
+
+						while(bits) {
+							q = k * 32 + __builtin_ctz(bits);
+							bits &= bits - 1;
+							if((anc[q * words + i / 32] >> (i % 32)) & 1) {
+								desc = 1;
+								if(potOf[q] > way)
+									way = potOf[q];
+							}
 						}
 					}
 					if(best < 0 || add < bestAdd || (add == bestAdd && (desc > bestDesc ||
@@ -10838,7 +10870,6 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 				if(best >= 0)
 					bestScore = 0;
 			}
-			free(potOf);
 		}
 		if(bestScore < 0) {
 			/* everything adds a value: the one that lets an instruction free the most next, or
@@ -10879,6 +10910,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 		}
 		perm[j] = best;
 		done[best] = 1;
+		doneBits[best / 32] |= 1u << (best % 32);
 		for(i = 0; i < m; i++)
 			preds[i] -= edge[best * m + i];
 		ng = SegGroups(grp, best, gs);
@@ -10932,7 +10964,10 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	}
 	free(edge); free(anc); free(preds); free(done); free(perm); free(refs); free(later); free(isLive);
 	free(ev);
+	free(evHead);
+	free(evComp);
 	free(grp);
+	free(gu); free(uOff); free(uList); free(dstG); free(potOf); free(doneBits);
 }
 
 static void ScheduleFp(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt)
