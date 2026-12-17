@@ -33,7 +33,7 @@ endif
 LIBRARY		:= $(LIBDIR)/librsx
 
 #---------------------------------------------------------------------------------
-DEFINCS		:= -I$(BASEDIR) -I$(BASEDIR)/../include -I$(BASEDIR)/../include/rsx
+DEFINCS		:= -I$(BASEDIR) -I$(BASEDIR)/../include -I$(BASEDIR)/../include/rsx -iquote $(BASEDIR)/../../common/librsxcgc/common
 INCLUDES	:=	$(DEFINCS)
 
 CFLAGS		:= -O2 -mregnames -Wall -mcpu=cell $(MACHDEP) -DLIBRSX_INTERNAL $(INCLUDES) -Wa,-mcell

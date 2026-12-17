@@ -27,7 +27,7 @@ PKG			:=	pkg
 SFO			:=	sfo
 
 SPRX			:=	sprxlinker$(POSTFIX)
-CGCOMP			:=	cgcomp$(POSTFIX)
+CGCOMP			:=	rsx-cgc$(POSTFIX)
 PS3LOADAPP		:=	ps3load$(POSTFIX)
 RAW2H			:=	raw2h$(POSTFIX)
 
@@ -161,14 +161,15 @@ endef
 	$(VERB) echo "#endif // __BUILD_INFO_H__" >> $(BUILDDIR)/$(basename $@).h
 #---------------------------------------------------------------------------------
 # keep compiled shaders: they are intermediates of %.vpo.o/%.fpo.o, and without
-# this make deletes them, forcing a rebuild with cgcomp (and the Cg Toolkit)
+# this make deletes them, forcing a rebuild
 .PRECIOUS: %.vpo %.fpo
 
+# shaders compile to rsxShaderProgram containers (rsx/rsx_program.h)
 %.vpo: %.vcg
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CGCOMP) -v $(CGCFLAGS) $^ $@
+	$(VERB) $(CGCOMP) -quiet -profile rsx_vp -bin $(CGCFLAGS) -o $@ $<
 
 %.fpo: %.fcg
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CGCOMP) -f $(CGCFLAGS) $^ $@
+	$(VERB) $(CGCOMP) -quiet -profile rsx_fp -bin $(CGCFLAGS) -o $@ $<
 

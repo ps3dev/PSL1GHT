@@ -1,0 +1,133 @@
+/*
+ * rsx_fp_ucode.c
+ *
+ * Encoder for RSX fragment program microcode (see rsx_fp_ucode.h).
+ */
+
+#include <string.h>
+
+#include "rsx_fp_ucode.h"
+
+void RsxFpInitInsn(RsxFpInsn *in)
+{
+	int i;
+
+	memset(in, 0, sizeof(*in));
+	in->mask = 15;
+	in->cond = RSX_FP_COND_TR;
+	for(i = 0; i < 4; i++)
+		in->ccSwz[i] = i;
+	for(i = 0; i < 3; i++) {
+		in->src[i].swz[0] = 0;
+		in->src[i].swz[1] = 1;
+		in->src[i].swz[2] = 2;
+		in->src[i].swz[3] = 3;
+	}
+	in->constParam = -1;
+}
+
+int RsxFpHasConst(const RsxFpInsn *in)
+{
+	int i;
+
+	if(in->flow)
+		return 0;
+	for(i = 0; i < in->nsrc; i++) {
+		if(in->src[i].type == RSX_FP_SRC_CONST)
+			return 1;
+	}
+	return 0;
+}
+
+static unsigned int Swap(unsigned int w)
+{
+	return (w >> 16) | (w << 16);
+}
+
+static unsigned int SwzBits(const unsigned char *swz)
+{
+	return (swz[0] & 3) | (swz[1] & 3) << 2 | (swz[2] & 3) << 4 | (swz[3] & 3) << 6;
+}
+
+static unsigned int SrcBits(const RsxFpSrc *s)
+{
+	return (s->type & 3) | (s->type == RSX_FP_SRC_TEMP ? (s->index & 0x3f) << 2 | (s->half & 1) << 8 : 0) |
+		   SwzBits(s->swz) << 9 | (s->neg & 1) << 17;
+}
+
+static unsigned int FloatBits(float f)
+{
+	unsigned int u;
+
+	memcpy(&u, &f, 4);
+	return u;
+}
+
+int RsxFpEncode(const RsxFpInsn *ins, int n, unsigned int *words, int *wordOffset, const char **err)
+{
+	int i, k, pos = 0, readsInput;
+	unsigned int w[4];
+	RsxFpSrc unused;
+
+	memset(&unused, 0, sizeof(unused));
+	unused.swz[1] = 1;
+	unused.swz[2] = 2;
+	unused.swz[3] = 3;
+	for(i = 0; i < n; i++) {
+		wordOffset[i] = pos;
+		pos += 4 + (RsxFpHasConst(&ins[i]) ? 4 : 0);
+	}
+	wordOffset[n] = pos;
+
+	pos = 0;
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &ins[i];
+		const RsxFpSrc *s[3];
+
+		if(in->nsrc > 3 || in->op < 0 || in->op > 0x3f || in->texUnit < 0 || in->texUnit > 15) {
+			*err = "fragment instruction field out of range";
+			return -1;
+		}
+		readsInput = 0;
+		for(k = 0; k < 3; k++) {
+			s[k] = k < in->nsrc ? &in->src[k] : &unused;
+			if(k < in->nsrc && in->src[k].type == RSX_FP_SRC_INPUT)
+				readsInput = 1;
+		}
+		w[0] = (in->end & 1) | (in->dst & 0x3f) << 1 | (in->dstHalf & 1) << 7 | (in->ccUpdate & 1) << 8 |
+			   (in->mask & 15) << 9 | (in->input & 15) << 13 | (in->texUnit & 15) << 17 | (in->bx2 & 1) << 21 |
+			   (in->prec & 3) << 22 | (in->op & 0x3f) << 24 | (in->dst == RSX_FP_NO_DST) << 30 |
+			   (unsigned int) (in->sat & 1) << 31;
+		w[1] = SrcBits(s[0]) | (in->cond & 7) << 18 | SwzBits(in->ccSwz) << 21 | (s[0]->abs & 1) << 29;
+		w[2] = SrcBits(s[1]) | (s[1]->abs & 1) << 18 | (in->scale & 7) << 28;
+		w[3] = SrcBits(s[2]) | (s[2]->abs & 1) << 18 | (readsInput ? 0x7fcu << 19 : 0) |
+			   (unsigned int) (readsInput && in->noPersp) << 31;
+		if(in->flow) {
+			w[0] = (in->end & 1) | (in->prec & 3) << 22 | (in->op & 0x3f) << 24 | (in->dst & 0x3f) << 1 |
+				   (in->mask & 15) << 9;
+			w[1] = (in->cond & 7) << 18 | SwzBits(in->ccSwz) << 21;
+			w[3] = 0;
+			switch(in->op) {
+			case RSX_FP_IFE:
+				w[2] = (unsigned int) wordOffset[in->elseTarget] & 0x7fffffff;
+				w[3] = (unsigned int) wordOffset[in->endTarget];
+				break;
+			case RSX_FP_LOOP: case RSX_FP_REP:
+				w[2] = (in->loopCount & 0xff) << 2 | (in->loopStart & 0xff) << 10 | (in->loopStep & 0xff) << 19;
+				w[3] = (unsigned int) wordOffset[in->endTarget];
+				break;
+			default:
+				w[2] = 0;
+				break;
+			}
+			w[2] |= 1u << 31;
+		}
+		for(k = 0; k < 4; k++)
+			words[pos++] = Swap(w[k]);
+		if(RsxFpHasConst(in)) {
+			for(k = 0; k < 4; k++)
+				words[pos++] = Swap(FloatBits(in->constVal[k]));
+		}
+	}
+	return pos;
+}

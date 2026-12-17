@@ -21,25 +21,20 @@
 #define RSX_SUBCHANNEL_SHIFT							(13)
 #define RSX_SUBCHANNEL_METHOD(channel,method,count)		(((count)<<RSX_METHOD_COUNT_SHIFT)|((channel)<<RSX_SUBCHANNEL_SHIFT)|(method))
 
-typedef struct rsx_prg
-{
-	u16 magic;
-	u16 _pad0;
+/* rsxShaderProgram containers (rsx_program.h): the parts librsx reads */
+#define __rsxAt(prg,off)					((void*)(((u8*)(prg)) + (off)))
+#define __rsxString(prg,off)				((const char*)__rsxAt(prg,(prg)->strings + (off)))
+#define __rsxVertexProgramHeader(prg)		(&(prg)->program.vertex)
+#define __rsxFragmentProgramHeader(prg)		(&(prg)->program.fragment)
 
-	u16 num_regs;
-	u16 num_attr;
-	u16 num_const;
-	u16 num_insn;
+rsxShaderParameter* __rsxGetParams(const rsxShaderProgram *prg);
+s32 __rsxGetParamIndex(const rsxShaderProgram *prg,const char *name);
+rsxShaderParameter* __rsxGetParam(const rsxShaderProgram *prg,const char *name);
 
-	u32 attr_off;
-	u32 const_off;
-	u32 ucode_off;
-} rsxProgram;
+/* rows and columns of a float parameter: 1 x n for a vector, 0 x 0 for other types */
+void __rsxParamShape(const rsxShaderParameter *param,u32 *rows,u32 *cols);
 
-rsxProgramAttrib* __rsxGetAttrs(const rsxProgram *prg);
-rsxProgramAttrib* __rsxGetAttr(const rsxProgram *prg, const char *name);
-
-rsxProgramConst* __rsxGetConsts(const rsxProgram *prg);
-s32 __rsxGetConstIndex(const rsxProgram *prg, const char *name);
+/* the row entries of a matrix follow it: the one for row r, or NULL */
+const rsxShaderParameter* __rsxGetMatrixRow(const rsxShaderProgram *prg,const rsxShaderParameter *param,u32 r);
 
 #endif

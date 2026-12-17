@@ -72,6 +72,17 @@ Package metadata is set by the application's Makefile. Quitting from the XMB req
 application to register a callback to handle the event; an example can be found in the
 camera sample.
 
+## Shaders
+
+Vertex (`.vcg`) and fragment (`.fcg`) programs are written in Cg and compiled by `rsx-cgc`,
+which PSL1GHT builds and installs with its other tools. The build rules compile `.vcg` to `.vpo`
+and `.fcg` to `.fpo`; add options such as `-DNAME=value` with `CGCFLAGS`. The results are
+`rsxShaderProgram` containers, which the `rsx/rsx_program.h` functions read; see the `rsxtest`
+sample.
+
+Programs can also compile shaders at run time: link `librsxcgc` (`-lrsxcgc`) and call
+`rsxCgcCompile` from `rsx/rsxcgc.h`. The `rsxtest_cgc` sample does this.
+
 ## Building PRX Modules
 
 PSL1GHT can also build PRX modules: code a program loads at run time with
@@ -88,14 +99,6 @@ Some samples and applications use libraries from
 [ps3libraries](https://github.com/ps3dev/ps3libraries/). It is a collection of libraries
 ported to the PS3 such as SDL and zlib.
 
-### NVidia Cg Toolkit
-
-The current shader workflow relies upon the discontinued proprietary [NVidia Cg Toolkit](https://developer.nvidia.com/cg-toolkit)
-when compiling `.vcg` and `.fcg` shader sources. Cg Toolkit cannot be included in the
-PS3DEV environment - it must be installed separately. It is not required for applications
-that don't need shaders.
-
-You can download the Cg Toolkit from: https://developer.nvidia.com/cg-toolkit-download
 
 ## Documentation
 

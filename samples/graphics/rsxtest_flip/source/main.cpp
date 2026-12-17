@@ -35,7 +35,7 @@ rsxProgramConst *projMatrix;
 rsxProgramConst *mvMatrix;
 
 // fragment shader
-rsxProgramAttrib *textureUnit;
+s32 textureUnit;
 rsxProgramConst *eyePosition;
 rsxProgramConst *globalAmbient;
 rsxProgramConst *litPosition;
@@ -412,7 +412,7 @@ void init_shader()
 	memcpy(fp_buffer,fp_ucode,fpsize);
 	rsxAddressToOffset(fp_buffer,&fp_offset);
 
-	textureUnit = rsxFragmentProgramGetAttrib(fpo,"texture");
+	textureUnit = rsxFragmentProgramGetAttribIndex(fpo,"texture");
 	eyePosition = rsxFragmentProgramGetConst(fpo,"eyePosition");
 	globalAmbient = rsxFragmentProgramGetConst(fpo,"globalAmbient");
 	litPosition = rsxFragmentProgramGetConst(fpo,"lightPosition");
@@ -438,7 +438,7 @@ void drawFrame()
 	SMeshBuffer *mesh = NULL;
 
 	setDrawEnv();
-	setTexture(textureUnit->index);
+	setTexture(textureUnit);
 
 	rsxSetClearColor(gGcmContext,color);
 	rsxSetClearDepthStencil(gGcmContext,0xffff);

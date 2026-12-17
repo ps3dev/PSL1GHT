@@ -607,8 +607,9 @@ void RSX_FUNC(LoadVertexProgramBlock)(gcmContextData *context,const rsxVertexPro
 	u32 pos = 0;
 	u32 loop, rest;
 	const u32 *data = (const u32*)ucode;
-	u32 startIndex = program->insn_start;
-	u32 i,j,instCount = program->num_insn;
+	const rsxShaderVertexProgram *vp = __rsxVertexProgramHeader(program);
+	u32 startIndex = vp->instructionSlot;
+	u32 i,j,instCount = vp->instructionCount;
 	
 	loop = instCount/8;
 	rest = (instCount%8)*4;
@@ -635,12 +636,12 @@ void RSX_FUNC(LoadVertexProgramBlock)(gcmContextData *context,const rsxVertexPro
 	}
 	
 	RSX_CONTEXT_CURRENTP[pos++] = RSX_METHOD(NV40TCL_VP_ATTRIB_EN,1);
-	RSX_CONTEXT_CURRENTP[pos++] = program->input_mask;
+	RSX_CONTEXT_CURRENTP[pos++] = vp->inputMask;
 	RSX_CONTEXT_CURRENTP[pos++] = RSX_METHOD(NV40TCL_VP_RESULT_EN,1);
-	RSX_CONTEXT_CURRENTP[pos++] = (program->output_mask | GCM_ATTRIB_OUTPUT_MASK_POINTSIZE);
+	RSX_CONTEXT_CURRENTP[pos++] = (vp->outputMask | GCM_ATTRIB_OUTPUT_MASK_POINTSIZE);
 
 	RSX_CONTEXT_CURRENTP[pos++] = RSX_METHOD(NV40TCL_TRANSFORM_TIMEOUT,1);
-	if(program->num_regs<=32)
+	if(vp->registerCount<=32)
 		RSX_CONTEXT_CURRENTP[pos++] = 0x0020FFFF;
 	else
 		RSX_CONTEXT_CURRENTP[pos++] = 0x0030FFFF;
@@ -651,37 +652,33 @@ void RSX_FUNC(LoadVertexProgramBlock)(gcmContextData *context,const rsxVertexPro
 void RSX_FUNC(LoadFragmentProgramLocation)(gcmContextData *context,const rsxFragmentProgram *program,u32 offset,u32 location)
 {
 	u32 i;
-	u32 texcoords,texcoord2D,texcoord3D;
+	u32 texcoords,texcoord2D,centroid;
+	const rsxShaderFragmentProgram *fp = __rsxFragmentProgramHeader(program);
 
 	RSX_CONTEXT_CURRENT_BEGIN(2);
 	RSX_CONTEXT_CURRENTP[0] = RSX_METHOD(NV40TCL_FP_ADDRESS,1);
 	RSX_CONTEXT_CURRENTP[1] = ((location + 1) | (offset&0x1fffffff));
 	RSX_CONTEXT_CURRENT_END(2);
 
-	texcoords = program->texcoords;
-	texcoord2D = program->texcoord2D;
-	texcoord3D = program->texcoord3D;
+	texcoords = fp->texCoordsInputMask;
+	texcoord2D = fp->texCoords2D;
+	centroid = fp->texCoordsCentroid;
 	for(i=0;texcoords;i++) {
 		if(texcoords&1) {
 			RSX_CONTEXT_CURRENT_BEGIN(2);
 			RSX_CONTEXT_CURRENTP[0] = RSX_METHOD(NV40TCL_TEX_COORD_CONTROL(i),1);
-			RSX_CONTEXT_CURRENTP[1] = (((texcoord3D&1) << 4) | (texcoord2D&1));
+			RSX_CONTEXT_CURRENTP[1] = (((centroid&1) << 4) | (texcoord2D&1));
 			RSX_CONTEXT_CURRENT_END(2);
 		}
 		texcoords >>= 1;
 		texcoord2D >>= 1;
-		texcoord3D >>= 1;
+		centroid >>= 1;
 	}
 
-	{
-		u32 num_regs = program->num_regs > 2 ? program->num_regs : 2;
-		u32 fpcontrol = program->fp_control | (num_regs << NV40TCL_FP_CONTROL_TEMP_COUNT_SHIFT) | (1<<10);
-
-		RSX_CONTEXT_CURRENT_BEGIN(2);
-		RSX_CONTEXT_CURRENTP[0] = RSX_METHOD(NV40TCL_FP_CONTROL,1);
-		RSX_CONTEXT_CURRENTP[1] = fpcontrol;
-		RSX_CONTEXT_CURRENT_END(2);
-	}
+	RSX_CONTEXT_CURRENT_BEGIN(2);
+	RSX_CONTEXT_CURRENTP[0] = RSX_METHOD(NV40TCL_FP_CONTROL,1);
+	RSX_CONTEXT_CURRENTP[1] = __rsxFragmentProgramControl(program);
+	RSX_CONTEXT_CURRENT_END(2);
 }
 
 void RSX_FUNC(UpdateFragmentProgramLocation)(gcmContextData *context,u32 offset,u32 location)
@@ -694,8 +691,7 @@ void RSX_FUNC(UpdateFragmentProgramLocation)(gcmContextData *context,u32 offset,
 
 void RSX_FUNC(SetFragmentProgramControl)(gcmContextData *context,const rsxFragmentProgram *program,u8 allowTex,u8 reserved0,u8 reserved1)
 {
-	u32 num_regs = program->num_regs > 2 ? program->num_regs : 2;
-	u32 fpcontrol = program->fp_control | ((allowTex<<15)&0x00008000) | (num_regs << NV40TCL_FP_CONTROL_TEMP_COUNT_SHIFT) | (1<<10);
+	u32 fpcontrol = __rsxFragmentProgramControl(program) | ((allowTex<<15)&0x00008000);
 
 	(void)reserved0;
 	(void)reserved1;
@@ -745,53 +741,46 @@ void RSX_FUNC(LoadVertexProgramParameterBlock)(gcmContextData *context,u32 base_
 void RSX_FUNC(LoadVertexProgram)(gcmContextData *context,const rsxVertexProgram *program,const void *ucode)
 {
 	u32 i;
-	u32 base_const = program->const_start;
-	rsxProgramConst *consts = rsxVertexProgramGetConsts(program);
+	const rsxShaderConstant *consts = (const rsxShaderConstant*)__rsxAt(program,program->constants);
 
 	RSX_FUNC(LoadVertexProgramBlock)(context,program,ucode);
 
-	for(i=0;i<program->num_const;i++) {
-		if(consts[i].is_internal)
-			RSX_FUNC(LoadVertexProgramParameterBlock)(context,consts[i].index + base_const,1,(f32*)consts[i].values);
-	}
+	/* the literal constants the program reads from constant registers */
+	for(i=0;i<program->constantCount;i++)
+		RSX_FUNC(LoadVertexProgramParameterBlock)(context,consts[i].index,1,consts[i].value);
 }
 
-static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetVertexProgramParameter)(gcmContextData *context,const rsxVertexProgram *program,const rsxProgramConst *param,const f32 *value)
+/* a vector (or a matrix row) of cols floats into its constant register */
+static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetVertexProgramVector)(gcmContextData *context,const rsxProgramConst *param,const f32 *value,u32 cols)
 {
-	u32 base_const = program->const_start;
+	u32 c;
 	f32 params[4] = {0.0f,0.0f,0.0f,0.0f};
 
-	switch(param->type) {
-		case PARAM_FLOAT3x4:
-		case PARAM_FLOAT4x4:
-			RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->index + base_const,param->count,value);
-			return;
-		case PARAM_FLOAT3x3:
-		case PARAM_FLOAT4x3:
-		{
-			u32 i;
-			
-			for(i=0;i<param->count;i++,value+=3) {
-				params[0] = value[0];
-				params[1] = value[1];
-				params[2] = value[2];
-				RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->index + base_const + i,1,params);
-			}
-			return;
-		}
-		
-		case PARAM_FLOAT4:
-			RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->index + base_const,1,value);
-			return;
-		case PARAM_FLOAT3:
-			params[2] = value[2];
-		case PARAM_FLOAT2:
-			params[1] = value[1];
-		case PARAM_FLOAT:
-		case PARAM_FLOAT1:
-			params[0] = value[0];
+	if(param->res!=RSX_SHADER_RES_CONST)
+		return;
+	if(cols==4) {
+		RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->index,1,value);
+		return;
 	}
-	RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->index + base_const,1,params);
+	for(c=0;c<cols;c++)
+		params[c] = value[c];
+	RSX_FUNC(LoadVertexProgramParameterBlock)(context,param->index,1,params);
+}
+
+/* a vector, or a matrix whole: value holds its rows, each as many floats as it has columns */
+static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetVertexProgramParameter)(gcmContextData *context,const rsxVertexProgram *program,const rsxProgramConst *param,const f32 *value)
+{
+	u32 r,rows,cols;
+	const rsxShaderParameter *row;
+
+	__rsxParamShape(param,&rows,&cols);
+	if(param->rows) {
+		for(r=0;r<rows;r++,value+=cols) {
+			if((row = __rsxGetMatrixRow(program,param,r)))
+				RSX_FUNC_INTERNAL(SetVertexProgramVector)(context,row,value,cols);
+		}
+	} else if(rows==1)
+		RSX_FUNC_INTERNAL(SetVertexProgramVector)(context,param,value,cols);
 }
 
 void RSX_FUNC(SetVertexProgramParameter)(gcmContextData *context,const rsxVertexProgram *program,const rsxProgramConst *param,const f32 *value)
@@ -844,115 +833,33 @@ void RSX_FUNC(SetVertexAttribOutputMask)(gcmContextData *context,u32 mask)
 	RSX_CONTEXT_CURRENT_END(2);
 }
 
-static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetFragmentProgramParameter)(gcmContextData *context,const rsxFragmentProgram *program,const rsxProgramConst *param,const f32 *value,u32 offset,u32 location)
+/* a matrix whole (value: its rows, each as many floats as the matrix has columns) or a vector: the
+   value goes into each of the microcode's slots that hold it, at offset (the microcode's place) */
+static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetFragmentProgramVector)(gcmContextData *context,const rsxFragmentProgram *program,const rsxProgramConst *param,const f32 *value,u32 cols,u32 offset,u32 location)
 {
-	s32 i;
+	u32 i,count;
+	const u32 *ucodeOffsets = rsxFragmentProgramGetConstOffsets(program,param,&count);
 	f32 params[4] = {0.0f,0.0f,0.0f,0.0f};
 
-	switch(param->type) {
-		case PARAM_FLOAT:
-		case PARAM_FLOAT1:
-		case PARAM_BOOL:
-		case PARAM_BOOL1:
-		{
-			if(param->index!=0xffffffff) {
-				rsxConstOffsetTable *co_table = rsxFragmentProgramGetConstOffsetTable(program,param->index);
+	for(i=0;i<cols;i++)
+		params[i] = swapF32_16(value[i]);
+	for(i=0;i<count;i++)
+		RSX_FUNC(InlineTransfer)(context,offset + ucodeOffsets[i],params,cols,location);
+}
 
-				params[0] = swapF32_16(value[0]);
+static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetFragmentProgramParameter)(gcmContextData *context,const rsxFragmentProgram *program,const rsxProgramConst *param,const f32 *value,u32 offset,u32 location)
+{
+	u32 r,rows,cols;
+	const rsxShaderParameter *row;
 
-				for(i=0;i<co_table->num;i++)
-					RSX_FUNC(InlineTransfer)(context,offset + co_table->offset[i],params,1,location);
-			}
-			return;
+	__rsxParamShape(param,&rows,&cols);
+	if(param->rows) {
+		for(r=0;r<rows;r++,value+=cols) {
+			if((row = __rsxGetMatrixRow(program,param,r)))
+				RSX_FUNC_INTERNAL(SetFragmentProgramVector)(context,program,row,value,cols,offset,location);
 		}
-
-		case PARAM_FLOAT2:
-		case PARAM_BOOL2:
-		{
-			if(param->index!=0xffffffff) {
-				rsxConstOffsetTable *co_table = rsxFragmentProgramGetConstOffsetTable(program,param->index);
-
-				params[0] = swapF32_16(value[0]);
-				params[1] = swapF32_16(value[1]);
-
-				for(i=0;i<co_table->num;i++)
-					RSX_FUNC(InlineTransfer)(context,offset + co_table->offset[i],params,2,location);
-			}
-			return;
-		}
-
-		case PARAM_FLOAT3:
-		case PARAM_BOOL3:
-		{
-			if(param->index!=0xffffffff) {
-				rsxConstOffsetTable *co_table = rsxFragmentProgramGetConstOffsetTable(program,param->index);
-
-				params[0] = swapF32_16(value[0]);
-				params[1] = swapF32_16(value[1]);
-				params[2] = swapF32_16(value[2]);
-
-				for(i=0;i<co_table->num;i++)
-					RSX_FUNC(InlineTransfer)(context,offset + co_table->offset[i],params,3,location);
-			}
-			return;
-		}
-
-		case PARAM_FLOAT4:
-		case PARAM_BOOL4:
-		{
-			if(param->index!=0xffffffff) {
-				rsxConstOffsetTable *co_table = rsxFragmentProgramGetConstOffsetTable(program,param->index);
-
-				params[0] = swapF32_16(value[0]);
-				params[1] = swapF32_16(value[1]);
-				params[2] = swapF32_16(value[2]);
-				params[3] = swapF32_16(value[3]);
-
-				for(i=0;i<co_table->num;i++)
-					RSX_FUNC(InlineTransfer)(context,offset + co_table->offset[i],params,4,location);
-			}
-			return;
-		}
-
-		case PARAM_FLOAT3x3:
-		case PARAM_FLOAT4x3:
-		{
-			s32 j,cnt = param->count;
-			for(j=0;j<cnt;j++,value+=3) {
-				if(param[j].index!=0xffffffff) {
-					rsxConstOffsetTable *co_table = rsxFragmentProgramGetConstOffsetTable(program,param[j].index);
-
-					params[0] = swapF32_16(value[0]);
-					params[1] = swapF32_16(value[1]);
-					params[2] = swapF32_16(value[2]);
-
-					for(i=0;i<co_table->num;i++)
-						RSX_FUNC(InlineTransfer)(context,offset + co_table->offset[i],params,3,location);
-				}
-			}
-			return;
-		}
-
-		case PARAM_FLOAT3x4:
-		case PARAM_FLOAT4x4:
-		{
-			s32 j,cnt = param->count;
-			for(j=0;j<cnt;j++,value+=4) {
-				if(param[j].index!=0xffffffff) {
-					rsxConstOffsetTable *co_table = rsxFragmentProgramGetConstOffsetTable(program,param[j].index);
-
-					params[0] = swapF32_16(value[0]);
-					params[1] = swapF32_16(value[1]);
-					params[2] = swapF32_16(value[2]);
-					params[3] = swapF32_16(value[3]);
-
-					for(i=0;i<co_table->num;i++)
-						RSX_FUNC(InlineTransfer)(context,offset + co_table->offset[i],params,4,location);
-				}
-			}
-			return;
-		}
-	}
+	} else if(rows==1)
+		RSX_FUNC_INTERNAL(SetFragmentProgramVector)(context,program,param,value,cols,offset,location);
 }
 
 void RSX_FUNC(SetFragmentProgramParameter)(gcmContextData *context,const rsxFragmentProgram *program,const rsxProgramConst *param,const f32 *value,u32 offset,u32 location)

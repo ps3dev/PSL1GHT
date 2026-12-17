@@ -13,6 +13,7 @@ all:
 install-headers:
 	@[ -d $(PSL1GHT)/ppu ] || mkdir -p $(PSL1GHT)/ppu
 	@cp -frv include $(PSL1GHT)/ppu
+	@cp -fv ../common/librsxcgc/common/rsx_shader_program.h $(PSL1GHT)/ppu/include/rsx
 
 install: install-headers
 	@$(MAKE) -C crt install --no-print-directory

@@ -1,0 +1,15361 @@
+/*
+ * rsx_codegen.c
+ *
+ * Code generator for the rsx_vp and rsx_fp profiles.
+ *
+ * Input is the program's final statement list, after CompileProgram has inlined all calls,
+ * unrolled loops with a known trip count (unroll.c) and flattened if statements into conditional
+ * assignments where it could. Output is either assembly in the dialect of cgcomp's assembler
+ * ("!!ARBvp1.0" + "OPTION NV_vertex_program3", or "!!ARBfp1.0" + "OPTION NV_fragment_program2")
+ * or, with -bin, the RSX microcode itself in the rsxShaderProgram container the PS3 runtime loads
+ * (rsx_vp_ucode.c and rsx_fp_ucode.c encode the instructions, rsx_cgbin.c writes the container).
+ *
+ * The two units share the instruction set closely enough for one code generator: both allow one
+ * constant and one input register per instruction, and both have a condition register. A
+ * fragment program differs in that
+ *   - its results are left in temporary registers (COLOR0 in R0, COLOR1-3 in R2-R4, depth in
+ *     R1.z), which are kept out of register allocation,
+ *   - a constant is a value stored after the instruction that reads it, uniforms included (the
+ *     runtime patches those), so there is no constant register file and no indexing into one,
+ *   - flow control is structured: IFE/ELSE/ENDIF, and LOOP/ENDLOOP with BRK instead of
+ *     branches to labels; a loop of unknown length runs at most 255 times,
+ *   - it can discard the fragment (KIL), and has texture lookups of all kinds and derivatives.
+ *
+ * Passes:
+ *   0. Local arrays indexed by a run-time value are lowered to selects and conditional writes
+ *      (LowerDynStmt); local arrays then become one variable per element. Loops and if
+ *      statements that are left become labels and branches (CollectLoop, CollectIf), break and
+ *      continue branches to the loop's end and continue point.
+ *   1. Collect the variables each statement defines and uses.
+ *   2. Copy propagation: "x = y;" where x is defined only there and y is not redefined later
+ *      makes x an alias of y. This removes the parameter copies left by inlining.
+ *   3. Dead code: assignments to locals that are never read, and writes of components nobody
+ *      reads, are dropped.
+ *   4. Output forwarding: a local whose only read is "$vout.M = x;" lives in the output register.
+ *   5. Linear-scan allocation of R0..R31 over statement-granular live ranges.
+ *   6. Instruction selection per statement. Expression temporaries come from the registers not
+ *      holding a live variable. Every instruction is legalised for the VPE's rule of one constant
+ *      register and one input register per instruction; a copy made for that is reused while
+ *      it lasts. A dynamic index into a uniform array or const table is loaded into a component
+ *      of A0 (ARL) and read as c[A0.c + first]; a component keeps its index for later statements
+ *      as long as that index cannot change. dot(float4(p, 1), r) is DPH, comparisons that decide
+ *      a branch or a select update the condition register directly.
+ *
+ * Not handled yet: calls to functions that are not inlined, local arrays of matrices or structs
+ * indexed at run time.
+ */
+
+#include <assert.h>
+#include <ctype.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "slglobals.h"
+#include "compile.h"
+#include "constfold.h"
+#include "rsx_vp_hal.h"
+#include "rsx_fp_hal.h"
+#include "rsx_codegen.h"
+#include "rsx_vp_ucode.h"
+#include "rsx_fp_ucode.h"
+#include "rsx_fp_sched.h"
+#include "rsx_arena.h"
+#include "rsx_cgbin.h"
+#include "rsx_shader_program.h"
+
+/*
+ * memory.h maps these to the current scope's pool, where free() does nothing. This file owns
+ * its working memory and releases it at the end of code generation, so it uses libc directly.
+ */
+#undef malloc
+#undef calloc
+#undef realloc
+#undef free
+
+#define MAX_ELEMS		16		/* elements of a float4x4 */
+
+typedef enum { RK_NONE, RK_TEMP, RK_INPUT, RK_CONST, RK_OUTPUT, RK_ADDR } RegKind;
+
+/* Condition tests, numbered like the hardware's (RSX_COND_*, RSX_FP_COND_*). */
+enum { CC_FL, CC_LT, CC_EQ, CC_LE, CC_GT, CC_NE, CC_GE, CC_TR };
+
+/* A value of 1..4 elements read from one register: element i is component swz[i]. */
+typedef struct Operand {
+	RegKind kind;
+	int index;
+	int len;
+	unsigned char swz[4];
+	int neg, abs;
+	int owned;					/* expression temporary, released by the consumer */
+	int rel, addrComp;			/* RK_CONST only: c[A0.<addrComp> + index] */
+	int noPersp;				/* RK_INPUT, fragment programs: g[], read without perspective
+								   correction (see GenDivSq) */
+} Operand;
+
+/* Where an instruction writes: element i goes to component comp[i] of one register (-1: skipped). */
+typedef struct Dest {
+	RegKind kind;
+	int index;
+	int len;
+	signed char comp[4];
+	int ccTest;					/* write only where CC0 passes the test ccCond, component chosen by ccSwz */
+	int ccCond;					/* CC_LT .. CC_GE (CC_NE for a boolean in CC) */
+	unsigned char ccSwz[4];		/* indexed by hardware component */
+	expr *cond;					/* scalar condition still to be set: EmitInsn sets CC from it and
+								   writes only where it is true (GenCondAssign) */
+	int sat;					/* fragment programs: clamp the result to [0, 1] (saturate) */
+	int scale;					/* fragment programs, binary output: multiply the result by 2, 4, 8
+								   (1, 2, 3) or divide it by 2, 4, 8 (5, 6, 7) */
+	int prec;					/* fragment programs: the precision the destination variable stores
+								   (its type): instructions writing it are at least that coarse */
+} Dest;
+
+/* An assignable value of up to 16 elements, possibly spread over several registers (matrices). */
+typedef struct Elem { RegKind kind; int index; int comp; } Elem;
+typedef struct LVal { int len; Elem el[MAX_ELEMS]; } LVal;
+
+/* First register of a value that spans several registers (matrix, array). */
+typedef struct Loc { RegKind kind; int index; Type *type; int rel, addrComp; } Loc;
+
+/* What a collected statement is: an ordinary statement, or a label or branch made from a loop. */
+enum { SK_STMT, SK_LABEL, SK_BRANCH };
+
+typedef struct StmtInfo {
+	int kind;
+	int label;					/* SK_LABEL: its number; SK_BRANCH: the target */
+	int ifTrue;					/* SK_BRANCH: BR_IF_FALSE, BR_IF_TRUE or BR_ALWAYS */
+	int depth;					/* number of loops and branching ifs around the statement */
+	int loopDepth;				/* number of loops around it */
+	int flow;					/* fragment programs: the structured instruction it stands for */
+	int loopCount;				/* FL_LOOP: the number of iterations at most */
+	int deadComps;				/* components of the assigned local overwritten before any read */
+} StmtInfo;
+
+/*
+ * A fragment program's loops and ifs are labels and branches like a vertex program's, so the
+ * passes see the same thing, but each is tagged with the structured instruction it becomes:
+ *   loop:  LOOP label (FL_LOOP), BRK branches (FL_BRK), ENDLOOP branch back (FL_ENDLOOP)
+ *   if:    IFE branch to else (FL_IF), [ELSE branch to end + label (FL_ELSE),] end label (FL_ENDIF)
+ */
+enum { FL_NONE, FL_LOOP, FL_ENDLOOP, FL_BRK, FL_IF, FL_ELSE, FL_ENDIF };
+
+/* A structured instruction whose targets are set when its end is reached. */
+typedef struct FlowOpen { int insn, isLoop; } FlowOpen;
+
+enum { BR_IF_FALSE, BR_IF_TRUE, BR_ALWAYS };
+
+/* A loop: its top label and its backward branch, as statement indices; whether it holds a break
+   or continue. */
+typedef struct LoopInfo { int top, bottom, hasJump; } LoopInfo;
+
+/* Where break and continue go inside the loop being collected. */
+typedef struct JumpTarget { int brk, cont; } JumpTarget;
+
+/* A branch instruction whose target is filled in once all labels are placed. */
+typedef struct BranchFix { int insn, label; } BranchFix;
+
+/* Constant registers of an array that is indexed through the address register. */
+typedef struct RelRange { int first, count; } RelRange;
+
+#define ADDR_KEY_SIZE	192
+
+typedef enum { VC_LOCAL, VC_UNIFORM, VC_INPUT, VC_OUTPUT, VC_SAMPLER, VC_UNSUPPORTED } VarClass;
+
+typedef struct VarInfo {
+	struct VarInfo *next;
+	Symbol *sym, *member;		/* member set for "$vin.X", "$vout.X" and fields of local structs */
+	Type *type;
+	VarClass cls;
+	int nregs;
+	int defs, uses;
+	int first, last, lastDef;	/* statement indices */
+	struct VarInfo *alias;
+	struct VarInfo *base;		/* set for a version made by RenameVersions: the variable it versions */
+	struct VarInfo *curVer;		/* RenameVersions: version live at the statement being walked */
+	int noRename;				/* a reference node is shared between versions: keep one register */
+	expr *subst;			/* defined once by a cheap pure expression: uses regenerate it */
+	int sunk;				/* subst: computed where it is read once (SinkSingleUses) */
+	int inLoop;				/* referenced by a statement inside a loop or a branching if */
+	int inRealLoop;			/* referenced by a statement inside a loop */
+	int selfReads;			/* RemoveDeadStores: reads by statements that write it ("x += e") */
+	int kmask;				/* code generation: components known to hold kval (set by "x.w = 1") */
+	float kval[4];
+	int readMask;			/* RemoveDeadStores: the components some statement reads */
+	int allReads;			/* FindOverwrittenComps: the components any statement reads */
+	int hasHome;
+	RegKind homeKind;
+	int homeIndex, homeComp;
+	int pointSize;			/* "$vout.PSIZE": written through GenPointSize */
+	int homeLen;			/* forwarded into a shorter output: only its first homeLen components
+							   are written (0: all) */
+	int homPoint;			/* "x = float4(a, b, c, 1)" read only by dot: DPH x.xyz, w not written */
+	int oneElem;			/* a vector fog, point size or clip distance: 1 + the element written
+							   (into homeComp; the others are dropped), 0 otherwise */
+} VarInfo;
+
+typedef struct PoolReg { float v[4]; int n; } PoolReg;
+
+/* Reference node -> the version of its variable it reads or writes (see RenameVersions). */
+typedef struct NodeVer { expr *node; VarInfo *v; } NodeVer;
+
+enum { SL_DEST, SL_NATURAL, SL_SCALAR };	/* how a source's swizzle is laid out */
+
+/* A set of temps, bit r for Rr: fragment programs have up to 48, vertex programs 32. */
+typedef unsigned long long TempMask;
+#define TBIT(r)		(1ull << (r))
+#define MAX_TEMPS	(RSX_FP_MAX_TEMPS > RSX_VP_MAX_TEMPS ? RSX_FP_MAX_TEMPS : RSX_VP_MAX_TEMPS)
+
+static struct {
+	SourceLoc *loc;
+	stmt **stmts;
+	StmtInfo *info;					/* parallel to stmts */
+	char *removed;
+	int nstmts, maxstmts;
+	int depth;						/* CollectStatements: loops around the current statement */
+	LoopInfo *loops;
+	int nloops, maxloops;
+	int nlabels;
+	int *labelInsn;					/* microcode index of each label, -1 until placed */
+	JumpTarget *jumps;				/* CollectStatements: enclosing loops, innermost last */
+	int njumps, maxjumps;
+	BranchFix *fixes;
+	int nfixes, maxfixes;
+	int renameInLoop;				/* RenameVersions: the statement walked is inside a loop */
+	int cur;						/* statement being generated */
+	VarInfo *vars;
+	NodeVer *nodeVer;				/* open-addressing hash table, nodeVerCap entries */
+	int nodeVerCap, nodeVerCount;
+	int renameConflict;
+	TempMask busyMask;				/* temps holding variables live at the current statement */
+	TempMask tempMask;				/* temps used by expressions of the current statement */
+	int maxTemp;
+	int tex9;						/* vertex programs: o[6] holds TEXCOORD9 */
+	char **lines;
+	int nlines, maxlines;
+	int ninsns;
+	RsxVpInsn *ucode;				/* the instructions of G.lines, as microcode fields */
+	int nucode, maxucode;
+	PoolReg *pool;
+	int npool, maxpool;
+	SourceLoc poolFullLoc;	/* statement that needed the first literal register that does not fit */
+	int poolFull;
+	SourceLoc insnsFullLoc;	/* statement whose code crossed the instruction limit */
+	int insnsFull;
+	int firstConst;
+	int failed;
+	int cAtom;
+	/* A0: what each component holds (an index that cannot change while the program runs, or
+	   "" if unknown), when it was last used, and the components the current statement needs */
+	char addrKey[4][ADDR_KEY_SIZE];
+	int addrAge[4], addrClock;
+	unsigned int addrStmtMask;
+	int usedAddr;
+	RelRange *rel;
+	int nrel, maxrel;
+	/* Legalize: temp t holds a full copy of c[copyIndex[t]] or v[copyIndex[t]] (copyKind[t]) as
+	   long as no instruction writes t and no label is passed */
+	RegKind copyKind[MAX_TEMPS];
+	int copyIndex[MAX_TEMPS];
+	TempMask copyValid;
+	TempMask copyOut;				/* fragment programs: copies held by the temp of an output */
+	TempMask copyHalf;				/* of those, rounded to half (read only by a half copy) */
+	/* fragment programs */
+	int fp;
+	TempMask reserved;				/* temps holding outputs, never allocated */
+	int colorH0;					/* COLOR0 is half: may be written in H0 (ColorToH0Fp) */
+	RsxFpInsn *fucode;
+	int nfucode, maxfucode;
+	int *fline;						/* listing line of each fragment instruction, -1 if none */
+	int *uline;						/* listing line of each vertex instruction, -1 if none */
+	int ccBase;						/* the CC component a scalar condition was set in */
+	int ccOpBase;					/* ccBase when ccOp was put in CC */
+	FlowOpen *open;					/* structured instructions not yet closed, innermost last */
+	int nopen, maxopen;
+	int texTarget[RSX_FP_MAX_TEXUNITS];	/* sampler type base of each texture unit read */
+	int kill;						/* the program has a KIL */
+	int *paramReg;					/* binary output: the uniform register of each record, or -1 */
+	int nparamReg;
+	/* CC0 holds a copy of ccOp (SetCC), as long as no instruction writes CC or ccOp's register
+	   and no label or flow instruction is passed */
+	int ccValid;
+	/* CC0 holds the result of the compare node ccCmp (SxxC of ccCmpA and ccCmpB, plain register
+	   reads), as long as neither register is written, CC is not updated and no label or branch is
+	   passed */
+	int ccCmpValid, ccCmpN;
+	expr *ccCmp;
+	Operand ccCmpA, ccCmpB;
+	Operand ccOp;
+	int ccCond;						/* GenCC: the test that is true where the condition holds */
+	int lastLine, lastFp;			/* fragment programs: line and instruction of the last EmitInsn */
+	int copyFirst;					/* Legalize: of two registers of one file, copy the first */
+	int prec;						/* fragment programs: precision of the value being computed,
+									   0 float (R), 1 half (H), 2 fixed (X); from the node's type */
+} G;
+
+/* The temps the current profile has. */
+static int TempLimit(void)
+{
+	return G.fp ? RSX_FP_MAX_TEMPS : RSX_VP_MAX_TEMPS;
+}
+
+static const struct { const char *name; int index; } builtinNames[] = {
+	{ "dot", RSX_BI_DOT }, { "rsqrt", RSX_BI_RSQRT }, { "sqrt", RSX_BI_SQRT }, { "sin", RSX_BI_SIN },
+	{ "cos", RSX_BI_COS }, { "exp2", RSX_BI_EXP2 }, { "log2", RSX_BI_LOG2 }, { "pow", RSX_BI_POW },
+	{ "max", RSX_BI_MAX }, { "min", RSX_BI_MIN }, { "abs", RSX_BI_ABS }, { "floor", RSX_BI_FLOOR },
+	{ "frac", RSX_BI_FRAC }, { "saturate", RSX_BI_SATURATE }, { "sign", RSX_BI_SIGN }, { "lit", RSX_BI_LIT },
+	{ "tex1D", RSX_BI_TEX }, { "tex2D", RSX_BI_TEX }, { "tex3D", RSX_BI_TEX }, { "texCUBE", RSX_BI_TEX },
+	{ "texRECT", RSX_BI_TEX },
+	{ "tex1Dlod", RSX_BI_TEXLOD }, { "tex2Dlod", RSX_BI_TEXLOD }, { "tex3Dlod", RSX_BI_TEXLOD },
+	{ "texCUBElod", RSX_BI_TEXLOD }, { "texRECTlod", RSX_BI_TEXLOD },
+	{ "tex1Dbias", RSX_BI_TEXBIAS }, { "tex2Dbias", RSX_BI_TEXBIAS }, { "tex3Dbias", RSX_BI_TEXBIAS },
+	{ "texCUBEbias", RSX_BI_TEXBIAS }, { "texRECTbias", RSX_BI_TEXBIAS },
+	{ "tex1Dproj", RSX_BI_TEXPROJ }, { "tex2Dproj", RSX_BI_TEXPROJ }, { "tex3Dproj", RSX_BI_TEXPROJ },
+	{ "texCUBEproj", RSX_BI_TEXPROJ }, { "texRECTproj", RSX_BI_TEXPROJ },
+	{ "ddx", RSX_BI_DDX }, { "ddy", RSX_BI_DDY }, { "normalize", RSX_BI_NORMALIZE },
+	{ "pack_2half", RSX_BI_PACK_2HALF }, { "pack_2ushort", RSX_BI_PACK_2USHORT },
+	{ "pack_4byte", RSX_BI_PACK_4BYTE }, { "pack_4ubyte", RSX_BI_PACK_4UBYTE },
+	{ "unpack_2half", RSX_BI_UNPACK_2HALF }, { "unpack_2ushort", RSX_BI_UNPACK_2USHORT },
+	{ "unpack_4byte", RSX_BI_UNPACK_4BYTE }, { "unpack_4ubyte", RSX_BI_UNPACK_4UBYTE },
+};
+
+/* The register a uniform's semantic names: "C10" (prefix "C"), "TEXUNIT1" ("TEXUNIT"); else -1. */
+int RsxFixedRegister(Symbol *fSymb, const char *prefix)
+{
+	const char *str = fSymb->details.var.semantics ? GetAtomString(atable, fSymb->details.var.semantics) : "";
+	size_t n = strlen(prefix);
+	char *end;
+	long r;
+
+	if(strncmp(str, prefix, n) || str[n] < '0' || str[n] > '9')
+		return -1;
+	r = strtol(str + n, &end, 10);
+	return *end || r > 65535 ? -1 : (int) r;
+}
+
+/*
+ * Registers for a uniform of count registers out of max, used[] marking those taken: those its
+ * semantic names (fixed >= 0), else the first free ones. The first one, -1 if none (an error
+ * if named).
+ */
+int RsxBindFixed(SourceLoc *loc, Symbol *fSymb, int fixed, int count, unsigned char *used, int max)
+{
+	int r = fixed, i;
+
+	if(r < 0) {
+		for(r = 0; r + count <= max; r++) {
+			for(i = 0; i < count && !used[r + i]; i++)
+				;
+			if(i == count)
+				break;
+		}
+	}
+	if(r + count > max) {
+		if(fixed >= 0)		/* else the caller's: no registers left */
+			SemanticError(loc, ERROR_S_INVALID_REGISTER, GetAtomString(atable, fSymb->details.var.semantics));
+		return -1;
+	}
+	memset(used + r, 1, count);
+	return r;
+}
+
+int RsxBuiltinIndex(const char *name)
+{
+	int i;
+
+	for(i = 0; i < (int) (sizeof(builtinNames) / sizeof(builtinNames[0])); i++) {
+		if(!strcmp(name, builtinNames[i].name))
+			return builtinNames[i].index;
+	}
+	return 0;
+}
+
+/*************************************** Diagnostics ****************************************/
+
+static SourceLoc *CurLoc(void)
+{
+	return G.loc ? G.loc : Cg->tokenLoc;
+}
+
+static void NotYet(const char *what)
+{
+	SemanticError(CurLoc(), ERROR_S_RSX_VP_NOT_YET, what);
+	G.failed = 1;
+}
+
+static void Internal(const char *what)
+{
+	InternalError(CurLoc(), ERROR_S_RSX_VP_INTERNAL, what);
+	G.failed = 1;
+}
+
+static void NotYetOp(const char *what, int op)
+{
+	char buf[128];
+
+	snprintf(buf, sizeof(buf), "%s \"%s\"", what, opcode_name[op]);
+	NotYet(buf);
+}
+
+/***************************************** Types ********************************************/
+
+/* Number of elements of a scalar or vector type, 0 for anything else. */
+static int TypeLen(const Type *t)
+{
+	int len;
+
+	if(IsScalar(t))
+		return 1;
+	if(IsVector(t, &len))
+		return len;
+	return 0;
+}
+
+/* float, half and fixed: all computed in float registers */
+static int IsFloatLikeBase(int base)
+{
+	return base == TYPE_BASE_FLOAT || base == TYPE_BASE_CFLOAT || base == TYPE_BASE_HALF ||
+		   base == TYPE_BASE_FIXED;
+}
+
+/* Number of float4 registers a value of this type occupies. */
+static int RegsForType(const Type *t)
+{
+	int len, len2;
+
+	if(IsScalar(t) || IsVector(t, &len))
+		return 1;
+	if(IsMatrix(t, &len, &len2))
+		return len2;
+	if(IsArray(t))
+		return t->arr.numels * RegsForType(t->arr.eltype);
+	return 0;
+}
+
+/************************************** Variables *******************************************/
+
+static int ConstValues(expr *e, float *val);
+
+/* Places a const table (a const array initialized with constants) in literal registers, one
+   element per register so it can be indexed through A0. Returns its first register. */
+static int PlaceTable(expr *list)
+{
+	PoolReg *p;
+	int first = G.npool, i, n;
+	float val[4];
+
+	for(; list; list = list->bin.right) {
+		if(G.npool == G.maxpool) {
+			G.maxpool = G.maxpool ? G.maxpool * 2 : 16;
+			G.pool = (PoolReg *) realloc(G.pool, G.maxpool * sizeof(PoolReg));
+		}
+		p = &G.pool[G.npool++];
+		memset(p, 0, sizeof(*p));
+		n = ConstValues(list->bin.left, val);
+		for(i = 0; i < n; i++)
+			p->v[i] = val[i];
+		p->n = n;	/* literals may share the free components */
+		if(!G.fp && !G.poolFull && G.firstConst + G.npool > RSX_VP_MAX_CONSTANTS && G.loc) {
+			G.poolFullLoc = *G.loc;
+			G.poolFull = 1;
+		}
+	}
+	return G.firstConst + first;
+}
+
+static void ClassifyVar(VarInfo *v)
+{
+	slHAL *hal = Cg->theHAL;
+	Binding *b;
+	int regno;
+
+	v->cls = VC_LOCAL;
+	if(v->member) {
+		v->type = v->member->type;
+		b = v->member->details.var.bind;
+		if(v->sym == hal->varyingIn || v->sym == hal->varyingOut) {
+			if(!b || b->none.kind != BK_CONNECTOR) {
+				v->cls = VC_UNSUPPORTED;
+			} else if(v->sym == hal->varyingIn) {
+				v->cls = VC_INPUT;
+				v->hasHome = 1;
+				v->homeKind = RK_INPUT;
+				v->homeIndex = b->conn.regno;
+			} else {
+				v->cls = VC_OUTPUT;
+				v->hasHome = 1;
+				v->homeKind = RK_OUTPUT;
+				regno = b->conn.regno;
+				if(G.fp) {
+					v->homeIndex = regno;
+					v->homeComp = regno == REG_FPOUT_DEPTH ? RSX_FP_DEPTH_COMPONENT : 0;
+				} else if(regno >= REG_V2FR_CLP0) {
+					v->homeIndex = RSX_VP_CLP_HWREG(regno - REG_V2FR_CLP0);
+					v->homeComp = RSX_VP_CLP_COMPONENT(regno - REG_V2FR_CLP0);
+				} else if(regno == REG_V2FR_TEX9) {
+					v->homeIndex = RSX_VP_TEX9_HWREG;
+				} else {
+					v->homeIndex = regno;
+					v->pointSize = regno == REG_V2FR_PSIZ;
+				}
+				/* a vector on a one-component output lies over the register from x: the element
+				   in that component is written, element 0 if the vector is shorter (as the
+				   reference compiler does) */
+				if(!G.fp && TypeLen(v->type) > 1 &&
+				   (regno >= REG_V2FR_CLP0 || regno == REG_V2FR_FOGC || regno == REG_V2FR_PSIZ))
+					v->oneElem = (v->homeComp < TypeLen(v->type) ? v->homeComp : 0) + 1;
+			}
+		}
+	} else {
+		v->type = v->sym->type;
+		b = v->sym->details.var.bind;
+		if(v->sym->kind == VARIABLE_S && v->sym->details.var.consttable) {
+			v->cls = VC_UNIFORM;	/* read-only constant registers, like a uniform array */
+			v->hasHome = 1;
+			v->homeKind = RK_CONST;
+			v->homeIndex = PlaceTable(v->sym->details.var.consttable);
+		} else if(b && (b->none.properties & BIND_UNIFORM)) {
+			if(b->none.kind == BK_TEXUNIT) {
+				v->cls = VC_SAMPLER;
+				v->homeIndex = b->texunit.unitno;
+			} else if(b->none.kind == BK_REGARRAY && b->reg.rname == G.cAtom) {
+				v->cls = VC_UNIFORM;
+				v->hasHome = 1;
+				v->homeKind = RK_CONST;
+				v->homeIndex = b->reg.regno;
+			} else {
+				v->cls = VC_UNSUPPORTED;
+			}
+		}
+	}
+	v->nregs = RegsForType(v->type);
+}
+
+static VarInfo *GetVar(Symbol *sym, Symbol *member)
+{
+	VarInfo *v;
+
+	for(v = G.vars; v; v = v->next) {
+		if(v->sym == sym && v->member == member && !v->base)
+			return v;
+	}
+	v = (VarInfo *) calloc(1, sizeof(VarInfo));
+	v->sym = sym;
+	v->member = member;
+	v->first = v->last = v->lastDef = -1;
+	ClassifyVar(v);
+	v->next = G.vars;
+	G.vars = v;
+	return v;
+}
+
+static VarInfo *Resolve(VarInfo *v)
+{
+	while(v && v->alias)
+		v = v->alias;
+	return v;
+}
+
+static VarInfo *NodeVersion(expr *e);
+
+/* The variable named by a plain reference "x" or "s.m", or NULL. Ignores versions. */
+static VarInfo *PlainRefBase(expr *e)
+{
+	expr *l, *r;
+
+	if(!e)
+		return NULL;
+	if(e->common.kind == SYMB_N && e->sym.op == VARIABLE_OP && e->sym.symbol->kind == VARIABLE_S)
+		return GetVar(e->sym.symbol, NULL);
+	if(e->common.kind == BINARY_N && e->bin.op == MEMBER_SELECTOR_OP) {
+		l = e->bin.left;
+		r = e->bin.right;
+		if(l->common.kind == SYMB_N && l->sym.op == VARIABLE_OP &&
+		   r->common.kind == SYMB_N && r->sym.op == MEMBER_OP)
+			return GetVar(l->sym.symbol, r->sym.symbol);
+	}
+	return NULL;
+}
+
+/* The variable, or the version of it, that a plain reference "x" or "s.m" names, or NULL. */
+static VarInfo *PlainRef(expr *e)
+{
+	VarInfo *v;
+
+	if(!e)
+		return NULL;
+	if(G.nodeVerCount && (v = NodeVersion(e)) != NULL)
+		return v;
+	return PlainRefBase(e);
+}
+
+/* The variable an lvalue writes to: strips swizzles, write masks and constant indexing. */
+static VarInfo *LValueBase(expr *e)
+{
+	while(e) {
+		if(e->common.kind == UNARY_N && (e->un.op == SWIZZLE_Z_OP || e->un.op == SWIZMAT_Z_OP))
+			e = e->un.arg;
+		else if(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP)
+			e = e->bin.left;
+		else
+			return PlainRef(e);
+	}
+	return NULL;
+}
+
+static int IsAssignOp(int op)
+{
+	return op == ASSIGN_OP || op == ASSIGN_V_OP || op == ASSIGN_GEN_OP || op == ASSIGN_MASKED_KV_OP;
+}
+
+static int IsCondAssignOp(int op)
+{
+	return op == ASSIGN_COND_OP || op == ASSIGN_COND_V_OP || op == ASSIGN_COND_SV_OP ||
+		   op == ASSIGN_COND_GEN_OP;
+}
+
+static void NoteRef(VarInfo *v, int s, int isDef)
+{
+	v = Resolve(v);
+	if(isDef) {
+		v->defs++;
+		v->lastDef = s;
+	} else {
+		v->uses++;
+	}
+	if(G.info[s].depth > 0)
+		v->inLoop = 1;
+	if(G.info[s].loopDepth > 0)
+		v->inRealLoop = 1;
+	if(v->first < 0)
+		v->first = s;
+	v->last = s;
+}
+
+static void ScanExpr(expr *e, int s);
+
+static void ScanLValue(expr *e, int s)
+{
+	VarInfo *v;
+
+	if(!e)
+		return;
+	if((v = PlainRef(e)) != NULL) {
+		NoteRef(v, s, 1);
+	} else if(e->common.kind == UNARY_N && (e->un.op == SWIZZLE_Z_OP || e->un.op == SWIZMAT_Z_OP)) {
+		ScanLValue(e->un.arg, s);
+	} else if(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP) {
+		ScanLValue(e->bin.left, s);
+		ScanExpr(e->bin.right, s);
+	} else {
+		ScanExpr(e, s);
+	}
+}
+
+static void ScanExpr(expr *e, int s)
+{
+	VarInfo *v;
+
+	if(!e)
+		return;
+	if((v = PlainRef(e)) != NULL) {
+		NoteRef(v, s, 0);
+		v = Resolve(v);
+		if(v->subst)
+			ScanExpr(v->subst, s);
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		ScanExpr(e->un.arg, s);
+		break;
+	case BINARY_N:
+		if(IsAssignOp(e->bin.op)) {
+			ScanLValue(e->bin.left, s);
+			ScanExpr(e->bin.right, s);
+		} else if(e->bin.op == FUN_BUILTIN_OP || e->bin.op == FUN_CALL_OP) {
+			ScanExpr(e->bin.right, s);
+		} else {
+			ScanExpr(e->bin.left, s);
+			ScanExpr(e->bin.right, s);
+		}
+		break;
+	case TRINARY_N:
+		if(IsCondAssignOp(e->tri.op))
+			ScanLValue(e->tri.arg1, s);
+		else
+			ScanExpr(e->tri.arg1, s);
+		ScanExpr(e->tri.arg2, s);
+		ScanExpr(e->tri.arg3, s);
+		break;
+	default:
+		break;
+	}
+}
+
+/**************************************** Versions ********************************************/
+
+/*
+ * The code is straight-line, so every assignment of a whole local ("x = e;") starts a new value
+ * that does not depend on the old one. RenameVersions gives each such value its own VarInfo, so
+ * the allocator can put it in a different register and "x = f(x)" needs no copy. Writes to part
+ * of a local ("x.y = e;", conditional writes) continue the current version.
+ */
+
+static unsigned int NodeHash(expr *e)
+{
+	return (unsigned int) (((size_t) e >> 3) * 2654435761u);
+}
+
+static VarInfo *NodeVersion(expr *e)
+{
+	unsigned int h;
+
+	if(!G.nodeVerCap)
+		return NULL;
+	for(h = NodeHash(e) & (G.nodeVerCap - 1); G.nodeVer[h].node; h = (h + 1) & (G.nodeVerCap - 1)) {
+		if(G.nodeVer[h].node == e)
+			return G.nodeVer[h].v;
+	}
+	return NULL;
+}
+
+static void SetNodeVersion(expr *e, VarInfo *v)
+{
+	NodeVer *old;
+	unsigned int h;
+	int i, cap;
+
+	if(2 * (G.nodeVerCount + 1) > G.nodeVerCap) {
+		old = G.nodeVer;
+		cap = G.nodeVerCap;
+		G.nodeVerCap = cap ? cap * 2 : 256;
+		G.nodeVer = (NodeVer *) calloc(G.nodeVerCap, sizeof(NodeVer));
+		G.nodeVerCount = 0;
+		for(i = 0; i < cap; i++) {
+			if(old[i].node)
+				SetNodeVersion(old[i].node, old[i].v);
+		}
+		free(old);
+	}
+	for(h = NodeHash(e) & (G.nodeVerCap - 1); G.nodeVer[h].node; h = (h + 1) & (G.nodeVerCap - 1)) {
+		if(G.nodeVer[h].node == e) {
+			if(G.nodeVer[h].v != v) {		/* node shared between versions */
+				(v->base ? v->base : v)->noRename = 1;
+				G.renameConflict = 1;
+			}
+			return;
+		}
+	}
+	G.nodeVer[h].node = e;
+	G.nodeVer[h].v = v;
+	G.nodeVerCount++;
+}
+
+static void RenameRef(expr *e, VarInfo *b, int fullDef)
+{
+	VarInfo *ver;
+	int len, len2;
+
+	if(b->cls != VC_LOCAL || b->noRename)
+		return;
+	if((b->nregs != 1 || TypeLen(b->type) == 0) && !IsMatrix(b->type, &len, &len2))
+		return;						/* arrays and structs keep one register range */
+	/* inside a loop a definition updates the version live at the loop, which the next iteration
+	   and the code after the loop read */
+	if(fullDef && !G.renameInLoop) {
+		ver = (VarInfo *) calloc(1, sizeof(VarInfo));
+		*ver = *b;
+		ver->base = b;
+		ver->curVer = NULL;
+		ver->next = G.vars;
+		G.vars = ver;
+		b->curVer = ver;
+	}
+	SetNodeVersion(e, b->curVer ? b->curVer : b);
+}
+
+static void RenameExpr(expr *e);
+
+static void RenameLValue(expr *e, int fullDef)
+{
+	VarInfo *b;
+
+	if(!e)
+		return;
+	if((b = PlainRefBase(e)) != NULL) {
+		RenameRef(e, b, fullDef);
+	} else if(e->common.kind == UNARY_N && (e->un.op == SWIZZLE_Z_OP || e->un.op == SWIZMAT_Z_OP)) {
+		RenameLValue(e->un.arg, 0);
+	} else if(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP) {
+		RenameLValue(e->bin.left, 0);
+		RenameExpr(e->bin.right);
+	} else {
+		RenameExpr(e);
+	}
+}
+
+static void RenameExpr(expr *e)
+{
+	VarInfo *b;
+	int op;
+
+	if(!e)
+		return;
+	if((b = PlainRefBase(e)) != NULL) {
+		RenameRef(e, b, 0);
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		RenameExpr(e->un.arg);
+		break;
+	case BINARY_N:
+		op = e->bin.op;
+		if(IsAssignOp(op)) {
+			RenameExpr(e->bin.right);		/* reads the old version */
+			RenameLValue(e->bin.left, op != ASSIGN_MASKED_KV_OP);
+		} else if(op == FUN_BUILTIN_OP || op == FUN_CALL_OP) {
+			RenameExpr(e->bin.right);
+		} else {
+			RenameExpr(e->bin.left);
+			RenameExpr(e->bin.right);
+		}
+		break;
+	case TRINARY_N:
+		RenameExpr(e->tri.arg2);
+		RenameExpr(e->tri.arg3);
+		if(IsCondAssignOp(e->tri.op))
+			RenameLValue(e->tri.arg1, 0);
+		else
+			RenameExpr(e->tri.arg1);
+		break;
+	default:
+		break;
+	}
+}
+
+static void RenameVersions(void)
+{
+	VarInfo *v, **link;
+	int s;
+
+	do {
+		/* drop the versions of an earlier attempt */
+		for(link = &G.vars; *link; ) {
+			v = *link;
+			if(v->base) {
+				*link = v->next;
+				free(v);
+			} else {
+				v->curVer = NULL;
+				link = &v->next;
+			}
+		}
+		free(G.nodeVer);
+		G.nodeVer = NULL;
+		G.nodeVerCap = G.nodeVerCount = 0;
+		G.renameConflict = 0;
+		for(s = 0; s < G.nstmts; s++) {
+			G.renameInLoop = G.info[s].depth > 0;
+			if(G.stmts[s]->commonst.kind == EXPR_STMT)
+				RenameExpr(G.stmts[s]->exprst.exp);
+		}
+		G.renameInLoop = 0;
+	} while(G.renameConflict);
+}
+
+static int ReadsVar(expr *e, VarInfo *v);
+static expr *StmtExpr(int s);
+
+/* The flattened-if condition "c" or "!c" with c a plain variable: sets *v and *neg. */
+static int CondVar(expr *e, VarInfo **v, int *neg)
+{
+	*neg = 0;
+	if(e && e->common.kind == UNARY_N && e->un.op == BNOT_OP) {
+		*neg = 1;
+		e = e->un.arg;
+	}
+	*v = PlainRefBase(e);
+	return *v != NULL;
+}
+
+/* Does statement expression e read v (a partial write reads the rest of it)? */
+static int StmtReads(expr *e, VarInfo *v)
+{
+	if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op)) {
+		if(ReadsVar(e->bin.right, v))
+			return 1;
+		if(PlainRefBase(e->bin.left) == v)
+			return e->bin.op == ASSIGN_MASKED_KV_OP;
+		return ReadsVar(e->bin.left, v);
+	}
+	return ReadsVar(e, v);			/* conditional writes read the old value */
+}
+
+/*
+ * A flattened if turns "x = e" into "x@@(c) = e" even where x is a local of the if's body, so
+ * the old value of x is kept for nothing. Making the write unconditional changes x only where c
+ * is false; that is seen if some later statement reads x before x is assigned as a whole again,
+ * unless the statement runs only where x does not hold that value: it is a conditional write
+ * under c, or under the condition c' of a later conditional write of x (where c' is true, that
+ * write replaced the value). Conditions are plain variables or their negation, valid until the
+ * variable is assigned again. The write may read x itself ("x@@(c) = x + t": where c is false
+ * it computes a value nothing reads); for such a write, once writes under c and under !c have
+ * both replaced x, nothing later sees it (for others that only adds copies). Runs before RenameVersions, so a write made unconditional starts a new
+ * version, and "x = 0; x@@(c) = x + t0; ...; x@@(!c) = e" becomes "x = t0; ...; x@@(!c) = e".
+ */
+#define MAX_GUARDS 8
+
+static int ConstEval(expr *e, float *val);
+
+/* Is the value of c at statement s a constant ("$if1_1 = b" with "b = false" before)? Such a
+   condition is folded later: writes under it that read their variable are left as they are,
+   or a branch that folds away would be computed. */
+static int ConstAt(VarInfo *c, int s)
+{
+	expr *f, *r;
+	float val[4];
+	VarInfo *v;
+	int t, depth = 0;
+
+	while(c && c->cls == VC_LOCAL && depth++ < 8) {
+		for(t = s - 1; t >= 0; t--) {
+			f = G.removed[t] || G.info[t].kind != SK_STMT ? NULL : StmtExpr(t);
+			if(f && f->common.kind == TRINARY_N && IsCondAssignOp(f->tri.op) && LValueBase(f->tri.arg1) == c)
+				return 0;
+			if(f && f->common.kind == BINARY_N && IsAssignOp(f->bin.op) && LValueBase(f->bin.left) == c)
+				break;
+		}
+		if(t < 0 || PlainRefBase(f->bin.left) != c || f->bin.op == ASSIGN_MASKED_KV_OP)
+			return 0;
+		r = f->bin.right;
+		if(r->common.kind == CONST_N || ConstEval(r, val) > 0)
+			return 1;
+		v = PlainRefBase(r);
+		if(!v)
+			return 0;
+		c = v;
+		s = t;
+	}
+	return 0;
+}
+
+static void UncondLocalWrites(void)
+{
+	VarInfo *x, *c, *gv[MAX_GUARDS], *w;
+	expr *e, *f;
+	int s, t, neg, gneg[MAX_GUARDS], ng, i, seen, len, guarded, selfRead;
+
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || G.info[s].kind != SK_STMT || e->common.kind != TRINARY_N ||
+		   (e->tri.op != ASSIGN_COND_OP && e->tri.op != ASSIGN_COND_SV_OP))
+			continue;
+		x = PlainRefBase(e->tri.arg1);
+		if(!x || x->cls != VC_LOCAL || x->nregs != 1 || (len = TypeLen(x->type)) < 1 || len > 4 ||
+		   !CondVar(e->tri.arg2, &c, &neg) || c == x || ReadsVar(e->tri.arg2, x) ||
+		   (ReadsVar(e->tri.arg3, x) && ConstAt(c, s)))
+			continue;
+		ng = 1;
+		gv[0] = c;
+		gneg[0] = neg;
+		seen = 0;
+		selfRead = ReadsVar(e->tri.arg3, x);
+		for(t = s + 1; t < G.nstmts && !seen; t++) {
+			if(G.removed[t])
+				continue;
+			if(G.info[t].kind != SK_STMT || G.stmts[t]->commonst.kind != EXPR_STMT) {
+				seen = 1;			/* control flow: give up */
+				break;
+			}
+			f = G.stmts[t]->exprst.exp;
+			if(!f)
+				continue;
+			w = NULL;
+			if(f->common.kind == BINARY_N && IsAssignOp(f->bin.op))
+				w = LValueBase(f->bin.left);
+			else if(f->common.kind == TRINARY_N && IsCondAssignOp(f->tri.op))
+				w = LValueBase(f->tri.arg1);
+			guarded = 0;
+			if(f->common.kind == TRINARY_N && IsCondAssignOp(f->tri.op) && CondVar(f->tri.arg2, &c, &neg)) {
+				for(i = 0; i < ng; i++) {
+					if(gv[i] == c && gneg[i] == neg)
+						guarded = 1;
+				}
+				if(!guarded && w == x && PlainRefBase(f->tri.arg1) == x && !ReadsVar(f->tri.arg3, x) &&
+				   c != x && ng < MAX_GUARDS) {
+					gv[ng] = c;		/* where c holds, x no longer has the value */
+					gneg[ng++] = neg;
+					guarded = 1;
+				}
+			}
+			if(!guarded) {
+				if(StmtReads(f, x)) {
+					seen = 1;
+					break;
+				}
+				if(w == x && f->common.kind == BINARY_N && f->bin.op != ASSIGN_MASKED_KV_OP &&
+				   PlainRefBase(f->bin.left) == x)
+					break;			/* assigned as a whole */
+			}
+			if(w) {
+				for(i = 0; i < ng; i++) {
+					if(gv[i] == w)
+						gv[i] = NULL;	/* the condition changes */
+				}
+			}
+			for(i = 1; selfRead && i < ng && !(gv[i] && gv[i] == gv[0] && gneg[i] != gneg[0]); i++)
+				;
+			if(selfRead && i < ng)
+				break;				/* replaced where c holds and where it does not */
+		}
+		if(seen)
+			continue;
+		G.stmts[s]->exprst.exp = (expr *) NewBinopSubNode(e->tri.op == ASSIGN_COND_OP ? ASSIGN_OP : ASSIGN_V_OP,
+														   e->tri.subop, e->tri.arg1, e->tri.arg3);
+		G.stmts[s]->exprst.exp->bin.type = e->tri.type;
+	}
+}
+
+static void CountRefs(void)
+{
+	VarInfo *v;
+	int s;
+
+	for(v = G.vars; v; v = v->next) {
+		v->defs = v->uses = v->inLoop = v->inRealLoop = 0;
+		v->first = v->last = v->lastDef = -1;
+	}
+	for(s = 0; s < G.nstmts; s++) {
+		if(!G.removed[s] && G.stmts[s]->commonst.kind == EXPR_STMT)
+			ScanExpr(G.stmts[s]->exprst.exp, s);
+	}
+}
+
+static expr *StmtExpr(int s)
+{
+	stmt *st = G.stmts[s];
+
+	if(G.removed[s] || st->commonst.kind != EXPR_STMT)
+		return NULL;
+	return st->exprst.exp;
+}
+
+/*
+ * Can "x = e;" at statement s be replaced by e at every use of x? True for literal constants and
+ * for swizzles, members and constant indexing of variables that keep their value from s on.
+ */
+static int ConstIndex(expr *e, int *idx);
+static int CastNeedsCode(expr *e);
+
+static int IsPureLeaf(expr *e, int s)
+{
+	VarInfo *y;
+	expr *li;
+	int idx;
+
+	if(!e)
+		return 0;
+	if((y = PlainRef(e)) != NULL) {
+		y = Resolve(y);
+		switch(y->cls) {
+		case VC_INPUT:
+		case VC_UNIFORM:
+			return 1;
+		case VC_LOCAL:
+			return y->lastDef < s && y->defs > 0;
+		default:
+			return 0;
+		}
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		return 1;
+	case UNARY_N:
+		if(e->un.op == SWIZZLE_Z_OP || e->un.op == NEG_OP || e->un.op == NEG_V_OP)
+			return IsPureLeaf(e->un.arg, s);
+		if(e->un.op == CAST_CS_OP || e->un.op == CAST_CV_OP)		/* conversions that are free */
+			return !CastNeedsCode(e) && IsPureLeaf(e->un.arg, s);
+		if(e->un.op == CAST_CM_OP)		/* (float3x3) m: the leading rows and columns of m */
+			return IsPureLeaf(e->un.arg, s);
+		if(e->un.op == VECTOR_V_OP) {
+			for(li = e->un.arg; li; li = li->bin.right) {
+				if(!li->bin.left || li->bin.left->common.kind != CONST_N)
+					return 0;
+			}
+			return 1;
+		}
+		return 0;
+	case BINARY_N:
+		if(e->bin.op == ARRAY_INDEX_OP) {	/* a dynamic index is reloaded into A0 at each use */
+			li = e->bin.right;
+			while(li->common.kind == UNARY_N && li->un.op == CAST_CS_OP)
+				li = li->un.arg;			/* ARL rounds the index itself (see GenAddress) */
+			return (ConstIndex(li, &idx) || IsPureLeaf(li, s)) && IsPureLeaf(e->bin.left, s);
+		}
+		return 0;
+	default:
+		return 0;
+	}
+}
+
+/* Is e a call of the dot builtin? */
+static int IsDotCall(expr *e)
+{
+	Symbol *f;
+
+	if(!e || e->common.kind != BINARY_N || e->bin.op != FUN_BUILTIN_OP || e->bin.left->common.kind != SYMB_N)
+		return 0;
+	f = e->bin.left->sym.symbol;
+	return f && f->details.fun.group == RSX_BUILTIN_GROUP && f->details.fun.index == RSX_BI_DOT;
+}
+
+/* Counts the reads of x in e that are not a direct argument of dot. */
+static int NonDotUses(expr *e, VarInfo *x)
+{
+	expr *l;
+	int n = 0;
+
+	if(!e)
+		return 0;
+	if(PlainRef(e) && Resolve(PlainRef(e)) == x)
+		return 1;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return NonDotUses(e->un.arg, x);
+	case BINARY_N:
+		if(IsDotCall(e)) {
+			for(l = e->bin.right; l; l = l->bin.right) {
+				if(!(PlainRef(l->bin.left) && Resolve(PlainRef(l->bin.left)) == x))
+					n += NonDotUses(l->bin.left, x);
+			}
+			return n;
+		}
+		return NonDotUses(e->bin.left, x) + NonDotUses(e->bin.right, x);
+	case TRINARY_N:
+		return NonDotUses(e->tri.arg1, x) + NonDotUses(e->tri.arg2, x) + NonDotUses(e->tri.arg3, x);
+	default:
+		return 0;
+	}
+}
+
+static expr *HomogeneousPart(expr *e);
+
+/* Counts the reads of x in e that are not an array index (x or a swizzle of it as the subscript). */
+static int NonIndexUses(expr *e, VarInfo *x)
+{
+	expr *i;
+
+	if(!e)
+		return 0;
+	if(PlainRef(e) && Resolve(PlainRef(e)) == x)
+		return 1;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return NonIndexUses(e->un.arg, x);
+	case BINARY_N:
+		if(e->bin.op == ARRAY_INDEX_OP) {
+			for(i = e->bin.right; i->common.kind == UNARY_N &&
+				(i->un.op == SWIZZLE_Z_OP || i->un.op == CAST_CS_OP || i->un.op == POS_OP); i = i->un.arg)
+				;
+			return NonIndexUses(e->bin.left, x) +
+				   (PlainRef(i) && Resolve(PlainRef(i)) == x ? 0 : NonIndexUses(e->bin.right, x));
+		}
+		return NonIndexUses(e->bin.left, x) + NonIndexUses(e->bin.right, x);
+	case TRINARY_N:
+		return NonIndexUses(e->tri.arg1, x) + NonIndexUses(e->tri.arg2, x) + NonIndexUses(e->tri.arg3, x);
+	default:
+		return 0;
+	}
+}
+
+/* What a conversion converts: "int4(v)" holds v in a constructor of one element. */
+static expr *CastSource(expr *c)
+{
+	expr *a = c->un.arg;
+
+	if(a->common.kind == UNARY_N && a->un.op == VECTOR_V_OP && a->un.arg && !a->un.arg->bin.right &&
+	   TypeLen(a->un.arg->bin.left->common.type) == TypeLen(a->common.type))
+		return a->un.arg->bin.left;
+	return a;
+}
+
+/*
+ * Vertex programs: "i = int4(v)" with v a pure leaf and i read only as array indices: uses of i
+ * see the conversion, which GenAddress leaves to ARL's rounding down (a floor, not the
+ * truncation: they differ only for negative indices, outside any array).
+ */
+static int IsIndexCast(VarInfo *x, expr *rhs, int s)
+{
+	int t;
+
+	if(G.fp || rhs->common.kind != UNARY_N || (rhs->un.op != CAST_CS_OP && rhs->un.op != CAST_CV_OP) ||
+	   !CastNeedsCode(rhs) || !IsPureLeaf(CastSource(rhs), s))
+		return 0;
+	for(t = 0; t < G.nstmts; t++) {
+		if(t != s && !G.removed[t] && NonIndexUses(StmtExpr(t), x))
+			return 0;
+	}
+	return 1;
+}
+
+/*
+ * "x = float4(p, 1);" (the point of mul(M, float4(p, 1))) where p is a pure leaf and x is read
+ * only by dot: uses of x see the constructor, and dot makes it DPH p, row.
+ */
+static int IsHomogeneousSubst(VarInfo *x, expr *rhs, int s)
+{
+	expr *p = HomogeneousPart(rhs), *b;
+	int t;
+
+	if(!p || !IsPureLeaf(p, s))
+		return 0;
+	/* a literal point is better built once (a uniform one is copied once, see the DPH in
+	   GenBuiltin) */
+	for(b = p; (b->common.kind == UNARY_N && b->un.op == SWIZZLE_Z_OP) ||
+			   (b->common.kind == BINARY_N && b->bin.op == ARRAY_INDEX_OP);)
+		b = b->common.kind == UNARY_N ? b->un.arg : b->bin.left;
+	if(b->common.kind == CONST_N)
+		return 0;
+	for(t = s + 1; t < G.nstmts; t++) {
+		if(NonDotUses(StmtExpr(t), x))
+			return 0;
+	}
+	return 1;
+}
+
+/*
+ * "x = y;" with x defined only here and y unchanged while x is read: x becomes an alias of y.
+ * "x = <pure leaf>;" (see IsPureLeaf): uses of x read the leaf itself.
+ * Both remove the parameter copies left by inlining.
+ */
+static int IsZeroConst(expr *e);
+
+/* e without additions of zero ("acc = 0; acc += x" unrolled starts with "acc1 = acc0 + x"). */
+static expr *SkipAddZero(expr *e)
+{
+	int n = TypeLen(e->common.type);
+
+	while(e->common.kind == BINARY_N &&
+		  (e->bin.op == ADD_OP || e->bin.op == ADD_V_OP || e->bin.op == SUB_OP || e->bin.op == SUB_V_OP)) {
+		if(IsZeroConst(e->bin.right) && TypeLen(e->bin.left->common.type) == n)
+			e = e->bin.left;
+		else if((e->bin.op == ADD_OP || e->bin.op == ADD_V_OP) && IsZeroConst(e->bin.left) &&
+				TypeLen(e->bin.right->common.type) == n)
+			e = e->bin.right;
+		else
+			break;
+	}
+	return e;
+}
+
+static const char *CompareOp(expr *e);
+
+/* References to x in e. */
+static int RefsTo(expr *e, VarInfo *x)
+{
+	VarInfo *v;
+
+	if(!e)
+		return 0;
+	if((v = PlainRef(e)) != NULL)
+		return Resolve(v) == x;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return RefsTo(e->un.arg, x);
+	case BINARY_N:
+		return RefsTo(e->bin.left, x) + RefsTo(e->bin.right, x);
+	case TRINARY_N:
+		return RefsTo(e->tri.arg1, x) + RefsTo(e->tri.arg2, x) + RefsTo(e->tri.arg3, x);
+	default:
+		return 0;
+	}
+}
+
+/* Is e x or !x (a test of x)? */
+static int IsTestOf(expr *e, VarInfo *x)
+{
+	while(e && e->common.kind == UNARY_N && (e->un.op == BNOT_OP || e->un.op == BNOT_V_OP))
+		e = e->un.arg;
+	return e && RefsTo(e, x) == 1 && PlainRef(e) && Resolve(PlainRef(e)) == x;
+}
+
+/* Is every use of x a condition: of a conditional write, a branch, a kill or "?:"? */
+static int OnlyTested(VarInfo *x)
+{
+	expr *e;
+	int s, all = 0, tests = 0;
+
+	for(s = 0; s < G.nstmts; s++) {
+		if(G.removed[s] || G.stmts[s]->commonst.kind != EXPR_STMT || !(e = G.stmts[s]->exprst.exp))
+			continue;
+		all += RefsTo(e, x);
+		if(G.info[s].kind == SK_BRANCH)
+			tests += IsTestOf(e, x);
+		else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op))
+			tests += IsTestOf(e->tri.arg2, x);
+		else if(e->common.kind == UNARY_N && e->un.op == KILL_OP)
+			tests += IsTestOf(e->un.arg, x);
+	}
+	all -= x->defs;				/* the definitions name x too */
+	return tests > 0 && all == tests;
+}
+
+/* Same value shape: float, half and fixed values all live in full-precision registers. */
+static int SameValueType(Type *a, Type *b)
+{
+	int n = TypeLen(a);
+
+	if(IsSameUnqualifiedType(a, b))
+		return 1;
+	return n > 0 && n == TypeLen(b) && IsScalar(a) == IsScalar(b) && RsxIsFloatBase(a) && RsxIsFloatBase(b);
+}
+
+static int IsOpNode(expr *e);
+
+/* Is x a direct element of a vector constructor in e? */
+static int IsCtorElement(expr *e, VarInfo *x)
+{
+	expr *l;
+	VarInfo *v;
+
+	if(!e)
+		return 0;
+	switch(e->common.kind) {
+	case UNARY_N:
+		if(e->un.op == VECTOR_V_OP) {
+			for(l = e->un.arg; l; l = l->bin.right) {
+				if((v = PlainRef(l->bin.left)) != NULL && Resolve(v) == x)
+					return 1;
+			}
+		}
+		return IsCtorElement(e->un.arg, x);
+	case BINARY_N:
+		return IsCtorElement(e->bin.left, x) || IsCtorElement(e->bin.right, x);
+	case TRINARY_N:
+		return IsCtorElement(e->tri.arg1, x) || IsCtorElement(e->tri.arg2, x) ||
+			   IsCtorElement(e->tri.arg3, x);
+	default:
+		return 0;
+	}
+}
+
+/* Do the variables e reads keep the value they have at statement s (no write from s on)? */
+static int ReadsStable(expr *e, int s)
+{
+	VarInfo *v;
+
+	if(!e)
+		return 1;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		switch(v->cls) {
+		case VC_INPUT: case VC_UNIFORM: case VC_SAMPLER:
+			return 1;
+		case VC_LOCAL:
+			return v->lastDef < s && (!v->subst || ReadsStable(v->subst, s));
+		default:
+			return 0;
+		}
+	}
+	switch(e->common.kind) {
+	case CONST_N: case SYMB_N:
+		return 1;
+	case UNARY_N:
+		return ReadsStable(e->un.arg, s);
+	case BINARY_N:
+		return ReadsStable(e->bin.left, s) && ReadsStable(e->bin.right, s);
+	case TRINARY_N:
+		return ReadsStable(e->tri.arg1, s) && ReadsStable(e->tri.arg2, s) && ReadsStable(e->tri.arg3, s);
+	default:
+		return 0;
+	}
+}
+
+/*
+ * "x = a*b + c; ... float4(x, w)": x read once, as a constructor element, with nothing between
+ * that changes what a*b + c reads. The constructor computes the expression straight into its
+ * components instead of copying x there.
+ */
+/* Does e read only inputs, uniforms and constants (no local, looking through substitutes)? */
+static int ReadsNoLocals(expr *e)
+{
+	VarInfo *v;
+
+	if(!e)
+		return 1;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(v->cls != VC_LOCAL)
+			return 1;
+		return v->subst && ReadsNoLocals(v->subst);
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		return ReadsNoLocals(e->un.arg);
+	case BINARY_N:
+		return ReadsNoLocals(e->bin.left) && ReadsNoLocals(e->bin.right);
+	case TRINARY_N:
+		return ReadsNoLocals(e->tri.arg1) && ReadsNoLocals(e->tri.arg2) && ReadsNoLocals(e->tri.arg3);
+	default:
+		return 1;
+	}
+}
+
+/* The reads of x in e: their number; *run: the most consecutive elements of one constructor. */
+static int CtorReads(expr *e, VarInfo *x, int *run)
+{
+	expr *l;
+	VarInfo *v;
+	int n, k;
+
+	if(!e)
+		return 0;
+	if((v = PlainRef(e)) != NULL)
+		return Resolve(v) == x;
+	switch(e->common.kind) {
+	case UNARY_N:
+		if(e->un.op == VECTOR_V_OP) {
+			for(l = e->un.arg, n = k = 0; l; l = l->bin.right) {
+				if((v = PlainRef(l->bin.left)) != NULL && Resolve(v) == x) {
+					n++;
+					if(++k > *run)
+						*run = k;
+				} else {
+					n += CtorReads(l->bin.left, x, run);
+					k = 0;
+				}
+			}
+			return n;
+		}
+		return CtorReads(e->un.arg, x, run);
+	case BINARY_N:
+		return CtorReads(e->bin.left, x, run) + CtorReads(e->bin.right, x, run);
+	case TRINARY_N:
+		return CtorReads(e->tri.arg1, x, run) + CtorReads(e->tri.arg2, x, run) + CtorReads(e->tri.arg3, x, run);
+	default:
+		return 0;
+	}
+}
+
+static int ForwardIntoCtor(VarInfo *x, expr *rhs, int s)
+{
+	int t, u = x->last, run = 0;
+
+	/* "float4(l, l, l, 1)": a scalar read only as consecutive elements of one constructor is
+	   computed once into all of them */
+	if(x->uses > 1 && !(TypeLen(x->type) == 1 && u > s && CtorReads(StmtExpr(u), x, &run) == x->uses &&
+						run == x->uses))
+		return 0;
+	if(x->uses < 1 || x->inLoop || u <= s || !IsOpNode(rhs) || TypeLen(rhs->common.type) < 1 ||
+	   G.info[u].depth > 0 || !IsCtorElement(StmtExpr(u), x) || !ReadsStable(rhs, s))
+		return 0;
+	for(t = s + 1; t < u; t++) {
+		if(G.info[t].kind != SK_STMT || G.info[t].depth > 0)
+			return 0;
+	}
+	return 1;
+}
+
+/*
+ * A value read once, by a statement that is generated, is computed there if it reads no local
+ * (so nothing else lives longer): 16 texture lookups summed need not all be held at once. Runs
+ * after the copies are resolved, so "read once" counts the reads through them.
+ */
+static int IsBuiltinCall(expr *e, int index, expr **a0, expr **a1);
+
+/* A texture lookup: its instruction is the same whatever precision its value is kept in. */
+static int IsTexLookup(expr *e)
+{
+	expr *a0, *a1;
+
+	return e->common.kind == BINARY_N &&
+		   (IsBuiltinCall(e, RSX_BI_TEX, &a0, &a1) || IsBuiltinCall(e, RSX_BI_TEXPROJ, &a0, &a1) ||
+			IsBuiltinCall(e, RSX_BI_TEXLOD, &a0, &a1) || IsBuiltinCall(e, RSX_BI_TEXBIAS, &a0, &a1));
+}
+
+static int ScaleCode(float k);
+static int SatFoldable(expr *e);
+static int ConstEval(expr *e, float *val);
+
+/* Is k the product of two output scales (16: 2 and 8)? The first in *first (when not NULL). */
+static int SplitScale2(float k, float *first)
+{
+	static const float parts[] = { 2.0f, 4.0f, 8.0f, 0.5f, 0.25f, 0.125f };
+	int p;
+
+	for(p = 0; p < 6; p++)
+		if(ScaleCode(k / parts[p])) {
+			if(first)
+				*first = parts[p];
+			return 1;
+		}
+	return 0;
+}
+
+static int SplitScale(float k)
+{
+	return SplitScale2(k, NULL);
+}
+
+/* Is e a constant, all its elements the same (into v[0])? */
+static int SameConstElems(expr *e, float *v)
+{
+	int n = ConstEval(e, v), i;
+
+	for(i = 1; i < n && v[i] == v[0]; i++)
+		;
+	return n >= 1 && i == n;
+}
+
+/* Does e contain "k * x", "x * k" or "x / k" with k a power of two an output scale gives (1), or
+   two do (2: for a product, one on each factor)? */
+static int ScaledUse(expr *e, VarInfo *x)
+{
+	float v[4];
+	int i, isDiv;
+
+	if(!e)
+		return 0;
+	if(PlainRef(e))
+		return Resolve(PlainRef(e))->subst ? ScaledUse(Resolve(PlainRef(e))->subst, x) : 0;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return ScaledUse(e->un.arg, x);
+	case BINARY_N:
+		isDiv = e->bin.op == DIV_OP || e->bin.op == DIV_V_OP || e->bin.op == DIV_SV_OP || e->bin.op == DIV_VS_OP;
+		if(isDiv || e->bin.op == MUL_OP || e->bin.op == MUL_V_OP || e->bin.op == MUL_SV_OP || e->bin.op == MUL_VS_OP) {
+			for(i = 0; i < (isDiv ? 1 : 2); i++) {
+				expr *a = i ? e->bin.right : e->bin.left, *k = i ? e->bin.left : e->bin.right;
+				VarInfo *v1 = PlainRef(a);
+
+				if(!v1 || Resolve(v1) != x || !SameConstElems(k, v) || v[0] == 0.0f)
+					continue;
+				if(ScaleCode(isDiv ? 1.0f / v[0] : v[0]))
+					return 1;
+				if(SplitScale(isDiv ? 1.0f / v[0] : v[0]))
+					return 2;
+			}
+		}
+		return (i = ScaledUse(e->bin.left, x)) ? i : ScaledUse(e->bin.right, x);
+	case TRINARY_N:
+		return (i = ScaledUse(e->tri.arg1, x)) ? i : (i = ScaledUse(e->tri.arg2, x)) ? i : ScaledUse(e->tri.arg3, x);
+	default:
+		return 0;
+	}
+}
+
+/* Does e contain "x + y", "y + x", "x - y" or "y - x" (with x a product, one MAD)? */
+static int AddendUse(expr *e, VarInfo *x)
+{
+	VarInfo *v1;
+	int i;
+
+	if(!e)
+		return 0;
+	if(PlainRef(e))
+		return Resolve(PlainRef(e))->subst ? AddendUse(Resolve(PlainRef(e))->subst, x) : 0;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return AddendUse(e->un.arg, x);
+	case BINARY_N:
+		if(e->bin.op == ADD_OP || e->bin.op == ADD_V_OP || e->bin.op == ADD_SV_OP || e->bin.op == ADD_VS_OP ||
+		   e->bin.op == SUB_OP || e->bin.op == SUB_V_OP || e->bin.op == SUB_SV_OP || e->bin.op == SUB_VS_OP) {
+			for(i = 0; i < 2; i++) {
+				v1 = PlainRef(i ? e->bin.right : e->bin.left);
+				if(v1 && Resolve(v1) == x &&
+				   TypeLen((i ? e->bin.right : e->bin.left)->common.type) == TypeLen(e->common.type))
+					return 1;
+			}
+		}
+		return AddendUse(e->bin.left, x) || AddendUse(e->bin.right, x);
+	case TRINARY_N:
+		return AddendUse(e->tri.arg1, x) || AddendUse(e->tri.arg2, x) || AddendUse(e->tri.arg3, x);
+	default:
+		return 0;
+	}
+}
+
+static int IsMulNode(expr *e);
+static expr *UnsubstOnce(expr *e);
+
+/* Is statement e "y = x.xxxx", scalar x broadcast to all of y (an operation writes its scalar
+   result to every component it is asked for: "DP3 o[7], ...")? */
+static int BroadcastUse(expr *e, VarInfo *x)
+{
+	expr *r;
+	int mask, n, i;
+
+	if(!e || e->common.kind != BINARY_N || (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) ||
+	   TypeLen(x->type) != 1)
+		return 0;
+	r = UnsubstOnce(e->bin.right);		/* also through copies: "$vout.M = o" with "o = x.xxxx" */
+	if(!r || r->common.kind != UNARY_N || r->un.op != SWIZZLE_Z_OP || Resolve(PlainRef(r->un.arg)) != x)
+		return 0;
+	mask = SUBOP_GET_MASK(r->un.subop);
+	n = TypeLen(r->common.type);
+	for(i = 0; i < n && ((mask >> (2 * i)) & 3) == 0; i++)
+		;
+	return n > 1 && i == n;
+}
+
+static expr *FreeCastArg(expr *e);
+
+/* Is e, stored in a half, a lookup, perhaps converted without code and some of its components
+   ("half3 n = tex2D(s, t).xyz")? Read where it is used instead, the instruction reading it at
+   half precision converts it ("TEX R0; MADH H0, R0, ...", as the reference compiler), with no
+   MOVH to store it. (Not an operation: computed where it is read, it would lose the precision
+   of the half it is stored in, and its H register.) */
+static int HalfOfLookup(VarInfo *x, expr *e)
+{
+	expr *a;
+
+	if(!IsTypeBase(x->type, TYPE_BASE_HALF))
+		return 0;
+	for(;;) {
+		if(e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP)
+			e = e->un.arg;
+		else if((a = FreeCastArg(e)) != e)
+			e = a;
+		else
+			break;
+	}
+	return IsTexLookup(e);
+}
+
+static void SinkSingleUses(void)
+{
+	VarInfo *x;
+	expr *e, *rhs;
+	int s, t, u;
+
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || G.removed[s] || e->common.kind != BINARY_N || G.info[s].depth > 0 ||
+		   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP && e->bin.op != ASSIGN_GEN_OP))
+			continue;
+		x = PlainRef(e->bin.left);
+		rhs = e->bin.right;
+		if(!x || x->alias || x->subst || x->cls != VC_LOCAL || x->defs != 1 || x->uses != 1 || x->inLoop)
+			continue;
+		u = x->last;
+		if(!G.fp && !BroadcastUse(StmtExpr(x->last), x) &&
+		   (rhs->common.kind != UNARY_N || rhs->un.op != VECTOR_V_OP || !StmtExpr(x->last) ||
+			(StmtExpr(x->last)->common.kind == BINARY_N && IsAssignOp(StmtExpr(x->last)->bin.op) &&
+			 PlainRef(StmtExpr(x->last)->bin.right))))
+			continue;			/* vertex programs: only vectors built where they are read, not
+								   copied (built in place, ForwardOutputs); a scalar computed
+								   into all of what it is broadcast to */
+		if(u <= s || G.removed[u] || G.info[u].depth > 0 || TypeLen(rhs->common.type) < 1)
+			continue;
+		if(!(IsOpNode(rhs) && (IsSameUnqualifiedType(x->type, rhs->common.type) ||
+							   (SameValueType(x->type, rhs->common.type) && IsTexLookup(rhs)))) &&
+		   !(G.fp && HalfOfLookup(x, rhs) && SameValueType(x->type, rhs->common.type)))
+			continue;
+		if(!ReadsNoLocals(rhs)) {
+			/* "r = reflect(i, n); d = 0.25 * r": computed there, with an output scale; "p = a * b;
+			   d = c + p": a MAD there; a vertex program's vector built where it is read (perhaps
+			   not at all, GenSparseOperand). Only if no statement on the way writes what it
+			   reads. */
+			expr *eu = StmtExpr(u), *et;
+			VarInfo *w;
+
+			if(!eu || G.info[u].kind != SK_STMT || !IsSameUnqualifiedType(x->type, rhs->common.type) ||
+			   eu->common.kind != BINARY_N || !IsAssignOp(eu->bin.op) ||
+			   !((SatFoldable(rhs) && (ScaledUse(eu, x) == 1 || (ScaledUse(eu, x) == 2 && IsMulNode(rhs)))) ||
+				 (IsMulNode(rhs) && AddendUse(eu, x)) ||
+				 (!G.fp && BroadcastUse(eu, x)) ||
+				 (!G.fp && rhs->common.kind == UNARY_N && rhs->un.op == VECTOR_V_OP)))
+				continue;
+			for(t = s + 1; t <= u; t++) {
+				if(G.removed[t])
+					continue;
+				et = StmtExpr(t);
+				if(!et || G.info[t].kind != SK_STMT || G.info[t].depth > 0 || et->common.kind != BINARY_N ||
+				   !IsAssignOp(et->bin.op) || !(w = Resolve(LValueBase(et->bin.left))) || ReadsVar(rhs, w))
+					break;
+			}
+			if(t <= u)
+				continue;
+		}
+		for(t = s + 1; t < u && G.info[t].kind == SK_STMT && G.info[t].depth == 0; t++)
+			;
+		if(t < u)
+			continue;
+		x->subst = rhs;
+		x->sunk = 1;
+		G.removed[s] = 1;
+	}
+}
+
+static int ConstEval(expr *e, float *val);
+
+static VarInfo *WrittenComps(expr *e, int *mask);
+static void NoteReads(expr *e, int comps);
+
+/* The components of x that statement e writes unconditionally (0: none, or not only x). */
+static int AssignedComps(expr *e, VarInfo *x)
+{
+	VarInfo *v;
+	int mask;
+
+	if(!e || e->common.kind != BINARY_N || !IsAssignOp(e->bin.op) || e->bin.op == ASSIGN_COND_OP)
+		return 0;
+	if((v = PlainRef(e->bin.left)) != NULL)
+		return Resolve(v) == x && e->bin.op != ASSIGN_MASKED_KV_OP ? (1 << TypeLen(x->type)) - 1 :
+			   Resolve(v) == x ? SUBOP_GET_MASK(e->bin.subop) : 0;
+	return (v = WrittenComps(e, &mask)) != NULL && v == x ? mask : 0;
+}
+
+/*
+ * Vertex programs: "x = float4(a, b, c, 1)" with x assigned only there and read only by dot (the
+ * point of mul(M, x)): the dots become DPH x.xyz (GenBuiltin), and x.w is not written.
+ */
+static expr *Unsubst(expr *e);
+
+static void MarkHomogeneousPoints(void)
+{
+	VarInfo *x;
+	expr *e, *c, *l, *last;
+	float val[4];
+	int s, t, n;
+
+	for(s = 0; !G.fp && s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || G.removed[s] || G.info[s].kind != SK_STMT || e->common.kind != BINARY_N ||
+		   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) || !(x = PlainRef(e->bin.left)))
+			continue;
+		x = Resolve(x);
+		if(x->cls != VC_LOCAL || x->subst || x->alias || x->defs != 1 || TypeLen(x->type) != 4)
+			continue;
+		c = Unsubst(e->bin.right);
+		if(c->common.kind != UNARY_N || c->un.op != VECTOR_V_OP)
+			continue;
+		for(l = c->un.arg, n = 0, last = NULL; l; l = l->bin.right) {
+			last = l->bin.left;
+			n += TypeLen(last->common.type);
+		}
+		if(n != 4 || !last || TypeLen(last->common.type) != 1 || ConstEval(last, val) != 1 || val[0] != 1.0f)
+			continue;
+		for(t = 0; t < G.nstmts; t++) {
+			if(t != s && !G.removed[t] && NonDotUses(StmtExpr(t), x))
+				break;
+		}
+		x->homPoint = t == G.nstmts;
+	}
+}
+
+/*
+ * "c = a * b + d; c.a = 1.0": the first statement's w is overwritten before anything reads it,
+ * so it need not be computed. Records, per assignment to a local, the components a later
+ * unconditional write replaces before any read (a straight run of statements only).
+ */
+static void FindOverwrittenComps(void)
+{
+	VarInfo *x, *v;
+	expr *e, *et;
+	int s, t, pending, dead, r, w;
+
+	MarkHomogeneousPoints();
+	for(v = G.vars; v; v = v->next)
+		v->readMask = 0;
+	for(s = 0; s < G.nstmts; s++) {
+		if(!G.removed[s])
+			NoteReads(StmtExpr(s), 0xf);
+	}
+	for(v = G.vars; v; v = v->next)
+		v->allReads = v->readMask;
+	for(s = 0; s < G.nstmts; s++) {
+		G.info[s].deadComps = 0;
+		e = StmtExpr(s);
+		if(!e || G.removed[s] || G.info[s].kind != SK_STMT || e->common.kind != BINARY_N ||
+		   !IsAssignOp(e->bin.op) || !(x = Resolve(LValueBase(e->bin.left))) || x->cls != VC_LOCAL ||
+		   TypeLen(x->type) < 2 || !(pending = AssignedComps(e, x)))
+			continue;
+		/* components nothing reads ("half4 c = ...; ... c.rgb" only) */
+		dead = pending & ~x->allReads;
+		pending &= x->allReads;
+		if(G.info[s].depth > 0)
+			pending = 0;
+		for(t = s + 1; t < G.nstmts && pending; t++) {
+			if(G.removed[t])
+				continue;
+			if(G.info[t].kind != SK_STMT || G.info[t].depth > 0)
+				break;
+			et = StmtExpr(t);
+			for(v = G.vars; v; v = v->next)
+				v->readMask = 0;
+			NoteReads(et, 0xf);
+			r = x->readMask;
+			pending &= ~r;
+			w = AssignedComps(et, x);
+			dead |= pending & w;
+			pending &= ~w;
+		}
+		if(dead == AssignedComps(e, x))
+			continue;			/* all of it: RemoveDeadStores' business */
+		G.info[s].deadComps = dead;
+	}
+}
+
+/* Replaces "v * x" and "x * v" in e by "v / y" (y itself: a copy would lose the version
+   RenameVersions gave the reference). */
+static void MulToDiv(expr *e, VarInfo *x, expr *y)
+{
+	VarInfo *v;
+	expr *t;
+	int i;
+
+	if(!e)
+		return;
+	switch(e->common.kind) {
+	case UNARY_N:
+		MulToDiv(e->un.arg, x, y);
+		return;
+	case BINARY_N:
+		if(e->bin.op == MUL_OP || e->bin.op == MUL_VS_OP || e->bin.op == MUL_SV_OP) {
+			for(i = 0; i < 2; i++) {
+				v = PlainRef(i ? e->bin.right : e->bin.left);
+				if(!v || Resolve(v) != x || (e->bin.op == MUL_VS_OP && !i) || (e->bin.op == MUL_SV_OP && i))
+					continue;
+				if(i == 0) {			/* x * v: v / y */
+					t = e->bin.left;
+					e->bin.left = e->bin.right;
+					e->bin.right = t;
+				}
+				e->bin.op = e->bin.op == MUL_OP ? DIV_OP : DIV_VS_OP;
+				e->bin.right = y;
+				MulToDiv(e->bin.left, x, y);
+				return;
+			}
+		}
+		MulToDiv(e->bin.left, x, y);
+		MulToDiv(e->bin.right, x, y);
+		return;
+	case TRINARY_N:
+		MulToDiv(e->tri.arg1, x, y);
+		MulToDiv(e->tri.arg2, x, y);
+		MulToDiv(e->tri.arg3, x, y);
+		return;
+	default:
+		return;
+	}
+}
+
+/*
+ * "r = 1.0 / s; c = v * r; w = r" (fragment programs): "c = v / s" is one DIV, and r is read
+ * once less, maybe only where it can be computed into its destination.
+ */
+static void RcpToDiv(void)
+{
+	VarInfo *x, *y;
+	expr *e, *rhs;
+	float val[4];
+	int s, t, n, i;
+
+	CountRefs();
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || G.removed[s] || G.info[s].kind != SK_STMT || e->common.kind != BINARY_N ||
+		   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP))
+			continue;
+		x = PlainRef(e->bin.left);
+		rhs = e->bin.right;
+		if(!x || x->alias || x->subst || x->cls != VC_LOCAL || x->defs != 1 || x->inLoop ||
+		   TypeLen(x->type) != 1 || rhs->common.kind != BINARY_N || rhs->bin.op != DIV_OP ||
+		   (n = ConstEval(rhs->bin.left, val)) < 1 || !(y = PlainRef(rhs->bin.right)) ||
+		   !ReadsStable(rhs->bin.right, s))
+			continue;
+		for(i = 0; i < n && val[i] == 1.0f; i++)
+			;
+		if(i < n || Resolve(y)->cls == VC_LOCAL && Resolve(y)->inLoop)
+			continue;
+		for(t = s + 1; t < G.nstmts; t++) {
+			if(!G.removed[t])
+				MulToDiv(StmtExpr(t), x, rhs->bin.right);
+		}
+	}
+}
+
+/* Does e assign to v anywhere, also inside its operands? */
+static int Assigns(expr *e, VarInfo *v)
+{
+	if(!e)
+		return 0;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return Assigns(e->un.arg, v);
+	case BINARY_N:
+		if(IsAssignOp(e->bin.op) && Resolve(LValueBase(e->bin.left)) == v)
+			return 1;
+		return Assigns(e->bin.left, v) || Assigns(e->bin.right, v);
+	case TRINARY_N:
+		if(IsCondAssignOp(e->tri.op) && Resolve(LValueBase(e->tri.arg1)) == v)
+			return 1;
+		return Assigns(e->tri.arg1, v) || Assigns(e->tri.arg2, v) || Assigns(e->tri.arg3, v);
+	default:
+		return 0;
+	}
+}
+
+/* Is v assigned by a statement from..to? */
+static int AssignedIn(VarInfo *v, int from, int to)
+{
+	int s;
+
+	for(s = from; s <= to; s++) {
+		if(Assigns(StmtExpr(s), v))
+			return 1;
+	}
+	return 0;
+}
+
+static void PropagateCopies(void)
+{
+	VarInfo *x, *y;
+	expr *e;
+	int s;
+
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || e->common.kind != BINARY_N || G.info[s].depth > 0)	/* values change per iteration */
+			continue;
+		if(e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP && e->bin.op != ASSIGN_GEN_OP)
+			continue;
+		x = PlainRef(e->bin.left);
+		if(!x || x->alias || x->subst || x->cls != VC_LOCAL || x->defs != 1)
+			continue;
+		y = Resolve(PlainRef(SkipAddZero(e->bin.right)));
+		if(!y && CompareOp(e->bin.right) && IsPureLeaf(e->bin.right->bin.left, s) &&
+		   IsPureLeaf(e->bin.right->bin.right, s) && OnlyTested(x)) {
+			/* "c = a > b" only tested: each test compares again, "a > 0" as MOVC a with GT */
+			x->subst = e->bin.right;
+			G.removed[s] = 1;
+			continue;
+		}
+		if(!y) {
+			float kv[4];
+
+			if((IsPureLeaf(e->bin.right, s) || IsHomogeneousSubst(x, e->bin.right, s) || IsIndexCast(x, e->bin.right, s) ||
+				(TypeLen(x->type) >= 1 && ConstEval(e->bin.right, kv) == TypeLen(e->bin.right->common.type)) ||
+				ForwardIntoCtor(x, e->bin.right, s)) &&
+			   SameValueType(x->type, e->bin.right->common.type)) {
+				x->subst = e->bin.right;
+				G.removed[s] = 1;
+			}
+			continue;
+		}
+		if(x == y || y->cls == VC_OUTPUT || y->cls == VC_UNSUPPORTED)
+			continue;
+		if(!SameValueType(x->type, y->type))
+			continue;
+		/* y must keep the value while x is read: written again only after x's last read (a loop
+		   unrolled into copies of its body reuses its locals) */
+		if(y->cls == VC_LOCAL && y->lastDef > s && (x->last < 0 || AssignedIn(y, s + 1, x->last)))
+			continue;
+		x->alias = y;
+		G.removed[s] = 1;
+	}
+}
+
+static int ConstValues(expr *e, float *val);
+
+/* The value of a scalar condition made of literals, substituted variables, !, &&, || and
+   comparisons; 0 if it is not constant. */
+static int ConstCond(expr *e, float *val)
+{
+	VarInfo *v;
+	float a, b;
+
+	if(!e || TypeLen(e->common.type) != 1)
+		return 0;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		return v->subst && ConstCond(v->subst, val);
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		return ConstValues(e, val) == 1;
+	case UNARY_N:
+		if(e->un.op != BNOT_OP || !ConstCond(e->un.arg, &a))
+			return 0;
+		*val = a == 0.0f;
+		return 1;
+	case BINARY_N:
+		if(!ConstCond(e->bin.left, &a) || !ConstCond(e->bin.right, &b))
+			return 0;
+		switch(e->bin.op) {
+		case BAND_OP: *val = a != 0.0f && b != 0.0f; return 1;
+		case BOR_OP: *val = a != 0.0f || b != 0.0f; return 1;
+		case EQ_OP: *val = a == b; return 1;
+		case NE_OP: *val = a != b; return 1;
+		case LT_OP: *val = a < b; return 1;
+		case GT_OP: *val = a > b; return 1;
+		case LE_OP: *val = a <= b; return 1;
+		case GE_OP: *val = a >= b; return 1;
+		default: return 0;
+		}
+	default:
+		return 0;
+	}
+}
+
+/* Conditional writes under a constant condition: dropped, or made plain writes. */
+/* "b ? x : y" with b known (a constant, or a local only assigned one) becomes x or y. */
+static void FoldCondExprs(expr **pe)
+{
+	expr *e = *pe;
+	float c;
+
+	if(!e)
+		return;
+	switch(e->common.kind) {
+	case UNARY_N:
+		FoldCondExprs(&e->un.arg);
+		return;
+	case BINARY_N:
+		FoldCondExprs(&e->bin.left);
+		FoldCondExprs(&e->bin.right);
+		return;
+	case TRINARY_N:
+		if((e->tri.op == COND_OP || e->tri.op == COND_SV_OP) && ConstCond(e->tri.arg1, &c)) {
+			*pe = c != 0.0f ? e->tri.arg2 : e->tri.arg3;
+			FoldCondExprs(pe);
+			return;
+		}
+		FoldCondExprs(&e->tri.arg1);
+		FoldCondExprs(&e->tri.arg2);
+		FoldCondExprs(&e->tri.arg3);
+		return;
+	default:
+		return;
+	}
+}
+
+static int IsBuiltinCall(expr *e, int index, expr **a0, expr **a1);
+static int foldedZero;			/* FoldConstExprs folded a product with 0 */
+
+/* Does e evaluate to a constant whose components are all 0 (see ConstEval)? */
+static int IsZeroValue(expr *e)
+{
+	float v[4];
+	int n, i;
+
+	if((n = ConstEval(e, v)) < 1)
+		return 0;
+	for(i = 0; i < n && v[i] == 0.0f; i++)
+		;
+	return i == n;
+}
+
+/* A constant node holding val (n components) in e's type. */
+static expr *ConstNodeOf(expr *e, float *val, int n)
+{
+	int base = GetBase(e->common.type);
+
+	if(n == 1 && IsScalar(e->common.type))
+		return (expr *) NewFConstNode(FCONST_OP, val[0], base);
+	return (expr *) NewFConstNodeV(FCONST_V_OP, val, n, base);
+}
+
+static int IsAddSub(expr *e, int *sub)
+{
+	if(e->common.kind != BINARY_N)
+		return 0;
+	switch(e->bin.op) {
+	case ADD_OP: case ADD_V_OP: case ADD_SV_OP: case ADD_VS_OP:
+		*sub = 0;
+		return 1;
+	case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP:
+		*sub = 1;
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static int IsMul(expr *e)
+{
+	return e->common.kind == BINARY_N &&
+		   (e->bin.op == MUL_OP || e->bin.op == MUL_V_OP || e->bin.op == MUL_SV_OP || e->bin.op == MUL_VS_OP);
+}
+
+/*
+ * One side of e (+, -, *) a constant k, the other x: *x, k (n components, a scalar repeated) and
+ * the sign of x (-1 for "k - x"). 0 if neither side is constant, or both are.
+ */
+static int SplitConstSide(expr *e, int n, expr **x, float *k, int *sx)
+{
+	float v[4];
+	int nv, i, sub = 0;
+
+	if(!IsAddSub(e, &sub) && !IsMul(e))
+		return 0;
+	if((nv = ConstEval(e->bin.right, v)) > 0 && !ConstEval(e->bin.left, k)) {
+		*x = e->bin.left;
+		*sx = 1;
+		for(i = 0; i < n; i++)
+			k[i] = sub ? -v[nv == 1 ? 0 : i] : v[nv == 1 ? 0 : i];
+	} else if((nv = ConstEval(e->bin.left, v)) > 0 && !ConstEval(e->bin.right, k)) {
+		*x = e->bin.right;
+		*sx = sub ? -1 : 1;
+		for(i = 0; i < n; i++)
+			k[i] = v[nv == 1 ? 0 : i];
+	} else {
+		return 0;
+	}
+	if(nv != 1 && nv != n)
+		return 0;
+	return 1;
+}
+
+/* The value a vector constructor rebuilds from its elements in order, "half2(uv.x, uv.y)" is uv
+   (of the constructor's type); NULL if it builds anything else. */
+static expr *WholeOfElements(expr *e)
+{
+	expr *li, *a, *v = NULL;
+	int n = TypeLen(e->common.type), i = 0, mask, len, k;
+
+	for(li = e->un.arg; li; li = li->bin.right) {
+		if(li->common.kind != BINARY_N || li->bin.op != EXPR_LIST_OP)
+			return NULL;
+		a = li->bin.left;
+		if(!a || a->common.kind != UNARY_N || a->un.op != SWIZZLE_Z_OP)
+			return NULL;
+		mask = SUBOP_GET_MASK(a->un.subop);
+		len = TypeLen(a->common.type);
+		for(k = 0; k < len; k++)
+			if(((mask >> (2 * k)) & 3) != i + k)
+				return NULL;
+		i += len;
+		if(!v) {
+			v = a->un.arg;
+			if(!PlainRefBase(v))
+				return NULL;
+		} else if(PlainRefBase(a->un.arg) != PlainRefBase(v) || PlainRef(a->un.arg) != PlainRef(v))
+			return NULL;
+	}
+	if(!v || i != n || TypeLen(v->common.type) != n || GetBase(v->common.type) != GetBase(e->common.type) ||
+	   !IsVector(v->common.type, &k))
+		return NULL;
+	return v;
+}
+
+/*
+ * "(1 - f) * a" (or "a * (1 - f)"), a a variable, as "a - f * a": one MAD ("MAD -f, a, a") where
+ * the sum it is in adds another product, a lerp written out ("(1 - f) * a + f * b"), as the
+ * reference compiler computes it. (Not otherwise: scaled again or added to a sum, the subtraction
+ * would not join the instruction after it.)
+ */
+static void OneMinusTimes(expr **pe, int n)
+{
+	expr *e = *pe, *a, *y, *f, *m;
+	float one[4], k[4];
+	int i, j, sub, nk, nf, base = GetBase(e->common.type);
+
+	if(!IsMul(e) || TypeLen(e->common.type) != n)
+		return;
+	for(i = 0; i < 2; i++) {
+		a = i ? e->bin.left : e->bin.right;
+		y = i ? e->bin.right : e->bin.left;
+		if(!IsAddSub(y, &sub) || !sub || TypeLen(a->common.type) != n ||
+		   !(PlainRef(a) || (a->common.kind == UNARY_N && a->un.op == SWIZZLE_Z_OP && PlainRef(a->un.arg))) ||
+		   (nk = ConstEval(y->bin.left, one)) < 1 || ConstEval(y->bin.right, k))
+			continue;
+		for(j = 0; j < nk && one[j] == 1.0f; j++)
+			;
+		f = y->bin.right;
+		nf = TypeLen(f->common.type);
+		if(j < nk || (nf != n && nf != 1))
+			continue;
+		m = (expr *) NewBinopSubNode(n == 1 ? MUL_OP : nf == 1 ? MUL_SV_OP : MUL_V_OP,
+									 n == 1 ? SUBOP_S(base) : SUBOP_V(n, base), f, a);
+		m->bin.type = e->common.type;
+		*pe = (expr *) NewBinopSubNode(n == 1 ? SUB_OP : SUB_V_OP, n == 1 ? SUBOP_S(base) : SUBOP_V(n, base), a, m);
+		(*pe)->bin.type = e->common.type;
+		return;
+	}
+}
+
+static int foldStmt = -1, foldDef;		/* FoldConstExprs: the statement folded; one it read through */
+
+/* Does e compute the same at statement t as at statement s < t: reads only inputs, uniforms,
+   samplers and locals written once, before s, and assigns nothing? */
+static int SameValueLater(expr *e, int s)
+{
+	VarInfo *y;
+	expr *li;
+
+	if(!e)
+		return 1;
+	if((y = PlainRef(e)) != NULL) {
+		y = Resolve(y);
+		return y->cls == VC_INPUT || y->cls == VC_UNIFORM || y->cls == VC_SAMPLER ||
+			   (y->cls == VC_LOCAL && y->defs == 1 && y->lastDef < s);
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		return 1;
+	case UNARY_N:
+		return SameValueLater(e->un.arg, s);
+	case BINARY_N:
+		if(IsAssignOp(e->bin.op) || e->bin.op == ARRAY_INDEX_OP || e->bin.op == MEMBER_SELECTOR_OP)
+			return 0;
+		if(e->bin.op == FUN_CALL_OP || e->bin.op == FUN_BUILTIN_OP) {
+			for(li = e->bin.right; li; li = li->bin.right)
+				if(li->common.kind != BINARY_N || (li->bin.op != EXPR_LIST_OP && li->bin.op != FUN_ARG_OP) ||
+				   !SameValueLater(li->bin.left, s))
+					return 0;
+			return 1;
+		}
+		return SameValueLater(e->bin.left, s) && SameValueLater(e->bin.right, s);
+	case TRINARY_N:
+		return !IsCondAssignOp(e->tri.op) && SameValueLater(e->tri.arg1, s) && SameValueLater(e->tri.arg2, s) &&
+			SameValueLater(e->tri.arg3, s);
+	default:
+		return 0;
+	}
+}
+
+/* The expression a reference to a local read once stands for, where folding may see through it
+   ("v = a * 32; ... 0.5 * v"): copy propagation substituted it, or the local is assigned once by
+   an earlier statement of the straight run of foldStmt (foldDef then names it). */
+static int ConstScalar(expr *e, float *val);
+static int SameVector(expr *a, expr *b);
+
+/* A scalar for every element of a vector: a cast of a scalar, or a swizzle of one (".xxxx"). */
+static int IsBroadcast(expr *e)
+{
+	return e->common.kind == UNARY_N && (e->un.op == CAST_CS_OP || e->un.op == SWIZZLE_Z_OP) &&
+		   TypeLen(e->un.arg->common.type) == 1 && TypeLen(e->common.type) > 1;
+}
+
+static expr *SubstOnce(expr *e)
+{
+	VarInfo *v = PlainRef(e);
+	expr *d;
+	int k;
+
+	foldDef = -1;
+	if(v && v->alias && v->uses == 1)
+		v = Resolve(v);		/* through a copy read once (its reads count those of the copy) */
+	if(!v || v->uses != 1 || v->defs != 1 || v->inLoop || v->alias || v->cls != VC_LOCAL)
+		return e;
+	if(v->subst)
+		return TypeLen(v->subst->common.type) == TypeLen(e->common.type) ? v->subst : e;
+	if(foldStmt < 0 || v->lastDef < 0 || v->lastDef >= foldStmt || G.removed[v->lastDef])
+		return e;
+	for(k = v->lastDef; k <= foldStmt; k++)
+		if(G.info[k].kind != SK_STMT || G.info[k].depth != 0)
+			return e;
+	d = StmtExpr(v->lastDef);
+	if(!d || d->common.kind != BINARY_N || (d->bin.op != ASSIGN_OP && d->bin.op != ASSIGN_V_OP) ||
+	   !PlainRef(d->bin.left) || Resolve(PlainRef(d->bin.left)) != v || TypeLen(d->bin.right->common.type) != TypeLen(e->common.type) ||
+	   !SameValueLater(d->bin.right, v->lastDef))
+		return e;
+	foldDef = v->lastDef;
+	return d->bin.right;
+}
+
+/*
+ * Folds the constant parts of e: an operation on constants (literals, and locals copy
+ * propagation found to hold one, "z * two") becomes its value, and a constant added to a sum
+ * with a constant ("(x + 4) + 2"), or a product scaled again ("(x * 3) * 2"), combines the two,
+ * as the reference compiler does.
+ */
+/* The v e normalizes, written "rsqrt(dot(v, v)) * v" (the library's normalize) or normalize(v)
+   (the half one), or NULL. */
+static expr *NormalizedOf(expr *e)
+{
+	expr *r, *v, *dt, *x, *u0, *u1;
+	VarInfo *p0, *p1, *pv;
+	int k;
+
+	if(e->common.kind != BINARY_N)
+		return NULL;
+	if(IsBuiltinCall(e, RSX_BI_NORMALIZE, &v, &x))
+		return v && !x ? v : NULL;
+	if(!IsMul(e))
+		return NULL;
+	for(k = 0; k < 2; k++) {
+		r = k ? e->bin.left : e->bin.right;
+		v = k ? e->bin.right : e->bin.left;
+		if(TypeLen(r->common.type) != 1 || !IsBuiltinCall(r, RSX_BI_RSQRT, &dt, &x) || x ||
+		   !IsBuiltinCall(dt, RSX_BI_DOT, &u0, &u1) || !u0 || !u1)
+			continue;
+		p0 = PlainRef(u0);
+		p1 = PlainRef(u1);
+		pv = PlainRef(v);
+		if(p0 && p1 && pv && Resolve(p0) == Resolve(p1) && Resolve(p0) == Resolve(pv) &&
+		   TypeLen(u0->common.type) == TypeLen(v->common.type))
+			return v;
+	}
+	return NULL;
+}
+
+static void FoldConstExprs(expr **pe)
+{
+	expr *e = *pe, *x, *y, *k;
+	float val[4], k1[4], k2[4];
+	int n, i, s1, s2, sub, add;
+
+	if(!e)
+		return;
+	switch(e->common.kind) {
+	case UNARY_N:
+		FoldConstExprs(&e->un.arg);
+		if(e->un.op == VECTOR_V_OP && (x = WholeOfElements(e)) != NULL) {
+			*pe = x;
+			return;
+		}
+		break;
+	case BINARY_N:
+		if(IsAssignOp(e->bin.op)) {
+			FoldConstExprs(&e->bin.right);
+			return;
+		}
+		if(e->bin.op == ARRAY_INDEX_OP || e->bin.op == MEMBER_SELECTOR_OP)
+			return;
+		if(e->bin.op == FUN_CALL_OP) {
+			for(y = e->bin.right; y && y->common.kind == BINARY_N && y->bin.op == EXPR_LIST_OP; y = y->bin.right)
+				FoldConstExprs(&y->bin.left);
+			break;
+		}
+		FoldConstExprs(&e->bin.left);
+		FoldConstExprs(&e->bin.right);
+		break;
+	case TRINARY_N:
+		if(IsCondAssignOp(e->tri.op)) {
+			FoldConstExprs(&e->tri.arg2);
+			FoldConstExprs(&e->tri.arg3);
+			return;
+		}
+		FoldConstExprs(&e->tri.arg1);
+		FoldConstExprs(&e->tri.arg2);
+		FoldConstExprs(&e->tri.arg3);
+		return;
+	default:
+		return;
+	}
+	n = TypeLen(e->common.type);
+	if(n < 1 || n > 4 || !IsFloatLikeBase(GetBase(e->common.type)))
+		return;
+	if(e->common.kind == BINARY_N && ConstEval(e, val) == n) {
+		*pe = ConstNodeOf(e, val, n);
+		return;
+	}
+	/* x * 0, dot(x, 0): 0, and saturate() of a constant (the reference compiler does not keep
+	   x * 0 for an x that is not a number) */
+	if(e->common.kind == BINARY_N && (IsMul(e) || IsBuiltinCall(e, RSX_BI_DOT, &x, &y))) {
+		if(IsMul(e)) {
+			x = e->bin.left;
+			y = e->bin.right;
+		}
+		if(x && y && (IsZeroValue(x) || IsZeroValue(y))) {
+			for(i = 0; i < n; i++)
+				val[i] = 0.0f;
+			foldedZero = 1;
+			*pe = ConstNodeOf(e, val, n);
+			return;
+		}
+	}
+	/* x + 0, 0 + x, x - 0, x * 1, 1 * x: x (of the same length) */
+	if(IsAddSub(e, &sub) || IsMul(e)) {
+		add = !IsMul(e);
+		for(i = 0; i < 2; i++) {
+			x = i ? e->bin.right : e->bin.left;
+			y = i ? e->bin.left : e->bin.right;
+			if(TypeLen(x->common.type) != n || (i && add && sub) || (s1 = ConstEval(y, val)) < 1)
+				continue;
+			for(s2 = 0; s2 < s1 && val[s2] == (add ? 0.0f : 1.0f); s2++)
+				;
+			if(s2 == s1) {
+				*pe = x;
+				return;
+			}
+		}
+	}
+	/* texCUBE(s, normalize(v)): texCUBE(s, v), the cube face and the place on it depending only
+	   on the direction, as the reference compiler drops the normalize (also through a variable
+	   read only here) */
+	if(e->common.kind == BINARY_N) {
+		expr *a, *b, **pc, *c, *nv;
+		VarInfo *sv;
+
+		if(IsBuiltinCall(e, RSX_BI_TEX, &a, &b) && a && b && e->bin.right->bin.right &&
+		   !e->bin.right->bin.right->bin.right && (sv = PlainRef(a)) != NULL &&
+		   GetBase(Resolve(sv)->type) == TYPE_BASE_SAMPLERCUBE) {
+			pc = &e->bin.right->bin.right->bin.left;
+			c = SubstOnce(*pc);
+			if((nv = NormalizedOf(c)) != NULL && Unsubst(c) == c &&
+			   TypeLen(nv->common.type) == TypeLen((*pc)->common.type) &&
+			   (foldDef < 0 || SameValueLater(nv, foldDef))) {
+				if(foldDef >= 0)
+					G.removed[foldDef] = 1;		/* read only here: computed here now */
+				*pc = nv;
+				return;
+			}
+		}
+	}
+	/* dot(x, C) * k, k * dot(x, C), dot(x, C) / k: dot(x, C * k), "dot(t.rgb, float3(65536, 256,
+	   1)) / 65793" one DP3, as the reference compiler folds it (also through a variable read only
+	   here) */
+	if(n == 1 && e->common.kind == BINARY_N && (IsMul(e) || e->bin.op == DIV_OP)) {
+		for(i = 0; i < 2; i++) {
+			expr *d = i ? e->bin.right : e->bin.left, *other = i ? e->bin.left : e->bin.right, **pc, *a, *b;
+			float c[4];
+			int nc, j;
+
+			if((i && e->bin.op == DIV_OP) || ConstEval(other, val) != 1)
+				continue;
+			d = SubstOnce(d);
+			if(!IsBuiltinCall(d, RSX_BI_DOT, &a, &b) || !a || !b || Unsubst(d) != d ||
+			   (foldDef >= 0 && (!SameValueLater(a, foldDef) || !SameValueLater(b, foldDef))))
+				continue;
+			pc = ConstEval(b, c) > 0 ? &d->bin.right->bin.right->bin.left : ConstEval(a, c) > 0 ? &d->bin.right->bin.left : NULL;
+			if(!pc || (e->bin.op == DIV_OP && val[0] == 0.0f))
+				continue;
+			nc = ConstEval(*pc, c);
+			if(nc < 1 || nc != TypeLen((*pc)->common.type))
+				continue;
+			for(j = 0; j < nc; j++)
+				c[j] = e->bin.op == DIV_OP ? c[j] / val[0] : c[j] * val[0];
+			*pc = ConstNodeOf(*pc, c, nc);
+			if(foldDef >= 0)
+				G.removed[foldDef] = 1;		/* read only here: computed here now */
+			*pe = d;
+			return;
+		}
+	}
+	/* 1 / exp2(x): exp2(-x); 1 / pow(c, x) with a constant c > 0: pow(c, -x) ("1.0h / dist" of
+	   "dist = pow(4096.0h, t)" one EX2, no RCP, as the reference compiler; also through a variable
+	   read only here) */
+	if(G.fp && n == 1 && e->common.kind == BINARY_N && e->bin.op == DIV_OP && ConstEval(e->bin.left, val) == 1 &&
+	   val[0] == 1.0f) {
+		expr *d = SubstOnce(e->bin.right), *cast = NULL, *a, *b, **px;
+		float base;
+
+		while(d->common.kind == UNARY_N && d->un.op == CAST_CS_OP) {
+			cast = d;
+			d = d->un.arg;
+		}
+		px = NULL;
+		if(IsBuiltinCall(d, RSX_BI_EXP2, &a, &b) && a && !b && Unsubst(d) == d && TypeLen(a->common.type) == 1)
+			px = &d->bin.right->bin.left;
+		else if(IsBuiltinCall(d, RSX_BI_POW, &a, &b) && a && b && Unsubst(d) == d && ConstScalar(a, &base) &&
+				base > 0.0f && TypeLen(b->common.type) == 1)
+			px = &d->bin.right->bin.right->bin.left;
+		if(px && (foldDef < 0 || SameValueLater(*px, foldDef))) {
+			*px = (expr *) NewUnopSubNode(NEG_OP, SUBOP_S(GetBase((*px)->common.type)), *px);
+			if(foldDef >= 0)
+				G.removed[foldDef] = 1;		/* read only here: computed here now */
+			*pe = cast ? cast : d;
+			return;
+		}
+	}
+	/* (k - y) - y: k - y * 2, one MAD ("lerp(r, 1 - r, t)" computes 1 - 2r for its b - a, as the
+	   reference compiler; also through a variable read only here) */
+	if(IsAddSub(e, &sub) && sub && n == TypeLen(e->bin.right->common.type) && n == TypeLen(e->bin.left->common.type)) {
+		expr *l = SubstOnce(e->bin.left);
+		int sub2, nk = 0, j;
+		float kv[4];
+
+		if(IsAddSub(l, &sub2) && sub2 && ((nk = ConstEval(l->bin.left, kv)) == n || nk == 1) &&
+		   n == TypeLen(l->bin.right->common.type) &&
+		   SameVector(l->bin.right, e->bin.right) && PlainRef(e->bin.right) &&
+		   (foldDef < 0 || SameValueLater(l->bin.right, foldDef))) {
+			float two[4] = { 2.0f, 2.0f, 2.0f, 2.0f };
+
+			for(j = nk; j < n; j++)
+				kv[j] = kv[0];		/* a scalar for every element */
+			int base = GetBase(e->common.type);
+			expr *m = (expr *) NewBinopSubNode(n == 1 ? MUL_OP : MUL_V_OP, n == 1 ? SUBOP_S(base) : SUBOP_V(n, base),
+											   e->bin.right, ConstNodeOf(e, two, n));
+
+			if(foldDef >= 0)
+				G.removed[foldDef] = 1;		/* read only here: computed here now */
+			*pe = (expr *) NewBinopSubNode(n == 1 ? SUB_OP : SUB_V_OP, n == 1 ? SUBOP_S(base) : SUBOP_V(n, base),
+										   ConstNodeOf(e, kv, n), m);
+			return;
+		}
+	}
+	/* the same with one scalar for every element: (k - y).xxxx - y.xxxx, (k - y * 2).xxxx (also
+	   casts; "lerp(r, 1 - r, t)" for a vector t) */
+	if(IsAddSub(e, &sub) && sub && n > 1) {
+		expr *l = SubstOnce(e->bin.left), *r = e->bin.right, *li, *m, *c;
+		VarInfo *rv = PlainRef(r);
+		float kv[4], two[1] = { 2.0f };
+		int sub2, base;
+
+		if(rv && Resolve(rv)->subst)
+			r = Resolve(rv)->subst;
+		if(IsBroadcast(l) && IsBroadcast(r) && IsAddSub(li = l->un.arg, &sub2) && sub2 &&
+		   ConstEval(li->bin.left, kv) == 1 && TypeLen(li->bin.right->common.type) == 1 &&
+		   SameVector(li->bin.right, r->un.arg) && PlainRef(r->un.arg) &&
+		   (foldDef < 0 || SameValueLater(li->bin.right, foldDef))) {
+			base = GetBase(li->common.type);
+			m = (expr *) NewBinopSubNode(MUL_OP, SUBOP_S(base), li->bin.right, ConstNodeOf(li, two, 1));
+			m->common.type = li->common.type;
+			m = (expr *) NewBinopSubNode(SUB_OP, SUBOP_S(base), ConstNodeOf(li, kv, 1), m);
+			m->common.type = li->common.type;
+			c = (expr *) NewUnopSubNode(l->un.op, l->un.subop, m);
+			c->common.type = l->common.type;
+			if(foldDef >= 0)
+				G.removed[foldDef] = 1;		/* read only here: computed here now */
+			*pe = c;
+			return;
+		}
+	}
+	/* (1 - f) * a + g * b: a - f * a + g * b (OneMinusTimes) */
+	if(IsAddSub(e, &sub) && !sub && TypeLen(e->bin.left->common.type) == n && TypeLen(e->bin.right->common.type) == n) {
+		if(IsMul(e->bin.right))
+			OneMinusTimes(&e->bin.left, n);
+		if(IsMul(e->bin.left))
+			OneMinusTimes(&e->bin.right, n);
+	}
+	if(e->common.kind == BINARY_N && IsBuiltinCall(e, RSX_BI_SATURATE, &x, &y) && x && ConstEval(x, val) == n) {
+		for(i = 0; i < n; i++)
+			val[i] = val[i] < 0.0f ? 0.0f : val[i] > 1.0f ? 1.0f : val[i];
+		*pe = ConstNodeOf(e, val, n);
+		return;
+	}
+	/* (x op k1) op k2, k2 op (x op k1): x op k (also through a variable read only here) */
+	if(!SplitConstSide(e, n, &y, k2, &s2) || TypeLen(y->common.type) != n)
+		return;
+	y = SubstOnce(y);
+	if(!SplitConstSide(y, n, &x, k1, &s1) || TypeLen(x->common.type) != n)
+		return;
+	if(foldDef >= 0 && !SameValueLater(x, foldDef))
+		return;
+	add = IsAddSub(e, &sub);
+	if(add != IsAddSub(y, &sub))
+		return;
+	if(add) {
+		/* e = s2 * (s1 * x + k1) + k2 */
+		for(i = 0; i < n; i++)
+			val[i] = s2 * k1[i] + k2[i];
+		s1 *= s2;
+	} else {
+		if(s1 < 0 || s2 < 0)
+			return;
+		for(i = 0; i < n; i++)
+			val[i] = k1[i] * k2[i];
+	}
+	if(foldDef >= 0)
+		G.removed[foldDef] = 1;		/* read only here: computed here now */
+	for(i = 0; i < n && val[i] == (add ? 0.0f : 1.0f); i++)
+		;
+	if(i == n && (!add || s1 > 0)) {	/* "(x + 1) - 1", "(x * 2) * 0.5": x */
+		*pe = x;
+		return;
+	}
+	k = ConstNodeOf(e, val, n);
+	if(!add) {
+		*pe = (expr *) NewBinopSubNode(n == 1 ? MUL_OP : MUL_V_OP, n == 1 ? SUBOP_S(GetBase(e->common.type))
+									   : SUBOP_V(n, GetBase(e->common.type)), x, k);
+	} else {
+		*pe = (expr *) NewBinopSubNode(n == 1 ? (s1 > 0 ? ADD_OP : SUB_OP) : (s1 > 0 ? ADD_V_OP : SUB_V_OP),
+									   n == 1 ? SUBOP_S(GetBase(e->common.type)) : SUBOP_V(n, GetBase(e->common.type)),
+									   s1 > 0 ? x : k, s1 > 0 ? k : x);
+	}
+	(*pe)->bin.type = e->common.type;
+}
+
+/* Returns whether a value folded to a constant only once its parts did ("x * 0"). */
+static int FoldConstConds(void)
+{
+	expr *e;
+	float c;
+	int s;
+
+	foldedZero = 0;
+	/* the expressions uses regenerate first: a statement may then fold through one */
+	for(s = 0; s < G.nstmts; s++) {
+		VarInfo *x;
+
+		e = G.stmts[s]->commonst.kind == EXPR_STMT ? G.stmts[s]->exprst.exp : NULL;
+		if(G.removed[s] && e && e->common.kind == BINARY_N && IsAssignOp(e->bin.op) &&
+		   (x = PlainRef(e->bin.left)) != NULL && x->subst && x->subst == e->bin.right) {
+			foldStmt = s;
+			FoldConstExprs(&e->bin.right);
+			x->subst = e->bin.right;
+		}
+	}
+	for(s = 0; s < G.nstmts; s++) {
+		foldStmt = s;
+		if(!G.removed[s] && G.info[s].kind == SK_STMT && G.stmts[s]->commonst.kind == EXPR_STMT)
+			FoldConstExprs(&G.stmts[s]->exprst.exp);
+	}
+	foldStmt = -1;
+
+	for(s = 0; s < G.nstmts; s++) {
+		if(!G.removed[s] && G.info[s].kind == SK_STMT && G.stmts[s]->commonst.kind == EXPR_STMT)
+			FoldCondExprs(&G.stmts[s]->exprst.exp);
+	}
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || e->common.kind != TRINARY_N || !IsCondAssignOp(e->tri.op) || e->tri.op == ASSIGN_COND_V_OP ||
+		   e->tri.op == ASSIGN_COND_GEN_OP || !ConstCond(e->tri.arg2, &c))
+			continue;
+		if(c == 0.0f) {
+			G.removed[s] = 1;
+		} else {
+			G.stmts[s]->exprst.exp = (expr *) NewBinopSubNode(e->tri.op == ASSIGN_COND_OP ? ASSIGN_OP : ASSIGN_V_OP,
+															   e->tri.subop, e->tri.arg1, e->tri.arg3);
+			G.stmts[s]->exprst.exp->bin.type = e->tri.type;
+		}
+	}
+	return foldedZero;
+}
+
+/* Adds the components of the variables e reads to their readMask; comps: the components of e's
+   value that are used. */
+static void NoteReads(expr *e, int comps)
+{
+	VarInfo *v;
+	int mask, n, i, m, idx;
+
+	if(!e)
+		return;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		v->readMask |= comps;
+		if(v->subst)
+			NoteReads(v->subst, 0xf);
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		if(e->un.op == SWIZZLE_Z_OP && TypeLen(e->un.arg->common.type) > 0) {
+			mask = SUBOP_GET_MASK(e->un.subop);
+			n = SUBOP_GET_S2(e->un.subop);
+			if(n == 0)
+				n = 1;
+			for(i = m = 0; i < n; i++) {
+				if(comps & (1 << i))
+					m |= 1 << ((mask >> (i * 2)) & 3);
+			}
+			NoteReads(e->un.arg, m);
+			return;
+		}
+		NoteReads(e->un.arg, 0xf);
+		return;
+	case BINARY_N:
+		if(e->bin.op == ARRAY_INDEX_OP && TypeLen(e->bin.left->common.type) > 0 &&
+		   ConstIndex(e->bin.right, &idx)) {
+			NoteReads(e->bin.left, 1 << (idx & 3));
+			return;
+		}
+		if(IsDotCall(e)) {
+			expr *l;
+
+			for(l = e->bin.right; l; l = l->bin.right) {
+				v = PlainRef(l->bin.left) ? Resolve(PlainRef(l->bin.left)) : NULL;
+				NoteReads(l->bin.left, v && v->homPoint ? 0x7 : 0xf);
+			}
+			return;
+		}
+		if(IsAssignOp(e->bin.op)) {
+			NoteReads(e->bin.right, 0xf);
+			e = e->bin.left;		/* the indices along the lvalue are read */
+			while(e && (e->common.kind == UNARY_N || e->common.kind == BINARY_N)) {
+				if(e->common.kind == BINARY_N) {
+					if(e->bin.op == ARRAY_INDEX_OP)
+						NoteReads(e->bin.right, 0xf);
+					e = e->bin.left;
+				} else {
+					e = e->un.arg;
+				}
+			}
+			return;
+		}
+		NoteReads(e->bin.left, 0xf);
+		NoteReads(e->bin.right, 0xf);
+		return;
+	case TRINARY_N:
+		NoteReads(e->tri.arg1, 0xf);
+		NoteReads(e->tri.arg2, 0xf);
+		NoteReads(e->tri.arg3, 0xf);
+		return;
+	default:
+		return;
+	}
+}
+
+/* The variable an assignment writes some components of ("v.xy = e", or masked), and those
+   components; NULL for other assignments. */
+static VarInfo *WrittenComps(expr *e, int *mask)
+{
+	expr *l = e->bin.left;
+	int sw, n, i;
+
+	if(e->bin.op == ASSIGN_MASKED_KV_OP) {
+		*mask = SUBOP_GET_MASK(e->bin.subop);
+		return Resolve(PlainRef(l));
+	}
+	if((e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) || l->common.kind != UNARY_N ||
+	   l->un.op != SWIZZLE_Z_OP || TypeLen(l->un.arg->common.type) < 1)
+		return NULL;
+	sw = SUBOP_GET_MASK(l->un.subop);
+	n = SUBOP_GET_S2(l->un.subop);
+	if(n == 0)
+		n = 1;
+	for(i = 0, *mask = 0; i < n; i++)
+		*mask |= 1 << ((sw >> (i * 2)) & 3);
+	return Resolve(PlainRef(l->un.arg));
+}
+
+/*
+ * Assignments to locals that are never read are dropped, and so are writes ("v.w = ...") of
+ * components of a local vector that nothing reads (the w row of a mul whose result is used as
+ * .xyz).
+ */
+static void RemoveDeadStores(void)
+{
+	VarInfo *v;
+	expr *e;
+	int s, changed, len, mask;
+
+	do {
+		changed = 0;
+		CountRefs();
+		for(v = G.vars; v; v = v->next)
+			v->readMask = 0;
+		for(s = 0; s < G.nstmts; s++)
+			NoteReads(StmtExpr(s), 0xf);
+		for(s = 0; s < G.nstmts; s++) {
+			e = StmtExpr(s);
+			if(e && e->common.kind == BINARY_N && (v = WrittenComps(e, &mask)) != NULL &&
+			   v->cls == VC_LOCAL && (len = TypeLen(v->type)) >= 1 && len <= 4 && !(mask & v->readMask)) {
+				G.removed[s] = 1;
+				changed = 1;
+			}
+		}
+		if(changed)
+			CountRefs();
+		/* a local only read by its own updates ("s += e" with s never used) is dead too */
+		for(v = G.vars; v; v = v->next)
+			v->selfReads = 0;
+		for(s = 0; s < G.nstmts; s++) {
+			e = StmtExpr(s);
+			if(e && e->common.kind == BINARY_N && IsAssignOp(e->bin.op) &&
+			   (v = Resolve(LValueBase(e->bin.left))) != NULL)
+				v->selfReads += RefsTo(e->bin.right, v);
+			else if(e && e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op) &&
+					(v = Resolve(LValueBase(e->tri.arg1))) != NULL)
+				v->selfReads += RefsTo(e->tri.arg2, v) + RefsTo(e->tri.arg3, v);
+		}
+		for(s = 0; s < G.nstmts; s++) {
+			e = StmtExpr(s);
+			if(!e)
+				continue;
+			if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op))
+				v = Resolve(LValueBase(e->bin.left));
+			else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op))
+				v = Resolve(LValueBase(e->tri.arg1));
+			else
+				continue;
+			if(v && v->cls == VC_LOCAL && v->uses == v->selfReads) {
+				G.removed[s] = 1;
+				changed = 1;
+			}
+		}
+	} while(changed);
+}
+
+/* e, through substituted copies that are each read once; NULL if one is read more often. */
+static expr *UnsubstOnce(expr *e)
+{
+	VarInfo *v;
+
+	while((v = PlainRef(e)) != NULL && (v = Resolve(v))->subst) {
+		if(v->uses != 1)
+			return NULL;
+		e = v->subst;
+	}
+	return e;
+}
+
+/* The components of its register an output variable takes. */
+static int OutputComps(VarInfo *v)
+{
+	int n = TypeLen(v->type);
+
+	if(v->oneElem)
+		return 1 << v->homeComp;
+	return n < 1 || n > 4 ? 15 : (((1 << n) - 1) << v->homeComp) & 15;
+}
+
+/* Does w write v, or anything else already placed in v's components of its output register (fog
+   and the clip distances share one)? */
+static int SameTarget(VarInfo *w, VarInfo *v)
+{
+	w = Resolve(w);
+	if(w == v)
+		return 1;
+	return w && w->hasHome && w->homeKind == RK_OUTPUT && !w->subst && w->homeIndex == v->homeIndex &&
+		   (OutputComps(w) & OutputComps(v));
+}
+
+/* Is v's output register written by a statement in (from, to)? */
+static int WrittenBetween(VarInfo *v, int from, int to)
+{
+	expr *e;
+	int s;
+
+	for(s = from + 1; s < to; s++) {
+		e = StmtExpr(s);
+		if(!e)
+			continue;
+		if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op) && SameTarget(LValueBase(e->bin.left), v))
+			return 1;
+		if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op) &&
+		   SameTarget(LValueBase(e->tri.arg1), v))
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * Gives x the output register o, starting at component comp, if x is a local whose only read is
+ * statement s, which writes o, and nothing else writes o while x is live. Statement s reads the
+ * first len components of x; the others are not written.
+ */
+static int ForwardInto(VarInfo *x, VarInfo *o, int comp, int s, int len)
+{
+	/* branching ifs are fine: without a back edge, statement order is execution order */
+	if(!x || x->cls != VC_LOCAL || x->hasHome || x->subst || x->alias || x->inRealLoop)
+		return 0;
+	if(x->uses != 1 || x->lastDef >= s || x->nregs != 1)
+		return 0;
+	if(comp + len > TypeLen(o->type) || WrittenBetween(o, x->first, s))
+		return 0;
+	x->homeLen = len < TypeLen(x->type) ? len : 0;
+	x->hasHome = 1;
+	x->homeKind = RK_OUTPUT;
+	x->homeIndex = o->homeIndex;
+	x->homeComp = o->homeComp + comp;
+	return 1;
+}
+
+/*
+ * A local only read by "$vout.M = x;" is computed straight into the output register; so is one
+ * that is a whole element of "$vout.M = floatN(..., x, ...);". Statements are visited last to
+ * first, so a local that already lives in an output register (an out parameter) passes its
+ * register on in the same way.
+ */
+static void ForwardOutputs(void)
+{
+	VarInfo *o, *x;
+	expr *e, *l, *el, *lhs;
+	int s, pos, n, i, mask, first;
+
+	for(s = G.nstmts - 1; s >= 0; s--) {
+		e = StmtExpr(s);
+		if(!e || e->common.kind != BINARY_N || (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP))
+			continue;
+		lhs = e->bin.left;
+		first = 0;
+		if(lhs->common.kind == UNARY_N && lhs->un.op == SWIZZLE_Z_OP) {	/* "o.yzw = x": contiguous only */
+			mask = SUBOP_GET_MASK(lhs->un.subop);
+			n = SUBOP_GET_S2(lhs->un.subop);
+			if(n == 0)
+				n = 1;
+			first = mask & 3;
+			for(i = 1; i < n; i++) {
+				if(((mask >> (2 * i)) & 3) != first + i)
+					break;
+			}
+			if(i < n)
+				continue;
+			lhs = lhs->un.arg;
+		}
+		o = Resolve(PlainRef(lhs));
+		if(!o || !o->hasHome || o->subst || o->homeKind != RK_OUTPUT || o->pointSize || o->oneElem ||
+		   (o->cls != VC_OUTPUT && o->cls != VC_LOCAL))
+			continue;
+		el = UnsubstOnce(e->bin.right);
+		if(el && el->common.kind == UNARY_N && el->un.op == SWIZZLE_Z_OP && lhs == e->bin.left &&
+		   (l = UnsubstOnce(el->un.arg)) != NULL && (x = PlainRef(l)) != NULL) {
+			/* "o = x.xyz" (also through copies): x computed in place, its other components
+			   not written */
+			x = Resolve(x);
+			mask = SUBOP_GET_MASK(el->un.subop);
+			n = TypeLen(el->common.type);
+			for(i = 0; i < n && ((mask >> (2 * i)) & 3) == i; i++)
+				;
+			if(i == n && n == TypeLen(o->type) && ForwardInto(x, o, 0, s, n))
+				G.removed[s] = 1;
+			continue;
+		}
+		x = Resolve(PlainRef(e->bin.right));
+		if(x) {
+			if((first > 0 || TypeLen(x->type) == TypeLen(o->type) || lhs != e->bin.left) &&
+			   ForwardInto(x, o, first, s, TypeLen(x->type)))
+				G.removed[s] = 1;
+			continue;
+		}
+		el = e->bin.right;
+		if(lhs != e->bin.left)
+			continue;
+		el = e->bin.right;
+		if(el->common.kind != UNARY_N || el->un.op != VECTOR_V_OP)
+			continue;
+		pos = 0;
+		for(l = el->un.arg; l; l = l->bin.right) {
+			n = TypeLen(l->bin.left->common.type);
+			if(n < 1)
+				break;
+			x = Resolve(PlainRef(l->bin.left));
+			if(x)
+				ForwardInto(x, o, pos, s, TypeLen(x->type));
+			pos += n;
+		}
+	}
+}
+
+static int ReadsVar(expr *e, VarInfo *v);
+
+/* Is statement expression e a definition of all of v that does not read v? */
+static int IsFullDef(expr *e, VarInfo *v)
+{
+	if(e->common.kind != BINARY_N ||
+	   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP && e->bin.op != ASSIGN_GEN_OP))
+		return 0;
+	return Resolve(PlainRef(e->bin.left)) == v && !ReadsVar(e->bin.right, v);
+}
+
+/*
+ * The allocator sees statement-granular live ranges of straight-line code. Across a loop's back
+ * edge a variable stays live if it was live on entering the loop, or if an iteration can read the
+ * value of the previous one: its first reference in the loop is not a definition of all of it.
+ * Such a variable keeps its register through the whole loop.
+ */
+static void ExtendLoopRanges(void)
+{
+	VarInfo *v;
+	expr *e;
+	int i, s, changed, carried;
+
+	do {
+		changed = 0;
+		for(i = 0; i < G.nloops; i++) {
+			const LoopInfo *L = &G.loops[i];
+
+			for(v = G.vars; v; v = v->next) {
+				if(v->cls != VC_LOCAL || v->alias || v->subst || v->first < 0 ||
+				   v->last < L->top || v->first > L->bottom)
+					continue;
+				if(v->first < L->top || L->hasJump) {
+					/* live into the loop; or a break or continue skips code in between */
+					carried = 1;
+				} else {
+					carried = 1;
+					for(s = L->top; s <= L->bottom; s++) {
+						e = StmtExpr(s);
+						if(e && ReadsVar(e, v)) {
+							carried = !IsFullDef(e, v);
+							break;
+						}
+					}
+				}
+				if(!carried)
+					continue;
+				if(v->first > L->top) {
+					v->first = L->top;
+					changed = 1;
+				}
+				if(v->last < L->bottom) {
+					v->last = L->bottom;
+					changed = 1;
+				}
+			}
+		}
+	} while(changed);
+}
+
+static void TooManyTemps(void)
+{
+	if(!G.failed) {
+		if(G.fp)
+			SemanticError(CurLoc(), ERROR_D_RSX_FP_TOO_MANY_TEMPS, RSX_FP_MAX_TEMPS);
+		else
+			SemanticError(CurLoc(), ERROR_D_RSX_VP_TOO_MANY_TEMPS, RSX_VP_MAX_TEMPS);
+	}
+	G.failed = 1;
+}
+
+/* Fragment programs: the temps that hold outputs are kept out of allocation. */
+static void ReserveOutputs(void)
+{
+	VarInfo *v;
+
+	G.reserved = 0;
+	if(!G.fp)
+		return;
+	G.reserved = TBIT(REG_FPOUT_COLOR0);	/* written even if the program does not */
+	G.colorH0 = 0;
+	for(v = G.vars; v; v = v->next) {
+		if(v->cls == VC_OUTPUT && v->hasHome)
+			G.reserved |= TBIT(v->homeIndex);
+		if(v->cls == VC_OUTPUT && v->hasHome && v->homeIndex == REG_FPOUT_COLOR0 &&
+		   IsTypeBase(v->type, TYPE_BASE_HALF))
+			G.colorH0 = 1;
+	}
+	while(G.maxTemp < MAX_TEMPS && (G.reserved >> G.maxTemp))
+		G.maxTemp++;
+}
+
+/*
+ * Component positions a local of len components may start at: scalars anywhere, pairs in xy or
+ * zw, wider values in x (NRM, TEX and LIT write their results in place).
+ */
+static int StartOk(int len, int c)
+{
+	return len == 1 || (len == 2 && (c == 0 || c == 2)) || c == 0;
+}
+
+static int IsTexLookup(expr *e);
+static expr *Unsubst(expr *e);
+static int IsZeroConst(expr *e);
+
+/* The component a texture lookup writes a scalar local from ("v = tex2D(s, uv).x": x, where
+   the lookup can write it in place), or -1. Any version of the variable counts: "s = 0;
+   s += tex2D(...).x; ...; s@@(c) = tex2D(...).x" keeps them all in x. */
+static int TexComp(VarInfo *v)
+{
+	expr *e, *r;
+	VarInfo *w;
+	int s;
+
+	for(s = 0; s < G.nstmts; s++) {
+		e = G.removed[s] || G.info[s].kind != SK_STMT ? NULL : StmtExpr(s);
+		if(!e)
+			continue;
+		if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op) && e->bin.op != ASSIGN_MASKED_KV_OP)
+			w = PlainRef(e->bin.left), r = e->bin.right;
+		else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op))
+			w = PlainRef(e->tri.arg1), r = e->tri.arg3;
+		else
+			continue;
+		if(!w || (w = Resolve(w))->sym != v->sym || w->member != v->member)
+			continue;
+		r = Unsubst(r);
+		if(r->common.kind == BINARY_N && (r->bin.op == ADD_OP) && IsZeroConst(r->bin.left))
+			r = Unsubst(r->bin.right);		/* "s = 0; s += t" */
+		if(r->common.kind == UNARY_N && r->un.op == SWIZZLE_Z_OP && IsTexLookup(r->un.arg) &&
+		   SUBOP_GET_S2(r->un.subop) <= 1)
+			return SUBOP_GET_MASK(r->un.subop) & 3;
+	}
+	return -1;
+}
+
+static void AllocateVariables(void)
+{
+	VarInfo *v, **order;
+	int i, j, n, r, k, c, len, ok;
+	int freeAfter[MAX_TEMPS], limit = TempLimit();
+	int compFree[MAX_TEMPS][4];	/* per component: the last statement it is busy */
+
+	n = 0;
+	for(v = G.vars; v; v = v->next)
+		n++;
+	order = (VarInfo **) malloc((n + 1) * sizeof(VarInfo *));
+	n = 0;
+	for(v = G.vars; v; v = v->next) {
+		if(v->cls == VC_LOCAL && !v->alias && !v->subst && !v->hasHome && v->first >= 0 && v->nregs > 0)
+			order[n++] = v;
+	}
+	for(i = 1; i < n; i++) {		/* sort by start of live range */
+		v = order[i];
+		for(j = i; j > 0 && order[j - 1]->first > v->first; j--)
+			order[j] = order[j - 1];
+		order[j] = v;
+	}
+	for(r = 0; r < MAX_TEMPS; r++) {
+		freeAfter[r] = (G.reserved >> r) & 1 ? G.nstmts : -1;
+		for(c = 0; c < 4; c++)
+			compFree[r][c] = freeAfter[r];
+	}
+	for(i = 0; i < n; i++) {
+		v = order[i];
+		len = TypeLen(v->type);
+		if(v->nregs == 1 && len >= 1 && (len == 1 || (G.fp && len <= 3))) {
+			int tc = len == 1 ? TexComp(v) : -1;
+
+			/* share a register with other short values (vertex programs: scalars) */
+			for(r = 0; tc >= 0 && r < limit && compFree[r][tc] >= v->first; r++)
+				;
+			if(tc >= 0 && r < limit) {
+				c = tc;			/* where the lookup that writes it puts it */
+				j = 0;
+			} else for(r = 0; r < limit; r++) {
+				for(j = 0; j < 4; j++) {
+					/* fragment scalars from w down: an xyz instruction and a w instruction
+					   issue together */
+					c = G.fp && len == 1 ? 3 - j : j;
+					if(c + len > 4 || !StartOk(len, c))
+						continue;
+					for(k = 0; k < len && compFree[r][c + k] < v->first; k++)
+						;
+					if(k == len)
+						break;
+				}
+				if(j < 4)
+					break;
+			}
+			if(r == limit) {
+				G.loc = &G.stmts[v->first]->commonst.loc;
+				TooManyTemps();
+				break;
+			}
+			for(k = 0; k < len; k++)
+				compFree[r][c + k] = v->last;
+			freeAfter[r] = -1;
+			for(k = 0; k < 4; k++) {
+				if(compFree[r][k] > freeAfter[r])
+					freeAfter[r] = compFree[r][k];
+			}
+			v->hasHome = 1;
+			v->homeKind = RK_TEMP;
+			v->homeIndex = r;
+			v->homeComp = c;
+			if(r + 1 > G.maxTemp)
+				G.maxTemp = r + 1;
+			continue;
+		}
+		for(r = 0; r + v->nregs <= limit; r++) {
+			ok = 1;
+			for(k = 0; k < v->nregs; k++) {
+				if(freeAfter[r + k] >= v->first)
+					ok = 0;
+			}
+			if(ok)
+				break;
+		}
+		if(r + v->nregs > limit) {
+			G.loc = &G.stmts[v->first]->commonst.loc;
+			TooManyTemps();
+			break;
+		}
+		for(k = 0; k < v->nregs; k++) {
+			freeAfter[r + k] = v->last;
+			for(c = 0; c < 4; c++)
+				compFree[r + k][c] = v->last;
+		}
+		v->hasHome = 1;
+		v->homeKind = RK_TEMP;
+		v->homeIndex = r;
+		v->homeComp = 0;
+		if(r + v->nregs > G.maxTemp)
+			G.maxTemp = r + v->nregs;
+	}
+	free(order);
+}
+
+static TempMask BusyTemps(int s)
+{
+	TempMask mask = G.reserved;
+	VarInfo *v;
+	int k;
+
+	for(v = G.vars; v; v = v->next) {
+		if(!v->alias && !v->subst && v->hasHome && v->homeKind == RK_TEMP && v->first <= s && s <= v->last) {
+			for(k = 0; k < v->nregs; k++)
+				mask |= TBIT(v->homeIndex + k);
+		}
+	}
+	return mask;
+}
+
+/************************************ Register helpers ****************************************/
+
+static int NewTemp(void)
+{
+	int r;
+
+	for(r = 0; r < TempLimit(); r++) {
+		if(!((G.busyMask | G.tempMask) & TBIT(r))) {
+			G.tempMask |= TBIT(r);
+			if(r + 1 > G.maxTemp)
+				G.maxTemp = r + 1;
+			return r;
+		}
+	}
+	TooManyTemps();
+	return 0;
+}
+
+static void Release(Operand *o)
+{
+	if(o->owned && o->kind == RK_TEMP)
+		G.tempMask &= ~TBIT(o->index);
+	o->owned = 0;
+}
+
+static Operand OpTemp(int t, int len)
+{
+	Operand o;
+	int i;
+
+	memset(&o, 0, sizeof(o));
+	o.kind = RK_TEMP;
+	o.index = t;
+	o.len = len;
+	for(i = 0; i < 4; i++)
+		o.swz[i] = i;
+	o.owned = 1;
+	return o;
+}
+
+static Dest DestTemp(int t, int len)
+{
+	Dest d;
+	int i;
+
+	memset(&d, 0, sizeof(d));
+	d.kind = RK_TEMP;
+	d.index = t;
+	d.len = len;
+	for(i = 0; i < 4; i++)
+		d.comp[i] = i < len ? i : -1;
+	return d;
+}
+
+/* Element i of an operand, as a scalar operand that does not own the register. */
+static Operand Elem1(Operand o, int i)
+{
+	o.swz[0] = o.swz[o.len == 1 ? 0 : i];
+	o.len = 1;
+	o.owned = 0;
+	return o;
+}
+
+/************************************ Literal constants ***************************************/
+
+/* Places the values in the literal pool, sharing registers and components where possible. */
+static Operand OpConst(const float *val, int n)
+{
+	Operand o;
+	PoolReg *p;
+	int i, j, r, need, slot[4];
+
+	memset(&o, 0, sizeof(o));
+	o.kind = RK_CONST;
+	o.len = n;
+	for(r = 0; r <= G.npool; r++) {
+		if(r == G.npool) {
+			if(G.npool == G.maxpool) {
+				G.maxpool = G.maxpool ? G.maxpool * 2 : 16;
+				G.pool = (PoolReg *) realloc(G.pool, G.maxpool * sizeof(PoolReg));
+			}
+			memset(&G.pool[G.npool], 0, sizeof(G.pool[G.npool]));
+			G.npool++;
+			if(!G.fp && !G.poolFull && G.firstConst + G.npool > RSX_VP_MAX_CONSTANTS && G.loc) {
+				G.poolFullLoc = *G.loc;
+				G.poolFull = 1;
+			}
+		}
+		p = &G.pool[r];
+		need = 0;
+		for(i = 0; i < n; i++) {
+			slot[i] = -1;
+			for(j = 0; j < p->n; j++) {
+				if(!memcmp(&p->v[j], &val[i], sizeof(float)))
+					slot[i] = j;
+			}
+			for(j = 0; j < i && slot[i] < 0; j++) {
+				if(!memcmp(&val[j], &val[i], sizeof(float)) && slot[j] < 0)
+					slot[i] = -2 - j;	/* same as a new value placed for element j */
+			}
+			if(slot[i] == -1)
+				need++;
+		}
+		if(p->n + need <= 4)
+			break;
+	}
+	for(i = 0; i < n; i++) {
+		if(slot[i] == -1) {
+			p->v[p->n] = val[i];
+			slot[i] = p->n++;
+			need = -1;
+		}
+	}
+	if(G.fp && need < 0) {
+		/* a fragment instruction carries a copy of its constant: those already emitted that
+		   read this register get the values it now has too ("MOV R0, c[7]" emitted when c[7]
+		   held 3 only, then 5 added for another instruction: R0.y read 0) */
+		for(i = 0; i < G.nfucode; i++) {
+			if(G.fucode[i].poolReg == r + 1)
+				memcpy(G.fucode[i].constVal, p->v, sizeof(G.fucode[i].constVal));
+		}
+	}
+	for(i = 0; i < n; i++) {
+		if(slot[i] <= -2)
+			slot[i] = slot[-2 - slot[i]];
+		o.swz[i] = slot[i];
+	}
+	o.index = G.firstConst + r;
+	return o;
+}
+
+static int ConstValues(expr *e, float *val)
+{
+	int i, n;
+
+	n = TypeLen(e->common.type);
+	if(n < 1 || n > 4)
+		return 0;
+	for(i = 0; i < n; i++) {
+		switch(e->co.op) {
+		case ICONST_OP: case ICONST_V_OP: case BCONST_OP: case BCONST_V_OP:
+			val[i] = (float) e->co.val[i].i;
+			break;
+		default:
+			val[i] = e->co.val[i].f;
+			break;
+		}
+	}
+	return n;
+}
+
+/****************************************** Output ********************************************/
+
+static void Line(const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if(G.nlines == G.maxlines) {
+		G.maxlines = G.maxlines ? G.maxlines * 2 : 256;
+		G.lines = (char **) realloc(G.lines, G.maxlines * sizeof(char *));
+	}
+	G.lines[G.nlines++] = strdup(buf);
+}
+
+static const char *OutputName(int index, char *buf)
+{
+	switch(index) {
+	case REG_V2FR_HPOS: return "result.position";
+	case REG_V2FR_COL0: return "result.color.primary";
+	case REG_V2FR_COL1: return "result.color.secondary";
+	case REG_V2FR_BFC0: return "result.color.back.primary";
+	case REG_V2FR_BFC1: return "result.color.back.secondary";
+	case REG_V2FR_FOGC: return "result.fogcoord";
+	case REG_V2FR_PSIZ: return "result.pointsize";
+	default:
+		sprintf(buf, "result.texcoord[%d]", index - REG_V2FR_TEX0);
+		return buf;
+	}
+}
+
+/* cgcomp's names for a fragment program's outputs (result.color[0] would be misread there). */
+static const char *FpOutputName(int index, char *buf)
+{
+	switch(index) {
+	case REG_FPOUT_COLOR0: return "o[COLR]";
+	case REG_FPOUT_DEPTH: return "o[DEPR]";
+	default:
+		sprintf(buf, "result.color[%d]", index - REG_FPOUT_COLOR1 + 1);
+		return buf;
+	}
+}
+
+static const char *FpInputName(int index)
+{
+	/* TEX8, TEX9 and FACE have no name in the text form: f[12], f[13], f[14] */
+	static const char *names[] = { "WPOS", "COL0", "COL1", "FOGC", "TEX0", "TEX1", "TEX2", "TEX3", "TEX4",
+								   "TEX5", "TEX6", "TEX7", "12", "13", "14" };
+
+	return index >= 0 && index < (int) (sizeof(names) / sizeof(names[0])) ? names[index] : "?";
+}
+
+static void SwizzleText(char *out, const unsigned char *pos)
+{
+	static const char xyzw[] = "xyzw";
+
+	if(pos[0] == 0 && pos[1] == 1 && pos[2] == 2 && pos[3] == 3) {
+		out[0] = '\0';
+	} else if(pos[0] == pos[1] && pos[1] == pos[2] && pos[2] == pos[3]) {
+		sprintf(out, ".%c", xyzw[pos[0]]);
+	} else {
+		sprintf(out, ".%c%c%c%c", xyzw[pos[0]], xyzw[pos[1]], xyzw[pos[2]], xyzw[pos[3]]);
+	}
+}
+
+/*
+ * Swizzle positions of components that are not written do not matter; repeat a neighbouring
+ * written one so the text stays short and valid.
+ */
+static void FillUnwritten(unsigned char *pos, const int *have)
+{
+	int c, first = -1;
+	unsigned char last;
+
+	for(c = 0; c < 4 && first < 0; c++) {
+		if(have[c])
+			first = c;
+	}
+	if(first < 0) {
+		for(c = 0; c < 4; c++)
+			pos[c] = c;
+		return;
+	}
+	last = pos[first];
+	for(c = 0; c < 4; c++) {
+		if(have[c])
+			last = pos[c];
+		else
+			pos[c] = last;
+	}
+}
+
+static int WritesSomething(const Dest *d)
+{
+	int i;
+
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] >= 0)
+			return 1;
+	}
+	return 0;
+}
+
+static const char *CondName(int cond)
+{
+	static const char *names[] = { "FL", "LT", "EQ", "LE", "GT", "NE", "GE", "TR" };
+
+	return names[cond & 7];
+}
+
+/* The test that is true where cond is false (NaN aside). */
+static int InverseCond(int cond)
+{
+	static const int inv[] = { CC_TR, CC_GE, CC_NE, CC_GT, CC_LE, CC_EQ, CC_LT, CC_FL };
+
+	return inv[cond & 7];
+}
+
+static void DestText(char *out, const Dest *d)
+{
+	static const char xyzw[] = "xyzw";
+	char name[32], mask[8], cond[16], *m = mask;
+	unsigned char ccpos[4];
+	int have[4], written = 0, i, c;
+
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] >= 0)
+			written |= 1 << d->comp[i];
+	}
+	switch(d->kind) {
+	case RK_TEMP: sprintf(name, "R%d", d->index); break;
+	case RK_OUTPUT: {	/* the name is written into name, or a constant string comes back */
+		const char *o = G.fp ? FpOutputName(d->index, name) : OutputName(d->index, name);
+
+		if(o != name)
+			strcpy(name, o);
+		break;
+	}
+	case RK_ADDR: sprintf(name, "A%d", d->index); break;
+	default: strcpy(name, "RC"); break;
+	}
+	if(written != 15) {
+		*m++ = '.';
+		for(c = 0; c < 4; c++) {
+			if(written & (1 << c))
+				*m++ = xyzw[c];
+		}
+	}
+	*m = '\0';
+	cond[0] = '\0';
+	if(d->ccTest) {
+		for(c = 0; c < 4; c++) {
+			have[c] = (written >> c) & 1;
+			ccpos[c] = d->ccSwz[c];
+		}
+		FillUnwritten(ccpos, have);
+		snprintf(cond, sizeof(cond), "(%s", CondName(d->ccCond));
+		SwizzleText(cond + 3, ccpos);
+		strcat(cond, ")");
+	}
+	sprintf(out, "%s%s%s", name, mask, cond);
+}
+
+/* The component of the operand each hardware component of the instruction reads. */
+static void SrcPositions(unsigned char *pos, const Operand *o, const Dest *d, int layout)
+{
+	int have[4] = { 0, 0, 0, 0 };
+	int i, c;
+
+	if(layout == SL_SCALAR) {
+		pos[0] = pos[1] = pos[2] = pos[3] = o->swz[0];
+	} else if(layout == SL_NATURAL) {
+		for(c = 0; c < 4; c++)
+			pos[c] = o->swz[c < o->len ? c : o->len - 1];
+	} else {
+		for(i = 0; i < d->len; i++) {
+			if(d->comp[i] >= 0) {
+				pos[(int) d->comp[i]] = o->swz[o->len == 1 ? 0 : i];
+				have[(int) d->comp[i]] = 1;
+			}
+		}
+		FillUnwritten(pos, have);
+	}
+}
+
+static void SrcText(char *out, const Operand *o, const Dest *d, int layout)
+{
+	char name[32], swz[8];
+	unsigned char pos[4];
+
+	switch(o->kind) {
+	case RK_TEMP: sprintf(name, "R%d", o->index); break;
+	case RK_INPUT:
+		if(G.fp)
+			sprintf(name, "%c[%s]", o->noPersp ? 'g' : 'f', FpInputName(o->index));
+		else
+			sprintf(name, "v[%d]", o->index);
+		break;
+	case RK_CONST:
+		if(o->rel)
+			sprintf(name, "c[A0.%c%+d]", "xyzw"[o->addrComp & 3], o->index);
+		else
+			sprintf(name, "c[%d]", o->index);
+		break;
+	default: strcpy(name, "<invalid>"); Internal("register cannot be read"); break;
+	}
+	SrcPositions(pos, o, d, layout);
+	SwizzleText(swz, pos);
+	if(o->abs)
+		sprintf(out, "%s|%s%s|", o->neg ? "-" : "", name, swz);
+	else
+		sprintf(out, "%s%s%s", o->neg ? "-" : "", name, swz);
+}
+
+static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, int layout,
+					 int texUnit);
+static int GenCC(expr *e);
+static Dest CondDest(Dest d, int condLen);
+static expr *Unsubst(expr *e);
+static int IsZeroConst(expr *e);
+
+static Operand OpConst(const float *val, int n);
+
+static int IsLiteral(const Operand *o)
+{
+	return o->kind == RK_CONST && !o->rel && o->index >= G.firstConst && o->index < G.firstConst + G.npool;
+}
+
+/* Sources reading different literal registers: one literal register holding all their values,
+   if they fit ("MAD d, a, 8, 0.5" needs no copy). */
+static void MergeLiterals(int nsrc, Operand *src)
+{
+	float val[4];
+	int i, k, n = 0, idx = -1, many = 0, used;
+	Operand m;
+
+	for(i = 0; i < nsrc; i++) {
+		if(!IsLiteral(&src[i]))
+			continue;
+		if(idx >= 0 && src[i].index != idx)
+			many = 1;
+		idx = src[i].index;
+		for(k = 0; k < src[i].len; k++) {
+			float v = G.pool[src[i].index - G.firstConst].v[src[i].swz[k]];
+
+			for(used = 0; used < n && memcmp(&val[used], &v, sizeof(float)); used++)
+				;
+			if(used == n) {
+				if(n == 4)
+					return;
+				val[n++] = v;
+			}
+		}
+	}
+	if(!many)
+		return;
+	m = OpConst(val, n);
+	for(i = 0; i < nsrc; i++) {
+		if(!IsLiteral(&src[i]) || src[i].index == m.index)
+			continue;
+		for(k = 0; k < src[i].len; k++) {
+			float v = G.pool[src[i].index - G.firstConst].v[src[i].swz[k]];
+
+			for(used = 0; used < n && memcmp(&val[used], &v, sizeof(float)); used++)
+				;
+			src[i].swz[k] = m.swz[used];
+		}
+		src[i].index = m.index;
+	}
+}
+
+/*
+ * May source k of a fragment instruction read an input register directly? Not TXD's derivatives,
+ * nor a texture coordinate DDX or DDY reads: the reference compiler always copies those to a
+ * temp first (colors, fog and the window position it reads directly).
+ */
+static int FpSourceMayReadInput(int op, int k, int input)
+{
+	if(op == RSX_FP_TXD && k > 0)
+		return 0;
+	return !((op == RSX_FP_DDX || op == RSX_FP_DDY) && input >= REG_FPIN_TEX0 && input <= REG_FPIN_TEX9);
+}
+
+/* Copies a source into a temporary so that an instruction reads at most one c[] and one v[]. */
+/* Reads o from a temp holding a copy of its register: one made before if still valid, else a new
+   one, which is added to copies. */
+static int copyHalfOk;		/* CopySource may take a copy rounded to half (a half copy of it) */
+
+/* The temp holding a copy of o that CopySource may take, or MAX_TEMPS; one rounded to half only
+   if half is set. */
+static int HeldCopyPrec(const Operand *o, int half)
+{
+	int t;
+
+	for(t = 0; t < MAX_TEMPS && !o->rel; t++) {
+		if((G.copyValid & TBIT(t)) && G.copyKind[t] == o->kind && G.copyIndex[t] == o->index &&
+		   (half || !(G.copyHalf & TBIT(t))) &&
+		   !(G.tempMask & TBIT(t)) && (!(G.busyMask & TBIT(t)) || (G.copyOut & TBIT(t))))
+			return t;
+	}
+	return MAX_TEMPS;
+}
+
+static int HeldCopy(const Operand *o)
+{
+	return HeldCopyPrec(o, 0);
+}
+
+static void CopySource(Operand *o, Operand *copies, int *ncopies)
+{
+	Operand full;
+	Dest d;
+	int j, t;
+
+	/* copied before? Its temp, released after the instructions reading it then, is taken again
+	   while o is read (else a later temp of the reader could be the same register); one held for
+	   something else since may be overwritten any time: copy again */
+	t = HeldCopyPrec(o, copyHalfOk);
+	if(t < MAX_TEMPS && !o->rel) {
+		G.tempMask |= TBIT(t);
+		o->kind = RK_TEMP;
+		o->index = t;
+		copies[(*ncopies)++] = OpTemp(t, 4);
+		return;
+	}
+	t = NewTemp();
+	d = DestTemp(t, 4);
+	full = *o;
+	full.neg = full.abs = 0;
+	full.len = 4;
+	for(j = 0; j < 4; j++)
+		full.swz[j] = j;
+	EmitInsn("MOV", &d, 1, &full, SL_DEST, -1);
+	if(!o->rel) {
+		G.copyKind[t] = o->kind;
+		G.copyIndex[t] = o->index;
+		G.copyValid |= TBIT(t);
+		G.copyOut &= ~TBIT(t);
+		G.copyHalf &= ~TBIT(t);
+	}
+	o->kind = RK_TEMP;
+	o->index = t;
+	copies[(*ncopies)++] = OpTemp(t, 4);
+}
+
+static int FpOutputCopy(const char *opname, const Dest *d, int nsrc, const Operand *s);
+
+/* shared: the source that may read the same input as source 0 (TXL and TXB's level or bias,
+   "TXLR R0, f[TEX0], f[TEX0].w" as the reference compiler has it), else -1 */
+static void Legalize(int nsrc, Operand *src, Operand *copies, int *ncopies, int shared)
+{
+	int i, j, clash;
+
+	*ncopies = 0;
+	MergeLiterals(nsrc, src);
+	if(G.copyFirst && nsrc == 2 && src[0].kind == src[1].kind &&
+	   (src[0].kind == RK_CONST || src[0].kind == RK_INPUT) && !src[0].rel && !src[1].rel &&
+	   src[0].index != src[1].index)
+		CopySource(&src[0], copies, ncopies);
+	for(i = 1; i < nsrc; i++) {
+		if(src[i].kind != RK_CONST && src[i].kind != RK_INPUT)
+			continue;
+		clash = 0;
+		for(j = 0; j < i; j++) {
+			/* fragment programs read an input in one source at most, also the same one (as the
+			   reference compiler does: "MOVR R0, f[TEX0]; MULR R0, R0, R0" for p * p), unless
+			   without perspective correction ("DP3R R0.x, g[TEX0], g[TEX0]") */
+			if(src[j].kind == src[i].kind && (src[j].index != src[i].index || src[j].rel != src[i].rel ||
+											   (src[i].rel && src[j].addrComp != src[i].addrComp) ||
+											   (G.fp && src[i].kind == RK_INPUT && !(i == shared && j == 0) &&
+												!(src[i].noPersp && src[j].noPersp))))
+				clash = 1;
+		}
+		if(clash)
+			CopySource(&src[i], copies, ncopies);
+	}
+}
+
+/*
+ * Records an instruction as microcode fields. opname is the assembly mnemonic, with "_SAT" for
+ * saturation and a trailing "C" for a condition register update (MOVC).
+ */
+static void AddUcode(const char *opname, const Dest *d, int nsrc, const Operand *s, int layout,
+					 int texUnit)
+{
+	static const unsigned char vecSlots[3][3] = { { 0 }, { 0, 1 }, { 0, 1, 2 } };
+	char name[32];
+	RsxVpInsn *in;
+	RsxVpDst *dst;
+	unsigned char ccpos[4];
+	int have[4], vec = -1, sca = -1, sat = 0, cc = 0, i, len, op;
+	const unsigned char *slots;
+
+	snprintf(name, sizeof(name), "%s", opname);
+	len = (int) strlen(name);
+	if(len > 4 && !strcmp(name + len - 4, "_SAT")) {
+		sat = 1;
+		name[len -= 4] = '\0';
+	}
+	if(!strcmp(name, "TEX")) {
+		vec = RSX_VEC_TXL;
+	} else {
+		for(i = 0; i < 2 && vec < 0 && sca < 0; i++) {
+			if(i == 1) {		/* "SLTC": SLT that also updates the condition register */
+				if(len < 2 || name[len - 1] != 'C')
+					break;
+				name[len - 1] = '\0';
+				cc = 1;
+			}
+			for(op = 0; op < 32; op++) {
+				if(RsxVpVecOpName(op) && !strcmp(RsxVpVecOpName(op), name))
+					vec = op;
+				if(RsxVpScaOpName(op) && !strcmp(RsxVpScaOpName(op), name))
+					sca = op;
+			}
+		}
+		if(vec >= 0)
+			sca = -1;			/* MOV runs on the vector unit */
+	}
+	if(vec < 0 && sca < 0) {
+		Internal("instruction without an encoding");
+		return;
+	}
+
+	if(G.nucode == G.maxucode) {
+		G.maxucode = G.maxucode ? G.maxucode * 2 : 256;
+		G.ucode = (RsxVpInsn *) realloc(G.ucode, G.maxucode * sizeof(RsxVpInsn));
+		G.uline = (int *) realloc(G.uline, G.maxucode * sizeof(int));
+	}
+	G.uline[G.nucode] = -1;
+	in = &G.ucode[G.nucode++];
+	RsxVpInitInsn(in);
+	in->vecOp = vec >= 0 ? vec : RSX_VEC_NOP;
+	in->scaOp = sca >= 0 ? sca : RSX_SCA_NOP;
+	in->sat = sat;
+	in->ccUpdate = cc;
+	in->texUnit = texUnit >= 0 ? texUnit : 0;
+
+	dst = sca >= 0 ? &in->sca : &in->vec;
+	if(d->kind == RK_TEMP || d->kind == RK_ADDR)
+		dst->temp = d->index;			/* ARL: the address register */
+	else if(d->kind == RK_OUTPUT)
+		dst->out = d->index;
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] >= 0)
+			dst->mask |= 1 << d->comp[i];
+	}
+	if(d->ccTest) {
+		for(i = 0; i < 4; i++) {
+			have[i] = (dst->mask >> i) & 1;
+			ccpos[i] = d->ccSwz[i];
+		}
+		FillUnwritten(ccpos, have);
+		in->ccTest = 1;
+		in->cond = d->ccCond;
+		memcpy(in->ccSwz, ccpos, 4);
+	}
+
+	/* the scalar unit reads src2; ADD reads src0 and src2 */
+	slots = vecSlots[nsrc - 1 < 0 ? 0 : nsrc - 1];
+	for(i = 0; i < nsrc; i++) {
+		RsxVpSrc *r;
+		int slot = sca >= 0 ? 2 : (vec == RSX_VEC_ADD && i == 1) ? 2 : slots[i];
+
+		r = &in->src[slot];
+		*r = RsxVpMakeSrc(s[i].kind == RK_TEMP ? RSX_SRC_TEMP : s[i].kind == RK_INPUT ? RSX_SRC_INPUT :
+						  RSX_SRC_CONST, s[i].index);
+		SrcPositions(r->swz, &s[i], d, layout);
+		r->neg = s[i].neg;
+		r->abs = s[i].abs;
+		r->rel = s[i].rel;
+		r->addrReg = 0;
+		r->addrSwz = s[i].rel ? s[i].addrComp : 0;
+	}
+}
+
+/* Fragment program instruction names (the assembly mnemonics without suffixes). */
+static const struct { const char *name; int op; } fpOps[] = {
+	{ "NOP", RSX_FP_NOP }, { "MOV", RSX_FP_MOV }, { "MUL", RSX_FP_MUL }, { "ADD", RSX_FP_ADD },
+	{ "MAD", RSX_FP_MAD }, { "DP3", RSX_FP_DP3 }, { "DP4", RSX_FP_DP4 }, { "DST", RSX_FP_DST },
+	{ "MIN", RSX_FP_MIN }, { "MAX", RSX_FP_MAX }, { "SLT", RSX_FP_SLT }, { "SGE", RSX_FP_SGE },
+	{ "SLE", RSX_FP_SLE }, { "SGT", RSX_FP_SGT }, { "SNE", RSX_FP_SNE }, { "SEQ", RSX_FP_SEQ },
+	{ "FRC", RSX_FP_FRC }, { "FLR", RSX_FP_FLR }, { "DDX", RSX_FP_DDX }, { "DDY", RSX_FP_DDY },
+	{ "TEX", RSX_FP_TEX }, { "TXP", RSX_FP_TXP }, { "TXD", RSX_FP_TXD }, { "RCP", RSX_FP_RCP },
+	{ "RSQ", RSX_FP_RSQ }, { "EX2", RSX_FP_EX2 }, { "LG2", RSX_FP_LG2 }, { "LIT", RSX_FP_LIT },
+	{ "LRP", RSX_FP_LRP }, { "STR", RSX_FP_STR }, { "SFL", RSX_FP_SFL }, { "COS", RSX_FP_COS },
+	{ "SIN", RSX_FP_SIN }, { "POW", RSX_FP_POW }, { "TXL", RSX_FP_TXL }, { "TXB", RSX_FP_TXB },
+	{ "DP2", RSX_FP_DP2 }, { "DIV", RSX_FP_DIV }, { "DIVSQ", RSX_FP_DIVSQ }, { "NRM", RSX_FP_NRM },
+	{ "PK2", RSX_FP_PK2 }, { "PK16", RSX_FP_PK16 }, { "PK4", RSX_FP_PK4 }, { "PKB", RSX_FP_PKB },
+	{ "UP2", RSX_FP_UP2 }, { "UP16", RSX_FP_UP16 }, { "UP4", RSX_FP_UP4 }, { "UPB", RSX_FP_UPB },
+};
+
+static int FpOpcode(const char *name)
+{
+	int i;
+
+	for(i = 0; i < (int) (sizeof(fpOps) / sizeof(fpOps[0])); i++) {
+		if(!strcmp(fpOps[i].name, name))
+			return fpOps[i].op;
+	}
+	return -1;
+}
+
+static RsxFpInsn *NewFpInsn(void)
+{
+	RsxFpInsn *in;
+
+	if(G.nfucode == G.maxfucode) {
+		G.maxfucode = G.maxfucode ? G.maxfucode * 2 : 256;
+		G.fucode = (RsxFpInsn *) realloc(G.fucode, G.maxfucode * sizeof(RsxFpInsn));
+	}
+	G.fline = (int *) realloc(G.fline, G.maxfucode * sizeof(int));
+	G.fline[G.nfucode] = -1;
+	in = &G.fucode[G.nfucode++];
+	RsxFpInitInsn(in);
+	return in;
+}
+
+/* Records a fragment program instruction (see AddUcode for the name's suffixes). */
+static void AddFpUcode(const char *opname, const Dest *d, int nsrc, const Operand *s, int layout,
+					   int texUnit)
+{
+	char name[32];
+	RsxFpInsn *in;
+	unsigned char ccpos[4];
+	int have[4], sat = 0, cc = 0, scale = 0, prec = 0, i, len, op;
+
+	snprintf(name, sizeof(name), "%s", opname);
+	len = (int) strlen(name);
+	if(len > 3 && name[len - 3] == '_' && (name[len - 2] == 'M' || name[len - 2] == 'D')) {
+		scale = (name[len - 1] == '2' ? 1 : name[len - 1] == '4' ? 2 : 3) + (name[len - 2] == 'D' ? 4 : 0);
+		name[len -= 3] = '\0';
+	}
+	if(len > 4 && !strcmp(name + len - 4, "_SAT")) {
+		sat = 1;
+		name[len -= 4] = '\0';
+	}
+	op = FpOpcode(name);
+	if(op < 0 && len >= 2 && name[len - 1] == 'C') {
+		name[--len] = '\0';
+		cc = 1;
+		op = FpOpcode(name);
+	}
+	if(op < 0 && len >= 2 && (name[len - 1] == 'H' || name[len - 1] == 'X')) {	/* MULH, MULX */
+		prec = name[len - 1] == 'H' ? 1 : 2;
+		name[--len] = '\0';
+		op = FpOpcode(name);
+	}
+	if(op < 0) {
+		Internal("instruction without an encoding");
+		return;
+	}
+	in = NewFpInsn();
+	in->op = op;
+	in->sat = sat;
+	in->scale = scale;
+	in->prec = prec;
+	in->ccUpdate = cc;
+	in->texUnit = texUnit >= 0 ? texUnit : 0;
+	in->mask = 0;
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] >= 0)
+			in->mask |= 1 << d->comp[i];
+	}
+	in->dst = d->kind == RK_TEMP || d->kind == RK_OUTPUT ? d->index : RSX_FP_NO_DST;
+	if(d->ccTest) {
+		for(i = 0; i < 4; i++) {
+			have[i] = (in->mask >> i) & 1;
+			ccpos[i] = d->ccSwz[i];
+		}
+		FillUnwritten(ccpos, have);
+		in->cond = d->ccCond;
+		memcpy(in->ccSwz, ccpos, 4);
+	}
+	in->nsrc = nsrc;
+	for(i = 0; i < nsrc; i++) {
+		RsxFpSrc *r = &in->src[i];
+
+		switch(s[i].kind) {
+		case RK_TEMP:
+			r->type = RSX_FP_SRC_TEMP;
+			r->index = s[i].index;
+			break;
+		case RK_INPUT:
+			r->type = RSX_FP_SRC_INPUT;
+			in->input = s[i].index;
+			in->noPersp = s[i].noPersp;
+			break;
+		case RK_CONST:
+			r->type = RSX_FP_SRC_CONST;
+			if(s[i].index >= G.firstConst && s[i].index - G.firstConst < G.npool) {
+				memcpy(in->constVal, G.pool[s[i].index - G.firstConst].v, sizeof(in->constVal));
+				in->poolReg = s[i].index - G.firstConst + 1;
+			} else {
+				in->constParam = s[i].index;	/* value filled in from the uniform's default */
+			}
+			break;
+		default:
+			Internal("register cannot be read");
+			break;
+		}
+		SrcPositions(r->swz, &s[i], d, layout);
+		r->neg = s[i].neg;
+		r->abs = s[i].abs;
+	}
+}
+
+static const char *TexTargetName(int unit)
+{
+	switch(unit >= 0 && unit < RSX_FP_MAX_TEXUNITS ? G.texTarget[unit] : TYPE_BASE_SAMPLER2D) {
+	case TYPE_BASE_SAMPLER1D: return "1D";
+	case TYPE_BASE_SAMPLER3D: return "3D";
+	case TYPE_BASE_SAMPLERCUBE: return "CUBE";
+	case TYPE_BASE_SAMPLERRECT: return "RECT";
+	default: return "2D";
+	}
+}
+
+static void CountInsn(void)
+{
+	G.ninsns++;
+	if(G.ninsns > (G.fp ? RSX_FP_MAX_INSTRUCTIONS : RSX_VP_MAX_INSTRUCTIONS) && !G.insnsFull && G.loc) {
+		G.insnsFullLoc = *G.loc;		/* report the statement that crossed the limit */
+		G.insnsFull = 1;
+	}
+}
+
+/* Does MOV d, o leave every component as it is? */
+static int IsSelfCopy(const Dest *d, const Operand *o)
+{
+	int i;
+
+	if(d->ccTest || d->cond || d->sat || d->scale || o->neg || o->abs || o->rel || o->kind != d->kind ||
+	   o->index != d->index || (d->kind != RK_TEMP && d->kind != RK_OUTPUT))
+		return 0;
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] >= 0 && o->swz[o->len == 1 ? 0 : i] != d->comp[i])
+			return 0;
+	}
+	return 1;
+}
+
+static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, int layout,
+					 int texUnit)
+{
+	char text[256], dtext[64], stext[64], precName[16], satName[24], scaleName[32];
+	Operand s[3], copies[6];
+	Dest dc;
+	int i, ncopies, cc, len, prec = G.prec > d->prec ? G.prec : d->prec;
+
+	if(!WritesSomething(d))
+		return;
+	if(!strcmp(opname, "MOV") && nsrc == 1 && IsSelfCopy(d, &src[0]) && (prec == 0 || d->prec >= 1))
+		return;			/* "x = x * 1": the value is in place already */
+	if(G.fp && prec && texUnit < 0 && strcmp(opname, "KIL")) {
+		/* MULH, DP3HC: the precision goes before the condition code flag */
+		char p = prec == 1 ? 'H' : 'X';
+
+		len = (int) strlen(opname);
+		if(FpOpcode(opname) >= 0) {
+			snprintf(precName, sizeof(precName), "%s%c", opname, p);
+			opname = precName;
+		} else if(len > 1 && len < (int) sizeof(precName) - 1 && opname[len - 1] == 'C') {
+			memcpy(precName, opname, len - 1);
+			precName[len - 1] = '\0';
+			if(FpOpcode(precName) >= 0) {
+				precName[len - 1] = p;
+				precName[len] = 'C';
+				precName[len + 1] = '\0';
+				opname = precName;
+			}
+		}
+	}
+	if(d->sat) {
+		snprintf(satName, sizeof(satName), "%s_SAT", opname);
+		opname = satName;
+	}
+	if(d->scale) {
+		static const char *scales[] = { "", "_M2", "_M4", "_M8", "", "_D2", "_D4", "_D8" };
+
+		snprintf(scaleName, sizeof(scaleName), "%s%s", opname, scales[d->scale & 7]);
+		opname = scaleName;
+	}
+	if(d->cond) {
+		dc = *d;
+		dc.cond = NULL;
+		dc = CondDest(dc, GenCC(d->cond));
+		d = &dc;
+	}
+	for(i = 0; i < nsrc; i++)
+		s[i] = src[i];
+	ncopies = 0;
+	if(G.fp && texUnit < 0 && strncmp(opname, "MOV", 3) != 0) {
+		/* arithmetic reads an input with perspective correction (f[]) from a copy: each
+		   instruction reading f[] takes SCT's interpolation in its shader pass. The copy is
+		   made once and reused; one read by a single instruction goes back to reading the
+		   input (ReallocateTemps) */
+		for(i = 0; i < nsrc; i++) {
+			if(s[i].kind == RK_INPUT && !s[i].noPersp && !s[i].rel)
+				CopySource(&s[i], copies, &ncopies);
+		}
+	} else if(G.fp && texUnit < 0 && nsrc == 1 && s[0].kind == RK_INPUT && !s[0].noPersp && !s[0].rel &&
+			  !s[0].neg && !s[0].abs && !d->cond && !d->ccTest &&
+			  HeldCopyPrec(&s[0], prec == 1) < MAX_TEMPS && !(d->kind == RK_TEMP && G.copyValid & TBIT(d->index) &&
+											   G.copyKind[d->index] == s[0].kind && G.copyIndex[d->index] == s[0].index)) {
+		/* a copy of an input reads one made before (an output color written with it: "MOVR R0,
+		   f[TEX0]; MOVR R2, R0"), so SCT's interpolation is taken once; one rounded to half by a
+		   half copy */
+		copyHalfOk = prec == 1;
+		CopySource(&s[0], copies, &ncopies);
+		copyHalfOk = 0;
+	}
+	Legalize(nsrc, s, copies + ncopies, &i, G.fp && texUnit >= 0 && nsrc == 2 ? 1 : -1);
+	ncopies += i;
+	DestText(dtext, d);
+	snprintf(text, sizeof(text), "%-7s %s", opname, dtext);
+	for(i = 0; i < nsrc; i++) {
+		if(G.fp && texUnit >= 0 && i > 0 && nsrc == 2)
+			break;			/* cgcomp reads TXB/TXL's lod or bias from the coordinate's w */
+		SrcText(stext, &s[i], d, layout);
+		strcat(text, ", ");
+		strcat(text, stext);
+	}
+	if(texUnit >= 0)
+		sprintf(text + strlen(text), ", texture[%d], %s", texUnit, G.fp ? TexTargetName(texUnit) : "2D");
+	strcat(text, ";");
+	Line("%s", text);
+	if((d->kind == RK_TEMP || (G.fp && d->kind == RK_OUTPUT)) && d->index < MAX_TEMPS)
+		G.copyValid &= ~TBIT(d->index);		/* no longer a copy (see Legalize) */
+	if(G.fp && prec <= 1 && FpOutputCopy(opname, d, nsrc, s)) {
+		/* "MOV o[COL1], f[TEX0]": R2 holds a copy of the input, which an instruction reading
+		   it with another input may read instead of copying it again (as the reference
+		   compiler: "MOVR R2, f[TEX0]; ... MULR R3, R0, R2") */
+		G.copyKind[d->index] = RK_INPUT;
+		G.copyIndex[d->index] = s[0].index;
+		G.copyValid |= TBIT(d->index);
+		G.copyOut |= TBIT(d->index);
+		if(prec)
+			G.copyHalf |= TBIT(d->index);
+		else
+			G.copyHalf &= ~TBIT(d->index);
+	}
+	if(G.fp)
+		AddFpUcode(opname, d, nsrc, s, layout, texUnit);
+	else
+		AddUcode(opname, d, nsrc, s, layout, texUnit);
+	cc = G.fp ? G.nfucode && G.fucode[G.nfucode - 1].ccUpdate : G.nucode && G.ucode[G.nucode - 1].ccUpdate;
+	G.lastLine = G.nlines - 1;
+	G.lastFp = G.fp ? G.nfucode - 1 : -1;
+	if(G.fp && G.nfucode)
+		G.fline[G.nfucode - 1] = G.nlines - 1;
+	if(!G.fp && G.nucode)
+		G.uline[G.nucode - 1] = G.nlines - 1;
+	if(cc || (G.ccOp.kind == d->kind && G.ccOp.index == d->index))
+		G.ccValid = 0;
+	if(cc || (G.ccCmpA.kind == d->kind && G.ccCmpA.index == d->index) ||
+	   (G.ccCmpB.kind == d->kind && G.ccCmpB.index == d->index))
+		G.ccCmpValid = 0;
+	CountInsn();
+	for(i = 0; i < ncopies; i++)
+		Release(&copies[i]);
+}
+
+/* Does a fragment instruction copy an input whole into the temp an output color lives in,
+   without changing it? */
+static int FpOutputCopy(const char *opname, const Dest *d, int nsrc, const Operand *s)
+{
+	int i;
+
+	if((strcmp(opname, "MOV") && strcmp(opname, "MOVH")) || nsrc != 1 || d->kind != RK_OUTPUT || d->index == REG_FPOUT_DEPTH ||
+	   d->index >= MAX_TEMPS || d->len != 4 || d->ccTest || d->cond || d->sat || d->scale ||
+	   s[0].kind != RK_INPUT || s[0].rel || s[0].neg || s[0].abs || s[0].noPersp || s[0].len != 4)
+		return 0;
+	for(i = 0; i < 4; i++) {
+		if(d->comp[i] != i || s[0].swz[i] != i)
+			return 0;
+	}
+	return 1;
+}
+
+static void Emit1(const char *op, const Dest *d, Operand a, int layout)
+{
+	EmitInsn(op, d, 1, &a, layout, -1);
+}
+
+static void Emit2(const char *op, const Dest *d, Operand a, Operand b, int layout)
+{
+	Operand s[2];
+
+	s[0] = a;
+	s[1] = b;
+	EmitInsn(op, d, 2, s, layout, -1);
+}
+
+static void Emit3(const char *op, const Dest *d, Operand a, Operand b, Operand c)
+{
+	Operand s[3];
+
+	s[0] = a;
+	s[1] = b;
+	s[2] = c;
+	EmitInsn(op, d, 3, s, SL_DEST, -1);
+}
+
+/* The compare instruction for a comparison node, or NULL. */
+static const char *CompareOp(expr *e)
+{
+	if(e->common.kind != BINARY_N)
+		return NULL;
+	switch(e->bin.op) {
+	case LT_OP: case LT_V_OP: case LT_SV_OP: case LT_VS_OP: return "SLT";
+	case GT_OP: case GT_V_OP: case GT_SV_OP: case GT_VS_OP: return "SGT";
+	case LE_OP: case LE_V_OP: case LE_SV_OP: case LE_VS_OP: return "SLE";
+	case GE_OP: case GE_V_OP: case GE_SV_OP: case GE_VS_OP: return "SGE";
+	case EQ_OP: case EQ_V_OP: case EQ_SV_OP: case EQ_VS_OP: return "SEQ";
+	case NE_OP: case NE_V_OP: case NE_SV_OP: case NE_VS_OP: return "SNE";
+	default: return NULL;
+	}
+}
+
+static void SetCC(Operand c);
+static Operand Gen(expr *e);
+
+/*
+ * Sets CC0 from the condition e. A comparison is computed straight into the
+ * condition register ("SLTC RC.x, a, b") instead of into a register that MOVC then copies.
+ * Returns the length of the condition.
+ */
+static int CompareCond(const char *op)
+{
+	switch(op[1]) {
+	case 'L': return op[2] == 'T' ? CC_LT : CC_LE;
+	case 'G': return op[2] == 'T' ? CC_GT : CC_GE;
+	case 'E': return CC_EQ;
+	default: return CC_NE;
+	}
+}
+
+/* The test of b OP a for the test of a OP b. */
+static int MirrorCond(int cond)
+{
+	switch(cond) {
+	case CC_LT: return CC_GT;
+	case CC_GT: return CC_LT;
+	case CC_LE: return CC_GE;
+	case CC_GE: return CC_LE;
+	default: return cond;
+	}
+}
+
+static int GenCCNode(expr *e);
+
+/* Conditions are computed at full precision: a half MOVC would flush small values to zero. */
+static int GenCC(expr *e)
+{
+	int prec = G.prec, n;
+
+	G.prec = 0;
+	G.ccBase = 0;
+	n = GenCCNode(e);
+	G.prec = prec;
+	return n;
+}
+
+static int GenCCNode(expr *e)
+{
+	const char *op = CompareOp(e);
+	char name[8];
+	Operand a, b, c;
+	Dest d;
+	int i, zr, n = TypeLen(e->common.type);
+
+	G.ccCond = CC_NE;
+	e = Unsubst(e);
+	op = CompareOp(e);
+	n = TypeLen(e->common.type);
+	if(e->common.kind == UNARY_N && (e->un.op == BNOT_OP || e->un.op == BNOT_V_OP)) {
+		n = GenCC(e->un.arg);					/* !c: the opposite test */
+		G.ccCond = InverseCond(G.ccCond);
+		return n;
+	}
+	if(op && n >= 1 && n <= 4 && ((zr = IsZeroConst(e->bin.right)) || IsZeroConst(e->bin.left))) {
+		c = Gen(zr ? e->bin.left : e->bin.right);	/* x > 0: CC from x, tested GT */
+		if(c.len == n) {
+			SetCC(c);
+			Release(&c);
+			G.ccCond = zr ? CompareCond(op) : MirrorCond(CompareCond(op));
+			return n;
+		}
+		Release(&c);
+	}
+	if(op && n >= 1 && n <= 4) {
+		if(G.ccCmpValid && G.ccCmp == e && G.ccCmpN == n) {	/* tested again: CC still holds it */
+			G.ccCond = CC_NE;
+			return n;
+		}
+		a = Gen(e->bin.left);
+		b = Gen(e->bin.right);
+		memset(&d, 0, sizeof(d));
+		d.kind = RK_NONE;
+		d.len = n;
+		for(i = 0; i < 4; i++)
+			d.comp[i] = i < n ? i : -1;
+		snprintf(name, sizeof(name), "%sC", op);
+		Emit2(name, &d, a, b, SL_DEST);
+		if(!a.owned && !b.owned && a.kind != RK_ADDR && b.kind != RK_ADDR && !a.rel && !b.rel) {
+			G.ccCmp = e;
+			G.ccCmpN = n;
+			G.ccCmpA = a;
+			G.ccCmpB = b;
+			G.ccCmpValid = 1;
+		}
+		Release(&a);
+		Release(&b);
+		G.ccCond = CC_NE;
+		return n;
+	}
+	c = Gen(e);
+	SetCC(c);
+	n = c.len;
+	Release(&c);
+	G.ccCond = CC_NE;
+	return n;
+}
+
+static int SameOperand(const Operand *a, const Operand *b)
+{
+	return a->kind == b->kind && a->index == b->index && a->len == b->len && a->neg == b->neg &&
+		   a->abs == b->abs && a->rel == b->rel && (!a->rel || a->addrComp == b->addrComp) &&
+		   !memcmp(a->swz, b->swz, a->len);
+}
+
+/* Fragment programs: makes the instruction of a listing line one that sets CC as well ("DP3" to
+   "DP3C", "MUL_SAT" to "MULC_SAT"). Returns 0 where the line has no opcode to change. */
+static int SetLineCC(int l)
+{
+	char *line = G.lines[l], *sp, buf[256];
+	int n;
+
+	if(!(sp = strchr(line, ' ')) || sp - line > 16)
+		return 0;
+	if(sp - line > 4 && !strncmp(sp - 4, "_SAT", 4))
+		sp -= 4;
+	n = (int) (sp - line);
+	sp += strspn(sp, "_SAT");		/* past the opcode */
+	snprintf(buf, sizeof(buf), "%.*sC%.*s%s", n, line, (int) (sp - line - n), line + n,
+			 sp[0] == ' ' && sp[1] == ' ' ? sp + 1 : sp);	/* the operands stay in their column */
+	free(G.lines[l]);
+	G.lines[l] = strdup(buf);
+	return 1;
+}
+
+/*
+ * Fragment programs: if the instruction just emitted wrote c (element i in component i), it
+ * sets CC as well ("DP3C R1.x" instead of "DP3 R1.x; MOVC RC.x, R1.x").
+ */
+static int SetCCAtProducer(const Operand *c)
+{
+	RsxFpInsn *in;
+	int i, need = 0;
+
+	if(!G.fp || c->kind != RK_TEMP || c->neg || c->abs || G.lastFp < 0 || G.lastFp != G.nfucode - 1 ||
+	   G.lastLine != G.nlines - 1)
+		return 0;
+	in = &G.fucode[G.lastFp];
+	if(in->flow || in->ccUpdate || in->cond != RSX_FP_COND_TR || in->dst != c->index || in->dstHalf ||
+	   in->op == RSX_FP_KIL || in->op == RSX_FP_TEX || in->op == RSX_FP_TXP || in->op == RSX_FP_TXL ||
+	   in->op == RSX_FP_TXB || in->op == RSX_FP_TXD)
+		return 0;
+	if(c->len == 1) {
+		need = 1 << c->swz[0];		/* a scalar is tested where it was written */
+	} else {
+		for(i = 0; i < c->len; i++) {
+			if(c->swz[i] != i)
+				return 0;
+			need |= 1 << i;
+		}
+	}
+	if((in->mask & need) != need)
+		return 0;
+	if(!SetLineCC(G.lastLine))
+		return 0;
+	in->ccUpdate = 1;
+	G.ccOp = *c;
+	G.ccOp.owned = 0;
+	G.ccValid = 1;
+	G.ccBase = G.ccOpBase = c->len == 1 ? c->swz[0] : 0;
+	return 1;
+}
+
+/* Sets CC0 element i from element i of the operand, unless it holds that already. */
+static void SetCCNode(Operand c);
+
+static void SetCC(Operand c)
+{
+	int prec = G.prec;
+
+	G.prec = 0;
+	SetCCNode(c);
+	G.prec = prec;
+}
+
+static void SetCCNode(Operand c)
+{
+	Dest d;
+	int i;
+
+	if(G.ccValid && SameOperand(&G.ccOp, &c)) {
+		G.ccBase = G.ccOpBase;
+		return;
+	}
+	if(SetCCAtProducer(&c))
+		return;
+	memset(&d, 0, sizeof(d));
+	d.kind = RK_NONE;
+	d.len = c.len;
+	for(i = 0; i < 4; i++)
+		d.comp[i] = i < c.len ? i : -1;
+	Emit1("MOVC", &d, c, SL_DEST);
+	G.ccBase = 0;
+	if(c.kind != RK_ADDR && !c.rel) {
+		G.ccOp = c;
+		G.ccOp.owned = 0;
+		G.ccValid = 1;
+		G.ccOpBase = 0;
+	}
+}
+
+/* The destination, written only where the condition element of each written element is true. */
+static Dest CondDest(Dest d, int condLen)
+{
+	int i;
+
+	d.ccTest = 1;
+	d.ccCond = G.ccCond;
+	for(i = 0; i < d.len; i++) {
+		if(d.comp[i] >= 0)
+			d.ccSwz[(int) d.comp[i]] = condLen == 1 ? G.ccBase : i;
+	}
+	return d;
+}
+
+/****************************************** Values ********************************************/
+
+static Operand Gen(expr *e);
+static void GenInto(expr *e, Dest *d);
+static void EmitBranch(int label, int when);
+
+static Operand OpNone(void)
+{
+	Operand o;
+
+	memset(&o, 0, sizeof(o));
+	o.kind = RK_CONST;
+	o.index = G.firstConst;
+	o.len = 1;
+	return o;
+}
+
+static Operand OpVar(VarInfo *v)
+{
+	Operand o;
+	int i, len;
+
+	v = Resolve(v);
+	memset(&o, 0, sizeof(o));
+	len = TypeLen(v->type);
+	if(len == 0) {
+		Internal("matrix, array or struct used as a value");
+		return OpNone();
+	}
+	switch(v->cls) {
+	case VC_LOCAL:
+	case VC_UNIFORM:
+	case VC_INPUT:
+		if(!v->hasHome || v->homeKind == RK_OUTPUT) {
+			Internal("variable without readable register");
+			return OpNone();
+		}
+		break;
+	case VC_OUTPUT:
+		Internal("read of an output register");
+		return OpNone();
+	case VC_SAMPLER:
+		NotYet("sampler used outside a texture lookup");
+		return OpNone();
+	default:
+		NotYet("uniform of this type in expressions");
+		return OpNone();
+	}
+	o.kind = v->homeKind;
+	o.index = v->homeIndex;
+	o.len = len;
+	for(i = 0; i < 4; i++)
+		o.swz[i] = v->homeComp + (i < len ? i : len - 1);
+	return o;
+}
+
+static int ConstIndex(expr *e, int *idx)
+{
+	float val[4];
+
+	if(!e || e->common.kind != CONST_N || ConstValues(e, val) != 1)
+		return 0;
+	*idx = (int) val[0];
+	return 1;
+}
+
+/* Appends s to the key being built in buf; 0 if it does not fit. */
+static int KeyAppend(char *buf, const char *s)
+{
+	size_t n = strlen(buf), m = strlen(s);
+
+	if(n + m + 1 > ADDR_KEY_SIZE)
+		return 0;
+	memcpy(buf + n, s, m + 1);
+	return 1;
+}
+
+/* Appends a description of the scalar index expression e to buf, if its value cannot change once
+   computed (literals, uniforms, varying inputs, locals assigned once, operations on them); 0 otherwise.
+   The generated code has no loops, so a local assigned once keeps its value after the assignment. */
+static expr *IndexCastOf(expr *e);
+
+static int IndexKey(expr *e, char *buf)
+{
+	char part[48];
+	float val[4];
+	VarInfo *v;
+
+	if(!e)
+		return 0;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(v->subst)
+			return IndexKey(IndexCastOf(e) ? IndexCastOf(e) : v->subst, buf);
+		if(v->cls == VC_LOCAL && !(v->defs == 1 && !v->inLoop)) {
+			/* a variable assigned more than once (a loop's counter): the same value within
+			   the statement only ("ls[i].c * ls[i].k") */
+			snprintf(part, sizeof(part), "s%d:v%p", G.cur, (void *) v);
+			return KeyAppend(buf, part);
+		}
+		if(v->cls != VC_INPUT && v->cls != VC_UNIFORM && v->cls != VC_LOCAL)
+			return 0;
+		snprintf(part, sizeof(part), "v%p", (void *) v);
+		return KeyAppend(buf, part);
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		if(ConstValues(e, val) != 1)
+			return 0;
+		snprintf(part, sizeof(part), "k%.9g", val[0]);
+		return KeyAppend(buf, part);
+	case UNARY_N:
+		snprintf(part, sizeof(part), "(u%d.%d ", e->un.op, e->un.subop);
+		return KeyAppend(buf, part) && IndexKey(e->un.arg, buf) && KeyAppend(buf, ")");
+	case BINARY_N:
+		if(e->bin.op == FUN_CALL_OP || IsAssignOp(e->bin.op))
+			return 0;
+		snprintf(part, sizeof(part), "(b%d.%d ", e->bin.op, e->bin.subop);
+		return KeyAppend(buf, part) && IndexKey(e->bin.left, buf) && KeyAppend(buf, " ") &&
+			   IndexKey(e->bin.right, buf) && KeyAppend(buf, ")");
+	default:
+		return 0;
+	}
+}
+
+/* Does e hold a whole number (a truncation to int, an int constant, sums and products of them)? */
+static int IsIntegralValue(expr *e, int depth)
+{
+	VarInfo *v;
+	expr *d, *l;
+	float val[4];
+	int i, n;
+
+	if(!e || depth > 8)
+		return 0;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(v->subst)
+			return IsIntegralValue(v->subst, depth + 1);
+		/* an int variable or uniform (a loop's counter): a whole number, as the reference
+		   compiler takes it */
+		if((v->cls == VC_LOCAL || v->cls == VC_UNIFORM) && v->type && IsScalar(v->type) &&
+		   (GetBase(v->type) == TYPE_BASE_INT || GetBase(v->type) == TYPE_BASE_CINT))
+			return 1;
+		if(v->cls != VC_LOCAL || v->defs != 1 || v->lastDef < 0 || !(d = StmtExpr(v->lastDef)) ||
+		   d->common.kind != BINARY_N || (d->bin.op != ASSIGN_OP && d->bin.op != ASSIGN_V_OP))
+			return 0;
+		return IsIntegralValue(d->bin.right, depth + 1);
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		n = ConstValues(e, val);
+		for(i = 0; i < n; i++) {
+			if(val[i] != (float) (int) val[i])
+				return 0;
+		}
+		return n > 0;
+	case UNARY_N:
+		switch(e->un.op) {
+		case CAST_CS_OP: case CAST_CV_OP:
+			if(CastNeedsCode(e) && (SUBOP_GET_T2(e->un.subop) == TYPE_BASE_INT ||
+									SUBOP_GET_T2(e->un.subop) == TYPE_BASE_CINT))
+				return 1;		/* truncated */
+			return IsIntegralValue(e->un.arg, depth + 1);
+		case SWIZZLE_Z_OP: case NEG_OP: case NEG_V_OP: case POS_OP:
+			return IsIntegralValue(e->un.arg, depth + 1);
+		case VECTOR_V_OP:
+			for(l = e->un.arg; l; l = l->bin.right) {
+				if(!IsIntegralValue(l->bin.left, depth + 1))
+					return 0;
+			}
+			return 1;
+		default:
+			return 0;
+		}
+	case BINARY_N:
+		switch(e->bin.op) {
+		case ADD_OP: case ADD_V_OP: case SUB_OP: case SUB_V_OP: case MUL_OP: case MUL_V_OP:
+			return IsIntegralValue(e->bin.left, depth + 1) && IsIntegralValue(e->bin.right, depth + 1);
+		default:
+			return 0;
+		}
+	default:
+		return 0;
+	}
+}
+
+/*
+ * Loads floor(index) * scale into a component of A0 and returns the component. Constant terms
+ * added to the index go to *offset instead (scaled), to become part of the relative constant
+ * address. A component that already holds the same index, from an earlier statement, is reused.
+ * An index "V.k" loads every component of the vector V at once (see below).
+ */
+/* The value converted, for a variable standing for "int(v)" (IsIndexCast); NULL otherwise. */
+static expr *IndexCastOf(expr *e)
+{
+	VarInfo *v = PlainRef(e) ? Resolve(PlainRef(e)) : NULL;
+
+	if(!v || !v->subst || v->subst->common.kind != UNARY_N ||
+	   (v->subst->un.op != CAST_CS_OP && v->subst->un.op != CAST_CV_OP))
+		return NULL;
+	return CastSource(v->subst);
+}
+
+static int GenAddress(expr *index, int scale, int *offset)
+{
+	char key[ADDR_KEY_SIZE], keys[4][ADDR_KEY_SIZE];
+	expr *vec;
+	Operand a, t1;
+	Dest d, td;
+	float fscale = (float) scale;
+	int k, c, best, keyed, t, n;
+
+	*offset = 0;
+	for(;;) {
+		/* (int) x truncates and ARL rounds down: they differ only for negative x, which is out of
+		   the array anyway */
+		while(index->common.kind == UNARY_N && (index->un.op == CAST_CS_OP || index->un.op == POS_OP))
+			index = index->un.arg;
+		if(PlainRef(index) && IndexCastOf(index))
+			index = IndexCastOf(index);
+		if(index->common.kind != BINARY_N)
+			break;
+		if(index->bin.op == ADD_OP && ConstIndex(index->bin.right, &k)) {
+			*offset += k * scale;
+			index = index->bin.left;
+		} else if(index->bin.op == ADD_OP && ConstIndex(index->bin.left, &k)) {
+			*offset += k * scale;
+			index = index->bin.right;
+		} else if(index->bin.op == SUB_OP && ConstIndex(index->bin.right, &k)) {
+			*offset -= k * scale;
+			index = index->bin.left;
+		} else {
+			break;
+		}
+	}
+
+	snprintf(key, sizeof(key), "s%d:", scale);
+	keyed = IndexKey(index, key);
+	if(keyed) {
+		for(c = 0; c < 4; c++) {
+			if(G.addrKey[c][0] && !strcmp(G.addrKey[c], key)) {
+				G.addrStmtMask |= 1u << c;
+				G.addrAge[c] = ++G.addrClock;
+				return c;
+			}
+		}
+	}
+	best = -1;
+	for(c = 0; c < 4; c++) {
+		if(G.addrStmtMask & (1u << c))
+			continue;
+		if(best < 0 || (G.addrKey[best][0] && (!G.addrKey[c][0] || G.addrAge[c] < G.addrAge[best])))
+			best = c;
+	}
+	if(best < 0) {
+		NotYet("more than four dynamic array indices in one statement");
+		return 0;
+	}
+	c = best;
+
+	memset(&d, 0, sizeof(d));
+	d.kind = RK_ADDR;
+	d.index = 0;
+
+	/* "V.k" with V a vector: A0.xyzw = V * scale. V.x, V.y, ... (the bone indices of skinning)
+	   then share one MUL and one ARL; component k of A0 holds V.k. */
+	if(keyed && !G.addrStmtMask && index->common.kind == UNARY_N && index->un.op == SWIZZLE_Z_OP &&
+	   SUBOP_GET_S2(index->un.subop) <= 1 && (n = TypeLen(index->un.arg->common.type)) >= 2 && n <= 4) {
+		for(k = 0; k < n && keyed; k++) {
+			snprintf(keys[k], sizeof(keys[k]), "s%d:(u%d.%d ", scale, SWIZZLE_Z_OP,
+					 (index->un.subop & ~(0xff << 16)) | (k << 16));
+			keyed = IndexKey(index->un.arg, keys[k]) && KeyAppend(keys[k], ")");
+		}
+		if(keyed) {
+			c = SUBOP_GET_MASK(index->un.subop) & 3;
+			d.len = n;
+			for(k = 0; k < 4; k++)
+				d.comp[k] = (signed char) (k < n ? k : -1);
+			vec = IndexCastOf(index->un.arg) ? IndexCastOf(index->un.arg) : index->un.arg;
+			a = Gen(vec);
+			if(scale > 1) {
+				t = NewTemp();
+				td = DestTemp(t, n);
+				if(!IsIntegralValue(vec, 0)) {
+					Emit1("FLR", &td, a, SL_DEST);
+					Release(&a);
+					a = OpTemp(t, n);
+				}
+				Emit2("MUL", &td, a, OpConst(&fscale, 1), SL_DEST);
+				Release(&a);
+				a = OpTemp(t, n);
+			}
+			Emit1("ARL", &d, a, SL_DEST);
+			Release(&a);
+			for(k = 0; k < n; k++) {
+				strcpy(G.addrKey[k], keys[k]);
+				G.addrAge[k] = ++G.addrClock;
+			}
+			G.addrStmtMask |= 1u << c;
+			G.usedAddr = 1;
+			return c;
+		}
+		keyed = 1;
+	}
+
+	d.len = 1;
+	d.comp[0] = (signed char) c;
+	d.comp[1] = d.comp[2] = d.comp[3] = -1;
+	if(index->common.kind == UNARY_N && index->un.op == SWIZZLE_Z_OP && SUBOP_GET_S2(index->un.subop) <= 1 &&
+	   (vec = IndexCastOf(index->un.arg)) != NULL) {
+		a = Gen(vec);				/* "i.y" of "i = int4(v)": v.y, rounded by ARL */
+		a = Elem1(a, SUBOP_GET_MASK(index->un.subop) & 3);
+		index = vec;
+	} else {
+		a = Gen(index);
+	}
+	if(scale > 1 && IsIntegralValue(index, 0)) {
+		t = NewTemp();
+		td = DestTemp(t, 1);
+		Emit2("MUL", &td, Elem1(a, 0), OpConst(&fscale, 1), SL_DEST);
+		Release(&a);
+		t1 = OpTemp(t, 1);
+		Emit1("ARL", &d, t1, SL_DEST);
+		Release(&t1);
+	} else if(scale > 1) {
+		t = NewTemp();
+		td = DestTemp(t, 1);
+		Emit1("FLR", &td, Elem1(a, 0), SL_DEST);
+		Release(&a);
+		t1 = OpTemp(t, 1);
+		Emit2("MUL", &td, t1, OpConst(&fscale, 1), SL_DEST);
+		Emit1("ARL", &d, t1, SL_DEST);
+		Release(&t1);
+	} else {
+		Emit1("ARL", &d, Elem1(a, 0), SL_DEST);
+		Release(&a);
+	}
+	strcpy(G.addrKey[c], keyed ? key : "");
+	G.addrAge[c] = ++G.addrClock;
+	G.addrStmtMask |= 1u << c;
+	G.usedAddr = 1;
+	return c;
+}
+
+static void AddRelRange(int first, int count)
+{
+	int i;
+
+	for(i = 0; i < G.nrel; i++) {
+		if(G.rel[i].first == first && G.rel[i].count == count)
+			return;
+	}
+	if(G.nrel == G.maxrel) {
+		G.maxrel = G.maxrel ? G.maxrel * 2 : 8;
+		G.rel = (RelRange *) realloc(G.rel, G.maxrel * sizeof(RelRange));
+	}
+	G.rel[G.nrel].first = first;
+	G.rel[G.nrel].count = count;
+	G.nrel++;
+}
+
+/* First register of a matrix or array valued expression. */
+static int GenLoc(expr *e, Loc *l)
+{
+	VarInfo *v;
+	int idx, n, off;
+
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(v->subst)
+			return GenLoc(v->subst, l);
+		l->type = v->type;
+		l->rel = l->addrComp = 0;
+		if(v->hasHome && (v->homeKind == RK_TEMP || v->homeKind == RK_CONST)) {
+			l->kind = v->homeKind;
+			l->index = v->homeIndex;
+			return 1;
+		}
+		NotYet("matrix or array in this kind of variable");
+		return 0;
+	}
+	if(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP) {
+		if(!GenLoc(e->bin.left, l))
+			return 0;
+		n = RegsForType(l->type->arr.eltype);
+		if(ConstIndex(e->bin.right, &idx)) {
+			l->type = l->type->arr.eltype;
+			l->index += idx * n;
+			return 1;
+		}
+		/* c[A0.c + first]: only constant registers can be addressed relative to A0 */
+		if(G.fp) {
+			SemanticError(CurLoc(), ERROR___RSX_FP_INDEX);	/* as the reference compiler: the hardware has none */
+			G.failed = 1;
+			return 0;
+		}
+		if(l->kind != RK_CONST || l->rel || !IsArray(l->type)) {
+			NotYet("dynamic indexing of an array that is not uniform");
+			return 0;
+		}
+		AddRelRange(l->index, l->type->arr.numels * n);
+		l->addrComp = GenAddress(e->bin.right, n, &off);
+		l->rel = 1;
+		l->index += off;
+		l->type = l->type->arr.eltype;
+		return 1;
+	}
+	if(e->common.kind == UNARY_N && e->un.op == CAST_CM_OP) {
+		/* (float3x3) m: the leading rows and columns of m, which keep their registers; a base
+		   change is free here */
+		if(!GenLoc(e->un.arg, l))
+			return 0;
+		l->type = e->common.type;
+		return 1;
+	}
+	NotYetOp("matrix valued expression", e->common.kind == BINARY_N ? e->bin.op : VARIABLE_OP);
+	return 0;
+}
+
+/* Reads "m._m00_m11..." element by element, gathering into a temporary if rows differ. */
+static Operand GenSwizMat(expr *e)
+{
+	Operand o, row;
+	Dest d;
+	Loc l;
+	int n, i, j, r, mask, rows[4], cols[4], t;
+
+	if(!GenLoc(e->un.arg, &l))
+		return OpNone();
+	mask = SUBOP_GET_MASK16(e->un.subop);
+	n = SUBOP_GET_T2(e->un.subop);
+	if(n == 0)
+		n = 1;
+	for(i = 0; i < n; i++) {
+		rows[i] = (mask >> (i * 4 + 2)) & 3;
+		cols[i] = (mask >> (i * 4)) & 3;
+	}
+	memset(&o, 0, sizeof(o));
+	o.kind = l.kind;
+	o.rel = l.rel;
+	o.addrComp = l.addrComp;
+	o.len = n;
+	for(i = 1; i < n && rows[i] == rows[0]; i++)
+		;
+	if(i == n) {
+		o.index = l.index + rows[0];
+		for(i = 0; i < 4; i++)
+			o.swz[i] = cols[i < n ? i : n - 1];
+		return o;
+	}
+	t = NewTemp();
+	for(r = 0; r < 4; r++) {
+		d = DestTemp(t, n);
+		row = o;
+		row.index = l.index + r;
+		j = 0;
+		for(i = 0; i < n; i++) {
+			if(rows[i] == r) {
+				row.swz[i] = cols[i];
+				j = 1;
+			} else {
+				d.comp[i] = -1;
+			}
+		}
+		if(j)
+			Emit1("MOV", &d, row, SL_DEST);
+	}
+	return OpTemp(t, n);
+}
+
+static int IsBuiltinCall(expr *e, int index, expr **a0, expr **a1);
+
+/*
+ * A call of a math builtin on constants (ConstEval): its value, n elements, as the reference
+ * compiler folds "normalize(float3(0.56, 0.56, 0.56))". 0 if it is not one, or the value is not
+ * a number.
+ */
+static int ConstEvalBuiltin(expr *e, int n, float *val)
+{
+	static const int one[] = { RSX_BI_RSQRT, RSX_BI_SQRT, RSX_BI_ABS, RSX_BI_FLOOR, RSX_BI_FRAC, RSX_BI_SATURATE,
+							   RSX_BI_EXP2, RSX_BI_LOG2, RSX_BI_SIN, RSX_BI_COS, RSX_BI_NORMALIZE };
+	static const int two[] = { RSX_BI_DOT, RSX_BI_MAX, RSX_BI_MIN, RSX_BI_POW };
+	expr *x, *y;
+	float a[4], b[4], d = 0.0f;
+	int na, nb = 0, i, k, op = RSX_BI_NONE;
+
+	for(k = 0; k < (int) (sizeof(one) / sizeof(one[0])) && op == RSX_BI_NONE; k++)
+		if(IsBuiltinCall(e, one[k], &x, &y) && x && !y)
+			op = one[k];
+	for(k = 0; k < (int) (sizeof(two) / sizeof(two[0])) && op == RSX_BI_NONE; k++)
+		if(IsBuiltinCall(e, two[k], &x, &y) && x && y)
+			op = two[k];
+	if(op == RSX_BI_NONE || !IsFloatLikeBase(GetBase(e->common.type)) || (na = ConstEval(x, a)) == 0)
+		return 0;
+	if(y && (nb = ConstEval(y, b)) == 0)
+		return 0;
+	if(op == RSX_BI_DOT) {
+		if(n != 1 || na != nb)
+			return 0;
+		for(i = 0; i < na; i++)
+			d += a[i] * b[i];
+		val[0] = d;
+	} else if(op == RSX_BI_NORMALIZE) {
+		if(na != n)
+			return 0;
+		for(i = 0; i < n; i++)
+			d += a[i] * a[i];
+		if(!(d > 0.0f))
+			return 0;
+		for(i = 0; i < n; i++)
+			val[i] = a[i] / sqrtf(d);
+	} else {
+		if((na != n && na != 1) || (y && nb != n && nb != 1))
+			return 0;
+		for(i = 0; i < n; i++) {
+			float p = a[na == 1 ? 0 : i], q = y ? b[nb == 1 ? 0 : i] : 0.0f;
+
+			switch(op) {
+			case RSX_BI_RSQRT: val[i] = 1.0f / sqrtf(p); break;
+			case RSX_BI_SQRT: val[i] = sqrtf(p); break;
+			case RSX_BI_ABS: val[i] = fabsf(p); break;
+			case RSX_BI_FLOOR: val[i] = floorf(p); break;
+			case RSX_BI_FRAC: val[i] = p - floorf(p); break;
+			case RSX_BI_SATURATE: val[i] = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p; break;
+			case RSX_BI_EXP2: val[i] = exp2f(p); break;
+			case RSX_BI_LOG2: val[i] = log2f(p); break;
+			case RSX_BI_SIN: val[i] = sinf(p); break;
+			case RSX_BI_COS: val[i] = cosf(p); break;
+			case RSX_BI_MAX: val[i] = p > q ? p : q; break;
+			case RSX_BI_MIN: val[i] = p < q ? p : q; break;
+			default: val[i] = powf(p, q); break;
+			}
+		}
+	}
+	for(i = 0; i < n; i++)
+		if(val[i] != val[i] || val[i] - val[i] != 0.0f)
+			return 0;			/* NaN or infinite: left to the hardware */
+	return n;
+}
+
+/*
+ * The value of e if it is made of literals, variables that stand for constant expressions,
+ * vector constructors, swizzles, negation, + - * /, conversions and math builtins (above); else
+ * 0. Returns the length.
+ */
+static int ConstEval(expr *e, float *val)
+{
+	VarInfo *v;
+	expr *l;
+	float a[4], b[4];
+	int n, na, nb, i, mask;
+
+	if(!e)
+		return 0;
+	n = TypeLen(e->common.type);
+	if(n < 1 || n > 4 || GetBase(e->common.type) == TYPE_BASE_BOOLEAN)
+		return 0;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		return v->subst ? (ConstEval(v->subst, val) == n ? n : 0) : 0;
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		return ConstValues(e, val);
+	case UNARY_N:
+		switch(e->un.op) {
+		case VECTOR_V_OP:
+			na = 0;
+			for(l = e->un.arg; l; l = l->bin.right) {
+				if(na >= 4 || (nb = ConstEval(l->bin.left, a)) == 0 || na + nb > 4)
+					return 0;
+				for(i = 0; i < nb; i++)
+					val[na++] = a[i];
+			}
+			return na == n ? n : 0;
+		case SWIZZLE_Z_OP:
+			mask = SUBOP_GET_MASK(e->un.subop);
+			if((v = PlainRef(e->un.arg)) != NULL && (v = Resolve(v))->kmask && !v->subst &&
+			   TypeLen(v->type) > 1) {
+				/* components a constant was written to (see NoteConstComps) */
+				for(i = 0; i < n && (v->kmask >> ((mask >> (2 * i)) & 3)) & 1; i++)
+					val[i] = v->kval[(mask >> (2 * i)) & 3];
+				if(i == n)
+					return n;
+			}
+			if((na = ConstEval(e->un.arg, a)) == 0)
+				return 0;
+			for(i = 0; i < n; i++) {
+				int c = (mask >> (2 * i)) & 3;
+
+				if(na == 1)
+					c = 0;
+				else if(c >= na)
+					return 0;
+				val[i] = a[c];
+			}
+			return n;
+		case NEG_OP: case NEG_V_OP:
+			if(ConstEval(e->un.arg, val) != n)
+				return 0;
+			for(i = 0; i < n; i++)
+				val[i] = -val[i];
+			return n;
+		case CAST_CS_OP: case CAST_CV_OP:
+			if(!IsFloatLikeBase(GetBase(e->common.type)))
+				return 0;
+			return ConstEval(e->un.arg, val) == n ? n : 0;
+		default:
+			return 0;
+		}
+	case BINARY_N:
+		switch(e->bin.op) {
+		case ADD_OP: case ADD_V_OP: case ADD_SV_OP: case ADD_VS_OP:
+		case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP:
+		case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP:
+		case DIV_OP: case DIV_V_OP: case DIV_SV_OP: case DIV_VS_OP:
+			break;
+		case FUN_BUILTIN_OP:
+			return ConstEvalBuiltin(e, n, val);
+		default:
+			return 0;
+		}
+		if(!IsFloatLikeBase(GetBase(e->common.type)))
+			return 0;				/* integer arithmetic: leave it */
+		if((na = ConstEval(e->bin.left, a)) == 0 || (nb = ConstEval(e->bin.right, b)) == 0)
+			return 0;
+		if((na != n && na != 1) || (nb != n && nb != 1))
+			return 0;
+		for(i = 0; i < n; i++) {
+			float x = a[na == 1 ? 0 : i], y = b[nb == 1 ? 0 : i];
+
+			switch(e->bin.op) {
+			case ADD_OP: case ADD_V_OP: case ADD_SV_OP: case ADD_VS_OP: val[i] = x + y; break;
+			case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP: val[i] = x - y; break;
+			case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP: val[i] = x * y; break;
+			default:
+				if(y == 0.0f)
+					return 0;
+				val[i] = x / y;
+				break;
+			}
+		}
+		return n;
+	default:
+		return 0;
+	}
+}
+
+static int IsVectorConstructorConst(expr *e)
+{
+	expr *l;
+
+	for(l = e->un.arg; l; l = l->bin.right) {
+		if(l->bin.left->common.kind != CONST_N)
+			return 0;
+	}
+	return 1;
+}
+
+static int CastNeedsCode(expr *e)
+{
+	int from = SUBOP_GET_T1(e->un.subop), to = SUBOP_GET_T2(e->un.subop);
+
+	if(to == TYPE_BASE_BOOLEAN)
+		return from != TYPE_BASE_BOOLEAN;
+	if(to == TYPE_BASE_INT || to == TYPE_BASE_CINT)
+		return IsFloatLikeBase(from);
+	return 0;
+}
+
+/* Expressions that need instructions and can write their result into a given destination. */
+static int IsOpNode(expr *e)
+{
+	switch(e->common.kind) {
+	case UNARY_N:
+		switch(e->un.op) {
+		case VECTOR_V_OP:
+			return !IsVectorConstructorConst(e);
+		case CAST_CS_OP: case CAST_CV_OP:
+			return CastNeedsCode(e);
+		case BNOT_OP: case BNOT_V_OP: case NOT_OP: case NOT_V_OP: case KILL_OP: case CAST_CM_OP:
+		case PREDEC_OP: case PREINC_OP: case POSTDEC_OP: case POSTINC_OP:
+			return 1;
+		default:
+			return 0;
+		}
+	case BINARY_N:
+		switch(e->bin.op) {
+		case MEMBER_SELECTOR_OP: case ARRAY_INDEX_OP:
+			return 0;
+		default:
+			return 1;
+		}
+	case TRINARY_N:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* Expressions that write their destination more than once (so it must not be one of their inputs). */
+static int WritesDestTwice(expr *e)
+{
+	if(e->common.kind == UNARY_N && e->un.op == VECTOR_V_OP)
+		return IsOpNode(e);
+	if(e->common.kind == TRINARY_N)
+		return 1;
+	return 0;
+}
+
+static int ReadsVar(expr *e, VarInfo *v)
+{
+	VarInfo *r;
+
+	if(!e)
+		return 0;
+	if((r = PlainRef(e)) != NULL) {
+		r = Resolve(r);
+		return r == v || (r->subst && ReadsVar(r->subst, v));
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		return ReadsVar(e->un.arg, v);
+	case BINARY_N:
+		return ReadsVar(e->bin.left, v) || ReadsVar(e->bin.right, v);
+	case TRINARY_N:
+		return ReadsVar(e->tri.arg1, v) || ReadsVar(e->tri.arg2, v) || ReadsVar(e->tri.arg3, v);
+	default:
+		return 0;
+	}
+}
+
+static Operand GenLeaf(expr *e)
+{
+	Operand o, a;
+	VarInfo *v;
+	Loc l;
+	float val[4];
+	expr *li;
+	int i, n, idx, mask;
+
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		return v->subst ? Gen(v->subst) : OpVar(v);
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		n = ConstValues(e, val);
+		if(!n) {
+			Internal("constant of unexpected type");
+			return OpNone();
+		}
+		return OpConst(val, n);
+	case UNARY_N:
+		switch(e->un.op) {
+		case SWIZZLE_Z_OP:
+			mask = SUBOP_GET_MASK(e->un.subop);
+			n = SUBOP_GET_S2(e->un.subop);
+			if(n == 0)
+				n = 1;
+			if((v = PlainRef(e->un.arg)) != NULL && (v = Resolve(v))->kmask && !v->subst &&
+			   TypeLen(v->type) > 1) {
+				/* only components a constant was written to: that constant */
+				for(i = 0; i < n && (v->kmask >> ((mask >> (i * 2)) & 3)) & 1; i++)
+					val[i] = v->kval[(mask >> (i * 2)) & 3];
+				if(i == n)
+					return OpConst(val, n);
+			}
+			a = Gen(e->un.arg);
+			o = a;
+			o.len = n;
+			for(i = 0; i < 4; i++)
+				o.swz[i] = a.swz[a.len == 1 ? 0 : (mask >> ((i < n ? i : n - 1) * 2)) & 3];
+			return o;
+		case SWIZMAT_Z_OP:
+			return GenSwizMat(e);
+		case NEG_OP: case NEG_V_OP:
+			o = Gen(e->un.arg);
+			o.neg = !o.neg;
+			return o;
+		case POS_OP: case POS_V_OP:
+		case CAST_CS_OP: case CAST_CV_OP:
+			return Gen(e->un.arg);
+		case VECTOR_V_OP:
+			n = 0;
+			for(li = e->un.arg; li; li = li->bin.right) {
+				i = ConstValues(li->bin.left, val + n);
+				n += i;
+				if(!i || n > 4)
+					break;
+			}
+			if(li || n < 1) {
+				Internal("vector constructor");
+				return OpNone();
+			}
+			return OpConst(val, n);
+		default:
+			break;
+		}
+		break;
+	case BINARY_N:
+		if(e->bin.op == ARRAY_INDEX_OP) {
+			if(TypeLen(e->bin.left->common.type) > 0) {		/* vector[i] */
+				if(!ConstIndex(e->bin.right, &idx)) {
+					NotYet("dynamic indexing of a vector component");
+					return OpNone();
+				}
+				a = Gen(e->bin.left);
+				o = a;
+				o.len = 1;
+				o.swz[0] = o.swz[1] = o.swz[2] = o.swz[3] = a.swz[idx & 3];
+				return o;
+			}
+			if(!GenLoc(e, &l))
+				return OpNone();
+			n = TypeLen(e->common.type);
+			if(n == 0) {
+				NotYet("array of matrices used as a value");
+				return OpNone();
+			}
+			memset(&o, 0, sizeof(o));
+			o.kind = l.kind;
+			o.index = l.index;
+			o.rel = l.rel;
+			o.addrComp = l.addrComp;
+			o.len = n;
+			for(i = 0; i < 4; i++)
+				o.swz[i] = i < n ? i : n - 1;
+			return o;
+		}
+		if(e->bin.op == MEMBER_SELECTOR_OP) {
+			NotYet("nested struct members");
+			return OpNone();
+		}
+		break;
+	default:
+		break;
+	}
+	Internal("unexpected expression");
+	return OpNone();
+}
+
+static Operand GenNode(expr *e);
+static int IsBuiltinCall(expr *e, int index, expr **a0, expr **a1);
+
+/* The precision a node's value is computed in: that of its type (Cg 2.0 rules, as the reference compiler). */
+static int PrecOf(expr *e)
+{
+	if(!G.fp || !e)
+		return 0;
+	if(IsTypeBase(e->common.type, TYPE_BASE_HALF))
+		return 1;
+	if(IsTypeBase(e->common.type, TYPE_BASE_FIXED))
+		return 2;
+	return 0;
+}
+
+static Operand Gen(expr *e)
+{
+	int prec = G.prec;
+	Operand o;
+
+	G.prec = PrecOf(e);
+	o = GenNode(e);
+	G.prec = prec;
+	return o;
+}
+
+static int IsMulNode(expr *e);
+static expr *ByOne(expr *e, int *sign);
+
+static Operand GenNode(expr *e)
+{
+	int t, n;
+	Dest d;
+
+	/* a constructor of one element of its own length ("int4(v)", a free conversion) is that
+	   element */
+	while(e->common.kind == UNARY_N && e->un.op == VECTOR_V_OP && e->un.arg && !e->un.arg->bin.right &&
+		  e->un.arg->bin.left && TypeLen(e->un.arg->bin.left->common.type) == TypeLen(e->common.type))
+		e = e->un.arg->bin.left;
+	if(!IsOpNode(e))
+		return GenLeaf(e);
+	{
+		expr *a0, *a1;
+
+		int sign;
+
+		if((a0 = ByOne(e, &sign)) != NULL) {
+			Operand o = Gen(a0);		/* x * 1, x * -1: x, -x */
+
+			if(sign < 0)
+				o.neg = !o.neg;
+			return o;
+		}
+		if(e->common.kind == BINARY_N && IsBuiltinCall(e, RSX_BI_ABS, &a0, &a1)) {
+			Operand o = Gen(a0);		/* |x| is a source modifier */
+
+			o.abs = 1;
+			o.neg = 0;
+			return o;
+		}
+	}
+	{
+		float val[4];
+
+		if((n = ConstEval(e, val)) > 0)
+			return OpConst(val, n);
+	}
+	n = TypeLen(e->common.type);
+	if(n < 1 || n > 4) {
+		NotYetOp("operation on matrices", e->common.kind == BINARY_N ? e->bin.op : VARIABLE_OP);
+		return OpNone();
+	}
+	t = NewTemp();
+	d = DestTemp(t, n);
+	GenInto(e, &d);
+	return OpTemp(t, n);
+}
+
+static int IsMulNode(expr *e)
+{
+	return e->common.kind == BINARY_N &&
+		   (e->bin.op == MUL_OP || e->bin.op == MUL_V_OP || e->bin.op == MUL_SV_OP ||
+		    e->bin.op == MUL_VS_OP);
+}
+
+/* Is e, looking through substituted variables, a constant of zeros? */
+static int IsZeroConst(expr *e)
+{
+	VarInfo *v;
+	float val[4];
+	int i, n;
+
+	while(e && (v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(!v->subst)
+			return 0;
+		e = v->subst;
+	}
+	if(!e || e->common.kind != CONST_N || (n = ConstValues(e, val)) < 1)
+		return 0;
+	for(i = 0; i < n; i++) {
+		if(val[i] != 0.0f)
+			return 0;
+	}
+	return 1;
+}
+
+static int ConstScalar(expr *e, float *val);
+
+/* pow(x, 2) : x (a square that can be part of a MAD); else NULL. */
+static expr *Squared(expr *e)
+{
+	expr *a0, *a1;
+	float fval;
+
+	if(e->common.kind == BINARY_N && IsBuiltinCall(e, RSX_BI_POW, &a0, &a1) && a0 && a1 &&
+	   ConstScalar(a1, &fval) && fval == 2.0f && TypeLen(a0->common.type) == TypeLen(e->common.type))
+		return a0;
+	return NULL;
+}
+
+/* The factors of a product through regenerated values: constant scalars (and vectors of one
+   value) multiplied into *k, the others in f (at most 4). 0 if there are more. */
+static int MulFactors(expr *e, float *k, expr **f, int *n)
+{
+	float v[4];
+
+	e = Unsubst(e);
+	if(IsMulNode(e))
+		return MulFactors(e->bin.left, k, f, n) && MulFactors(e->bin.right, k, f, n);
+	if(SameConstElems(e, v)) {
+		*k *= v[0];
+		return 1;
+	}
+	if(*n >= 4)
+		return 0;
+	f[(*n)++] = e;
+	return 1;
+}
+
+/* e with an output scale: computed into a temporary by its last instruction ("MAX_M4"). */
+static Operand GenWithScale(expr *e, int code)
+{
+	Dest td;
+	int t = NewTemp(), n = TypeLen(e->common.type);
+
+	td = DestTemp(t, n);
+	td.scale = code;
+	GenInto(e, &td);
+	return OpTemp(t, n);
+}
+
+/*
+ * "z + 0.5 * ((a * b) * 8)": the constants together are 4, put on the instruction that computes
+ * a or b ("MAX_M4"), and one MAD remains. Fragment programs.
+ */
+static int GenScaledMad(expr *m, expr *z, Dest *d, int isSub, int mulFirst)
+{
+	expr *f[4];
+	float k = 1.0f, kv[4];
+	int n = 0, code, i;
+	Operand a, b, c;
+
+	if(!G.fp || !MulFactors(m, &k, f, &n) || n != 2 || k == 1.0f ||
+	   TypeLen(f[0]->common.type) != TypeLen(f[1]->common.type))
+		return 0;
+	if(!(code = ScaleCode(k))) {
+		/* too large for one ("sign(v) * max(0, |v| - 0.01) * 16"): split over both factors,
+		   "ADDR_M2 ...; MAXR_M8 ...", as the reference compiler does */
+		float k1;
+		int c1;
+
+		for(i = 0; i < 2; i++)
+			if(!(IsOpNode(f[i]) && SatFoldable(f[i]) && !ConstEval(f[i], kv)))
+				return 0;
+		if(!SplitScale2(k, &k1))
+			return 0;
+		c1 = ScaleCode(k1);
+		code = ScaleCode(k / k1);
+		if(!mulFirst)
+			c = Gen(z);
+		a = GenWithScale(f[0], c1);
+		b = GenWithScale(f[1], code);
+		if(mulFirst)
+			c = Gen(z);
+		if(isSub) {
+			if(mulFirst)
+				c.neg = !c.neg;
+			else
+				a.neg = !a.neg;
+		}
+		Emit3("MAD", d, a, b, c);
+		Release(&a);
+		Release(&b);
+		Release(&c);
+		return 1;
+	}
+	for(i = 0; i < 2 && !(IsOpNode(f[i]) && SatFoldable(f[i]) && !ConstEval(f[i], kv)); i++)
+		;
+	if(i == 2)
+		return 0;
+	if(!mulFirst)
+		c = Gen(z);
+	a = GenWithScale(f[i], code);
+	b = Gen(f[1 - i]);
+	if(mulFirst)
+		c = Gen(z);
+	if(isSub) {
+		if(mulFirst)
+			c.neg = !c.neg;
+		else
+			a.neg = !a.neg;
+	}
+	Emit3("MAD", d, a, b, c);
+	Release(&a);
+	Release(&b);
+	Release(&c);
+	return 1;
+}
+
+static int SameRegister(const Operand *a, const Operand *b);
+
+/* A scalar element "k * s" or "-s" of a constructor: s, a value read from a register, with its
+   constant in *k; NULL otherwise. */
+static expr *ScaledElem(expr *e, float *k)
+{
+	expr *f[4];
+	float cv[4];
+	int n = 0;
+
+	e = Unsubst(e);
+	while(e->common.kind == UNARY_N && (e->un.op == NEG_OP || e->un.op == NEG_V_OP)) {
+		*k = -*k;
+		e = Unsubst(e->un.arg);
+	}
+	if(!MulFactors(e, k, f, &n) || n != 1 || TypeLen(f[0]->common.type) != 1 || IsOpNode(f[0]) ||
+	   ConstEval(f[0], cv))
+		return NULL;
+	return f[0];
+}
+
+/*
+ * "z + float2(-3 * a, b)" with a and b in one register: MAD z, R.xy, {-3, 1} (or ADD R.xy when
+ * every constant is 1), no vector built. isSub: 1 "ctor - z", -1 "z - ctor".
+ */
+static int GenScaledCtorAdd(expr *ctor, expr *z, Dest *d, int isSub)
+{
+	expr *x = Unsubst(ctor), *l, *el[4];
+	Operand o[4], a, c;
+	float k[4];
+	int n = 0, i, ones = 1;
+
+	if(x->common.kind != UNARY_N || x->un.op != VECTOR_V_OP || TypeLen(z->common.type) != TypeLen(x->common.type))
+		return 0;
+	for(l = x->un.arg; l; l = l->bin.right) {
+		if(n == 4 || TypeLen(l->bin.left->common.type) != 1)
+			return 0;
+		k[n] = isSub < 0 ? -1.0f : 1.0f;
+		if(!(el[n] = ScaledElem(l->bin.left, &k[n])))
+			return 0;
+		ones &= k[n] == 1.0f;
+		n++;
+	}
+	for(i = 0; i < n; i++) {
+		o[i] = Gen(el[i]);
+		if(o[i].owned || o[i].kind == RK_NONE || o[i].neg || o[i].abs || !SameRegister(&o[0], &o[i]))
+			break;
+	}
+	if(i < n) {
+		for(; i >= 0; i--) {
+			if(i < n)
+				Release(&o[i]);
+		}
+		return 0;
+	}
+	a = o[0];
+	a.len = n;
+	for(i = 0; i < n; i++)
+		a.swz[i] = o[i].swz[0];
+	c = Gen(z);
+	if(isSub > 0)
+		c.neg = !c.neg;
+	if(ones)
+		Emit2("ADD", d, c, a, SL_DEST);
+	else
+		Emit3("MAD", d, a, OpConst(k, n), c);
+	Release(&c);
+	return 1;
+}
+
+static int IsDivNode(expr *e);
+static Operand Smear(Operand b);
+
+/* Has product m a factor rsqrt(dot(..)) (a normalize: DIVSQ)? */
+static int RsqrtDotFactor(expr *m)
+{
+	expr *x, *y, *a, *b;
+	int k;
+
+	for(k = 0; k < 2; k++) {
+		x = Unsubst(k ? m->bin.right : m->bin.left);
+		if(x->common.kind == BINARY_N && IsBuiltinCall(x, RSX_BI_RSQRT, &a, &y) && a &&
+		   (a = Unsubst(a))->common.kind == BINARY_N && IsBuiltinCall(a, RSX_BI_DOT, &b, &y))
+			return 1;
+	}
+	return 0;
+}
+
+static void GenAddSub(expr *e, Dest *d, int isSub)
+{
+	Operand a, b, c;
+	expr *l = e->bin.left, *r = e->bin.right, *x;
+	int n = TypeLen(e->common.type);
+
+	/* x + 0, 0 + x, x - 0: the first iteration of an unrolled "acc = 0; acc += ...", also of
+	   elements known to hold 0 ("r = 0; r.x += a; r.y += b") */
+	if((IsZeroConst(r) || IsZeroValue(r)) && TypeLen(l->common.type) == n) {
+		GenInto(l, d);
+		return;
+	}
+	if(!isSub && (IsZeroConst(l) || IsZeroValue(l)) && TypeLen(r->common.type) == n) {
+		GenInto(r, d);
+		return;
+	}
+	if((x = Squared(r)) != NULL || (!isSub && (x = Squared(l)) != NULL)) {
+		c = Gen(x == Squared(r) ? l : r);		/* z +- pow(x, 2): MAD +-x, x, z */
+		a = Gen(x);
+		b = a;
+		if(isSub)
+			a.neg = !a.neg;
+		Emit3("MAD", d, a, b, c);
+		Release(&a);
+		Release(&c);
+		return;
+	}
+	{
+		float kv[4];
+		int k, i;
+		expr *q, *z;
+
+		/* z + x / k: MAD x, 1/k, z */
+		for(k = 0; k < 2; k++) {
+			q = k ? r : l;
+			z = k ? l : r;
+			if(!IsDivNode(q) || TypeLen(q->common.type) != n || TypeLen(q->bin.left->common.type) != n ||
+			   ConstEval(q->bin.right, kv) != 1 || kv[0] == 0.0f ||
+			   ConstEval(q->bin.left, kv + 1))
+				continue;
+			kv[0] = 1.0f / kv[0];
+			c = Gen(z);
+			a = Gen(q->bin.left);
+			b = OpConst(kv, 1);
+			if(isSub) {
+				if(k)
+					a.neg = !a.neg;
+				else
+					c.neg = !c.neg;
+			}
+			Emit3("MAD", d, a, b, c);
+			Release(&a);
+			Release(&c);
+			return;
+		}
+		/* z + (1 - a) * b: t = MAD -a, b, b; ADD z, t (no constant) */
+		for(k = 0; G.fp && !isSub && k < 2; k++) {
+			expr *m = Unsubst(k ? r : l), *one, *f;
+
+			z = k ? l : r;
+			if(!IsMulNode(m) || TypeLen(m->common.type) != n)
+				continue;
+			for(i = 0; i < 2; i++) {
+				one = Unsubst(i ? m->bin.right : m->bin.left);
+				f = i ? m->bin.left : m->bin.right;
+				if(one->common.kind == BINARY_N && (one->bin.op == SUB_OP || one->bin.op == SUB_V_OP ||
+					one->bin.op == SUB_SV_OP) && TypeLen(one->bin.right->common.type) == n &&
+				   (TypeLen(f->common.type) == n || TypeLen(f->common.type) == 1) &&
+				   ConstEval(one->bin.left, kv) >= 1 && kv[0] == 1.0f &&
+				   (ConstEval(one->bin.left, kv) == 1 || (kv[1] == 1.0f && (n < 3 || kv[2] == 1.0f) && (n < 4 || kv[3] == 1.0f))))
+					break;
+			}
+			if(i == 2)
+				continue;
+			{
+				Dest td;
+				Operand t1;
+				int t = NewTemp();
+
+				c = Gen(z);
+				a = Gen(one->bin.right);
+				b = Gen(f);
+				if(TypeLen(f->common.type) == 1)
+					b = Smear(b);
+				a.neg = !a.neg;
+				td = DestTemp(t, n);
+				Emit3("MAD", &td, a, b, b);
+				Release(&a);
+				Release(&b);
+				t1 = OpTemp(t, n);
+				Emit2("ADD", d, c, t1, SL_DEST);
+				Release(&c);
+				Release(&t1);
+				return;
+			}
+		}
+	}
+	if(GenScaledCtorAdd(l, r, d, isSub) || GenScaledCtorAdd(r, l, d, isSub ? -1 : 0))
+		return;
+	/* a product through a variable read only here that stands for it ("floor(x + 0.5)" of
+	   round(v * 255), x computed where it is read): a MAD too. Not a normalize, a DIVSQ
+	   (GenDivSq). */
+	if(!IsMulNode(l) && !IsMulNode(r) && PlainRef(l) && Resolve(PlainRef(l))->sunk && IsMulNode(Unsubst(l)) &&
+	   !RsqrtDotFactor(Unsubst(l)) && TypeLen(Unsubst(l)->common.type) == TypeLen(l->common.type))
+		l = Unsubst(l);
+	else if(!IsMulNode(l) && !IsMulNode(r) && PlainRef(r) && Resolve(PlainRef(r))->sunk && IsMulNode(Unsubst(r)) &&
+			!RsqrtDotFactor(Unsubst(r)) && TypeLen(Unsubst(r)->common.type) == TypeLen(r->common.type))
+		r = Unsubst(r);
+	if((IsMulNode(l) && TypeLen(l->common.type) == n && GenScaledMad(l, r, d, isSub, 1)) ||
+	   (IsMulNode(r) && TypeLen(r->common.type) == n && GenScaledMad(r, l, d, isSub, 0)))
+		return;
+	if(IsMulNode(l)) {								/* x*y + z, x*y - z */
+		a = Gen(l->bin.left);
+		b = Gen(l->bin.right);
+		c = Gen(r);
+		if(isSub)
+			c.neg = !c.neg;
+		Emit3("MAD", d, a, b, c);
+	} else if(IsMulNode(r)) {						/* z + x*y, z - x*y */
+		c = Gen(l);
+		a = Gen(r->bin.left);
+		b = Gen(r->bin.right);
+		if(isSub)
+			a.neg = !a.neg;
+		Emit3("MAD", d, a, b, c);
+	} else {
+		a = Gen(l);
+		b = Gen(r);
+		if(isSub)
+			b.neg = !b.neg;
+		Emit2("ADD", d, a, b, SL_DEST);
+		Release(&a);
+		Release(&b);
+		return;
+	}
+	Release(&a);
+	Release(&b);
+	Release(&c);
+}
+
+/* A scalar operand read with the same component in every position (the scalar operand of DIV). */
+static Operand Smear(Operand b)
+{
+	b.len = 4;
+	b.swz[1] = b.swz[2] = b.swz[3] = b.swz[0];
+	return b;
+}
+
+/* e, or the expression a variable that uses regenerate (subst) stands for. */
+static expr *Unsubst(expr *e)
+{
+	VarInfo *v = PlainRef(e);
+
+	if(v && (v = Resolve(v))->subst)
+		return Unsubst(v->subst);
+	return e;
+}
+
+/* Is e a call of the builtin with that index? Sets its first two arguments. */
+static int IsBuiltinCall(expr *e, int index, expr **a0, expr **a1)
+{
+	Symbol *f;
+
+	e = Unsubst(e);
+	if(e->common.kind != BINARY_N || e->bin.op != FUN_BUILTIN_OP)
+		return 0;
+	f = e->bin.left->sym.symbol;
+	if(f->details.fun.group != RSX_BUILTIN_GROUP || f->details.fun.index != index || !e->bin.right)
+		return 0;
+	*a0 = e->bin.right->bin.left;
+	*a1 = e->bin.right->bin.right ? e->bin.right->bin.right->bin.left : NULL;
+	return 1;
+}
+
+/*
+ * "v * rsqrt(dot(u, u))" (normalize) as DIVSQ v, dot(u, u): v / sqrt(dot). Fragment programs,
+ * text and binary output alike. Normalizing an input, both the dot product and the division read
+ * it without perspective correction (g[]), as the reference compiler does: that value is the
+ * input times one positive factor per fragment, which the normalization cancels, and an
+ * instruction may read it in two sources, so it needs no copy ("DP3R R0.x, g[TEX0], g[TEX0];
+ * DIVSQR R0.xyz, g[TEX0], R0.x").
+ */
+/* The input variable e reads (through swizzles and the variables uses regenerate), or NULL. */
+static VarInfo *InputRoot(expr *e)
+{
+	VarInfo *v;
+	int depth;
+
+	for(depth = 0; e && depth < 8; depth++) {
+		e = Unsubst(e);
+		if(e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP) {
+			e = e->un.arg;
+			continue;
+		}
+		v = PlainRef(e);
+		return v && (v = Resolve(v))->cls == VC_INPUT ? v : NULL;
+	}
+	return NULL;
+}
+
+/* Does e have a dot product of x with itself other than in rsqrt(dot) (normalize)? */
+static int DotOfInputIn(expr *e, VarInfo *x, int inRsqrt, int depth)
+{
+	expr *a0, *a1;
+	VarInfo *v;
+
+	if(!e || depth > 64)
+		return depth > 64;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		return v->subst ? DotOfInputIn(v->subst, x, inRsqrt, depth + 1) : 0;
+	}
+	if(e->common.kind == BINARY_N && IsBuiltinCall(e, RSX_BI_DOT, &a0, &a1) && !inRsqrt && a1 &&
+	   InputRoot(a0) == x && InputRoot(a1) == x)
+		return 1;
+	if(e->common.kind == BINARY_N && IsBuiltinCall(e, RSX_BI_RSQRT, &a0, &a1)) {
+		inRsqrt = 1;
+		return DotOfInputIn(a0, x, 1, depth + 1);
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		return DotOfInputIn(e->un.arg, x, 0, depth + 1);
+	case BINARY_N:
+		return DotOfInputIn(e->bin.left, x, 0, depth + 1) || DotOfInputIn(e->bin.right, x, 0, depth + 1);
+	case TRINARY_N:
+		return DotOfInputIn(e->tri.arg1, x, 0, depth + 1) || DotOfInputIn(e->tri.arg2, x, 0, depth + 1) ||
+			   DotOfInputIn(e->tri.arg3, x, 0, depth + 1);
+	default:
+		return 0;
+	}
+}
+
+/* Is a dot product of input x with itself used for its value somewhere? Its instruction then
+   computes the one normalize needs too (FpSameInsn), unless normalize reads x as g[]. */
+static int DotOfInputUsed(VarInfo *x)
+{
+	int s;
+
+	for(s = 0; s < G.nstmts; s++) {
+		if(!G.removed[s] && DotOfInputIn(StmtExpr(s), x, 0, 0))
+			return 1;
+	}
+	return 0;
+}
+
+static int GenDivSq(expr *e, Dest *d)
+{
+	expr *r, *dt, *u0, *u1, *x, *v;
+	VarInfo *p0, *p1;
+	Operand a, b;
+	int k;
+
+	if(!G.fp)
+		return 0;
+	for(k = 0; k < 2; k++) {
+		r = k ? e->bin.left : e->bin.right;
+		v = k ? e->bin.right : e->bin.left;
+		if(TypeLen(r->common.type) != 1 || !IsBuiltinCall(r, RSX_BI_RSQRT, &dt, &x) ||
+		   !IsBuiltinCall(dt, RSX_BI_DOT, &u0, &u1) || !u1)
+			continue;
+		p0 = PlainRef(u0);
+		p1 = PlainRef(u1);
+		if(!(p0 && p1 && Resolve(p0) == Resolve(p1)) && u0 != u1)
+			continue;				/* the square root must be of a sum of squares */
+		a = Gen(v);
+		if(a.kind == RK_INPUT && !a.rel && TypeLen(u0->common.type) >= 2 && TypeLen(u0->common.type) <= 4 &&
+		   InputRoot(u0) && !DotOfInputUsed(InputRoot(u0))) {
+			Operand c0 = Gen(u0), c1 = Gen(u1);
+			Dest td;
+			int t;
+
+			if(c0.kind == RK_INPUT && c1.kind == RK_INPUT && c0.index == a.index && c1.index == a.index) {
+				static const char *dp[] = { "DP2", "DP3", "DP4" };
+
+				c0.noPersp = c1.noPersp = a.noPersp = 1;
+				t = NewTemp();
+				td = DestTemp(t, 1);
+				Emit2(dp[TypeLen(u0->common.type) - 2], &td, c0, c1, SL_NATURAL);
+				b = OpTemp(t, 1);
+				Emit2("DIVSQ", d, a, Smear(b), SL_DEST);
+				Release(&a);
+				Release(&b);
+				return 1;
+			}
+			Release(&c0);
+			Release(&c1);
+		}
+		b = Gen(Unsubst(dt));
+		Emit2("DIVSQ", d, a, Smear(b), SL_DEST);
+		Release(&a);
+		Release(&b);
+		return 1;
+	}
+	return 0;
+}
+
+static int SatFoldable(expr *e);
+
+/* The output scale that multiplies by k, or 0. */
+static int ScaleCode(float k)
+{
+	if(k == 2.0f) return 1;
+	if(k == 4.0f) return 2;
+	if(k == 8.0f) return 3;
+	if(k == 0.5f) return 5;
+	if(k == 0.25f) return 6;
+	if(k == 0.125f) return 7;
+	return 0;
+}
+
+/* For "x * 1", "1 * x", "x / 1" (sign 1) or the same with -1 (sign -1): x; else NULL. The 1
+   may be a component known to hold it. */
+static expr *ByOne(expr *e, int *sign)
+{
+	float v[4];
+	int i, k, n, isDiv = e->bin.op == DIV_OP || e->bin.op == DIV_V_OP || e->bin.op == DIV_SV_OP ||
+					   e->bin.op == DIV_VS_OP;
+
+	if(e->common.kind != BINARY_N || !(isDiv || IsMulNode(e)))
+		return NULL;
+	for(i = 0; i < (isDiv ? 1 : 2); i++) {
+		expr *x = i ? e->bin.right : e->bin.left, *one = i ? e->bin.left : e->bin.right;
+
+		if(TypeLen(x->common.type) != TypeLen(e->common.type) || (n = ConstEval(one, v)) < 1 ||
+		   (v[0] != 1.0f && v[0] != -1.0f))
+			continue;
+		for(k = 1; k < n && v[k] == v[0]; k++)
+			;
+		if(k < n)
+			continue;
+		*sign = v[0] > 0.0f ? 1 : -1;
+		return x;
+	}
+	return NULL;
+}
+
+static int GenByOne(expr *e, Dest *d)
+{
+	expr *x;
+	Operand o;
+	int sign;
+
+	if(!(x = ByOne(e, &sign)))
+		return 0;
+	if(sign > 0) {
+		GenInto(x, d);
+		return 1;
+	}
+	o = Gen(x);					/* -x: a source modifier */
+	o.neg = !o.neg;
+	Emit1("MOV", d, o, SL_DEST);
+	Release(&o);
+	return 1;
+}
+
+/*
+ * "x * 4", "4 * x", "x / 2" with x computed by one instruction: that instruction with an output
+ * scale ("MAD_M4"). Fragment programs. Also saturated: the scale applies before the clamp
+ * ("saturate(dot(a, b) * 2)": DP3_M2_SAT, as the reference compiler writes it).
+ */
+static int GenScaled(expr *e, Dest *d)
+{
+	expr *x, *k;
+	Dest sd;
+	float v[4];
+	int i, code, isDiv = e->bin.op == DIV_OP || e->bin.op == DIV_V_OP || e->bin.op == DIV_SV_OP ||
+					   e->bin.op == DIV_VS_OP;
+
+	if(!G.fp || d->scale)
+		return 0;
+	for(i = 0; i < (isDiv ? 1 : 2); i++) {
+		x = i ? e->bin.right : e->bin.left;
+		k = i ? e->bin.left : e->bin.right;
+		if(TypeLen(x->common.type) != TypeLen(e->common.type) || ConstEval(k, v) != 1 || v[0] == 0.0f)
+			continue;
+		code = ScaleCode(isDiv ? 1.0f / v[0] : v[0]);
+		x = Unsubst(x);			/* "0.25 * reflect(i, n)": the inlined result */
+		if(!code || ConstEval(x, v))
+			continue;
+		sd = *d;
+		sd.scale = code;
+		if(!IsOpNode(x)) {		/* "0.5 * v": MOV_D2, no constant */
+			Operand o = Gen(x);
+
+			Emit1("MOV", &sd, o, SL_DEST);
+			Release(&o);
+			return 1;
+		}
+		if(!SatFoldable(x))
+			continue;
+		GenInto(x, &sd);
+		return 1;
+	}
+	return 0;
+}
+
+static int IsDivNode(expr *e)
+{
+	return e->common.kind == BINARY_N && (e->bin.op == DIV_OP || e->bin.op == DIV_V_OP ||
+										  e->bin.op == DIV_SV_OP || e->bin.op == DIV_VS_OP);
+}
+
+/* "x * (1 / y)" with y a scalar: DIV x, y (fragment programs). */
+static int GenMulRcp(expr *e, Dest *d)
+{
+	expr *r, *x;
+	Operand a, b;
+	float one[4];
+	int k, n;
+
+	if(!G.fp)
+		return 0;
+	for(k = 0; k < 2; k++) {
+		r = Unsubst(k ? e->bin.left : e->bin.right);
+		x = k ? e->bin.right : e->bin.left;
+		if(!IsDivNode(r) || TypeLen(r->bin.right->common.type) != 1 ||
+		   (n = ConstEval(r->bin.left, one)) < 1 || one[0] != 1.0f || TypeLen(r->common.type) != 1)
+			continue;
+		a = Gen(x);
+		b = Gen(r->bin.right);
+		Emit2("DIV", d, a, Smear(b), SL_DEST);
+		Release(&a);
+		Release(&b);
+		return 1;
+	}
+	return 0;
+}
+
+static void GenDiv(expr *e, Dest *d)
+{
+	Operand a, b, rcp;
+	Dest td;
+	float val[4];
+	int i, n, t;
+
+	if((n = ConstEval(e->bin.left, val)) >= 1 && TypeLen(e->bin.right->common.type) == 1) {
+		for(i = 0; i < n && val[i] == 1.0f; i++)
+			;
+		if(i == n) {			/* 1 / y: RCP, no constant */
+			b = Gen(e->bin.right);
+			Emit1("RCP", d, Elem1(b, 0), SL_SCALAR);
+			Release(&b);
+			return;
+		}
+	}
+	a = Gen(e->bin.left);
+	if((e->bin.right->common.kind == CONST_N && (n = ConstValues(e->bin.right, val)) > 0) ||
+	   ((n = ConstEval(e->bin.right, val)) > 0 && n == TypeLen(e->bin.right->common.type))) {
+		/* by a constant, a variable holding one too ("c / conv256"): times its reciprocal */
+		for(i = 0; i < n && val[i] != 0.0f; i++)
+			;
+		if(i == n) {
+			for(i = 0; i < n; i++)
+				val[i] = 1.0f / val[i];
+			Emit2("MUL", d, a, OpConst(val, n), SL_DEST);
+			Release(&a);
+			return;
+		}
+	}
+	b = Gen(e->bin.right);
+	for(i = 1; i < b.len && b.swz[i] == b.swz[0]; i++)
+		;
+	if(i == b.len)
+		b.len = 1;				/* the same element everywhere ("x / 1.1" made a vector) */
+	if(G.fp && b.len == 1) {
+		/* DIV x, y.x: x / y.x. Both elements of one input ("p.xy / p.w"): read without
+		   perspective correction, which the division cancels (see GenDivSq) */
+		if(a.kind == RK_INPUT && b.kind == RK_INPUT && a.index == b.index && !a.rel && !b.rel)
+			a.noPersp = b.noPersp = 1;
+		Emit2("DIV", d, a, Smear(b), SL_DEST);
+		Release(&a);
+		Release(&b);
+		return;
+	}
+	t = NewTemp();
+	for(i = 0; i < b.len; i++) {
+		td = DestTemp(t, 1);
+		td.comp[0] = i;
+		Emit1("RCP", &td, Elem1(b, i), SL_SCALAR);
+	}
+	rcp = OpTemp(t, b.len);
+	Emit2("MUL", d, a, rcp, SL_DEST);
+	Release(&a);
+	Release(&b);
+	Release(&rcp);
+}
+
+/* "half4(l, l, l, 1) * t" written to .xyz: the constructor's elements there are all the scalar l,
+   which is then read as l.xxx. */
+static expr *CtorSameScalar(expr *e, Dest *d)
+{
+	expr *l, *el[4], *x = NULL;
+	VarInfo *v, *xv = NULL;
+	int n = 0, i;
+
+	if(e->common.kind != UNARY_N || e->un.op != VECTOR_V_OP || TypeLen(e->common.type) != d->len)
+		return NULL;
+	for(l = e->un.arg; l; l = l->bin.right) {
+		if(n >= 4 || TypeLen(l->bin.left->common.type) != 1)
+			return NULL;
+		el[n++] = l->bin.left;
+	}
+	for(i = 0; i < d->len && i < n; i++) {
+		if(d->comp[i] < 0)
+			continue;
+		if(!(v = PlainRef(el[i])) || (xv && Resolve(v) != xv))
+			return NULL;
+		xv = Resolve(v);
+		x = el[i];
+	}
+	return x;
+}
+
+static void GenCompare(expr *e, Dest *d, const char *op)
+{
+	expr *xa = CtorSameScalar(e->bin.left, d), *xb = CtorSameScalar(e->bin.right, d);
+	Operand a = xa ? Smear(Gen(xa)) : Gen(e->bin.left), b = xb ? Smear(Gen(xb)) : Gen(e->bin.right), r;
+	char name[8];
+	int i, n = 0, comp = -1;
+
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] >= 0) {
+			n++;
+			comp = d->comp[i];
+		}
+	}
+	if(op[0] == 'S' && n == 1 && (comp == 0 || G.fp) && d->kind == RK_TEMP && !d->ccTest && !d->cond) {
+		/* "SGTC R1.x, a, b": the condition is usually tested next (flattened if); CC.x then
+		   holds what SetCC(R1.x) would put there (fragment programs test any component) */
+		snprintf(name, sizeof(name), "%sC", op);
+		Emit2(name, d, a, b, SL_DEST);
+		r = OpTemp(d->index, 1);
+		r.owned = 0;
+		r.swz[0] = (unsigned char) comp;
+		G.ccOp = r;
+		G.ccValid = 1;
+		G.ccOpBase = comp;
+	} else {
+		Emit2(op, d, a, b, SL_DEST);
+	}
+	Release(&a);
+	Release(&b);
+}
+
+/* The variable e reads, through swizzles, conversions and the variables standing for it
+   ("m-0002.m_00_01_02_03" with "m-0002 = (float4x4) M": M); NULL for anything else. */
+static VarInfo *BaseVar(expr *e)
+{
+	VarInfo *v;
+
+	while(e) {
+		if((v = PlainRef(e)) != NULL) {
+			v = Resolve(v);
+			if(!v->subst)
+				return v;
+			e = v->subst;
+		} else if(e->common.kind == UNARY_N) {
+			e = e->un.arg;
+		} else {
+			return NULL;
+		}
+	}
+	return NULL;
+}
+
+/* The statements still to be generated that read v. */
+static int StmtsReading(VarInfo *v)
+{
+	expr *e;
+	int s, n = 0;
+
+	for(s = 0; s < G.nstmts; s++) {
+		if(!G.removed[s] && (e = StmtExpr(s)) != NULL && ReadsVar(e, v))
+			n++;
+	}
+	return n;
+}
+
+/* x if e, looking through substituted variables, is float4(x, 1) with x a 3-vector; else NULL.
+   dot(float4(x, 1), r) is DPH x, r: the w row of a matrix applied to a point. */
+static expr *HomogeneousPart(expr *e)
+{
+	VarInfo *v;
+	expr *l, *x, *w;
+	float val[4];
+
+	while(e && (v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(!v->subst)
+			return NULL;
+		e = v->subst;
+	}
+	if(!e || e->common.kind != UNARY_N || e->un.op != VECTOR_V_OP || TypeLen(e->common.type) != 4)
+		return NULL;
+	l = e->un.arg;
+	if(!l || !(x = l->bin.left) || TypeLen(x->common.type) != 3 || !l->bin.right)
+		return NULL;
+	w = l->bin.right->bin.left;
+	if(l->bin.right->bin.right || !w || w->common.kind != CONST_N || ConstValues(w, val) != 1 ||
+	   val[0] != 1.0f)
+		return NULL;
+	return x;
+}
+
+/* The value of a scalar literal, looking through variables that stand for one. */
+static int ConstScalar(expr *e, float *val)
+{
+	VarInfo *v;
+	float vals[4];
+
+	while((v = Resolve(PlainRef(e))) != NULL && v->subst)
+		e = v->subst;
+	if(e->common.kind != CONST_N || ConstValues(e, vals) != 1)
+		return 0;
+	*val = vals[0];
+	return 1;
+}
+
+/* x^n for n = 0..4 */
+static void GenSmallPow(expr *x, int n, Dest *d)
+{
+	float one = 1.0f;
+	Operand a, t1;
+	Dest td;
+	int t;
+
+	if(n == 0) {
+		Emit1("MOV", d, OpConst(&one, 1), SL_DEST);
+		return;
+	}
+	a = Gen(x);
+	if(n == 1) {
+		Emit1("MOV", d, a, SL_DEST);
+	} else if(n == 2) {
+		Emit2("MUL", d, a, a, SL_DEST);
+	} else {
+		t = NewTemp();
+		td = DestTemp(t, 1);
+		Emit2("MUL", &td, a, a, SL_DEST);
+		t1 = OpTemp(t, 1);
+		Emit2("MUL", d, t1, n == 3 ? a : t1, SL_DEST);
+		Release(&t1);
+	}
+	Release(&a);
+}
+
+/* Does e end in one instruction that writes the destination once, so that saturate(e) can be
+   that instruction with _SAT? */
+static int SatFoldable(expr *e)
+{
+	Symbol *f;
+
+	if(e->common.kind != BINARY_N)
+		return 0;
+	switch(e->bin.op) {
+	case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP:
+	case ADD_OP: case ADD_V_OP: case ADD_SV_OP: case ADD_VS_OP:
+	case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP:
+	case DIV_OP: case DIV_V_OP: case DIV_SV_OP: case DIV_VS_OP:
+		return 1;
+	case FUN_BUILTIN_OP:
+		f = e->bin.left->sym.symbol;
+		if(f->details.fun.group != RSX_BUILTIN_GROUP)
+			return 0;
+		switch(f->details.fun.index) {
+		case RSX_BI_DOT: case RSX_BI_MAX: case RSX_BI_MIN:
+			return 1;
+		case RSX_BI_SIGN:			/* ends in the ADD that writes it */
+			return G.fp;
+		default:
+			return 0;
+		}
+	default:
+		return 0;
+	}
+}
+
+static Operand GenSparseOperand(expr *e, int skip);
+
+/* A scalar "[saturate](a * b + c)", "a * b" or "a + c" with plain operands: its form (1 MAD, 2
+   MUL, 3 ADD; +4 saturated) and operands; 0 otherwise. */
+static int PairForm(expr *e, expr **f)
+{
+	expr *a0, *a1, *m, *z;
+	int sat = 0, k;
+
+	e = Unsubst(e);
+	if(IsBuiltinCall(e, RSX_BI_SATURATE, &a0, &a1) && a0) {
+		sat = 4;
+		e = Unsubst(a0);
+	}
+	if(TypeLen(e->common.type) != 1 || e->common.kind != BINARY_N)
+		return 0;
+	if(IsMulNode(e)) {
+		f[0] = e->bin.left;
+		f[1] = e->bin.right;
+		k = 2;
+	} else if(e->bin.op == ADD_OP) {
+		m = Unsubst(e->bin.left);
+		z = e->bin.right;
+		if(!IsMulNode(m)) {
+			m = Unsubst(e->bin.right);
+			z = e->bin.left;
+		}
+		if(IsMulNode(m) && TypeLen(m->common.type) == 1) {
+			f[0] = m->bin.left;
+			f[1] = m->bin.right;
+			f[2] = z;
+			k = 1;
+		} else {
+			f[0] = e->bin.left;
+			f[1] = e->bin.right;
+			k = 3;
+		}
+	} else {
+		return 0;
+	}
+	for(a0 = NULL, sat += k, k = 0; k < (sat % 4 == 1 ? 3 : 2); k++) {
+		if(TypeLen(f[k]->common.type) != 1 || IsOpNode(Unsubst(f[k])))
+			return 0;
+	}
+	return sat;
+}
+
+/*
+ * Vertex programs: two scalars computed alike from operands that pair up in registers
+ * ("saturate(c.x * v.x + c.y)" and "saturate(c.z * v.y + c.w)") as one vector instruction into a
+ * temp's x and y ("MAD_SAT R0.xy, c.xzzz, v.xyyy, c.ywww").
+ */
+static int GenScalarPair(expr *e0, expr *e1, Operand *r)
+{
+	expr *f0[3], *f1[3];
+	Operand o[3], p, q;
+	float kv[2];
+	Dest td;
+	int form = PairForm(e0, f0), n, i, j, t;
+
+	if(G.fp || !form || PairForm(e1, f1) != form)
+		return 0;
+	n = form % 4 == 1 ? 3 : 2;
+	for(i = 0; i < n; i++) {
+		if(ConstEval(f0[i], kv) == 1 && ConstEval(f1[i], kv + 1) == 1) {
+			o[i] = OpConst(kv, 2);
+			continue;
+		}
+		p = Gen(f0[i]);
+		q = Gen(f1[i]);
+		if(p.owned || q.owned || p.kind == RK_NONE || p.neg != q.neg || p.abs != q.abs ||
+		   !SameRegister(&p, &q)) {
+			Release(&p);
+			Release(&q);
+			for(j = 0; j < i; j++)
+				Release(&o[j]);
+			return 0;
+		}
+		o[i] = p;
+		o[i].len = 2;
+		o[i].swz[1] = q.swz[0];
+	}
+	t = NewTemp();
+	td = DestTemp(t, 2);
+	if(form & 4)
+		td.sat = 1;
+	if(form % 4 == 1)
+		Emit3("MAD", &td, o[0], o[1], o[2]);
+	else
+		Emit2(form % 4 == 2 ? "MUL" : "ADD", &td, o[0], o[1], SL_DEST);
+	for(i = 0; i < n; i++)
+		Release(&o[i]);
+	*r = OpTemp(t, 2);
+	return 1;
+}
+
+/*
+ * DDX or DDY of a: the hardware computes the x and y components of the result only (the
+ * reference compiler never writes z or w with them). Elements going to x or y take one
+ * instruction; those going to z or w are computed in x and y of a temp and moved there, after
+ * both instructions have read a (d may be a's register). A conditional destination gets the
+ * whole value through a temp.
+ */
+static void GenDerivative(const char *name, const Dest *d, Operand a)
+{
+	Operand b, o, copies[1];
+	Dest dd, td;
+	int i, n = 0, t = -1, high[2], ncopies = 0;
+
+	if(a.kind == RK_INPUT && !FpSourceMayReadInput(RSX_FP_DDX, 0, a.index)) {
+		CopySource(&a, copies, &ncopies);
+		GenDerivative(name, d, a);
+		Release(&copies[0]);
+		return;
+	}
+
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] >= 2)
+			high[n++] = i;
+	}
+	if(!n) {
+		Emit1(name, d, a, SL_DEST);
+		return;
+	}
+	if(d->cond || d->ccTest) {
+		t = NewTemp();
+		td = DestTemp(t, d->len);
+		GenDerivative(name, &td, a);
+		o = OpTemp(t, d->len);
+		Emit1("MOV", d, o, SL_DEST);
+		Release(&o);
+		return;
+	}
+	t = NewTemp();
+	td = DestTemp(t, n);
+	b = a;
+	b.len = n;
+	for(i = 0; i < n; i++)
+		b.swz[i] = a.swz[a.len == 1 ? 0 : high[i]];
+	Emit1(name, &td, b, SL_DEST);
+	dd = *d;
+	for(i = 0; i < n; i++)
+		dd.comp[high[i]] = -1;
+	Emit1(name, &dd, a, SL_DEST);	/* nothing if all elements go to z and w */
+	dd = *d;
+	o = OpTemp(t, d->len);
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] < 2)
+			dd.comp[i] = -1;
+		o.swz[i] = 0;
+	}
+	for(i = 0; i < n; i++)
+		o.swz[high[i]] = i;
+	Emit1("MOV", &dd, o, SL_DEST);
+	Release(&o);
+}
+
+/*
+ * tex1D/2D/3D/CUBE/RECT(s, t, dx, dy) in a fragment program: TXD with the screen derivatives of
+ * the coordinate as its second and third source (like any instruction, it reads one input and
+ * one constant register at most: Legalize copies the others). The derivatives are never read
+ * from an input.
+ */
+static void GenGradLookup(VarInfo *v, expr *coord, expr *ex, expr *ey, Dest *d, const char *name)
+{
+	Operand s[3];
+	int k;
+
+	Operand copies[2];
+	int ncopies = 0;
+
+	s[0] = Gen(coord);
+	s[1] = Gen(ex);
+	s[2] = Gen(ey);
+	for(k = 1; k < 3; k++) {
+		if(s[k].kind == RK_INPUT)
+			CopySource(&s[k], copies, &ncopies);	/* as the reference compiler: from a temp */
+	}
+	EmitInsn(name, d, 3, s, SL_NATURAL, v->homeIndex);
+	for(k = 0; k < 3; k++)
+		Release(&s[k]);
+	for(k = 0; k < ncopies; k++)
+		Release(&copies[k]);
+}
+
+/*
+ * A texture lookup in a vertex program: the microcode only has TXL, which reads the coordinate
+ * from x (1D), xy (2D, RECT) or xyz (CUBE), a depth compare value from the element after it and
+ * the level of detail from w. *lod and *bias (no bias in a vertex program) give the level in the
+ * coordinate's w: the components the lookup does not read repeat x ("TXL R0, v[0].xxxw").
+ * Otherwise the coordinate goes to a temp with level 0 (SFL) after it, divided by its last
+ * element first for *proj (its reciprocal kept where the level goes), and TXL reads that temp
+ * with a swizzle putting each value in place: float2 for 2D is "TXL t.xyxz", float for 1D
+ * "TXL t.xxxy". The text form of a plain 2D lookup stays TEX, which cgcomp assembles the same
+ * way.
+ */
+static void GenVpLookup(int op, VarInfo *v, expr *coord, Dest *d)
+{
+	Operand a, s;
+	Dest td;
+	int dim, m, t, i;
+
+	switch(GetBase(v->type)) {
+	case TYPE_BASE_SAMPLER1D: dim = 1; break;
+	case TYPE_BASE_SAMPLER3D: case TYPE_BASE_SAMPLERCUBE: dim = 3; break;
+	default: dim = 2; break;
+	}
+	if(v->homeIndex >= 0 && v->homeIndex < RSX_FP_MAX_TEXUNITS)
+		G.texTarget[v->homeIndex] = GetBase(v->type);	/* for the listing */
+	if(op == RSX_BI_TEXLOD || op == RSX_BI_TEXBIAS) {
+		/* 1D does not read y and z, 2D not z */
+		int skip = dim == 1 ? 6 : dim == 2 ? 4 : 0;
+
+		a = skip ? GenSparseOperand(coord, skip) : Gen(coord);
+		if(a.len == 4) {
+			for(i = 1; i < 3; i++) {
+				if((skip >> i) & 1)
+					a.swz[i] = a.swz[0];
+			}
+		}
+		EmitInsn("TXL", d, 1, &a, SL_NATURAL, v->homeIndex);
+		Release(&a);
+		return;
+	}
+	a = Gen(coord);
+	if(op == RSX_BI_TEX && dim == 2 && !Cg->options.BinaryOutput) {
+		EmitInsn("TEX", d, 1, &a, SL_NATURAL, v->homeIndex);
+		Release(&a);
+		return;
+	}
+	/* m: the elements the lookup reads besides the level (coordinate and compare value) */
+	m = op == RSX_BI_TEXPROJ ? a.len - 1 : a.len;
+	if(m > 3)
+		m = 3;
+	t = NewTemp();
+	if(op == RSX_BI_TEXPROJ) {
+		td = DestTemp(t, 1);
+		td.comp[0] = m;
+		Emit1("RCP", &td, Elem1(a, a.len - 1), SL_NATURAL);
+		td = DestTemp(t, m);
+		s = OpTemp(t, 1);
+		s.swz[0] = m;
+		Emit2("MUL", &td, a, s, SL_NATURAL);
+	} else {
+		td = DestTemp(t, m);
+		Emit1("MOV", &td, a, SL_NATURAL);
+	}
+	td = DestTemp(t, 1);
+	td.comp[0] = m;
+	Emit2("SFL", &td, Elem1(a, 0), Elem1(a, 0), SL_NATURAL);
+	Release(&a);
+	a = OpTemp(t, 4);
+	a.swz[0] = 0;
+	a.swz[1] = dim >= 2 ? 1 : 0;
+	a.swz[2] = m > dim || dim == 3 ? m - 1 : 0;
+	a.swz[3] = m;
+	EmitInsn("TXL", d, 1, &a, SL_NATURAL, v->homeIndex);
+	Release(&a);
+}
+
+static void GenBuiltin(expr *e, Dest *d)
+{
+	Symbol *f = e->bin.left->sym.symbol;
+	expr *args[4] = { NULL, NULL, NULL, NULL };
+	expr *l;
+	Operand a, b, t1;
+	Dest td;
+	VarInfo *v;
+	float fval;
+	int i, n, t, op, fixedName, prec;
+
+	for(i = 0, l = e->bin.right; l && i < 4; l = l->bin.right)
+		args[i++] = l->bin.left;
+	op = f->details.fun.group == RSX_BUILTIN_GROUP ? f->details.fun.index : 0;
+	if(op == RSX_BI_TEX || op == RSX_BI_TEXLOD || op == RSX_BI_TEXBIAS || op == RSX_BI_TEXPROJ ||
+	   op == RSX_BI_LIT || (op >= RSX_BI_UNPACK_2HALF && op <= RSX_BI_UNPACK_4UBYTE)) {
+		/* these write each result component in its own position: a destination elsewhere
+		   (a packed local) gets the result through a temp */
+		for(i = 0; i < d->len && (d->comp[i] < 0 || d->comp[i] == i); i++)
+			;
+		if(i < d->len) {
+			t = NewTemp();
+			td = DestTemp(t, d->len);
+			GenBuiltin(e, &td);
+			a = OpTemp(t, d->len);
+			Emit1("MOV", d, a, SL_DEST);
+			Release(&a);
+			return;
+		}
+	}
+	switch(op) {
+	case RSX_BI_DOT:
+		n = TypeLen(args[0]->common.type);
+		for(i = 0; i < 2; i++) {		/* dot(x, (0, 0, 0, k)): x.w * k */
+			float cv[4];
+			int j, k = -1;
+
+			if(ConstEval(args[i], cv) != n)
+				continue;
+			for(j = 0; j < n; j++) {
+				if(cv[j] != 0.0f)
+					k = k < 0 ? j : 4;
+			}
+			if(k < 0 || k == 4)
+				continue;
+			a = Gen(args[1 - i]);
+			if(cv[k] == 1.0f || cv[k] == -1.0f) {
+				b = Elem1(a, k);
+				if(cv[k] < 0.0f)
+					b.neg = !b.neg;
+				Emit1("MOV", d, b, SL_DEST);
+			} else {
+				Emit2("MUL", d, Elem1(a, k), OpConst(&cv[k], 1), SL_DEST);
+			}
+			Release(&a);
+			return;
+		}
+		for(i = 0; !G.fp && n == 4 && i < 2; i++) {
+			v = PlainRef(args[i]) ? Resolve(PlainRef(args[i])) : NULL;
+			if(!v || !v->homPoint)
+				continue;
+			a = Gen(args[i]);			/* MarkHomogeneousPoints */
+			a.len = 3;
+			b = Gen(args[1 - i]);
+			Emit2("DPH", d, a, b, SL_NATURAL);
+			Release(&a);
+			Release(&b);
+			return;
+		}
+		if(!G.fp && n == 4 && ((l = HomogeneousPart(args[1])) != NULL || (l = HomogeneousPart(args[0])) != NULL)) {
+			expr *pt = l == HomogeneousPart(args[1]) ? args[1] : args[0], *row = pt == args[1] ? args[0] : args[1];
+			VarInfo *pv = PlainRef(pt) ? Resolve(PlainRef(pt)) : NULL, *mv = BaseVar(row);
+			int np = pv ? StmtsReading(pv) : 1;
+
+			a = Gen(l);
+			b = Gen(row);
+			/* a point and a matrix row in constants: one is copied. A copy of the point serves
+			   the rows that read it, copies of the rows every point the matrix is applied to:
+			   the rows if there are more points than rows (as the reference compiler does for
+			   lights transformed by one matrix in an unrolled loop) */
+			G.copyFirst = !(mv && mv->cls == VC_UNIFORM && StmtsReading(mv) > np * np);
+			Emit2("DPH", d, a, b, SL_NATURAL);
+			G.copyFirst = 0;
+			Release(&a);
+			Release(&b);
+			return;
+		}
+		a = Gen(args[0]);
+		b = Gen(args[1]);
+		if(n == 4 || n == 3) {
+			Emit2(n == 4 ? "DP4" : "DP3", d, a, b, SL_NATURAL);
+		} else if(n == 2 && G.fp) {
+			Emit2("DP2", d, a, b, SL_NATURAL);
+		} else if(n == 2) {
+			t = NewTemp();
+			td = DestTemp(t, 1);
+			Emit2("MUL", &td, Elem1(a, 0), Elem1(b, 0), SL_DEST);
+			t1 = OpTemp(t, 1);
+			Emit3("MAD", d, Elem1(a, 1), Elem1(b, 1), t1);
+			Release(&t1);
+		} else {
+			Emit2("MUL", d, a, b, SL_DEST);
+		}
+		Release(&a);
+		Release(&b);
+		return;
+	case RSX_BI_RSQRT: case RSX_BI_SIN: case RSX_BI_COS:
+	case RSX_BI_EXP2: case RSX_BI_LOG2:
+		a = Gen(args[0]);
+		if(G.fp && op == RSX_BI_RSQRT) {		/* the fragment unit's RSQ does not take |x| itself */
+			a.abs = 1;
+			a.neg = 0;
+		}
+		Emit1(op == RSX_BI_RSQRT ? "RSQ" : op == RSX_BI_SIN ? "SIN" : op == RSX_BI_COS ? "COS" :
+			  op == RSX_BI_EXP2 ? "EX2" : "LG2", d, a, SL_SCALAR);
+		Release(&a);
+		return;
+	case RSX_BI_SQRT:
+		a = Gen(args[0]);
+		if(G.fp && a.len == 1) {
+			/* |x| / sqrt(|x|), as the reference compiler: one instruction */
+			b = a;
+			a.abs = 1;
+			a.neg = 0;
+			Emit2("DIVSQ", d, a, Smear(b), SL_DEST);
+			Release(&a);
+			return;
+		}
+		if(G.fp) {
+			a.abs = 1;
+			a.neg = 0;
+		}
+		t = NewTemp();
+		td = DestTemp(t, 1);
+		Emit1("RSQ", &td, a, SL_SCALAR);
+		t1 = OpTemp(t, 1);
+		Emit1("RCP", d, t1, SL_SCALAR);
+		Release(&a);
+		Release(&t1);
+		return;
+	case RSX_BI_POW:			/* x^y = 2^(y * log2(x)) */
+		if(ConstScalar(args[1], &fval) && fval == (float) (int) fval && fval >= 0.0f && fval <= 4.0f) {
+			/* a small whole exponent: multiplications, which also hold for x < 0 */
+			GenSmallPow(args[0], (int) fval, d);
+			return;
+		}
+		if(G.fp && ConstScalar(args[1], &fval) && ScaleCode(fval)) {
+			a = Gen(args[0]);			/* pow(x, 8): LG2_M8 t, x; EX2 d, t */
+			t = NewTemp();
+			td = DestTemp(t, 1);
+			td.scale = ScaleCode(fval);
+			Emit1("LG2", &td, a, SL_SCALAR);
+			t1 = OpTemp(t, 1);
+			Emit1("EX2", d, t1, SL_SCALAR);
+			Release(&a);
+			Release(&t1);
+			return;
+		}
+		if(ConstScalar(args[0], &fval) && fval > 0.0f) {
+			/* a constant base: its logarithm folded, "pow(4096, x)" is EX2 of x * 12 */
+			float l = (float) (log((double) fval) / log(2.0));
+			Operand k;
+
+			b = Gen(args[1]);
+			k = OpConst(&l, 1);
+			t = NewTemp();
+			td = DestTemp(t, 1);
+			Emit2("MUL", &td, Elem1(b, 0), k, SL_DEST);
+			t1 = OpTemp(t, 1);
+			Emit1("EX2", d, t1, SL_SCALAR);
+			Release(&b);
+			Release(&t1);
+			return;
+		}
+		a = Gen(args[0]);
+		b = Gen(args[1]);
+		t = NewTemp();
+		td = DestTemp(t, 1);
+		Emit1("LG2", &td, a, SL_SCALAR);
+		t1 = OpTemp(t, 1);
+		Emit2("MUL", &td, t1, Elem1(b, 0), SL_DEST);
+		Emit1("EX2", d, t1, SL_SCALAR);
+		Release(&a);
+		Release(&b);
+		Release(&t1);
+		return;
+	case RSX_BI_MAX: case RSX_BI_MIN:
+		if(GenScalarPair(args[0], args[1], &a)) {	/* both in one temp: t.x, t.y */
+			b = Elem1(a, 1);
+			a = Elem1(a, 0);
+			Emit2(op == RSX_BI_MAX ? "MAX" : "MIN", d, a, b, SL_DEST);
+			Release(&a);
+			return;
+		}
+		a = Gen(args[0]);
+		b = Gen(args[1]);
+		Emit2(op == RSX_BI_MAX ? "MAX" : "MIN", d, a, b, SL_DEST);
+		Release(&a);
+		Release(&b);
+		return;
+	case RSX_BI_SIGN:
+		if(!G.fp)
+			goto unary;
+		{	/* no SSG: sign(x) = (x > -x) - (x < -x), (x > 0) - (x < 0) without a constant */
+			Operand z, t2;
+			int u;
+
+			a = Gen(args[0]);
+			n = a.len;
+			z = a;
+			z.neg = !z.neg;
+			t = NewTemp();
+			td = DestTemp(t, n);
+			Emit2("SGT", &td, a, z, SL_DEST);
+			u = NewTemp();
+			td = DestTemp(u, n);
+			Emit2("SLT", &td, a, z, SL_DEST);
+			t1 = OpTemp(t, n);
+			t2 = OpTemp(u, n);
+			t2.neg = 1;
+			Emit2("ADD", d, t1, t2, SL_DEST);
+			Release(&a);
+			Release(&t1);
+			Release(&t2);
+		}
+		return;
+	case RSX_BI_NORMALIZE:
+		/* NRM normalizes the xyz it reads, in its own positions: the result must land in xyz */
+		a = Gen(args[0]);
+		for(i = 0; i < d->len && (d->comp[i] < 0 || d->comp[i] == i); i++)
+			;
+		if(i == d->len && (d->kind == RK_TEMP || d->kind == RK_OUTPUT)) {
+			Emit1("NRMH", d, a, SL_NATURAL);
+		} else {
+			t = NewTemp();
+			td = DestTemp(t, 3);
+			Emit1("NRMH", &td, a, SL_NATURAL);
+			Release(&a);
+			a = OpTemp(t, 3);
+			Emit1("MOV", d, a, SL_DEST);
+		}
+		Release(&a);
+		return;
+	case RSX_BI_PACK_2HALF: case RSX_BI_PACK_2USHORT: case RSX_BI_PACK_4BYTE: case RSX_BI_PACK_4UBYTE:
+	case RSX_BI_UNPACK_2HALF: case RSX_BI_UNPACK_2USHORT: case RSX_BI_UNPACK_4BYTE:
+	case RSX_BI_UNPACK_4UBYTE: {
+		/* a pack reads its vector and writes the packed float to every component; an unpack
+		   reads x and writes each element in its own position (x, y, x, y for two) */
+		static const char *names[] = { "PK2", "PK16", "PK4", "PKB", "UP2", "UP16", "UP4", "UPB" };
+
+		a = Gen(args[0]);
+		Emit1(names[op - RSX_BI_PACK_2HALF], d, a, SL_NATURAL);
+		Release(&a);
+		return;
+	}
+	case RSX_BI_DDX: case RSX_BI_DDY:
+		a = Gen(args[0]);
+		GenDerivative(op == RSX_BI_DDX ? "DDX" : "DDY", d, a);
+		Release(&a);
+		return;
+	case RSX_BI_ABS: case RSX_BI_FLOOR: case RSX_BI_FRAC:
+	case RSX_BI_SATURATE:
+		if(op == RSX_BI_SATURATE && !d->sat && SatFoldable(args[0])) {	/* others fall through */
+			td = *d;
+			td.sat = 1;
+			GenInto(args[0], &td);
+			return;
+		}
+	unary:
+		a = Gen(args[0]);
+		if(op == RSX_BI_ABS) {
+			a.abs = 1;
+			a.neg = 0;
+		}
+		Emit1(op == RSX_BI_ABS ? "MOV" : op == RSX_BI_FLOOR ? "FLR" : op == RSX_BI_FRAC ? "FRC" :
+			  op == RSX_BI_SATURATE ? "MOV_SAT" : "SSG", d, a, SL_DEST);
+		Release(&a);
+		return;
+	case RSX_BI_LIT:
+		a = GenSparseOperand(args[0], 1 << 2);	/* LIT does not read z */
+		Emit1("LIT", d, a, SL_NATURAL);
+		Release(&a);
+		return;
+	case RSX_BI_TEX:
+	case RSX_BI_TEXLOD:
+	case RSX_BI_TEXBIAS:
+	case RSX_BI_TEXPROJ:
+		v = Resolve(PlainRef(args[0]));
+		while(v && v->subst)
+			v = Resolve(PlainRef(v->subst));
+		if(!v || v->cls != VC_SAMPLER) {
+			NotYet("texture lookup with a sampler that is not a uniform parameter");
+			return;
+		}
+		if(!G.fp) {
+			GenVpLookup(op, v, args[1], d);
+			return;
+		}
+		if(v->homeIndex >= 0 && v->homeIndex < RSX_FP_MAX_TEXUNITS)
+			G.texTarget[v->homeIndex] = GetBase(v->type);
+		n = TypeLen(e->common.type);
+		if(n < 4) {
+			/* f1tex2D .. f3tex2D (TypedLookup): n elements, the lookup's first n components,
+			   computed where they go or into a temp moved there ("TEXR R0.x; MOVR R0, R0.x") */
+			for(i = 0; i < d->len && d->len <= n && (d->comp[i] < 0 || d->comp[i] == i); i++)
+				;
+			if(i < d->len) {
+				t = NewTemp();
+				td = DestTemp(t, n);
+				GenBuiltin(e, &td);
+				a = OpTemp(t, d->len);
+				for(i = 0; i < d->len; i++)
+					a.swz[i] = n == 1 ? 0 : i;
+				Emit1("MOV", d, a, SL_DEST);
+				Release(&a);
+				return;
+			}
+		}
+		fixedName = IsTypeBase(e->common.type, TYPE_BASE_FIXED);	/* x4tex2D: TEXX */
+		prec = G.prec;
+		G.prec = 0;		/* coordinates copied (Legalize) keep their precision, whatever the value's */
+		if(op == RSX_BI_TEX && args[3]) {
+			GenGradLookup(v, args[1], args[2], args[3], d, fixedName ? "TXDX" : "TXD");
+			G.prec = prec;
+			return;
+		}
+		a = Gen(args[1]);
+		{
+			/* The coordinate is read as it comes: TXP divides by its last element (SL_NATURAL
+			   repeats that into w), TXB and TXL also read the bias or level as a second source,
+			   the coordinate's w. */
+			Operand s2[2];
+
+			s2[0] = a;
+			s2[1] = Elem1(a, a.len - 1);
+			static const char *names[2][4] = { { "TEX", "TXP", "TXL", "TXB" }, { "TEXX", "TXPX", "TXLX", "TXBX" } };
+
+			EmitInsn(names[fixedName][op == RSX_BI_TEX ? 0 : op == RSX_BI_TEXPROJ ? 1 : op == RSX_BI_TEXLOD ? 2 : 3],
+					 d, op == RSX_BI_TEXLOD || op == RSX_BI_TEXBIAS ? 2 : 1, s2, SL_NATURAL, v->homeIndex);
+		}
+		Release(&a);
+		G.prec = prec;
+		return;
+	default:
+		NotYet(GetAtomString(atable, f->name));
+		return;
+	}
+}
+
+/* Was el (a variable forwarded by ForwardOutputs) already computed into exactly d? */
+static int InPlace(expr *el, const Dest *d)
+{
+	VarInfo *v = Resolve(PlainRef(el));
+	int i;
+
+	if(!v || v->subst || !v->hasHome || v->homeKind != RK_OUTPUT)
+		return 0;
+	if(d->kind != RK_OUTPUT || d->index != v->homeIndex || d->ccTest || d->cond)
+		return 0;
+	for(i = 0; i < d->len; i++) {
+		if(d->comp[i] != v->homeComp + i)
+			return 0;
+	}
+	return 1;
+}
+
+static int SameRegister(const Operand *a, const Operand *b)
+{
+	return a->kind == b->kind && a->index == b->index && a->neg == b->neg && a->abs == b->abs &&
+		   a->rel == b->rel && (!a->rel || a->addrComp == b->addrComp);
+}
+
+/* e without conversions that need no code ("(float3) (a > b)": the comparison), else e. */
+static expr *FreeCastArg(expr *e)
+{
+	while(e->common.kind == UNARY_N && (e->un.op == CAST_CS_OP || e->un.op == CAST_CV_OP) && !CastNeedsCode(e) &&
+		  TypeLen(e->un.arg->common.type) == TypeLen(e->common.type))
+		e = e->un.arg;
+	return e;
+}
+
+static void GenVectorConstructor(expr *e, Dest *d)
+{
+	expr *l, *el;
+	Dest sub, pd[4], cd;
+	Operand o, po[4];
+	float val[4], cv[4], cval[4];
+	int pos = 0, n, i, j, cstart = -1, cn = 0, np = 0;
+
+	/* the constant elements, all written by one MOV at the end ("float4(0, h, 0, 0)": MOV
+	   R1.xzw, 0, as the reference compiler) */
+	cd = *d;
+	cd.len = 0;
+
+	for(l = e->un.arg; ; l = l->bin.right) {
+		el = l ? l->bin.left : NULL;
+		if(el && cn < 4 && (n = ConstEval(el, cv)) > 0 && cn + n <= 4 &&
+		   TypeLen(el->common.type) == n) {	/* collect runs of constant elements */
+			for(i = 0; i < n; i++)
+				val[cn + i] = cv[i];
+			if(cstart < 0)
+				cstart = pos;
+			cn += n;
+			pos += n;
+			continue;
+		}
+		if(cn > 0) {
+			for(i = 0; i < cn; i++) {		/* skipped components are not written */
+				if(d->comp[cstart + i] >= 0) {
+					cval[cd.len] = val[i];
+					cd.comp[cd.len++] = d->comp[cstart + i];
+				}
+			}
+			cn = 0;
+			cstart = -1;
+		}
+		if(!el)
+			break;
+		n = TypeLen(el->common.type);
+		if(n < 1 || pos + n > 4) {
+			Internal("vector constructor element");
+			return;
+		}
+		sub = *d;
+		sub.len = n;
+		for(i = 0; i < 4; i++)
+			sub.comp[i] = i < n ? d->comp[pos + i] : -1;
+		pos += n;
+		if(InPlace(el, &sub))
+			continue;
+		if(IsOpNode(FreeCastArg(el))) {
+			GenInto(el, &sub);
+			continue;
+		}
+		if(PlainRef(el) && IsOpNode(FreeCastArg(Unsubst(el)))) {		/* forwarded (ForwardIntoCtor) */
+			VarInfo *x = Resolve(PlainRef(el)), *v;
+
+			while(n == 1 && pos < 4 && l->bin.right && (v = PlainRef(l->bin.right->bin.left)) != NULL &&
+				  Resolve(v) == x) {
+				sub.comp[sub.len++] = d->comp[pos++];	/* the same value: one write */
+				l = l->bin.right;
+			}
+			GenInto(Unsubst(el), &sub);
+			continue;
+		}
+		/* elements read from one register become one MOV ("float4(v.x, v.x, v.y, w)") */
+		o = Gen(el);
+		if(o.owned || o.kind == RK_NONE) {
+			Emit1("MOV", &sub, o, SL_DEST);
+			Release(&o);
+			continue;
+		}
+		for(j = 0; j < np && !SameRegister(&po[j], &o); j++)
+			;
+		if(j == np) {
+			po[np] = o;
+			po[np].len = 0;
+			pd[np] = sub;
+			pd[np].len = 0;
+			np++;
+		}
+		for(i = 0; i < n; i++) {
+			pd[j].comp[pd[j].len++] = sub.comp[i];
+			po[j].swz[po[j].len++] = o.swz[i];
+		}
+	}
+	if(cd.len > 0) {
+		for(i = cd.len; i < 4; i++)
+			cd.comp[i] = -1;
+		Emit1("MOV", &cd, OpConst(cval, cd.len), SL_DEST);
+	}
+	for(j = 0; j < np; j++)
+		Emit1("MOV", &pd[j], po[j], SL_DEST);
+}
+
+/*
+ * The operand of an instruction that does not read the components in skip, for a vector
+ * constructor ("float4(x, y, 0, w)" for LIT, which ignores z; the coordinate and level of a 2D
+ * TXL, which ignores z): elements read from one register need no code ("LIT R0, v[8].xyxz"),
+ * otherwise the vector is built in a temp without them. Skipped components read as another.
+ */
+/* The components of temp t that variables live at the current statement take. */
+static int TempCompsTaken(int t)
+{
+	VarInfo *v;
+	int mask = 0, len;
+
+	for(v = G.vars; v; v = v->next) {
+		if(v->alias || v->subst || !v->hasHome || v->homeKind != RK_TEMP || v->first > G.cur || G.cur > v->last ||
+		   t < v->homeIndex || t >= v->homeIndex + (v->nregs > 0 ? v->nregs : 1))
+			continue;
+		len = v->homeLen ? v->homeLen : TypeLen(v->type);
+		if(v->nregs > 1 || len < 1 || len > 4)
+			return 15;
+		mask |= ((1 << len) - 1) << v->homeComp;
+	}
+	return mask & 15;
+}
+
+/*
+ * "float4(uv, 0, 0)" for a lookup, with uv a variable in a temp: the constants written to
+ * components of uv's register no live variable takes ("MOV R0.z, 0; TXL R1, R0.xyxz", as the
+ * reference compiler), instead of uv copied to another temp with them. NONE if they do not fit.
+ */
+static Operand SparseInPlace(expr **el, const int *at, int n, int skip)
+{
+	Operand o, r, none;
+	Dest cd;
+	float cv[4], val[4];
+	int i, j, k, c, len, var = -1, free, nval = 0, valComp[4];
+
+	none.kind = RK_NONE;
+	for(i = 0; i < n; i++) {
+		len = TypeLen(el[i]->common.type);
+		if(!((((1 << len) - 1) << at[i]) & ~skip & 15))
+			continue;
+		if(ConstEval(el[i], cv) == len)
+			continue;
+		if(var >= 0)
+			return none;
+		var = i;
+	}
+	if(var < 0 || !PlainRef(Unsubst(el[var])))
+		return none;
+	o = Gen(el[var]);
+	if(o.kind != RK_TEMP || o.owned || o.neg || o.abs || o.rel) {
+		Release(&o);
+		return none;
+	}
+	free = ~TempCompsTaken(o.index) & 15;
+	r = o;
+	r.len = 4;
+	for(i = 0; i < n; i++) {
+		len = TypeLen(el[i]->common.type);
+		if(i == var) {
+			for(k = 0; k < len; k++)
+				r.swz[at[i] + k] = o.swz[o.len == 1 ? 0 : k];
+			continue;
+		}
+		ConstEval(el[i], cv);
+		for(k = 0; k < len; k++) {
+			c = at[i] + k;
+			if((skip >> c) & 1)
+				continue;
+			for(j = 0; j < nval && val[j] != cv[k]; j++)
+				;
+			if(j == nval) {				/* a new value: the next free component */
+				int f;
+
+				for(f = 0; f < 4 && !((free >> f) & 1); f++)
+					;
+				if(f == 4)
+					return none;
+				free &= ~(1 << f);
+				val[nval] = cv[k];
+				valComp[nval++] = f;
+			}
+			r.swz[c] = valComp[j];
+		}
+	}
+	for(i = 0; i < nval; i++) {
+		cd = DestTemp(o.index, 1);
+		cd.comp[0] = valComp[i];
+		Emit1("MOV", &cd, OpConst(&val[i], 1), SL_DEST);
+	}
+	for(c = 0; c < 4; c++) {
+		if((skip >> c) & 1)
+			r.swz[c] = r.swz[0];
+	}
+	return r;
+}
+
+static Operand GenSparseOperand(expr *e, int skip)
+{
+	expr *x = Unsubst(e), *l, *el[4];
+	Operand o[4], r;
+	Dest td;
+	int n = 0, pos = 0, i, k, len, t, at[4], ok = 1, first = -1;
+
+	if(x->common.kind != UNARY_N || x->un.op != VECTOR_V_OP || TypeLen(x->common.type) != 4)
+		return Gen(e);
+	for(l = x->un.arg; l; l = l->bin.right) {
+		len = TypeLen(l->bin.left->common.type);
+		if(n == 4 || len < 1 || pos + len > 4)
+			return Gen(e);
+		at[n] = pos;
+		el[n++] = l->bin.left;
+		pos += len;
+	}
+	/* elements read from one register, none computed: a swizzle of it */
+	for(i = 0; i < n; i++) {
+		o[i].kind = RK_NONE;
+		len = TypeLen(el[i]->common.type);
+		if((((1 << len) - 1) << at[i]) & ~skip & 15 && IsOpNode(Unsubst(el[i])))
+			ok = 0;
+	}
+	r.kind = RK_NONE;
+	for(i = 0; ok && i < n; i++) {
+		len = TypeLen(el[i]->common.type);
+		if(!((((1 << len) - 1) << at[i]) & ~skip & 15))
+			continue;
+		o[i] = Gen(el[i]);
+		if(o[i].owned || o[i].kind == RK_NONE || o[i].neg || o[i].abs ||
+		   (r.kind != RK_NONE && !SameRegister(&r, &o[i]))) {
+			ok = 0;
+			break;
+		}
+		if(r.kind == RK_NONE)
+			r = o[i];
+		for(k = 0; k < len; k++) {
+			if(!((skip >> (at[i] + k)) & 1)) {
+				r.swz[at[i] + k] = o[i].swz[o[i].len == 1 ? 0 : k];
+				if(first < 0)
+					first = r.swz[at[i] + k];
+			}
+		}
+	}
+	if(ok && r.kind != RK_NONE) {
+		r.len = 4;
+		for(i = 0; i < 4; i++) {
+			if((skip >> i) & 1)
+				r.swz[i] = first;
+		}
+		return r;
+	}
+	for(i = 0; i < n; i++) {
+		if(o[i].kind != RK_NONE)
+			Release(&o[i]);
+	}
+	r = SparseInPlace(el, at, n, skip);
+	if(r.kind != RK_NONE)
+		return r;
+	t = NewTemp();
+	td = DestTemp(t, 4);
+	for(i = 0; i < 4; i++) {
+		if((skip >> i) & 1)
+			td.comp[i] = -1;
+	}
+	GenVectorConstructor(x, &td);
+	r = OpTemp(t, 4);
+	for(i = 0; i < 4; i++) {
+		if((skip >> i) & 1)
+			r.swz[i] = 0;
+	}
+	return r;
+}
+
+/* c ? a : b, as CC-conditional moves. */
+static void GenCond(expr *e, Dest *d)
+{
+	Operand a, b;
+	Dest dc;
+	int n;
+
+	if(d->cond) {				/* two conditions: compute into a temp first */
+		a = Gen(e);
+		Emit1("MOV", d, a, SL_DEST);
+		Release(&a);
+		return;
+	}
+	if(!d->ccTest && !d->sat && !d->scale && (IsOpNode(e->tri.arg3) || IsOpNode(e->tri.arg2))) {
+		/* "c ? a : b * 2": one side computed straight into d, the other moved over it where the
+		   condition says so (d is none of e's inputs: WritesDestTwice). The condition is set
+		   after that side's code, which may use CC itself. */
+		int k = IsOpNode(e->tri.arg3) ? 3 : 2;
+
+		a = Gen(k == 3 ? e->tri.arg2 : e->tri.arg3);
+		GenInto(k == 3 ? e->tri.arg3 : e->tri.arg2, d);
+		n = GenCC(e->tri.arg1);
+		if(k == 2)
+			G.ccCond = InverseCond(G.ccCond);
+		dc = CondDest(*d, n);
+		Emit1("MOV", &dc, a, SL_DEST);
+		Release(&a);
+		return;
+	}
+	a = Gen(e->tri.arg2);
+	b = Gen(e->tri.arg3);
+	n = GenCC(e->tri.arg1);
+	Emit1("MOV", d, b, SL_DEST);
+	dc = CondDest(*d, n);
+	Emit1("MOV", &dc, a, SL_DEST);
+	Release(&a);
+	Release(&b);
+}
+
+static void GenCast(expr *e, Dest *d)
+{
+	Operand a, f, s;
+	Dest td;
+	float zero = 0.0f;
+	int to = SUBOP_GET_T2(e->un.subop), t1, t2, n;
+
+	a = Gen(e->un.arg);
+	if(to == TYPE_BASE_BOOLEAN) {
+		Emit2("SNE", d, a, OpConst(&zero, 1), SL_DEST);
+		Release(&a);
+		return;
+	}
+	n = a.len;										/* float to int: sign(x) * floor(|x|) */
+	if(G.fp) {			/* no SSG: floor(|x|), negated where x < 0 */
+		t1 = NewTemp();
+		f = a;
+		f.abs = 1;
+		f.neg = 0;
+		td = DestTemp(t1, n);
+		Emit1("FLR", &td, f, SL_DEST);
+		f = OpTemp(t1, n);
+		if(d->cond || d->ccTest) {		/* two writes: the second must not be conditional twice */
+			t2 = NewTemp();
+			td = DestTemp(t2, n);
+		} else {
+			t2 = -1;
+			td = *d;
+		}
+		SetCC(a);
+		Emit1("MOV", &td, f, SL_DEST);
+		G.ccCond = CC_LT;
+		td = CondDest(td, n);
+		f.neg = 1;
+		Emit1("MOV", &td, f, SL_DEST);
+		Release(&a);
+		Release(&f);
+		if(t2 >= 0) {
+			s = OpTemp(t2, n);
+			Emit1("MOV", d, s, SL_DEST);
+			Release(&s);
+		}
+		return;
+	}
+	t1 = NewTemp();
+	t2 = NewTemp();
+	f = a;
+	f.abs = 1;
+	f.neg = 0;
+	td = DestTemp(t1, n);
+	Emit1("FLR", &td, f, SL_DEST);
+	td = DestTemp(t2, n);
+	Emit1("SSG", &td, a, SL_DEST);
+	f = OpTemp(t1, n);
+	s = OpTemp(t2, n);
+	Emit2("MUL", d, f, s, SL_DEST);
+	Release(&a);
+	Release(&f);
+	Release(&s);
+}
+
+/* Evaluates an instruction-producing expression with its final result written to d. */
+static void GenOp(expr *e, Dest *d)
+{
+	Operand a;
+	float zero = 0.0f;
+
+	switch(e->common.kind) {
+	case UNARY_N:
+		switch(e->un.op) {
+		case VECTOR_V_OP:
+			GenVectorConstructor(e, d);
+			return;
+		case CAST_CS_OP: case CAST_CV_OP:
+			GenCast(e, d);
+			return;
+		case BNOT_OP: case BNOT_V_OP:
+			a = Gen(e->un.arg);
+			Emit2("SEQ", d, a, OpConst(&zero, 1), SL_DEST);
+			Release(&a);
+			return;
+		default:
+			NotYetOp("operator", e->un.op);
+			return;
+		}
+	case BINARY_N:
+		switch(e->bin.op) {
+		case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP:
+			if(GenByOne(e, d) || GenScaled(e, d) || GenDivSq(e, d) || GenMulRcp(e, d))
+				return;
+			GenCompare(e, d, "MUL");
+			return;
+		case BAND_OP: case BAND_V_OP: case BAND_SV_OP: case BAND_VS_OP:
+			GenCompare(e, d, "MUL");
+			return;
+		case BOR_OP: case BOR_V_OP: case BOR_SV_OP: case BOR_VS_OP:
+			GenCompare(e, d, "MAX");
+			return;
+		case ADD_OP: case ADD_V_OP: case ADD_SV_OP: case ADD_VS_OP:
+			GenAddSub(e, d, 0);
+			return;
+		case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP:
+			GenAddSub(e, d, 1);
+			return;
+		case DIV_OP: case DIV_V_OP: case DIV_SV_OP: case DIV_VS_OP:
+			if(GenByOne(e, d) || GenScaled(e, d))
+				return;
+			GenDiv(e, d);
+			return;
+		case LT_OP: case LT_V_OP: case LT_SV_OP: case LT_VS_OP:
+			GenCompare(e, d, "SLT");
+			return;
+		case GT_OP: case GT_V_OP: case GT_SV_OP: case GT_VS_OP:
+			GenCompare(e, d, "SGT");
+			return;
+		case LE_OP: case LE_V_OP: case LE_SV_OP: case LE_VS_OP:
+			GenCompare(e, d, "SLE");
+			return;
+		case GE_OP: case GE_V_OP: case GE_SV_OP: case GE_VS_OP:
+			GenCompare(e, d, "SGE");
+			return;
+		case EQ_OP: case EQ_V_OP: case EQ_SV_OP: case EQ_VS_OP:
+			GenCompare(e, d, "SEQ");
+			return;
+		case NE_OP: case NE_V_OP: case NE_SV_OP: case NE_VS_OP:
+			GenCompare(e, d, "SNE");
+			return;
+		case FUN_BUILTIN_OP:
+			GenBuiltin(e, d);
+			return;
+		case FUN_CALL_OP:
+			NotYet("call of a function that is not inlined");
+			return;
+		default:
+			NotYetOp("operator", e->bin.op);
+			return;
+		}
+	case TRINARY_N:
+		if(e->tri.op == COND_OP || e->tri.op == COND_V_OP || e->tri.op == COND_SV_OP) {
+			GenCond(e, d);
+			return;
+		}
+		NotYetOp("operator", e->tri.op);
+		return;
+	default:
+		Internal("unexpected expression kind");
+		return;
+	}
+}
+
+static int SatFoldable(expr *e);
+static int ScaleCode(float k);
+
+static void GenIntoNode(expr *e, Dest *d);
+
+static void GenInto(expr *e, Dest *d)
+{
+	int prec = G.prec;
+
+	G.prec = PrecOf(e);
+	GenIntoNode(e, d);
+	G.prec = prec;
+}
+
+static int IsTexLookup(expr *e);
+
+static expr *FreeCastArg(expr *e);
+
+static void GenIntoNode(expr *e, Dest *d)
+{
+	Operand o;
+	float val[4];
+	int n;
+
+	if(IsOpNode(e) && (n = ConstEval(e, val)) > 0) {
+		Emit1("MOV", d, OpConst(val, n), SL_DEST);
+		return;
+	}
+	if(e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP && IsTexLookup(e->un.arg) && !d->ccTest && !d->prec &&
+	   ((n = SUBOP_GET_S2(e->un.subop)) == 0 ? 1 : n) == d->len) {
+		/* "tex2D(s, uv).rgb": the lookup written to those components, no copy (not into a half:
+		   the MOVH lets it live in an H register) */
+		Dest td = *d;
+		int i, sw = SUBOP_GET_MASK(e->un.subop);
+
+		if(n == 0)
+			n = 1;			/* ".x": a scalar */
+		for(i = 0; i < n && ((sw >> (2 * i)) & 3) == i; i++)
+			;
+		if(i == n) {
+			td.len = TypeLen(e->un.arg->common.type);
+			for(i = n; i < 4; i++)
+				td.comp[i] = -1;
+			GenInto(e->un.arg, &td);
+			return;
+		}
+	}
+	if(PlainRef(e) && Unsubst(e) != e)
+		e = Unsubst(e);		/* "o = d.xxxx; $vout.M = o", "d = a * b + c; $vout.DEPTH = d":
+							   what the variable stands for, computed into d */
+	if(e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP && SUBOP_GET_MASK(e->un.subop) == 0 &&
+	   TypeLen(e->un.arg->common.type) == 1 && IsOpNode(Unsubst(e->un.arg)) && !d->ccTest) {
+		/* "dot(a, b).xxxx": the scalar computed into every component, no copy (also a local
+		   standing for it: "float d = dot(a, b); return d;", an inlined function's result) */
+		GenInto(Unsubst(e->un.arg), d);
+		return;
+	}
+	if(FreeCastArg(e) != e && IsOpNode(FreeCastArg(e))) {
+		GenInto(FreeCastArg(e), d);		/* "(float4) (a > b)": SGT into d, no copy */
+		return;
+	}
+	if((d->sat || d->scale) && !(IsOpNode(e) && SatFoldable(e))) {
+		o = Gen(e);
+		Emit1("MOV", d, o, SL_DEST);	/* MOV_SAT, MOV_D2 */
+		Release(&o);
+		return;
+	}
+	if(!d->ccTest && IsOpNode(e)) {
+		GenOp(e, d);		/* with d->cond, every write to d is conditional */
+	} else {
+		o = Gen(e);
+		Emit1("MOV", d, o, SL_DEST);
+		Release(&o);
+	}
+}
+
+/***************************************** Assignment ****************************************/
+
+/* The registers and components each element of an lvalue lives in. */
+static int GenLValue(expr *e, LVal *lv)
+{
+	VarInfo *v;
+	LVal in;
+	Loc l;
+	int i, n, idx, mask, len, len2;
+
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(v->cls != VC_LOCAL && v->cls != VC_OUTPUT) {
+			NotYet("assignment to a uniform or varying input");
+			return 0;
+		}
+		if(!v->hasHome) {
+			Internal("assigned variable without register");
+			return 0;
+		}
+		n = TypeLen(v->type);
+		if(n > 0) {
+			lv->len = n;
+			for(i = 0; i < n; i++) {
+				lv->el[i].kind = v->homeKind;
+				lv->el[i].index = v->homeIndex;
+				lv->el[i].comp = v->oneElem ? (i == v->oneElem - 1 ? v->homeComp : -1) :
+								 v->homeLen && i >= v->homeLen ? -1 : v->homeComp + i;
+			}
+			return 1;
+		}
+		if(IsMatrix(v->type, &len, &len2) && v->homeKind == RK_TEMP) {
+			lv->len = len * len2;
+			for(i = 0; i < lv->len; i++) {
+				lv->el[i].kind = RK_TEMP;
+				lv->el[i].index = v->homeIndex + i / len;
+				lv->el[i].comp = i % len;
+			}
+			return 1;
+		}
+		NotYet("assignment to an array or struct as a whole");
+		return 0;
+	}
+	if(e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP) {
+		if(!GenLValue(e->un.arg, &in))
+			return 0;
+		mask = SUBOP_GET_MASK(e->un.subop);
+		n = SUBOP_GET_S2(e->un.subop);
+		if(n == 0)
+			n = 1;
+		lv->len = n;
+		for(i = 0; i < n; i++)
+			lv->el[i] = in.el[in.len == 1 ? 0 : (mask >> (i * 2)) & 3];
+		return 1;
+	}
+	if(e->common.kind == UNARY_N && e->un.op == SWIZMAT_Z_OP) {
+		if(!GenLValue(e->un.arg, &in) || !IsMatrix(e->un.arg->common.type, &len, &len2))
+			return 0;
+		mask = SUBOP_GET_MASK16(e->un.subop);
+		n = SUBOP_GET_T2(e->un.subop);
+		if(n == 0)
+			n = 1;
+		lv->len = n;
+		for(i = 0; i < n; i++)
+			lv->el[i] = in.el[((mask >> (i * 4 + 2)) & 3) * len + ((mask >> (i * 4)) & 3)];
+		return 1;
+	}
+	if(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP) {
+		if(!ConstIndex(e->bin.right, &idx)) {
+			NotYet("dynamic array indexing");
+			return 0;
+		}
+		if(TypeLen(e->bin.left->common.type) > 0) {		/* vector[i] */
+			if(!GenLValue(e->bin.left, &in))
+				return 0;
+			lv->len = 1;
+			lv->el[0] = in.el[idx & 3];
+			return 1;
+		}
+		if(!GenLoc(e->bin.left, &l))
+			return 0;
+		if(l.kind != RK_TEMP) {
+			NotYet("assignment to a uniform");
+			return 0;
+		}
+		n = TypeLen(e->common.type);
+		if(n == 0) {
+			NotYet("assignment to a matrix inside an array");
+			return 0;
+		}
+		lv->len = n;
+		for(i = 0; i < n; i++) {
+			lv->el[i].kind = RK_TEMP;
+			lv->el[i].index = l.index + idx * RegsForType(e->common.type);
+			lv->el[i].comp = i;
+		}
+		return 1;
+	}
+	NotYet("this kind of assignment target");
+	return 0;
+}
+
+/*
+ * The part of an lvalue that lives in one register, as a destination. Elements in other registers
+ * are skipped (-1). Returns 0 when there is nothing left; *done tracks handled elements.
+ */
+static int NextGroup(const LVal *lv, int *done, Dest *d)
+{
+	int i, first = -1;
+
+	for(i = 0; i < lv->len; i++) {
+		if(!(done[i]) && lv->el[i].comp >= 0) {
+			first = i;
+			break;
+		}
+	}
+	if(first < 0)
+		return 0;
+	memset(d, 0, sizeof(*d));
+	d->kind = lv->el[first].kind;
+	d->index = lv->el[first].index;
+	d->len = lv->len;
+	for(i = 0; i < 4; i++)
+		d->comp[i] = -1;
+	for(i = 0; i < lv->len && i < 4; i++) {
+		if(!done[i] && lv->el[i].comp >= 0 && lv->el[i].kind == d->kind && lv->el[i].index == d->index) {
+			d->comp[i] = lv->el[i].comp;
+			done[i] = 1;
+		}
+	}
+	return 1;
+}
+
+/* lhs = rhs for matrices, row by row; under cond if not NULL ("m@@(c) = X": "mul(X, v)" in an
+   IF converted to conditional writes, its parameter copy) */
+static void GenMatrixCopy(expr *lhs, expr *rhs, expr *cond)
+{
+	LVal lv;
+	Loc src;
+	Operand row;
+	Dest d;
+	int r, i, len, len2, n = 0;
+
+	if(!GenLValue(lhs, &lv) || !GenLoc(rhs, &src) || !IsMatrix(src.type, &len, &len2))
+		return;
+	if(cond)
+		n = GenCC(cond);
+	for(r = 0; r < len2; r++) {
+		memset(&row, 0, sizeof(row));
+		row.kind = src.kind;
+		row.index = src.index + r;
+		row.rel = src.rel;
+		row.addrComp = src.addrComp;
+		row.len = len;
+		memset(&d, 0, sizeof(d));
+		d.kind = lv.el[r * len].kind;
+		d.index = lv.el[r * len].index;
+		d.len = len;
+		for(i = 0; i < 4; i++) {
+			row.swz[i] = i < len ? i : len - 1;
+			d.comp[i] = i < len ? lv.el[r * len + i].comp : -1;
+		}
+		if(cond)
+			d = CondDest(d, n);
+		Emit1("MOV", &d, row, SL_DEST);
+	}
+}
+
+/*
+ * "$vout.PSIZE = x" as MAX o[6].x, x, 0.125, folded for a constant: point size is kept at least
+ * 1/8, as the reference compiler does.
+ */
+static void GenPointSize(expr *rhs, LVal *lv)
+{
+	static const float minSize = 0.125f;
+	int done[MAX_ELEMS], el;
+	Operand o;
+	float val;
+	Dest d;
+
+	memset(done, 0, sizeof(done));
+	if(!NextGroup(lv, done, &d))
+		return;
+	for(el = 0; el < lv->len && lv->el[el].comp < 0; el++)		/* the element written */
+		;
+	if(ConstScalar(rhs, &val)) {
+		if(!(val >= minSize))
+			val = minSize;
+		Emit1("MOV", &d, OpConst(&val, 1), SL_DEST);
+		return;
+	}
+	o = Gen(rhs);
+	Emit2("MAX", &d, Elem1(o, TypeLen(rhs->common.type) > 1 ? el : 0), OpConst(&minSize, 1), SL_DEST);
+	Release(&o);
+}
+
+static void GenAssign(expr *e)
+{
+	expr *lhs = e->bin.left, *rhs = e->bin.right;
+	VarInfo *base;
+	LVal lv;
+	Dest d;
+	Operand o;
+	int done[MAX_ELEMS], i, mask, groups;
+
+	if(TypeLen(lhs->common.type) == 0) {
+		if(IsMatrix(lhs->common.type, &i, &mask))
+			GenMatrixCopy(lhs, rhs, NULL);
+		else
+			NotYet("assignment of arrays or structs as a whole");
+		return;
+	}
+	if(!GenLValue(lhs, &lv))
+		return;
+	base = Resolve(LValueBase(lhs));
+	if(base && base->pointSize) {
+		GenPointSize(rhs, &lv);
+		return;
+	}
+	if(e->bin.op == ASSIGN_MASKED_KV_OP) {
+		mask = SUBOP_GET_MASK(e->bin.subop);
+		for(i = 0; i < lv.len; i++) {
+			if(!(mask & (1 << i)))
+				lv.el[i].comp = -1;
+		}
+	}
+	if(G.info[G.cur].deadComps && (base = Resolve(LValueBase(lhs))) != NULL && base->hasHome) {
+		/* components overwritten before they are read (FindOverwrittenComps) */
+		for(i = 0; i < lv.len; i++) {
+			int c = lv.el[i].comp - base->homeComp;
+
+			if(lv.el[i].comp >= 0 && lv.el[i].kind == base->homeKind && lv.el[i].index == base->homeIndex &&
+			   c >= 0 && c < 4 && (G.info[G.cur].deadComps >> c) & 1)
+				lv.el[i].comp = -1;
+		}
+	}
+	memset(done, 0, sizeof(done));
+	groups = 0;
+	{
+		int tmp[MAX_ELEMS];
+		Dest dd;
+
+		memset(tmp, 0, sizeof(tmp));
+		while(NextGroup(&lv, tmp, &dd))
+			groups++;
+	}
+	base = Resolve(LValueBase(lhs));
+	if(groups == 1 && !(WritesDestTwice(rhs) && base && ReadsVar(rhs, base))) {
+		NextGroup(&lv, done, &d);
+		d.prec = PrecOf(lhs);
+		GenInto(rhs, &d);
+		return;
+	}
+	o = Gen(rhs);
+	while(NextGroup(&lv, done, &d)) {
+		d.prec = PrecOf(lhs);
+		Emit1("MOV", &d, o, SL_DEST);
+	}
+	Release(&o);
+}
+
+static void GenCondAssign(expr *e)
+{
+	LVal lv;
+	Dest d, dc;
+	Operand v;
+	int done[MAX_ELEMS], n;
+
+	if(e->tri.op == ASSIGN_COND_GEN_OP) {
+		if(IsMatrix(e->tri.arg1->common.type, &n, &n) && IsMatrix(e->tri.arg3->common.type, &n, &n))
+			GenMatrixCopy(e->tri.arg1, e->tri.arg3, e->tri.arg2);
+		else
+			NotYet("conditional assignment of structs or matrices");
+		return;
+	}
+	if(!GenLValue(e->tri.arg1, &lv))
+		return;
+	if(e->tri.op != ASSIGN_COND_V_OP) {
+		int tmp[MAX_ELEMS], groups = 0;
+		VarInfo *base;
+
+		memset(tmp, 0, sizeof(tmp));
+		while(NextGroup(&lv, tmp, &d))
+			groups++;
+		base = Resolve(LValueBase(e->tri.arg1));
+		if(groups == 1 && !(WritesDestTwice(e->tri.arg3) && base && ReadsVar(e->tri.arg3, base))) {
+			/* compute the value straight into the variable, each write under the condition */
+			memset(done, 0, sizeof(done));
+			NextGroup(&lv, done, &d);
+			d.cond = e->tri.arg2;
+			d.prec = PrecOf(e->tri.arg1);
+			GenInto(e->tri.arg3, &d);
+			return;
+		}
+	}
+	v = Gen(e->tri.arg3);
+	n = GenCC(e->tri.arg2);
+	memset(done, 0, sizeof(done));
+	while(NextGroup(&lv, done, &d)) {
+		d.prec = PrecOf(e->tri.arg1);
+		dc = CondDest(d, n);
+		Emit1("MOV", &dc, v, SL_DEST);
+	}
+	Release(&v);
+}
+
+/* Sets the condition and swizzle of a fragment instruction that tests CC element 0 (or all n). */
+static void FpCond(RsxFpInsn *in, int cond, int n)
+{
+	int i;
+
+	in->cond = cond;
+	for(i = 0; i < 4; i++)
+		in->ccSwz[i] = n > 1 ? (i < n ? i : n - 1) : G.ccBase;
+}
+
+static const char *CondText(int cond)
+{
+	static const char *names[] = { "FL", "LT", "EQ", "LE", "GT", "NE", "GE", "TR" };
+
+	return names[cond & 7];
+}
+
+/* KIL where CC0 holds G.ccCond (any of the n elements); always if n is 0. */
+static void EmitKill(int n)
+{
+	static const char xyzw[] = "xyzw";
+	RsxFpInsn *in;
+	char swz[8];
+	int i;
+
+	in = NewFpInsn();
+	in->op = RSX_FP_KIL;
+	in->dst = RSX_FP_NO_DST;
+	in->mask = 3;
+	FpCond(in, n ? G.ccCond : RSX_FP_COND_TR, n);
+	if(n) {
+		for(i = 0; i < 4; i++)
+			swz[i] = xyzw[in->ccSwz[i]];
+		swz[4] = '\0';
+		Line("KIL     %s.%s;", CondName(in->cond), n == 1 ? swz + 3 : swz);
+	} else {
+		Line("KIL     TR;");
+	}
+	G.fline[G.nfucode - 1] = G.nlines - 1;
+	G.kill = 1;
+	CountInsn();
+}
+
+/* A comparison of an element of a vector with a constant, "v.y > 0.6" (or "0.6 < v.y"). */
+typedef struct KillTest_Rec {
+	expr *test, *vec;			/* the comparison; the vector */
+	int op, comp, done;			/* its operator (vector form, the vector on the left), element */
+	float k;
+} KillTest;
+
+static int VectorCompareOp(int op, int mirror)
+{
+	switch(op) {
+	case LT_OP: return mirror ? GT_V_OP : LT_V_OP;
+	case GT_OP: return mirror ? LT_V_OP : GT_V_OP;
+	case LE_OP: return mirror ? GE_V_OP : LE_V_OP;
+	case GE_OP: return mirror ? LE_V_OP : GE_V_OP;
+	case EQ_OP: return EQ_V_OP;
+	case NE_OP: return NE_V_OP;
+	default: return 0;
+	}
+}
+
+static int KillTestOf(expr *e, KillTest *t)
+{
+	expr *x;
+	float k[4];
+	int mirror;
+
+	t->test = e;
+	t->vec = NULL;
+	t->done = 0;
+	if(e->common.kind != BINARY_N || !CompareOp(e) || TypeLen(e->common.type) != 1)
+		return 0;
+	if(ConstEval(e->bin.right, k) == 1) {
+		x = Unsubst(e->bin.left);
+		mirror = 0;
+	} else if(ConstEval(e->bin.left, k) == 1) {
+		x = Unsubst(e->bin.right);
+		mirror = 1;
+	} else {
+		return 0;
+	}
+	if(!(t->op = VectorCompareOp(e->bin.op, mirror)))
+		return 0;
+	if(x->common.kind == UNARY_N && x->un.op == SWIZZLE_Z_OP && SUBOP_GET_S2(x->un.subop) <= 1) {
+		t->vec = x->un.arg;
+		t->comp = SUBOP_GET_MASK(x->un.subop) & 3;
+	} else if(x->common.kind == BINARY_N && x->bin.op == ARRAY_INDEX_OP && IsVector(x->bin.left->common.type, &mirror) &&
+			  ConstIndex(x->bin.right, &t->comp) && t->comp >= 0 && t->comp < mirror) {
+		t->vec = x->bin.left;			/* "t[1]" of a vector t */
+	} else {
+		return 0;
+	}
+	if(TypeLen(t->vec->common.type) < 2 || !IsFloatLikeBase(GetBase(t->vec->common.type))) {
+		t->vec = NULL;
+		return 0;
+	}
+	t->k = k[0];
+	return 1;
+}
+
+static int SameVector(expr *a, expr *b)
+{
+	VarInfo *u = PlainRef(a), *v = PlainRef(b);
+
+	if(u && v)
+		return Resolve(u) == Resolve(v);
+	return a == b;
+}
+
+/* The tests of c joined by ||, at most 16. */
+static int KillTests(expr *c, KillTest *t, int n)
+{
+	c = Unsubst(c);
+	if(c->common.kind == BINARY_N && c->bin.op == BOR_OP) {
+		n = KillTests(c->bin.left, t, n);
+		return KillTests(c->bin.right, t, n);
+	}
+	if(n < 0 || n >= 16)
+		return -1;
+	KillTestOf(c, &t[n]);
+	return n + 1;
+}
+
+/*
+ * discard: KIL, where the condition holds if it has one (any element of a vector condition).
+ * Tests joined by || are killed on one by one; those of elements of one vector against one
+ * constant with one operator ("t.x > 0.6 || t.y > 0.6", clip(v) and consecutive discards: see
+ * MergeKills) by one vector comparison, "SGTC RC.xy, t, 0.6; KIL NE.xyxx", as the reference
+ * compiler does.
+ */
+static void GenKill(expr *e)
+{
+	KillTest t[16];
+	expr *v, *k, *c;
+	float kv[4];
+	int nt, i, j, n, mask, used, base;
+
+	if(!e->un.arg) {
+		EmitKill(0);
+		return;
+	}
+	if((nt = KillTests(e->un.arg, t, 0)) < 2) {
+		EmitKill(GenCC(e->un.arg));
+		return;
+	}
+	for(i = 0; i < nt; i++) {
+		if(t[i].done)
+			continue;
+		t[i].done = 1;
+		if(!t[i].vec) {
+			EmitKill(GenCC(t[i].test));
+			continue;
+		}
+		n = 1;
+		mask = t[i].comp;
+		used = 1 << t[i].comp;
+		for(j = i + 1; j < nt && n < 4; j++) {
+			if(t[j].done || !t[j].vec || t[j].op != t[i].op || t[j].k != t[i].k ||
+			   (used >> t[j].comp) & 1 || !SameVector(t[j].vec, t[i].vec))
+				continue;
+			t[j].done = 1;
+			mask |= t[j].comp << (2 * n);
+			used |= 1 << t[j].comp;
+			n++;
+		}
+		if(n == 1) {
+			EmitKill(GenCC(t[i].test));
+			continue;
+		}
+		base = GetBase(t[i].vec->common.type);
+		v = (expr *) NewUnopSubNode(SWIZZLE_Z_OP, SUBOP_Z(mask, n, TypeLen(t[i].vec->common.type), base), t[i].vec);
+		v->un.type = GetStandardType(base, n, 0);
+		for(j = 0; j < n; j++)
+			kv[j] = t[i].k;
+		k = (expr *) NewFConstNodeV(FCONST_V_OP, kv, n, base);
+		c = (expr *) NewBinopSubNode(t[i].op, SUBOP_V(n, base), v, k);
+		c->bin.type = GetStandardType(TYPE_BASE_BOOLEAN, n, 0);
+		EmitKill(GenCC(c));
+	}
+}
+
+/* Does e read x, looking through the variables uses regenerate (subst)? */
+static int ReadsDeep(expr *e, VarInfo *x, int depth)
+{
+	VarInfo *v;
+
+	if(!e)
+		return 0;
+	if(depth > 16)
+		return 1;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		return v == x || (v->subst && ReadsDeep(v->subst, x, depth + 1));
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		return ReadsDeep(e->un.arg, x, depth + 1);
+	case BINARY_N:
+		return ReadsDeep(e->bin.left, x, depth + 1) || ReadsDeep(e->bin.right, x, depth + 1);
+	case TRINARY_N:
+		return ReadsDeep(e->tri.arg1, x, depth + 1) || ReadsDeep(e->tri.arg2, x, depth + 1) ||
+			   ReadsDeep(e->tri.arg3, x, depth + 1);
+	default:
+		return 0;
+	}
+}
+
+/* The variable an assignment statement writes, or NULL. */
+static VarInfo *WrittenVar(expr *e)
+{
+	expr *l;
+
+	if(!e)
+		return NULL;
+	if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op))
+		l = e->bin.left;
+	else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op))
+		l = e->tri.arg1;
+	else
+		return NULL;
+	for(;;) {
+		if(PlainRef(l))
+			return Resolve(PlainRef(l));
+		if(l->common.kind == UNARY_N && (l->un.op == SWIZZLE_Z_OP || l->un.op == SWIZMAT_Z_OP))
+			l = l->un.arg;
+		else if(l->common.kind == BINARY_N && l->bin.op == ARRAY_INDEX_OP)
+			l = l->bin.left;
+		else
+			return NULL;
+	}
+}
+
+/*
+ * Consecutive discards become one, on their conditions joined by ||, for GenKill to test
+ * elements of a vector together ("if (t[i] > 0.6) discard;" in an unrolled loop): a discard
+ * moves up past assignments to variables its condition does not read. The condition of an if,
+ * a local computed just before the discard and read only there, goes into it first.
+ */
+static void MergeKills(void)
+{
+	expr *e, *f, *d;
+	VarInfo *v;
+	int s, t, p;
+
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(G.removed[s] || G.info[s].kind != SK_STMT || !e || e->common.kind != UNARY_N ||
+		   e->un.op != KILL_OP || !e->un.arg || !(v = PlainRef(e->un.arg)))
+			continue;
+		v = Resolve(v);
+		for(p = s - 1; p >= 0 && G.removed[p]; p--)
+			;
+		if(v->subst || v->alias || v->cls != VC_LOCAL || v->defs != 1 || v->uses != 1 || p < 0 ||
+		   v->lastDef != p || G.info[p].kind != SK_STMT || G.info[p].depth != G.info[s].depth ||
+		   !(d = StmtExpr(p)) || d->common.kind != BINARY_N || d->bin.op != ASSIGN_OP ||
+		   PlainRef(d->bin.left) == NULL || Resolve(PlainRef(d->bin.left)) != v)
+			continue;
+		e->un.arg = d->bin.right;
+		G.removed[p] = 1;
+	}
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(G.removed[s] || G.info[s].kind != SK_STMT || !e || e->common.kind != UNARY_N ||
+		   e->un.op != KILL_OP || !e->un.arg)
+			continue;
+		for(t = s + 1; t < G.nstmts; t++) {
+			if(G.removed[t])
+				continue;
+			f = StmtExpr(t);
+			if(G.info[t].kind != SK_STMT || G.info[t].depth != G.info[s].depth || !f ||
+			   G.stmts[t]->commonst.kind != EXPR_STMT)
+				break;
+			if(f->common.kind != UNARY_N || f->un.op != KILL_OP) {
+				if(!WrittenVar(f))
+					break;
+				continue;			/* an assignment: the next discard may move up past it */
+			}
+			if(!f->un.arg)
+				break;
+			for(p = s + 1; p < t; p++) {
+				if(!G.removed[p] && ReadsDeep(f->un.arg, WrittenVar(StmtExpr(p)), 0))
+					break;
+			}
+			if(p < t)
+				break;
+			e->un.arg = (expr *) NewBinopSubNode(BOR_OP, SUBOP_S(TYPE_BASE_BOOLEAN), e->un.arg, f->un.arg);
+			e->un.arg->bin.type = GetStandardType(TYPE_BASE_BOOLEAN, 1, 0);
+			G.removed[t] = 1;
+		}
+	}
+}
+
+static RsxFpInsn *EmitFlow(int op)
+{
+	RsxFpInsn *in = NewFpInsn();
+
+	in->flow = 1;
+	in->op = op;
+	in->prec = 1;
+	in->mask = 0;
+	in->dst = 0;
+	CountInsn();
+	return in;
+}
+
+static void OpenFlow(int isLoop)
+{
+	if(G.nopen == G.maxopen) {
+		G.maxopen = G.maxopen ? G.maxopen * 2 : 8;
+		G.open = (FlowOpen *) realloc(G.open, G.maxopen * sizeof(FlowOpen));
+	}
+	G.open[G.nopen].insn = G.nfucode - 1;
+	G.open[G.nopen].isLoop = isLoop;
+	G.nopen++;
+}
+
+static RsxFpInsn *InnerFlow(int isLoop)
+{
+	if(!G.nopen || G.open[G.nopen - 1].isLoop != isLoop) {
+		Internal("unbalanced flow control");
+		return NULL;
+	}
+	return &G.fucode[G.open[G.nopen - 1].insn];
+}
+
+/* A literal pool register of its own holding {count, 0, 1}, the operand of LOOP in the text form */
+static int LoopConst(int count)
+{
+	int r;
+
+	for(r = 0; r < G.npool; r++) {
+		if(G.pool[r].n >= 3 && G.pool[r].v[0] == (float) count && G.pool[r].v[1] == 0.0f &&
+		   G.pool[r].v[2] == 1.0f)
+			return r;
+	}
+	if(G.npool == G.maxpool) {
+		G.maxpool = G.maxpool ? G.maxpool * 2 : 16;
+		G.pool = (PoolReg *) realloc(G.pool, G.maxpool * sizeof(PoolReg));
+	}
+	memset(&G.pool[G.npool], 0, sizeof(G.pool[G.npool]));
+	G.pool[G.npool].v[0] = (float) count;
+	G.pool[G.npool].v[2] = 1.0f;
+	G.pool[G.npool].n = 3;
+	return G.npool++;
+}
+
+/* A fragment program's loop or if statement part (see FL_*). */
+static void GenFlow(int s)
+{
+	stmt *st = G.stmts[s];
+	RsxFpInsn *in;
+	int n = 0;
+
+	G.copyValid = 0;
+	switch(G.info[s].flow) {
+	case FL_LOOP:
+		/* the text form names a constant register holding {count, start, step} */
+		Line("LOOP    c[%d];", G.firstConst + LoopConst(G.info[s].loopCount));
+		in = EmitFlow(RSX_FP_LOOP);
+		in->loopCount = G.info[s].loopCount;
+		in->loopStep = 1;
+		OpenFlow(1);
+		break;
+	case FL_ENDLOOP:
+		Line("ENDLOOP;");
+		if((in = InnerFlow(1)) != NULL) {
+			in->endTarget = G.nfucode;
+			G.nopen--;
+		}
+		break;
+	case FL_BRK:
+		if(st->exprst.exp)
+			n = GenCC(st->exprst.exp);
+		in = EmitFlow(RSX_FP_BRK);
+		FpCond(in, !n ? RSX_FP_COND_TR : G.info[s].ifTrue == BR_IF_TRUE ? G.ccCond : InverseCond(G.ccCond), 1);
+		if(n)
+			Line("BRK     (%s.%c);", CondText(in->cond), "xyzw"[G.ccBase]);
+		else
+			Line("BRK     (%s);", CondText(in->cond));
+		G.fline[G.nfucode - 1] = G.nlines - 1;	/* (its test changes with the condition element) */
+		break;
+	case FL_IF:
+		GenCC(st->exprst.exp);
+		Line("IF      %s.%c;", CondName(G.ccCond), "xyzw"[G.ccBase]);
+		in = EmitFlow(RSX_FP_IFE);
+		G.fline[G.nfucode - 1] = G.nlines - 1;
+		FpCond(in, G.ccCond, 1);
+		in->elseTarget = -1;
+		OpenFlow(0);
+		break;
+	case FL_ELSE:
+		Line("ELSE;");
+		if((in = InnerFlow(0)) != NULL)
+			in->elseTarget = G.nfucode;
+		break;
+	case FL_ENDIF:
+		Line("ENDIF;");
+		if((in = InnerFlow(0)) != NULL) {
+			in->endTarget = G.nfucode;
+			if(in->elseTarget < 0)
+				in->elseTarget = G.nfucode;
+			G.nopen--;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+/* Known constant components: forgotten where control flow joins, set by "x.c = constant". */
+static void ForgetConstComps(void)
+{
+	VarInfo *v;
+
+	for(v = G.vars; v; v = v->next)
+		v->kmask = 0;
+}
+
+static void NoteConstComps(expr *e)
+{
+	VarInfo *x;
+	LVal lv;
+	float val[4];
+	int i, n, c, cnd;
+
+	if(!e)
+		return;
+	cnd = e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op);
+	if(!cnd && !(e->common.kind == BINARY_N && IsAssignOp(e->bin.op)))
+		return;
+	x = Resolve(LValueBase(cnd ? e->tri.arg1 : e->bin.left));
+	if(!x)
+		return;
+	if(x->cls != VC_LOCAL || !x->hasHome || x->homeKind != RK_TEMP || x->nregs != 1 ||
+	   !GenLValue(cnd ? e->tri.arg1 : e->bin.left, &lv)) {
+		x->kmask = 0;
+		return;
+	}
+	if(cnd || (n = ConstEval(e->bin.right, val)) < 1) {
+		/* a value not known: the elements written are no longer known ("r.x += a") */
+		for(i = 0; i < lv.len; i++) {
+			c = lv.el[i].comp - x->homeComp;
+			if(lv.el[i].kind != RK_TEMP || lv.el[i].index != x->homeIndex || c < 0 || c > 3) {
+				x->kmask = 0;
+				return;
+			}
+			x->kmask &= ~(1 << c);
+		}
+		return;
+	}
+	for(i = 0; i < lv.len; i++) {
+		c = lv.el[i].comp - x->homeComp;
+		if(lv.el[i].kind != RK_TEMP || lv.el[i].index != x->homeIndex || c < 0 || c > 3) {
+			x->kmask = 0;
+			return;
+		}
+		x->kmask |= 1 << c;
+		x->kval[c] = val[n == 1 ? 0 : i < n ? i : n - 1];
+	}
+}
+
+static void GenStatement(int s)
+{
+	stmt *st = G.stmts[s];
+	expr *e;
+	Operand c;
+
+	G.loc = &st->commonst.loc;
+	if(G.info[s].kind != SK_STMT || G.info[s].depth > 0)
+		ForgetConstComps();
+	if(G.info[s].kind == SK_LABEL || G.info[s].kind == SK_BRANCH)
+		G.ccValid = G.ccCmpValid = 0;	/* reached from elsewhere, or CC used by the branch */
+	if(G.fp && (G.info[s].kind == SK_LABEL || G.info[s].kind == SK_BRANCH)) {
+		GenFlow(s);
+		return;
+	}
+	if(G.info[s].kind == SK_LABEL) {
+		Line("L%d:", G.info[s].label);
+		G.labelInsn[G.info[s].label] = G.nucode;
+		memset(G.addrKey, 0, sizeof(G.addrKey));	/* reached from more than one place */
+		G.copyValid = 0;
+		return;
+	}
+	if(G.info[s].kind == SK_BRANCH) {
+		G.ccCond = CC_NE;
+		if(st->exprst.exp)
+			GenCC(st->exprst.exp);
+		EmitBranch(G.info[s].label, G.info[s].ifTrue);
+		return;
+	}
+	switch(st->commonst.kind) {
+	case EXPR_STMT:
+		e = st->exprst.exp;
+		if(!e)
+			return;
+		if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op))
+			GenAssign(e);
+		else if(G.fp && e->common.kind == UNARY_N && e->un.op == KILL_OP)
+			GenKill(e);
+		else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op))
+			GenCondAssign(e);
+		if(G.info[s].depth == 0)
+			NoteConstComps(e);
+		else if(e->common.kind == BINARY_N && e->bin.op == FUN_CALL_OP)
+			NotYet("call of a function that is not inlined");
+		/* other expression statements have no effect */
+		return;
+	case WHILE_STMT: case DO_STMT: case FOR_STMT:
+		NotYet("loops without a condition");
+		return;
+	case DISCARD_STMT:
+		SemanticError(CurLoc(), ERROR_RSX_VP_DISCARD);
+		G.failed = 1;
+		return;
+	case RETURN_STMT:
+		if(st->returnst.exp)
+			NotYet("return with a value");
+		return;
+	default:
+		return;
+	}
+}
+
+/************************************** Driver ************************************************/
+
+static int AddCollected(stmt *st, int kind, int label, int ifTrue)
+{
+	StmtInfo *in;
+
+	if(G.nstmts == G.maxstmts) {
+		G.maxstmts = G.maxstmts ? G.maxstmts * 2 : 256;
+		G.stmts = (stmt **) realloc(G.stmts, G.maxstmts * sizeof(stmt *));
+		G.info = (StmtInfo *) realloc(G.info, G.maxstmts * sizeof(StmtInfo));
+	}
+	in = &G.info[G.nstmts];
+	in->kind = kind;
+	in->label = label;
+	in->ifTrue = ifTrue;
+	in->depth = G.depth;
+	in->loopDepth = G.njumps;
+	in->flow = FL_NONE;
+	G.stmts[G.nstmts] = st;
+	return G.nstmts++;
+}
+
+static void CollectStatements(stmt *st);
+
+static int AddLabel(SourceLoc *loc, int label)
+{
+	return AddCollected((stmt *) NewCommentStmt(loc, ""), SK_LABEL, label, 0);
+}
+
+/* A branch; cond is NULL for BR_ALWAYS. */
+static int AddBranch(SourceLoc *loc, expr *cond, int label, int when)
+{
+	return AddCollected((stmt *) NewExprStmt(loc, cond), SK_BRANCH, label, when);
+}
+
+/* Does the body of a loop hold a statement of this kind for that loop (not for a loop inside)? */
+static int HasJumpKind(stmt *st, int kind)
+{
+	for(; st; st = st->commonst.next) {
+		if(st->commonst.kind == kind)
+			return 1;
+		if(st->commonst.kind == IF_STMT &&
+		   (HasJumpKind(st->ifst.thenstmt, kind) || HasJumpKind(st->ifst.elsestmt, kind)))
+			return 1;
+		if(st->commonst.kind == BLOCK_STMT && HasJumpKind(st->blockst.body, kind))
+			return 1;
+	}
+	return 0;
+}
+
+/* The only statement of st, looking through blocks, if it is a break or continue; else NULL. */
+static stmt *LoneJump(stmt *st)
+{
+	while(st && !st->commonst.next && st->commonst.kind == BLOCK_STMT)
+		st = st->blockst.body;
+	if(st && !st->commonst.next && (st->commonst.kind == BREAK_STMT || st->commonst.kind == CONTINUE_STMT))
+		return st;
+	return NULL;
+}
+
+/*
+ * An if statement that was not flattened (it holds a loop, break or continue) becomes
+ *
+ *     if(!cond) goto else; then; goto end; else: else-part; end:
+ *
+ * and "if(cond) break;" (or continue) a single branch to the loop's end (or continue point).
+ */
+static void CollectIfFp(stmt *st);
+
+static void CollectIf(stmt *st)
+{
+	SourceLoc *loc = &st->commonst.loc;
+	stmt *jump = LoneJump(st->ifst.thenstmt);
+	int lelse, lend;
+
+	if(G.fp) {
+		CollectIfFp(st);
+		return;
+	}
+	if(jump && !st->ifst.elsestmt && G.njumps) {
+		AddBranch(loc, st->ifst.cond, jump->commonst.kind == BREAK_STMT ? G.jumps[G.njumps - 1].brk :
+				  G.jumps[G.njumps - 1].cont, BR_IF_TRUE);
+		return;
+	}
+	lelse = G.nlabels++;
+	lend = st->ifst.elsestmt ? G.nlabels++ : lelse;
+	AddBranch(loc, st->ifst.cond, lelse, BR_IF_FALSE);
+	G.depth++;
+	CollectStatements(st->ifst.thenstmt);
+	if(st->ifst.elsestmt) {
+		AddBranch(loc, NULL, lend, BR_ALWAYS);
+		AddLabel(loc, lelse);
+		CollectStatements(st->ifst.elsestmt);
+	}
+	G.depth--;
+	AddLabel(loc, lend);
+}
+
+typedef struct InitValue { Symbol *sym; expr *val; } InitValue;
+
+static expr *SubstInitValue(expr *e, void *arg1, int arg2)
+{
+	InitValue *iv = (InitValue *) arg1;
+
+	if(e->common.kind == SYMB_N && e->sym.op == VARIABLE_OP && e->sym.symbol == iv->sym)
+		return DupExpr(iv->val);
+	return e;
+}
+
+/* Is cond a constant true, or true once the loop's init ("i = 0;") has run? */
+static int ConstFalse(expr *cond)
+{
+	expr *c = FoldConstants(DupExpr(cond));
+	float val[4];
+
+	return c && c->common.kind == CONST_N && ConstValues(c, val) == 1 && val[0] == 0.0f;
+}
+
+static int ConstTrue(expr *cond, stmt *init)
+{
+	InitValue iv;
+	expr *c, *e;
+	float val[4];
+
+	iv.sym = NULL;
+	iv.val = NULL;
+	for(; init; init = init->commonst.next) {
+		e = init->commonst.kind == EXPR_STMT ? init->exprst.exp : NULL;
+		if(!e || e->common.kind != BINARY_N || !IsAssignOp(e->bin.op))
+			continue;
+		if(e->bin.op == ASSIGN_OP && e->bin.left->common.kind == SYMB_N &&
+		   e->bin.right->common.kind == CONST_N) {
+			iv.sym = e->bin.left->sym.symbol;
+			iv.val = e->bin.right;
+		} else if(iv.sym && LValueBase(e->bin.left) && LValueBase(e->bin.left)->sym == iv.sym) {
+			iv.sym = NULL;		/* assigned again, from something else */
+		}
+	}
+	c = DupExpr(cond);
+	if(iv.sym)
+		c = PostApplyToNodes(SubstInitValue, c, &iv, 0);
+	c = FoldConstants(c);
+	return c && c->common.kind == CONST_N && ConstValues(c, val) == 1 && val[0] != 0.0f;
+}
+
+/*
+ * A loop that was not unrolled becomes labels and branches on its condition:
+ *
+ *     init; if(!cond) goto end; top: body; cont: step; if(cond) goto top; end:
+ *
+ * (a do-while loop: top: body; cont: if(cond) goto top; end:). break goes to end, continue to
+ * cont; those labels are placed only when used. The condition is a statement of its own that
+ * GenStatement turns into a condition code update and BRI.
+ */
+/*
+ * Fragment programs: "if(cond) break;" is BRK (NE.x), other if statements IFE:
+ *
+ *     IFE (NE.x) [else, end]; then; [ELSE:] else-part; ENDIF:
+ */
+static void CollectIfFp(stmt *st)
+{
+	SourceLoc *loc = &st->commonst.loc;
+	stmt *jump = LoneJump(st->ifst.thenstmt);
+	int lelse, lend;
+
+	if(jump && !st->ifst.elsestmt && G.njumps) {
+		if(jump->commonst.kind == CONTINUE_STMT) {
+			G.loc = loc;
+			NotYet("continue in a fragment program loop");
+			G.failed = 1;
+			return;
+		}
+		G.info[AddBranch(loc, st->ifst.cond, G.jumps[G.njumps - 1].brk, BR_IF_TRUE)].flow = FL_BRK;
+		return;
+	}
+	if(!st->ifst.thenstmt && st->ifst.elsestmt) {
+		/* "if (c) { } else s" (a loop's continue removed): "if (!c) s", tested the other way
+		   round (GenCC); no IF with nothing in its then part, as the reference compiler */
+		unary *u = NewUnopNode(BNOT_OP, st->ifst.cond);
+
+		u->type = st->ifst.cond->common.type;
+		st->ifst.cond = (expr *) u;
+		st->ifst.thenstmt = st->ifst.elsestmt;
+		st->ifst.elsestmt = NULL;
+	}
+	lelse = G.nlabels++;
+	lend = st->ifst.elsestmt ? G.nlabels++ : lelse;
+	G.info[AddBranch(loc, st->ifst.cond, lelse, BR_IF_FALSE)].flow = FL_IF;
+	G.depth++;
+	CollectStatements(st->ifst.thenstmt);
+	if(st->ifst.elsestmt) {
+		G.info[AddBranch(loc, NULL, lend, BR_ALWAYS)].flow = FL_ELSE;
+		AddLabel(loc, lelse);
+		CollectStatements(st->ifst.elsestmt);
+	}
+	G.depth--;
+	G.info[AddLabel(loc, lend)].flow = FL_ENDIF;
+}
+
+/*
+ * Fragment programs: a loop that was not unrolled becomes
+ *
+ *     init; LOOP {255, 0, 1}; BRK (!cond); body; step; ENDLOOP
+ *
+ * (a do-while loop tests at the end). break is BRK; continue is not supported. The loop runs
+ * at most 255 times.
+ */
+static void CollectLoopFp(stmt *st, stmt *init, expr *cond, stmt *step, stmt *body)
+{
+	SourceLoc *loc = &st->commonst.loc;
+	int kind = st->commonst.kind, top, end, l;
+
+	if(HasJumpKind(body, CONTINUE_STMT)) {
+		G.loc = loc;
+		NotYet("continue in a fragment program loop");
+		G.failed = 1;
+		return;
+	}
+	CollectStatements(init);
+	top = G.nlabels++;
+	end = G.nlabels++;
+	if(G.nloops == G.maxloops) {
+		G.maxloops = G.maxloops ? G.maxloops * 2 : 8;
+		G.loops = (LoopInfo *) realloc(G.loops, G.maxloops * sizeof(LoopInfo));
+	}
+	l = G.nloops++;
+	if(G.njumps == G.maxjumps) {
+		G.maxjumps = G.maxjumps ? G.maxjumps * 2 : 8;
+		G.jumps = (JumpTarget *) realloc(G.jumps, G.maxjumps * sizeof(JumpTarget));
+	}
+	G.jumps[G.njumps].brk = end;
+	G.jumps[G.njumps].cont = -1;
+	G.njumps++;
+	G.depth++;
+	top = AddLabel(loc, top);
+	G.info[top].flow = FL_LOOP;
+	G.info[top].loopCount = RSX_FP_MAX_LOOP_COUNT;
+	if(kind != DO_STMT && !ConstTrue(cond, NULL))
+		G.info[AddBranch(loc, DupExpr(cond), end, BR_IF_FALSE)].flow = FL_BRK;
+	CollectStatements(body);
+	CollectStatements(step);
+	if(kind == DO_STMT && ConstFalse(cond))
+		G.info[top].loopCount = 1;		/* "do { } while(false)", from unrolling a loop with break */
+	else if(kind == DO_STMT && !ConstTrue(cond, NULL))
+		G.info[AddBranch(loc, DupExpr(cond), end, BR_IF_FALSE)].flow = FL_BRK;
+	G.loops[l].top = top;
+	G.loops[l].hasJump = 1;		/* leaves from the middle */
+	G.loops[l].bottom = AddBranch(loc, NULL, G.info[top].label, BR_ALWAYS);
+	G.info[G.loops[l].bottom].flow = FL_ENDLOOP;
+	G.depth--;
+	G.njumps--;
+	AddLabel(loc, end);
+}
+
+static void CollectLoop(stmt *st)
+{
+	SourceLoc *loc = &st->commonst.loc;
+	stmt *init = NULL, *step = NULL, *body;
+	expr *cond;
+	LoopInfo *L;
+	int top, end, cont, kind = st->commonst.kind, l, hasBreak, hasCont;
+
+	if(kind == FOR_STMT) {
+		init = st->forst.init;
+		cond = st->forst.cond;
+		step = st->forst.step;
+		body = st->forst.body;
+	} else {
+		cond = st->whilest.cond;
+		body = st->whilest.body;
+	}
+	if(!cond) {
+		AddCollected(st, SK_STMT, 0, 0);		/* reported by GenStatement */
+		return;
+	}
+	if(G.fp) {
+		CollectLoopFp(st, init, cond, step, body);
+		return;
+	}
+	hasBreak = HasJumpKind(body, BREAK_STMT);
+	hasCont = HasJumpKind(body, CONTINUE_STMT);
+	CollectStatements(init);
+	top = G.nlabels++;
+	end = G.nlabels++;
+	cont = hasCont ? G.nlabels++ : -1;
+	if(kind != DO_STMT && !ConstTrue(cond, init))	/* no guard when the first test holds */
+		AddBranch(loc, DupExpr(cond), end, BR_IF_FALSE);
+	if(G.nloops == G.maxloops) {
+		G.maxloops = G.maxloops ? G.maxloops * 2 : 8;
+		G.loops = (LoopInfo *) realloc(G.loops, G.maxloops * sizeof(LoopInfo));
+	}
+	l = G.nloops++;
+	if(G.njumps == G.maxjumps) {
+		G.maxjumps = G.maxjumps ? G.maxjumps * 2 : 8;
+		G.jumps = (JumpTarget *) realloc(G.jumps, G.maxjumps * sizeof(JumpTarget));
+	}
+	G.jumps[G.njumps].brk = end;
+	G.jumps[G.njumps].cont = cont;
+	G.njumps++;
+	G.depth++;
+	top = AddLabel(loc, top);
+	CollectStatements(body);
+	if(hasCont)
+		AddLabel(loc, cont);
+	CollectStatements(step);
+	L = &G.loops[l];
+	L->top = top;
+	L->hasJump = hasBreak || hasCont;
+	L->bottom = ConstTrue(cond, NULL) ? AddBranch(loc, NULL, G.info[top].label, BR_ALWAYS) :
+				AddBranch(loc, cond, G.info[top].label, BR_IF_TRUE);
+	G.depth--;
+	G.njumps--;
+	if(kind != DO_STMT || hasBreak)
+		AddLabel(loc, end);
+}
+
+/****************************** Dynamic indexing of local arrays ******************************/
+
+/*
+ * Temporary registers cannot be indexed through A0, so a local array (an initialized array, or a
+ * varying array copied element by element from its input registers) indexed by a value only
+ * known at run time is lowered before the passes:
+ *
+ *     a[i]        ->  i < 1 ? a[0] : i < 2 ? a[1] : ... : a[n - 1]
+ *     a[i] = v;   ->  t = v; a[0]@@(i == 0) = t; ... a[n - 1]@@(i == n - 1) = t;
+ */
+
+#define RSX_VP_MAX_DYN_LOCAL	64		/* larger local arrays are not lowered */
+
+static Scope *dynScope;
+static int dynTemps;
+
+/* Is e "a[i]" with a a local one-dimensional array of scalars or vectors and i not constant? */
+static int IsDynLocalIndex(expr *e)
+{
+	Symbol *s;
+	Binding *b;
+	Type *t, *el;
+	int len;
+
+	if(!e || e->common.kind != BINARY_N || e->bin.op != ARRAY_INDEX_OP)
+		return 0;
+	if(e->bin.right->common.kind == CONST_N || e->bin.left->common.kind != SYMB_N)
+		return 0;
+	s = e->bin.left->sym.symbol;
+	t = e->bin.left->common.type;
+	if(!s || s->kind != VARIABLE_S || s->details.var.consttable || !IsArray(t) || IsVector(t, &len))
+		return 0;
+	b = s->details.var.bind;
+	if(b && (b->none.properties & BIND_UNIFORM))
+		return 0;
+	if(s == Cg->theHAL->varyingIn || s == Cg->theHAL->varyingOut)
+		return 0;
+	el = t->arr.eltype;
+	if(!(IsScalar(el) || (IsVector(el, &len) && len <= 4)))
+		return 0;
+	return t->arr.numels >= 1 && t->arr.numels <= RSX_VP_MAX_DYN_LOCAL;
+}
+
+static expr *ElementRef(expr *a, int k)
+{
+	return NewIndexOperator(Cg->tokenLoc, DupExpr(a), (expr *) NewIConstNode(ICONST_OP, k, TYPE_BASE_INT));
+}
+
+static expr *IndexTest(int op, expr *idx, int k)
+{
+	return NewBinaryComparisonOperator(Cg->tokenLoc, op, 0, DupExpr(idx),
+									   (expr *) NewIConstNode(ICONST_OP, k, TYPE_BASE_INT));
+}
+
+static expr *LowerDynRead(expr *e, void *arg1, int arg2)
+{
+	expr *a, *idx, *r;
+	int k, n;
+
+	if(!IsDynLocalIndex(e))
+		return e;
+	a = e->bin.left;
+	idx = e->bin.right;
+	n = a->common.type->arr.numels;
+	r = ElementRef(a, n - 1);
+	for(k = n - 2; k >= 0; k--)
+		r = NewConditionalOperator(Cg->tokenLoc, IndexTest(LT_OP, idx, k + 1), ElementRef(a, k), r);
+	return r;
+}
+
+/* Lowers the reads in the indices along an lvalue, not the variable it writes. */
+static expr *LowerLValueReads(expr *e)
+{
+	if(!e)
+		return e;
+	if(e->common.kind == UNARY_N) {
+		e->un.arg = LowerLValueReads(e->un.arg);
+	} else if(e->common.kind == BINARY_N) {
+		e->bin.left = LowerLValueReads(e->bin.left);
+		if(e->bin.op == ARRAY_INDEX_OP)
+			e->bin.right = PostApplyToNodes(LowerDynRead, e->bin.right, NULL, 0);
+	}
+	return e;
+}
+
+/* The dynamic local index along an lvalue, or NULL. */
+static expr *DynLValueIndex(expr *e)
+{
+	while(e) {
+		if(IsDynLocalIndex(e))
+			return e;
+		if(e->common.kind == UNARY_N)
+			e = e->un.arg;
+		else if(e->common.kind == BINARY_N)
+			e = e->bin.left;
+		else
+			return NULL;
+	}
+	return NULL;
+}
+
+/* "lhs = rhs" made conditional on cond, as if statements are (see FlattenIfStatements). */
+static expr *MakeConditional(expr *e, expr *cond)
+{
+	expr *mask, *t;
+	int op, subop, m, len, i;
+
+	if(e->common.kind == TRINARY_N) {
+		if(e->tri.op == ASSIGN_COND_V_OP) {
+			len = SUBOP_GET_S(e->tri.subop);
+			e->tri.arg2 = GenBoolAndVec(e->tri.arg2, GenBoolSmear(cond, len), len);
+		} else {
+			e->tri.arg2 = GenBoolAnd(e->tri.arg2, cond);
+		}
+		return e;
+	}
+	subop = e->bin.subop;
+	switch(e->bin.op) {
+	case ASSIGN_OP:
+		op = ASSIGN_COND_OP;
+		break;
+	case ASSIGN_V_OP:
+		op = ASSIGN_COND_SV_OP;
+		break;
+	case ASSIGN_MASKED_KV_OP:
+		m = SUBOP_GET_MASK(subop);
+		len = SUBOP_GET_S(subop);
+		mask = NULL;
+		for(i = 0; i < len; i++, m >>= 1)
+			mask = GenExprList(mask, (m & 1) ? DupExpr(cond) : GenBoolConst(0), BooleanType);
+		cond = (expr *) NewUnopSubNode(VECTOR_V_OP, SUBOP_V(len, TYPE_BASE_BOOLEAN), mask);
+		cond->un.type = GetStandardType(TYPE_BASE_BOOLEAN, len, 0);
+		op = ASSIGN_COND_V_OP;
+		subop = SUBOP_V(len, SUBOP_GET_T(subop));
+		break;
+	default:
+		return NULL;
+	}
+	t = (expr *) NewTriopSubNode(op, subop, e->bin.left, cond, e->bin.right);
+	t->tri.type = e->bin.type;
+	return t;
+}
+
+static stmt *LowerDynStmt(stmt *st, void *arg1, int arg2)
+{
+	StmtList list;
+	expr *e, *ix, *idx, *rhs, **prhs, *one, *c;
+	Symbol *tmp;
+	int k, n, isTri;
+
+	switch(st->commonst.kind) {
+	case IF_STMT:
+		st->ifst.cond = PostApplyToNodes(LowerDynRead, st->ifst.cond, NULL, 0);
+		return st;
+	case WHILE_STMT: case DO_STMT:
+		st->whilest.cond = PostApplyToNodes(LowerDynRead, st->whilest.cond, NULL, 0);
+		return st;
+	case FOR_STMT:
+		st->forst.cond = PostApplyToNodes(LowerDynRead, st->forst.cond, NULL, 0);
+		return st;
+	case RETURN_STMT:
+		st->returnst.exp = PostApplyToNodes(LowerDynRead, st->returnst.exp, NULL, 0);
+		return st;
+	case EXPR_STMT:
+		break;
+	default:
+		return st;
+	}
+	e = st->exprst.exp;
+	if(!e)
+		return st;
+	isTri = e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op);
+	if(!isTri && !(e->common.kind == BINARY_N && IsAssignOp(e->bin.op))) {
+		st->exprst.exp = PostApplyToNodes(LowerDynRead, e, NULL, 0);
+		return st;
+	}
+	if(isTri) {
+		e->tri.arg1 = LowerLValueReads(e->tri.arg1);
+		e->tri.arg2 = PostApplyToNodes(LowerDynRead, e->tri.arg2, NULL, 0);
+		prhs = &e->tri.arg3;
+	} else {
+		e->bin.left = LowerLValueReads(e->bin.left);
+		prhs = &e->bin.right;
+	}
+	*prhs = PostApplyToNodes(LowerDynRead, *prhs, NULL, 0);
+	ix = DynLValueIndex(isTri ? e->tri.arg1 : e->bin.left);
+	if(!ix || (!isTri && e->bin.op == ASSIGN_GEN_OP))
+		return st;		/* GenLValue reports what is left */
+
+	/* t = rhs; then one conditional assignment per element */
+	list.first = list.last = NULL;
+	rhs = *prhs;
+	if(rhs->common.kind != CONST_N && rhs->common.kind != SYMB_N) {
+		tmp = DefineVar(&st->commonst.loc, dynScope, GetNumberedAtom("$dynval", ++dynTemps, 4, '\0'),
+						rhs->common.type);
+		AppendStatements(&list, NewSimpleAssignmentStmt(&st->commonst.loc, GenSymb(tmp), rhs, 0));
+		rhs = GenSymb(tmp);
+	}
+	idx = ix->bin.right;
+	if(idx->common.kind != SYMB_N || !IsScalar(idx->common.type) ||
+	   (GetBase(idx->common.type) != TYPE_BASE_INT && GetBase(idx->common.type) != TYPE_BASE_CINT)) {
+		/* the index once, truncated to an integer as Cg indices are */
+		tmp = DefineVar(&st->commonst.loc, dynScope, GetNumberedAtom("$dynidx", ++dynTemps, 4, '\0'),
+						IntType);
+		if(!IsScalar(idx->common.type) || GetBase(idx->common.type) != TYPE_BASE_INT)
+			idx = NewCastOperator(Cg->tokenLoc, idx, IntType);
+		AppendStatements(&list, NewSimpleAssignmentStmt(&st->commonst.loc, GenSymb(tmp), idx, 0));
+		idx = GenSymb(tmp);
+	}
+	n = ix->bin.left->common.type->arr.numels;
+	for(k = 0; k < n; k++) {
+		ix->bin.right = (expr *) NewIConstNode(ICONST_OP, k, TYPE_BASE_INT);
+		one = DupExpr(e);
+		if(isTri)
+			one->tri.arg3 = DupExpr(rhs);
+		else
+			one->bin.right = DupExpr(rhs);
+		c = MakeConditional(one, IndexTest(EQ_OP, idx, k));
+		if(!c) {
+			ix->bin.right = idx;
+			return st;
+		}
+		AppendStatements(&list, (stmt *) NewExprStmt(&st->commonst.loc, c));
+	}
+	return list.first;
+}
+
+/*
+ * After that every element of a local array is named by a constant index; an array that is never
+ * used as a whole then becomes one variable per element ("a[2]" -> "a$2"). Copies and dead
+ * elements are then removed like those of any variable: a varying array is read straight from
+ * its input registers.
+ */
+typedef struct LocalArray {
+	struct LocalArray *next;
+	Symbol *sym;
+	Symbol *member;				/* "s.m" with m an array member of the local struct s, or NULL */
+	Type *type;
+	int whole;					/* used as a whole, or with an index that is not constant */
+	Symbol **elem;
+} LocalArray;
+
+static LocalArray *localArrays;
+
+static LocalArray *FindLocalArray(Symbol *s, Symbol *member)
+{
+	LocalArray *a;
+	Type *t;
+	Binding *b;
+	int len;
+
+	for(a = localArrays; a; a = a->next) {
+		if(a->sym == s && a->member == member)
+			return a;
+	}
+	if(!s || s->kind != VARIABLE_S || s->details.var.consttable)
+		return NULL;
+	t = member ? member->type : s->type;
+	if(member && (!IsStruct(s->type) || IsArray(s->type)))
+		return NULL;
+	if(!IsArray(t) || IsVector(t, &len) || !(IsScalar(t->arr.eltype) || IsVector(t->arr.eltype, &len)) ||
+	   t->arr.numels < 1 || t->arr.numels > RSX_VP_MAX_DYN_LOCAL)
+		return NULL;
+	b = s->details.var.bind;
+	if((b && (b->none.properties & BIND_UNIFORM)) || s == Cg->theHAL->varyingIn ||
+	   s == Cg->theHAL->varyingOut)
+		return NULL;
+	a = (LocalArray *) calloc(1, sizeof(LocalArray));
+	a->sym = s;
+	a->member = member;
+	a->type = t;
+	a->next = localArrays;
+	localArrays = a;
+	return a;
+}
+
+/* Structs used as a whole: their array members stay arrays. */
+typedef struct WholeStruct { struct WholeStruct *next; Symbol *sym; } WholeStruct;
+static WholeStruct *wholeStructs;
+
+static int UsedWhole(Symbol *s)
+{
+	WholeStruct *w;
+
+	for(w = wholeStructs; w; w = w->next) {
+		if(w->sym == s)
+			return 1;
+	}
+	return 0;
+}
+
+/* The local array that "a" or "s.m" names, or NULL. */
+static LocalArray *ArrayOf(expr *e)
+{
+	expr *l, *r;
+
+	if(e->common.kind == SYMB_N)
+		return FindLocalArray(e->sym.symbol, NULL);
+	if(e->common.kind == BINARY_N && e->bin.op == MEMBER_SELECTOR_OP) {
+		l = e->bin.left;
+		r = e->bin.right;
+		if(l->common.kind == SYMB_N && r->common.kind == SYMB_N && r->sym.op == MEMBER_OP)
+			return FindLocalArray(l->sym.symbol, r->sym.symbol);
+	}
+	return NULL;
+}
+
+static void NoteArrayUses(expr *e)
+{
+	LocalArray *a;
+	WholeStruct *w;
+	int k;
+
+	if(!e)
+		return;
+	switch(e->common.kind) {
+	case SYMB_N:
+		if((a = FindLocalArray(e->sym.symbol, NULL)) != NULL)
+			a->whole = 1;
+		if(e->sym.symbol && IsStruct(e->sym.symbol->type) && !UsedWhole(e->sym.symbol)) {
+			w = (WholeStruct *) calloc(1, sizeof(WholeStruct));
+			w->sym = e->sym.symbol;
+			w->next = wholeStructs;
+			wholeStructs = w;
+		}
+		return;
+	case UNARY_N:
+		NoteArrayUses(e->un.arg);
+		return;
+	case BINARY_N:
+		if(e->bin.op == ARRAY_INDEX_OP && (a = ArrayOf(e->bin.left)) != NULL) {
+			if(!ConstIndex(e->bin.right, &k) || k < 0 || k >= a->type->arr.numels)
+				a->whole = 1;
+			NoteArrayUses(e->bin.right);
+			return;
+		}
+		if(e->bin.op == MEMBER_SELECTOR_OP && e->bin.left->common.kind == SYMB_N) {
+			if((a = ArrayOf(e)) != NULL)
+				a->whole = 1;		/* the member array as a whole */
+			return;					/* "s.m" does not use s as a whole */
+		}
+		NoteArrayUses(e->bin.left);
+		NoteArrayUses(e->bin.right);
+		return;
+	case TRINARY_N:
+		NoteArrayUses(e->tri.arg1);
+		NoteArrayUses(e->tri.arg2);
+		NoteArrayUses(e->tri.arg3);
+		return;
+	default:
+		return;
+	}
+}
+
+static expr *NoteArrayUsesTop(expr *e, void *arg1, int arg2)
+{
+	NoteArrayUses(e);
+	return e;
+}
+
+static expr *ScalarizeElement(expr *e, void *arg1, int arg2)
+{
+	LocalArray *a;
+	int k, n;
+
+	if(e->common.kind != BINARY_N || e->bin.op != ARRAY_INDEX_OP || (a = ArrayOf(e->bin.left)) == NULL ||
+	   a->whole || (a->member && UsedWhole(a->sym)) || !ConstIndex(e->bin.right, &k))
+		return e;
+	n = a->type->arr.numels;
+	if(!a->elem)
+		a->elem = (Symbol **) calloc(n, sizeof(Symbol *));
+	if(!a->elem[k])
+		a->elem[k] = DefineVar(&a->sym->loc, dynScope, GetNumberedAtom("$elem", ++dynTemps, 4, '\0'),
+							   a->type->arr.eltype);
+	return GenSymb(a->elem[k]);
+}
+
+static expr *ScalarizeTop(expr *e, void *arg1, int arg2)
+{
+	return e ? PostApplyToNodes(ScalarizeElement, e, NULL, 0) : e;
+}
+
+/* Conversions between float, half and fixed need no code: they only get in the way of copy
+   propagation and of writing results straight into their destination. */
+static expr *StripPrecCast(expr *e, void *arg1, int arg2)
+{
+	while(e && e->common.kind == UNARY_N && (e->un.op == CAST_CS_OP || e->un.op == CAST_CV_OP) &&
+		  IsFloatLikeBase(SUBOP_GET_T1(e->un.subop)) && IsFloatLikeBase(SUBOP_GET_T2(e->un.subop)))
+		e = e->un.arg;
+	return e;
+}
+
+static expr *StripPrecCasts(expr *e, void *arg1, int arg2)
+{
+	return PostApplyToNodes(StripPrecCast, e, NULL, 0);
+}
+
+static void LowerDynamicLocalIndexing(Scope *scope, Symbol *program)
+{
+	LocalArray *a, *n;
+
+	dynScope = scope;
+	dynTemps = 0;
+	program->details.fun.statements =
+		PreApplyToStatements(LowerDynStmt, program->details.fun.statements, NULL, 0);
+	localArrays = NULL;
+	ApplyToTopExpressions(NoteArrayUsesTop, program->details.fun.statements, NULL, 0);
+	ApplyToTopExpressions(ScalarizeTop, program->details.fun.statements, NULL, 0);
+	for(a = localArrays; a; a = n) {
+		n = a->next;
+		free(a->elem);
+		free(a);
+	}
+	localArrays = NULL;
+	while(wholeStructs) {
+		WholeStruct *w = wholeStructs->next;
+
+		free(wholeStructs);
+		wholeStructs = w;
+	}
+}
+
+static void CollectStatements(stmt *st)
+{
+	int i;
+
+	for(; st; st = st->commonst.next) {
+		switch(st->commonst.kind) {
+		case BLOCK_STMT:
+			CollectStatements(st->blockst.body);
+			break;
+		case COMMENT_STMT:
+			break;
+		case FOR_STMT: case WHILE_STMT: case DO_STMT:
+			CollectLoop(st);
+			break;
+		case IF_STMT:
+			CollectIf(st);
+			break;
+		case BREAK_STMT: case CONTINUE_STMT:		/* outside loops: reported by CheckJumps */
+			if(G.njumps && G.fp && st->commonst.kind == CONTINUE_STMT) {
+				G.loc = &st->commonst.loc;
+				NotYet("continue in a fragment program loop");
+				G.failed = 1;
+			} else if(G.njumps) {
+				i = AddBranch(&st->commonst.loc, NULL, st->commonst.kind == BREAK_STMT ?
+							  G.jumps[G.njumps - 1].brk : G.jumps[G.njumps - 1].cont, BR_ALWAYS);
+				if(G.fp)
+					G.info[i].flow = FL_BRK;
+			}
+			break;
+		case DISCARD_STMT:		/* a statement the passes see like any other: KILL_OP(cond) */
+			if(G.fp)
+				AddCollected((stmt *) NewExprStmt(&st->commonst.loc, st->discardst.cond), SK_STMT, 0, 0);
+			else
+				AddCollected(st, SK_STMT, 0, 0);
+			break;
+		case EXPR_STMT:		/* the value of a comma expression, left over from "i++" */
+			if(st->exprst.exp && st->exprst.exp->common.kind == SYMB_N)
+				break;
+			AddCollected(st, SK_STMT, 0, 0);
+			break;
+		default:
+			AddCollected(st, SK_STMT, 0, 0);
+			break;
+		}
+	}
+}
+
+/* Emits "BRI(<test>.x) L" on the condition code set just before: the test GenCC left in G.ccCond
+   (BR_IF_TRUE) or its inverse (BR_IF_FALSE); or "BRI(TR) L" (BR_ALWAYS). */
+static void EmitBranch(int label, int when)
+{
+	RsxVpInsn *in;
+
+	if(when == BR_ALWAYS)
+		Line("BRA     L%d (TR);", label);
+	else
+		Line("BRA     L%d (%s.x);", label, CondName(when == BR_IF_TRUE ? G.ccCond : InverseCond(G.ccCond)));
+	if(G.nucode == G.maxucode) {
+		G.maxucode = G.maxucode ? G.maxucode * 2 : 256;
+		G.ucode = (RsxVpInsn *) realloc(G.ucode, G.maxucode * sizeof(RsxVpInsn));
+		G.uline = (int *) realloc(G.uline, G.maxucode * sizeof(int));
+	}
+	G.uline[G.nucode] = -1;
+	in = &G.ucode[G.nucode];
+	RsxVpInitInsn(in);
+	in->scaOp = RSX_SCA_BRI;
+	in->cond = when == BR_ALWAYS ? RSX_COND_TR : when == BR_IF_TRUE ? G.ccCond : InverseCond(G.ccCond);
+	if(when != BR_ALWAYS)
+		memset(in->ccSwz, 0, sizeof(in->ccSwz));
+	if(G.nfixes == G.maxfixes) {
+		G.maxfixes = G.maxfixes ? G.maxfixes * 2 : 8;
+		G.fixes = (BranchFix *) realloc(G.fixes, G.maxfixes * sizeof(BranchFix));
+	}
+	G.fixes[G.nfixes].insn = G.nucode;
+	G.fixes[G.nfixes].label = label;
+	G.nfixes++;
+	G.nucode++;
+	G.ninsns++;
+}
+
+/* Places the labels' targets; a label at the very end gets a NOP to point at. */
+static void ResolveBranches(void)
+{
+	int i, atEnd = 0;
+
+	for(i = 0; i < G.nfixes; i++) {
+		if(G.labelInsn[G.fixes[i].label] == G.nucode)
+			atEnd = 1;
+	}
+	if(atEnd) {
+		Line("NOP;");
+		if(G.nucode == G.maxucode) {
+			G.maxucode = G.maxucode ? G.maxucode * 2 : 256;
+			G.ucode = (RsxVpInsn *) realloc(G.ucode, G.maxucode * sizeof(RsxVpInsn));
+			G.uline = (int *) realloc(G.uline, G.maxucode * sizeof(int));
+		}
+		G.uline[G.nucode] = -1;
+		RsxVpInitInsn(&G.ucode[G.nucode++]);
+		G.ninsns++;
+	}
+	for(i = 0; i < G.nfixes; i++)
+		G.ucode[G.fixes[i].insn].target = G.labelInsn[G.fixes[i].label];
+}
+
+static void FreeState(void)
+{
+	VarInfo *v, *n;
+	int i;
+
+	for(v = G.vars; v; v = n) {
+		n = v->next;
+		free(v);
+	}
+	for(i = 0; i < G.nlines; i++)
+		free(G.lines[i]);
+	free(G.lines);
+	free(G.rel);
+	free(G.info);
+	free(G.loops);
+	free(G.labelInsn);
+	free(G.fixes);
+	free(G.jumps);
+	free(G.stmts);
+	free(G.removed);
+	free(G.nodeVer);
+	free(G.pool);
+	free(G.ucode);
+	free(G.fucode);
+	free(G.fline);
+	free(G.uline);
+	free(G.open);
+	free(G.paramReg);
+	memset(&G, 0, sizeof(G));
+	RsxFpRenameForget();
+	RsxArenaReset();
+}
+
+/************************************** Binary output *****************************************/
+
+/*
+ * The rsxShaderProgram container (rsx_cgbin.c) with the microcode and the parameter table the PS3
+ * runtime looks parameters up in. The table lists main's parameters,
+ * then global uniforms, then the members of the returned struct ("main.member"). Matrices get a
+ * record for the whole matrix and one per row, arrays one per element. A uniform the code does not
+ * read is listed with resource UNDEFINED. A vertex program's literal constants
+ * ("internal-constant-N", var CONSTANT here) go to the container's constant table, which the
+ * runtime loads with the program.
+ */
+
+/* CGtype of a float/int/bool scalar, vector or matrix, or of a sampler; 0 if there is none. */
+static int CgTypeOf(const Type *t)
+{
+	const Type *el = t;
+	int len = 1, len2 = 0, vec = 0;
+
+	if(IsScalar(t)) {
+		switch(GetBase(t)) {
+		case TYPE_BASE_SAMPLER1D: return RSX_CG_SAMPLER1D;
+		case TYPE_BASE_SAMPLER2D: return RSX_CG_SAMPLER2D;
+		case TYPE_BASE_SAMPLER3D: return RSX_CG_SAMPLER3D;
+		case TYPE_BASE_SAMPLERCUBE: return RSX_CG_SAMPLERCUBE;
+		case TYPE_BASE_SAMPLERRECT: return RSX_CG_SAMPLERRECT;
+		default: break;
+		}
+	}
+	if(IsVector(t, &len)) {
+		el = t->arr.eltype;
+		vec = 1;
+	} else if(IsMatrix(t, &len, &len2)) {
+		el = t->arr.eltype->arr.eltype;
+	} else if(!IsScalar(t)) {
+		return 0;
+	}
+	if(RsxIsFloatBase(el)) {			/* half and fixed are recorded as float (as the reference compiler) */
+		if(len2)
+			return RSX_CG_FLOAT1x1 + (len2 - 1) * 4 + (len - 1);
+		return vec && len == 1 ? RSX_CG_FLOAT1 : RSX_CG_FLOAT + len - 1;
+	}
+	if(len2)
+		return 0;
+	if(IsTypeBase(el, TYPE_BASE_INT))
+		return RSX_CG_INT + (vec ? len : 0);		/* INT, then INT1 INT2 INT3 INT4 */
+	if(IsTypeBase(el, TYPE_BASE_BOOLEAN))
+		return RSX_CG_BOOL + (vec ? len : 0);
+	return 0;
+}
+
+/* The type recorded for a uniform in constant registers: ints and bools are floats there. */
+static int CgUniformTypeOf(const Type *t)
+{
+	const Type *el = t;
+	int len = 1, len2;
+
+	if(IsVector(t, &len))
+		el = t->arr.eltype;
+	else if(IsMatrix(t, &len, &len2) || !IsScalar(t))
+		return CgTypeOf(t);
+	if(!IsTypeBase(el, TYPE_BASE_INT) && !IsTypeBase(el, TYPE_BASE_BOOLEAN))
+		return CgTypeOf(t);
+	if(el == t)
+		return RSX_CG_FLOAT;
+	return len == 1 ? RSX_CG_FLOAT1 : RSX_CG_FLOAT + len - 1;
+}
+
+/* Vector of n floats (float1 for n = 1): the type of one matrix row. */
+static int CgFloatVector(int n)
+{
+	return n == 1 ? RSX_CG_FLOAT1 : RSX_CG_FLOAT + n - 1;
+}
+
+static int ConstReferenced(int first, int count)
+{
+	int i, k;
+
+	if(G.fp) {
+		for(i = 0; i < G.nfucode; i++) {
+			if(RsxFpHasConst(&G.fucode[i]) && G.fucode[i].constParam >= first &&
+			   G.fucode[i].constParam < first + count)
+				return 1;
+		}
+		return 0;
+	}
+	for(i = 0; i < G.nucode; i++) {
+		for(k = 0; k < 3; k++) {
+			const RsxVpSrc *s = &G.ucode[i].src[k];
+
+			if(s->type == RSX_SRC_CONST && !s->rel && s->index >= first && s->index < first + count)
+				return 1;
+		}
+	}
+	for(i = 0; i < G.nrel; i++) {
+		if(G.rel[i].first < first + count && first < G.rel[i].first + G.rel[i].count)
+			return 1;
+	}
+	return 0;
+}
+
+static int InputReferenced(int attr)
+{
+	int i, k;
+
+	if(G.fp) {
+		for(i = 0; i < G.nfucode; i++) {
+			for(k = 0; k < G.fucode[i].nsrc && !G.fucode[i].flow; k++) {
+				if(G.fucode[i].src[k].type == RSX_FP_SRC_INPUT && G.fucode[i].input == attr)
+					return 1;
+			}
+		}
+		return 0;
+	}
+	for(i = 0; i < G.nucode; i++) {
+		for(k = 0; k < 3; k++) {
+			if(G.ucode[i].src[k].type == RSX_SRC_INPUT && G.ucode[i].src[k].index == attr)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/* Is output register reg written in any of the components of mask? */
+static int OutputWritten(int reg, int mask)
+{
+	int i;
+
+	if(G.fp) {
+		for(i = 0; i < G.nfucode; i++) {
+			if(!G.fucode[i].flow && G.fucode[i].dst == reg && (G.fucode[i].mask & mask))
+				return 1;
+		}
+		return 0;
+	}
+	for(i = 0; i < G.nucode; i++) {
+		if((G.ucode[i].vec.out == reg && (G.ucode[i].vec.mask & mask)) ||
+		   (G.ucode[i].sca.out == reg && (G.ucode[i].sca.mask & mask)))
+			return 1;
+	}
+	return 0;
+}
+
+static int IsFpTexOp(int op)
+{
+	return op == RSX_FP_TEX || op == RSX_FP_TXP || op == RSX_FP_TXB || op == RSX_FP_TXL || op == RSX_FP_TXD;
+}
+
+static int TexUnitReferenced(int unit)
+{
+	int i;
+
+	if(G.fp) {
+		for(i = 0; i < G.nfucode; i++) {
+			if(!G.fucode[i].flow && IsFpTexOp(G.fucode[i].op) && G.fucode[i].texUnit == unit)
+				return 1;
+		}
+		return 0;
+	}
+	for(i = 0; i < G.nucode; i++) {
+		if(G.ucode[i].vecOp == RSX_VEC_TXL && G.ucode[i].texUnit == unit)
+			return 1;
+	}
+	return 0;
+}
+
+static const Binding *DefaultBinding(int name)
+{
+	BindingList *l;
+
+	for(l = Cg->theHAL->defaultBindings; l; l = l->next) {
+		if(l->binding->none.kind == BK_DEFAULT && l->binding->constdef.lname == name)
+			return l->binding;
+	}
+	return NULL;
+}
+
+/* Fragment programs: G.paramReg covers every record so far, -1 for records not noted. */
+static void SyncParamReg(RsxCgBinary *bin)
+{
+	if(G.nparamReg < bin->nparams) {
+		G.paramReg = (int *) realloc(G.paramReg, bin->nparams * sizeof(int));
+		while(G.nparamReg < bin->nparams)
+			G.paramReg[G.nparamReg++] = -1;
+	}
+}
+
+/* Records that the record just added holds the value of uniform register reg. */
+static void NoteParamReg(RsxCgBinary *bin, int reg)
+{
+	SyncParamReg(bin);
+	if(bin->nparams)
+		G.paramReg[bin->nparams - 1] = reg;
+}
+
+static void AddUniform(RsxCgBinary *bin, const char *name, const Type *t, const Binding *b, int reg,
+					   int paramno, const char *semantic, int defaultName)
+{
+	char sub[512];
+	RsxCgParam *p;
+	const Binding *def;
+	int len, len2, i, n, ref;
+
+	if(b && b->none.kind == BK_TEXUNIT) {
+		RsxCgAddParam(bin, name, semantic, CgTypeOf(t), RSX_CG_TEXUNIT0 + b->texunit.unitno, RSX_CG_UNIFORM,
+					  -1, RSX_CG_IN, paramno, TexUnitReferenced(b->texunit.unitno));
+		return;
+	}
+	if(!b || b->none.kind != BK_REGARRAY || b->reg.rname != G.cAtom) {
+		/* not in a float constant register */
+		RsxCgAddParam(bin, name, semantic, CgTypeOf(t), RSX_CG_UNDEFINED, RSX_CG_UNIFORM, -1, RSX_CG_IN,
+					  paramno, 0);
+		return;
+	}
+	if(IsArray(t) && !IsVector(t, &len) && !IsMatrix(t, &len, &len2)) {
+		n = RegsForType(t->arr.eltype);
+		for(i = 0; i < t->arr.numels; i++) {
+			snprintf(sub, sizeof(sub), "%s[%d]", name, i);
+			AddUniform(bin, sub, t->arr.eltype, b, reg + i * n, paramno, NULL, 0);
+		}
+		return;
+	}
+	n = RegsForType(t);
+	ref = ConstReferenced(reg, n);
+	if(G.fp) {		/* no constant registers: the value goes into each instruction that reads it */
+		p = RsxCgAddParam(bin, name, semantic, CgUniformTypeOf(t), RSX_CG_UNDEFINED, RSX_CG_UNIFORM, -1,
+						  RSX_CG_IN, paramno, ref);
+		NoteParamReg(bin, IsMatrix(t, &len, &len2) ? -1 : reg);
+	} else {
+		p = RsxCgAddParam(bin, name, semantic, CgUniformTypeOf(t), ref ? RSX_CG_C : RSX_CG_UNDEFINED,
+						  RSX_CG_UNIFORM, ref ? reg : -1, RSX_CG_IN, paramno, ref);
+	}
+	if(defaultName && (def = DefaultBinding(defaultName)) != NULL && !IsMatrix(t, &len, &len2)) {
+		p->hasDefault = 1;
+		for(i = 0; i < 4; i++)
+			p->defaultValue[i] = i < def->constdef.size ? def->constdef.val[i] : 0.0f;
+	}
+	if(IsMatrix(t, &len, &len2)) {
+		for(i = 0; i < len2; i++) {
+			snprintf(sub, sizeof(sub), "%s[%d]", name, i);
+			ref = ConstReferenced(reg + i, 1);
+			if(G.fp) {
+				RsxCgAddParam(bin, sub, NULL, CgFloatVector(len), RSX_CG_UNDEFINED, RSX_CG_UNIFORM, -1,
+							  RSX_CG_IN, paramno, ref);
+				NoteParamReg(bin, reg + i);
+			} else {
+				RsxCgAddParam(bin, sub, NULL, CgFloatVector(len), ref ? RSX_CG_C : RSX_CG_UNDEFINED,
+							  RSX_CG_UNIFORM, ref ? reg + i : -1, RSX_CG_IN, paramno, ref);
+			}
+		}
+	}
+}
+
+/* CGresource of a vertex program output register (REG_V2FR_*), and the components it occupies. */
+static int OutputResource(int regno, int *reg, int *mask)
+{
+	if(regno >= REG_V2FR_CLP0) {
+		*reg = RSX_VP_CLP_HWREG(regno - REG_V2FR_CLP0);
+		*mask = 1 << RSX_VP_CLP_COMPONENT(regno - REG_V2FR_CLP0);
+		return RSX_CG_CLP0 + regno - REG_V2FR_CLP0;
+	}
+	if(regno == REG_V2FR_TEX9) {
+		*reg = RSX_VP_TEX9_HWREG;
+		*mask = 15;
+		return RSX_CG_TEXCOORD0 + 9;
+	}
+	*reg = regno;
+	*mask = regno == REG_V2FR_FOGC || regno == REG_V2FR_PSIZ ? 1 : 15;
+	switch(regno) {
+	case REG_V2FR_HPOS: return RSX_CG_HPOS;
+	case REG_V2FR_COL0: return RSX_CG_COL0;
+	case REG_V2FR_COL1: return RSX_CG_COL1;
+	case REG_V2FR_BFC0: return RSX_CG_BCOL0;
+	case REG_V2FR_BFC1: return RSX_CG_BCOL1;
+	case REG_V2FR_FOGC: return RSX_CG_FOGCOORD;
+	case REG_V2FR_PSIZ: return RSX_CG_PSIZ;
+	default: return RSX_CG_TEXCOORD0 + regno - REG_V2FR_TEX0;
+	}
+}
+
+/* A varying's semantic for the parameter list: none for one the profile chose (declared without
+   one), which the reference compiler lists as undefined. */
+static const char *VaryingSemanticName(Symbol *s)
+{
+	if(!s->details.var.semantics || (s->properties & SYMB_DEFAULT_SEMANTIC))
+		return NULL;
+	return GetAtomString(atable, s->details.var.semantics);
+}
+
+/* CGresource of a fragment program input or output register. */
+static int FpVaryingResource(int regno, int input)
+{
+	if(!input) {
+		switch(regno) {
+		case REG_FPOUT_DEPTH: return RSX_CG_DEPTH0;
+		case REG_FPOUT_COLOR0: return RSX_CG_COLOR0;
+		default: return RSX_CG_COLOR0 + 1 + regno - REG_FPOUT_COLOR1;
+		}
+	}
+	switch(regno) {
+	case REG_FPIN_WPOS: return RSX_CG_WPOS;
+	case REG_FPIN_COL0: return RSX_CG_COLOR0;
+	case REG_FPIN_COL1: return RSX_CG_COLOR0 + 1;
+	case REG_FPIN_FOGC: return RSX_CG_FOGCOORD;
+	case REG_FPIN_FACE: return RSX_CG_FACE;
+	default: return RSX_CG_TEXCOORD0 + regno - REG_FPIN_TEX0;
+	}
+}
+
+static void AddVarying(RsxCgBinary *bin, const char *name, Symbol *s, int paramno)
+{
+	char sub[512];
+	const Binding *b;
+	Symbol *m;
+	int reg, mask, res;
+
+	if(GetCategory(s->type) == TYPE_CATEGORY_STRUCT) {
+		for(m = s->type->str.members->symbols; m; m = m->next) {
+			snprintf(sub, sizeof(sub), "%s.%s", name, GetAtomString(atable, m->name));
+			AddVarying(bin, sub, m, paramno);
+		}
+		return;
+	}
+	b = s->details.var.bind;
+	if(!b || b->none.kind != BK_CONNECTOR || (b->none.properties & BIND_HIDDEN))
+		return;
+	if(IsVaryingArray(s->type) && s->details.var.semantics) {
+		/* one record per element, with the array's semantic and the element's register */
+		Symbol *conn = (b->none.properties & BIND_INPUT) ? Cg->theHAL->varyingIn : Cg->theHAL->varyingOut;
+		Symbol elem;
+		int k;
+
+		for(k = 0; k < s->type->arr.numels; k++) {
+			m = LookUpLocalSymbol(conn->type->str.members, ArrayElementSemantic(s->details.var.semantics, k));
+			if(!m)
+				continue;
+			elem = *m;
+			elem.details.var.semantics = s->details.var.semantics;
+			elem.properties |= s->properties & SYMB_DEFAULT_SEMANTIC;
+			snprintf(sub, sizeof(sub), "%s[%d]", name, k);
+			AddVarying(bin, sub, &elem, paramno);
+		}
+		return;
+	}
+	if(G.fp) {
+		RsxCgAddParam(bin, name, VaryingSemanticName(s),
+					  CgTypeOf(s->type), FpVaryingResource(b->conn.regno, (b->none.properties & BIND_INPUT) != 0),
+					  RSX_CG_VARYING, -1, (b->none.properties & BIND_INPUT) ? RSX_CG_IN : RSX_CG_OUT, paramno,
+					  (b->none.properties & BIND_INPUT) ? InputReferenced(b->conn.regno) :
+					  OutputWritten(b->conn.regno, b->conn.regno == REG_FPOUT_DEPTH ? 1 << RSX_FP_DEPTH_COMPONENT : 15));
+	} else if(b->none.properties & BIND_INPUT) {
+		RsxCgAddParam(bin, name, VaryingSemanticName(s),
+					  CgTypeOf(s->type), RSX_CG_ATTR0 + b->conn.regno, RSX_CG_VARYING, -1, RSX_CG_IN,
+					  paramno, InputReferenced(b->conn.regno));
+	} else {
+		res = OutputResource(b->conn.regno, &reg, &mask);
+		/* a scalar clip distance is typed by the components up to its own (CLP0, in y: float2), as
+		   the reference compiler does */
+		RsxCgAddParam(bin, name, VaryingSemanticName(s),
+					  b->conn.regno >= REG_V2FR_CLP0 && TypeLen(s->type) == 1 ? CgFloatVector(RSX_VP_CLP_COMPONENT(b->conn.regno - REG_V2FR_CLP0) + 1) :
+					  CgTypeOf(s->type), res, RSX_CG_VARYING, -1, RSX_CG_OUT, paramno,
+					  OutputWritten(reg, mask));
+	}
+}
+
+static void CollectParameters(RsxCgBinary *bin, Symbol *program)
+{
+	char name[64];
+	SymbolList *g;
+	Symbol *s;
+	Type *ret;
+	int paramno = 0, i;
+
+	for(s = program->details.fun.params; s; s = s->next, paramno++) {
+		if((GetDomain(s->type) & TYPE_DOMAIN_UNIFORM) && s->details.var.leaves) {
+			SymbolList *l;	/* a uniform struct: its members, each a uniform of its own */
+
+			for(l = s->details.var.leaves; l; l = l->next)
+				AddUniform(bin, GetAtomString(atable, l->symb->name), l->symb->type, l->symb->details.var.bind,
+						   l->symb->details.var.bind ? l->symb->details.var.bind->reg.regno : 0, paramno,
+						   NULL, l->symb->name);
+		} else if(GetDomain(s->type) & TYPE_DOMAIN_UNIFORM) {
+			AddUniform(bin, GetAtomString(atable, s->name), s->type, s->details.var.bind,
+					   s->details.var.bind ? s->details.var.bind->reg.regno : 0, paramno,
+					   s->details.var.semantics ? GetAtomString(atable, s->details.var.semantics) : NULL, s->name);
+		} else {
+			AddVarying(bin, GetAtomString(atable, s->name), s, paramno);
+		}
+	}
+	for(g = Cg->theHAL->uniformGlobal; g; g = g->next) {
+		s = g->symb;
+		if(s)
+			AddUniform(bin, GetAtomString(atable, s->name), s->type, s->details.var.bind,
+					   s->details.var.bind ? s->details.var.bind->reg.regno : 0, RSX_CG_PARAMNO_GLOBAL,
+					   s->details.var.semantics ? GetAtomString(atable, s->details.var.semantics) : NULL, s->name);
+	}
+	ret = program->type->fun.rettype;
+	if(GetCategory(ret) == TYPE_CATEGORY_STRUCT) {
+		for(s = ret->str.members->symbols; s; s = s->next) {
+			char member[512];
+
+			snprintf(member, sizeof(member), "%s.%s", GetAtomString(atable, program->name),
+					 GetAtomString(atable, s->name));
+			AddVarying(bin, member, s, RSX_CG_PARAMNO_GLOBAL);
+		}
+	} else if(program->details.fun.retVar) {		/* "float4 main(...) : COLOR" */
+		AddVarying(bin, GetAtomString(atable, program->name), program->details.fun.retVar, RSX_CG_PARAMNO_GLOBAL);
+	}
+	if(G.fp) {
+		/* literals are stored in the instructions */
+		SyncParamReg(bin);
+		return;
+	}
+	for(i = 0; i < G.npool; i++) {
+		RsxCgParam *p;
+		int k;
+
+		snprintf(name, sizeof(name), "internal-constant-%d", i);
+		p = RsxCgAddParam(bin, name, NULL, CgFloatVector(G.pool[i].n), RSX_CG_C, RSX_CG_CONSTANT,
+						  G.firstConst + i, RSX_CG_IN, RSX_CG_PARAMNO_CONSTANT, 1);
+		p->hasDefault = 1;
+		for(k = 0; k < 4; k++)
+			p->defaultValue[k] = k < G.pool[i].n ? G.pool[i].v[k] : 0.0f;
+	}
+}
+
+/* The program header's masks, from the registers the microcode reads and writes. */
+static void ProgramHeader(RsxCgVpHeader *h)
+{
+	int i, k, c, out, mask;
+
+	memset(h, 0, sizeof(*h));
+	h->instructionCount = G.nucode;
+	h->registerCount = 1;
+	for(i = 0; i < G.nucode; i++) {
+		const RsxVpInsn *in = &G.ucode[i];
+		const RsxVpDst *d[2];
+
+		d[0] = &in->vec;
+		d[1] = &in->sca;
+		for(k = 0; k < 3; k++) {
+			if(in->src[k].type == RSX_SRC_INPUT)
+				h->attributeInputMask |= 1u << in->src[k].index;
+			if(in->src[k].type == RSX_SRC_TEMP && in->src[k].index + 1 > (int) h->registerCount)
+				h->registerCount = in->src[k].index + 1;
+		}
+		for(k = 0; k < 2; k++) {
+			if(d[k]->temp != RSX_VP_NO_REG && d[k]->temp + 1 > (int) h->registerCount &&
+			   !(k == 0 && (in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA)))
+				h->registerCount = d[k]->temp + 1;
+			out = d[k]->out;
+			mask = d[k]->mask;
+			if(out == RSX_VP_NO_REG)
+				continue;
+			if(out >= REG_V2FR_COL0 && out <= REG_V2FR_BFC1) {
+				h->attributeOutputMask |= 1u << (out - REG_V2FR_COL0);
+			} else if(out == RSX_VP_TEX9_HWREG && G.tex9) {
+				h->attributeOutputMask |= 1u << 13;
+			} else if(out == REG_V2FR_FOGC || out == REG_V2FR_PSIZ) {
+				if(mask & 1)		/* fog: bit 4, point size: bit 5 */
+					h->attributeOutputMask |= 1u << (out == REG_V2FR_FOGC ? 4 : 5);
+				for(c = 1; c < 4; c++) {		/* clip distances in .yzw: UC0-2 / UC3-5 */
+					if(mask & (1 << c)) {
+						int plane = (out == REG_V2FR_FOGC ? 0 : 3) + c - 1;
+
+						h->attributeOutputMask |= 1u << (6 + plane);
+						h->userClipMask |= 2u << (4 * plane);	/* enabled, distance >= 0 */
+					}
+				}
+			} else if(out >= REG_V2FR_TEX0 && out <= REG_V2FR_TEX7) {
+				h->attributeOutputMask |= 1u << (14 + out - REG_V2FR_TEX0);
+			} else if(out == REG_V2FR_TEX8) {
+				h->attributeOutputMask |= 1u << 12;
+			}
+		}
+	}
+}
+
+/*
+ * Pairing the two units. An instruction word drives the vector unit and the scalar unit at once;
+ * the code generator gives each instruction one unit. Before encoding, a scalar-only instruction
+ * joins a nearby vector-only one when
+ *   - the vector operation leaves source slot 2 to the scalar one (not ADD or MAD), neither
+ *     touches the condition register or the address register, and both saturate or neither does;
+ *   - the word encodes: one input register, one constant register, at most one output write;
+ *   - they share no register component except by both reading it (the reference compiler never
+ *     pairs a unit with one reading or writing what it writes, so neither do we), and one of them
+ *     can move to the other across the instructions in between on the same terms.
+ *   - both are in one block: branches, calls, returns and address pushes and pops end blocks,
+ *     branch targets start them, and the targets follow the instructions that remain.
+ * The listing keeps one instruction per line.
+ */
+
+/* Register components an instruction reads or writes: temps (4 per word of t), outputs, and in m
+   A0/A1 (bits 0-7) and CC0/CC1 (bits 8-15). */
+typedef struct VpUse { unsigned long long t[4], o; unsigned int m; } VpUse;
+
+static void UseTemp(VpUse *u, int r, int mask)
+{
+	if(r >= 0 && r < 64)
+		u->t[r >> 4] |= (unsigned long long) (mask & 15) << ((r & 15) * 4);
+}
+
+static void VpUses(const RsxVpInsn *in, VpUse *rd, VpUse *wr)
+{
+	const RsxVpSrc *s;
+	const RsxVpDst *d;
+	int slots = RsxVpSlots(in), i, k, mask;
+
+	memset(rd, 0, sizeof(*rd));
+	memset(wr, 0, sizeof(*wr));
+	for(i = 0; i < 3; i++) {
+		s = &in->src[i];
+		if(!(slots & (1 << i)))
+			continue;
+		if(s->type == RSX_SRC_TEMP) {
+			for(mask = 0, k = 0; k < 4; k++)
+				mask |= 1 << (s->swz[k] & 3);
+			UseTemp(rd, s->index, mask);
+		} else if(s->type == RSX_SRC_CONST && s->rel) {
+			rd->m |= 1u << ((s->addrReg & 1) * 4 + (s->addrSwz & 3));
+		}
+	}
+	if(in->ccTest)
+		rd->m |= 0xfu << (in->ccReg ? 12 : 8);
+	if(in->ccUpdate)
+		wr->m |= 0xfu << (in->ccReg ? 12 : 8);
+	for(i = 0; i < 2; i++) {
+		d = i ? &in->sca : &in->vec;
+		if(i ? in->scaOp == RSX_SCA_NOP : in->vecOp == RSX_VEC_NOP)
+			continue;
+		if(!i && (in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA)) {
+			wr->m |= (unsigned int) (d->mask & 15) << ((d->temp & 1) * 4);
+			continue;
+		}
+		UseTemp(wr, d->temp, d->mask);
+		if(d->out >= 16)
+			wr->o = ~0ull;
+		else if(d->out >= 0)
+			wr->o |= (unsigned long long) (d->mask & 15) << (d->out * 4);
+	}
+}
+
+static int UsesMeet(const VpUse *a, const VpUse *b)
+{
+	return (a->t[0] & b->t[0]) || (a->t[1] & b->t[1]) || (a->t[2] & b->t[2]) || (a->t[3] & b->t[3]) ||
+		   (a->o & b->o) || (a->m & b->m);
+}
+
+/* Do instructions a and b depend on each other (a value read or written by both, not only read)? */
+static int VpDepends(const VpUse *ra, const VpUse *wa, const VpUse *rb, const VpUse *wb)
+{
+	return UsesMeet(wa, rb) || UsesMeet(ra, wb) || UsesMeet(wa, wb);
+}
+
+static int VecOnly(const RsxVpInsn *in)
+{
+	return in->vecOp != RSX_VEC_NOP && in->scaOp == RSX_SCA_NOP && in->vecOp != RSX_VEC_ARL &&
+		   in->vecOp != RSX_VEC_ARR && in->vecOp != RSX_VEC_ARA && in->vecOp != RSX_VEC_TXL &&
+		   !(RsxVpSlots(in) & 4) && !in->ccUpdate && !in->ccTest;
+}
+
+static int ScaOnly(const RsxVpInsn *in)
+{
+	return in->scaOp != RSX_SCA_NOP && in->vecOp == RSX_VEC_NOP && in->scaOp != RSX_SCA_BRI &&
+		   in->scaOp != RSX_SCA_BRB && in->scaOp != RSX_SCA_CAL && in->scaOp != RSX_SCA_RET &&
+		   in->scaOp != RSX_SCA_PUSHA && in->scaOp != RSX_SCA_POPA && !in->ccUpdate && !in->ccTest;
+}
+
+/* Can instruction x move across the live instructions strictly between from and to? */
+static int VpMovable(int x, int from, int to, const VpUse *rd, const VpUse *wr, const char *dead)
+{
+	int k;
+
+	for(k = from + 1; k < to; k++) {
+		if(!dead[k] && VpDepends(&rd[x], &wr[x], &rd[k], &wr[k]))
+			return 0;
+	}
+	return 1;
+}
+
+static void PairUnits(void)
+{
+	RsxVpInsn *c = G.ucode, m;
+	VpUse *rd, *wr;
+	unsigned int w[RSX_VP_UCODE_WORDS];
+	char *dead;
+	int n = G.nucode, i, j, k, e, l, dist, dir, at, *blk, *live;
+
+	/* blocks: pairs form within one; a branch, call, return or push/pop is a block of its own,
+	   and a branch target starts one */
+	blk = (int *) calloc(n + 1, sizeof(int));
+	live = (int *) calloc(n + 1, sizeof(int));
+	for(i = 0; i < n; i++) {
+		if(c[i].scaOp == RSX_SCA_BRI || c[i].scaOp == RSX_SCA_BRB || c[i].scaOp == RSX_SCA_CAL ||
+		   c[i].scaOp == RSX_SCA_RET || c[i].scaOp == RSX_SCA_PUSHA || c[i].scaOp == RSX_SCA_POPA) {
+			live[i] = live[i + 1] = 1;	/* starts of blocks */
+			if((c[i].scaOp == RSX_SCA_BRI || c[i].scaOp == RSX_SCA_BRB || c[i].scaOp == RSX_SCA_CAL) &&
+			   c[i].target >= 0 && c[i].target <= n)
+				live[c[i].target] = 1;
+		}
+	}
+	for(i = 1; i < n; i++)
+		blk[i] = blk[i - 1] + live[i];
+	rd = (VpUse *) malloc(n * sizeof(VpUse));
+	wr = (VpUse *) malloc(n * sizeof(VpUse));
+	dead = (char *) calloc(n, 1);
+	for(i = 0; i < n; i++)
+		VpUses(&c[i], &rd[i], &wr[i]);
+	for(j = 0; j < n; j++) {
+		if(dead[j] || !ScaOnly(&c[j]))
+			continue;
+		for(dist = 1; dist < n; dist++) {
+			for(dir = -1; dir <= 1; dir += 2) {
+				i = j + dir * dist;
+				if(i < 0 || i >= n || dead[i] || blk[i] != blk[j] || !VecOnly(&c[i]) || c[i].sat != c[j].sat)
+					continue;
+				e = i < j ? i : j;
+				l = i < j ? j : i;
+				if(VpDepends(&rd[e], &wr[e], &rd[l], &wr[l]))
+					continue;
+				if(VpMovable(l, e, l, rd, wr, dead))
+					at = e;					/* the later one moves up */
+				else if(VpMovable(e, e, l, rd, wr, dead))
+					at = l;					/* the earlier one moves down */
+				else
+					continue;
+				m = c[i];
+				m.scaOp = c[j].scaOp;
+				m.sca = c[j].sca;
+				m.src[2] = c[j].src[2];
+				if(RsxVpEncode(&m, w))
+					continue;
+				c[at] = m;
+				for(k = 0; k < 4; k++) {
+					rd[at].t[k] = rd[i].t[k] | rd[j].t[k];
+					wr[at].t[k] = wr[i].t[k] | wr[j].t[k];
+				}
+				rd[at].o = rd[i].o | rd[j].o;
+				wr[at].o = wr[i].o | wr[j].o;
+				rd[at].m = rd[i].m | rd[j].m;
+				wr[at].m = wr[i].m | wr[j].m;
+				dead[at == e ? l : e] = 1;
+				goto paired;
+			}
+		}
+	paired:
+		;
+	}
+	for(i = k = 0; i <= n; i++) {		/* live[i]: the new index of the first live one from i */
+		live[i] = k;
+		if(i < n && !dead[i]) {
+			c[k] = c[i];
+			G.uline[k++] = G.uline[i];
+		}
+	}
+	G.nucode = k;
+	for(i = 0; i < k; i++) {
+		if((c[i].scaOp == RSX_SCA_BRI || c[i].scaOp == RSX_SCA_BRB || c[i].scaOp == RSX_SCA_CAL) &&
+		   c[i].target >= 0 && c[i].target <= n)
+			c[i].target = live[c[i].target];
+	}
+	free(rd);
+	free(wr);
+	free(dead);
+	free(blk);
+	free(live);
+}
+
+static int VpFind(int *parent, int x)
+{
+	while(parent[x] != x)
+		x = parent[x] = parent[parent[x]];
+	return x;
+}
+
+/*
+ * Renames the temps of a program without branches for pairing: each value (a write and the reads
+ * it reaches; a conditional write joins the value it updates; one operand's components are one
+ * value) goes, in its components, to one of the first pool registers, the one idle longest, so
+ * that unrelated values stop sharing registers. 0 if the values do not fit.
+ */
+static int VpRename(int pool)
+{
+	RsxVpInsn *c = G.ucode;
+	int n = G.nucode, i, k, j, r, q, best, nv = 0, cap = 64, ok = 1;
+	int cur[32][4], *parent, *start, *end, *reg, *comps, *pin, *srcV, *dstV, *order, busyEnd, idle;
+	const RsxVpDst *d;
+
+	if(pool > 32)
+		return 0;
+	parent = (int *) malloc(cap * sizeof(int));
+	srcV = (int *) malloc((n * 3 + 1) * sizeof(int));
+	dstV = (int *) malloc((n * 2 + 1) * sizeof(int));
+	for(r = 0; r < 32; r++)
+		for(k = 0; k < 4; k++)
+			cur[r][k] = -1;
+#define VP_NEWV(x) do { if(nv == cap) parent = (int *) realloc(parent, (cap *= 2) * sizeof(int)); \
+		parent[nv] = nv; (x) = nv++; } while(0)
+#define VP_FIND(x) VpFind(parent, (x))
+	start = end = reg = comps = pin = order = NULL;
+	for(i = 0; i < n && ok; i++) {
+		int slots = RsxVpSlots(&c[i]);
+
+		for(k = 0; k < 3; k++) {
+			srcV[i * 3 + k] = -1;
+			if(!(slots & (1 << k)) || c[i].src[k].type != RSX_SRC_TEMP)
+				continue;
+			r = c[i].src[k].index;
+			for(j = 0; j < 4; j++) {
+				int x = cur[r][c[i].src[k].swz[j] & 3];
+
+				if(x < 0) {				/* read before any write: stays where it is */
+					VP_NEWV(x);
+					cur[r][c[i].src[k].swz[j] & 3] = x;
+				}
+				if(srcV[i * 3 + k] < 0)
+					srcV[i * 3 + k] = x;
+				else
+					parent[VP_FIND(x)] = VP_FIND(srcV[i * 3 + k]);
+			}
+		}
+		for(k = 0; k < 2; k++) {
+			d = k ? &c[i].sca : &c[i].vec;
+			dstV[i * 2 + k] = -1;
+			if((k ? c[i].scaOp == RSX_SCA_NOP : c[i].vecOp == RSX_VEC_NOP) || d->temp == RSX_VP_NO_REG ||
+			   (!k && (c[i].vecOp == RSX_VEC_ARL || c[i].vecOp == RSX_VEC_ARR || c[i].vecOp == RSX_VEC_ARA)))
+				continue;
+			if(d->temp < 0 || d->temp >= 32) {
+				ok = 0;
+				break;
+			}
+			VP_NEWV(dstV[i * 2 + k]);
+			for(j = 0; j < 4; j++) {
+				if(!(d->mask & (1 << j)))
+					continue;
+				if(c[i].ccTest && cur[d->temp][j] >= 0)	/* updates the value */
+					parent[VP_FIND(cur[d->temp][j])] = VP_FIND(dstV[i * 2 + k]);
+				cur[d->temp][j] = dstV[i * 2 + k];
+			}
+		}
+	}
+	if(ok) {
+		start = (int *) malloc(nv * sizeof(int));
+		end = (int *) malloc(nv * sizeof(int));
+		reg = (int *) malloc(nv * sizeof(int));
+		comps = (int *) calloc(nv, sizeof(int));
+		pin = (int *) calloc(nv, sizeof(int));
+		order = (int *) malloc(nv * sizeof(int));
+		for(k = 0; k < nv; k++) {
+			start[k] = n;
+			end[k] = -1;
+			reg[k] = -1;
+		}
+		/* lifetimes, components and the register each value has now */
+		for(i = 0; i < n; i++) {
+			for(k = 0; k < 3; k++) {
+				int x = srcV[i * 3 + k], m = 0;
+
+				if(x < 0)
+					continue;
+				x = VP_FIND(x);
+				for(j = 0; j < 4; j++)
+					m |= 1 << (c[i].src[k].swz[j] & 3);
+				comps[x] |= m;
+				if(reg[x] < 0) {		/* a read before the first write */
+					reg[x] = c[i].src[k].index;
+					if(start[x] > i) {
+						start[x] = 0;
+						pin[x] = 1;
+					}
+				}
+				if(i > end[x])
+					end[x] = i;
+			}
+			for(k = 0; k < 2; k++) {
+				int x = dstV[i * 2 + k];
+
+				if(x < 0)
+					continue;
+				x = VP_FIND(x);
+				d = k ? &c[i].sca : &c[i].vec;
+				comps[x] |= d->mask;
+				reg[x] = d->temp;
+				if(i < start[x] && !pin[x])
+					start[x] = i;
+				if(i > end[x])
+					end[x] = i;
+			}
+		}
+		/* pinned values first, then by start */
+		for(k = j = 0; k < nv; k++) {
+			if(VP_FIND(k) == k)
+				order[j++] = k;
+		}
+		nv = j;
+		for(i = 1; i < nv; i++) {
+			int x = order[i];
+
+			for(k = i; k > 0 && (pin[order[k - 1]] < pin[x] ||
+				(pin[order[k - 1]] == pin[x] && start[order[k - 1]] > start[x])); k--)
+				order[k] = order[k - 1];
+			order[k] = x;
+		}
+		for(i = 0; i < nv && ok; i++) {
+			int x = order[i];
+
+			if(pin[x]) {
+				if(reg[x] >= pool)
+					ok = 0;
+				continue;
+			}
+			best = -1;
+			idle = 0;
+			for(q = 0; q < pool; q++) {
+				busyEnd = -1;
+				for(k = 0; k < i; k++) {
+					int y = order[k];
+
+					if(reg[y] != q || !(comps[y] & comps[x]))
+						continue;
+					if((start[y] < end[x] && start[x] < end[y]) || start[x] == start[y])
+						break;
+					if(end[y] <= start[x] && end[y] > busyEnd)
+						busyEnd = end[y];
+				}
+				if(k < i)
+					continue;
+				if(best < 0 || busyEnd < idle) {
+					best = q;
+					idle = busyEnd;
+				}
+			}
+			if(best < 0)
+				ok = 0;
+			else
+				reg[x] = best;
+		}
+	}
+	if(ok) {
+		for(i = 0; i < n; i++) {
+			for(k = 0; k < 3; k++) {
+				if(srcV[i * 3 + k] >= 0)
+					c[i].src[k].index = reg[VP_FIND(srcV[i * 3 + k])];
+			}
+			for(k = 0; k < 2; k++) {
+				if(dstV[i * 2 + k] >= 0)
+					(k ? &c[i].sca : &c[i].vec)->temp = reg[VP_FIND(dstV[i * 2 + k])];
+			}
+		}
+	}
+#undef VP_NEWV
+#undef VP_FIND
+	free(parent);
+	free(srcV);
+	free(dstV);
+	free(start);
+	free(end);
+	free(reg);
+	free(comps);
+	free(pin);
+	free(order);
+	return ok;
+}
+
+/* Pairs the units (PairUnits), in a program without branches also after renaming the temps with a
+   few more registers (VpRename), and keeps the program with fewest instructions. */
+static void PairRenamed(void)
+{
+	RsxVpInsn *orig, *best = NULL;
+	int *origLines, *bestLines = NULL, n = G.nucode, i, k, regs = 0, pool, bestN;
+
+	if(n <= 0)				/* WriteBinary has checked; this tells the compiler the sizes are small */
+		return;
+	for(i = 0; i < n; i++) {
+		if(G.ucode[i].scaOp == RSX_SCA_BRI || G.ucode[i].scaOp == RSX_SCA_BRB ||
+		   G.ucode[i].scaOp == RSX_SCA_CAL || G.ucode[i].scaOp == RSX_SCA_RET) {
+			PairUnits();		/* no renaming with branches */
+			return;
+		}
+		for(k = 0; k < 3; k++) {
+			if(G.ucode[i].src[k].type == RSX_SRC_TEMP && G.ucode[i].src[k].index + 1 > regs)
+				regs = G.ucode[i].src[k].index + 1;
+		}
+		if(G.ucode[i].vec.temp != RSX_VP_NO_REG && G.ucode[i].vec.temp + 1 > regs)
+			regs = G.ucode[i].vec.temp + 1;
+		if(G.ucode[i].sca.temp != RSX_VP_NO_REG && G.ucode[i].sca.temp + 1 > regs)
+			regs = G.ucode[i].sca.temp + 1;
+	}
+	orig = (RsxVpInsn *) malloc(n * sizeof(RsxVpInsn));
+	origLines = (int *) malloc((n + 1) * sizeof(int));
+	memcpy(orig, G.ucode, n * sizeof(RsxVpInsn));
+	memcpy(origLines, G.uline, n * sizeof(int));
+	PairUnits();
+	bestN = G.nucode;
+	for(pool = regs; pool <= regs + 4 && pool <= 32; pool++) {
+		memcpy(G.ucode, orig, n * sizeof(RsxVpInsn));
+		memcpy(G.uline, origLines, n * sizeof(int));
+		G.nucode = n;
+		if(!VpRename(pool))
+			continue;
+		PairUnits();
+		if(G.nucode < bestN) {
+			bestN = G.nucode;
+			if(!best) {
+				best = (RsxVpInsn *) malloc(n * sizeof(RsxVpInsn));
+				bestLines = (int *) malloc((n + 1) * sizeof(int));
+			}
+			memcpy(best, G.ucode, bestN * sizeof(RsxVpInsn));
+			memcpy(bestLines, G.uline, bestN * sizeof(int));
+		}
+	}
+	if(best) {
+		memcpy(G.ucode, best, bestN * sizeof(RsxVpInsn));
+		memcpy(G.uline, bestLines, bestN * sizeof(int));
+		G.nucode = bestN;
+	} else {				/* the plain pairing again */
+		memcpy(G.ucode, orig, n * sizeof(RsxVpInsn));
+		memcpy(G.uline, origLines, n * sizeof(int));
+		G.nucode = n;
+		PairUnits();
+	}
+	free(orig);
+	free(origLines);
+	free(best);
+	free(bestLines);
+}
+
+static int WriteBinary(FILE *out, Symbol *program)
+{
+	RsxCgBinary bin;
+	RsxCgVpHeader header;
+	unsigned int *words;
+	const char *err;
+	int i, ok;
+
+	if(!G.nucode) {
+		Internal("program without instructions");
+		return 0;
+	}
+	PairRenamed();
+	G.ucode[G.nucode - 1].last = 1;
+	words = (unsigned int *) malloc((unsigned) G.nucode * RSX_VP_UCODE_WORDS * sizeof(unsigned int));
+	for(i = 0; i < G.nucode; i++) {
+		err = RsxVpEncode(&G.ucode[i], words + i * RSX_VP_UCODE_WORDS);
+		if(err) {
+			Internal(err);
+			free(words);
+			return 0;
+		}
+	}
+	RsxCgInit(&bin);
+	CollectParameters(&bin, program);
+	ProgramHeader(&header);
+	ok = RsxCgWriteVertexProgram(out, &bin, &header, words, G.nucode * RSX_VP_UCODE_WORDS);
+	RsxCgFree(&bin);
+	free(words);
+	if(!ok)
+		FatalError("Error writing output file.");
+	return ok;
+}
+
+/* Components of an input that a fragment instruction's source k reads. */
+static int FpInputComps(const RsxFpInsn *in, int k)
+{
+	int n, pos = 0, c, comps = 0;
+
+	switch(in->op) {
+	case RSX_FP_DP2: case RSX_FP_DP2A: n = 2; break;
+	case RSX_FP_DP3: n = 3; break;
+	case RSX_FP_DP4: n = 4; break;
+	case RSX_FP_RCP: case RSX_FP_RSQ: case RSX_FP_EX2: case RSX_FP_LG2: case RSX_FP_COS: case RSX_FP_SIN:
+	case RSX_FP_UP2: case RSX_FP_UP16: case RSX_FP_UP4: case RSX_FP_UPB:
+		n = 1;
+		break;
+	case RSX_FP_PK2: case RSX_FP_PK16: n = 2; break;
+	case RSX_FP_PK4: case RSX_FP_PKB: n = 4; break;
+	case RSX_FP_TEX: case RSX_FP_TXP: case RSX_FP_TXB: case RSX_FP_TXL: case RSX_FP_TXD:
+		if(k > 0 && in->op != RSX_FP_TXD) {
+			n = 1;
+			break;
+		}
+		switch(G.texTarget[in->texUnit]) {
+		case TYPE_BASE_SAMPLER1D: n = 1; break;
+		case TYPE_BASE_SAMPLER3D: case TYPE_BASE_SAMPLERCUBE: n = 3; break;
+		default: n = 2; break;
+		}
+		if(in->op == RSX_FP_TXP)
+			pos = 1 << 3;
+		break;
+	default:
+		n = 0;
+		pos = in->mask;
+		break;
+	}
+	pos |= (1 << n) - 1;
+	for(c = 0; c < 4; c++) {
+		if(pos & (1 << c))
+			comps |= 1 << in->src[k].swz[c];
+	}
+	return comps;
+}
+
+/* The fragment program header, from the registers the microcode reads and writes. */
+static void FpProgramHeader(RsxCgFpHeader *h)
+{
+	unsigned int notOnly2D = 0;
+	int i, k, regs = 2, tex;
+
+	memset(h, 0, sizeof(*h));
+	for(i = 0; i < G.nfucode; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow)
+			continue;
+		/* Hn is half of R(n/2) */
+		if(in->dst != RSX_FP_NO_DST && (in->dstHalf ? in->dst / 2 : in->dst) + 1 > regs)
+			regs = (in->dstHalf ? in->dst / 2 : in->dst) + 1;
+		for(k = 0; k < in->nsrc; k++) {
+			if(in->src[k].type == RSX_FP_SRC_TEMP &&
+			   (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) + 1 > regs)
+				regs = (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) + 1;
+			if(in->src[k].type != RSX_FP_SRC_INPUT)
+				continue;
+			switch(in->input) {
+			case REG_FPIN_COL0: h->attributeInputMask |= 1u << 0 | 1u << 2; break;	/* front and back */
+			case REG_FPIN_COL1: h->attributeInputMask |= 1u << 1 | 1u << 3; break;
+			case REG_FPIN_FOGC: h->attributeInputMask |= 1u << 4; break;
+			default:
+				if(in->input >= REG_FPIN_TEX0 && in->input <= REG_FPIN_TEX9) {
+					tex = in->input - REG_FPIN_TEX0;
+					h->attributeInputMask |= 1u << (tex < 8 ? 14 + tex : 12 + tex - 8);
+					h->texCoordsInputMask |= 1u << tex;
+					if(FpInputComps(in, k) & 0xc)		/* z or w */
+						notOnly2D |= 1u << tex;
+				}
+				break;
+			}
+		}
+	}
+	h->texCoords2D = 0xffff & ~notOnly2D;
+	h->registerCount = (unsigned int) regs;
+	if(G.kill)
+		h->flags |= RSX_SHADER_FP_KILL;
+	for(k = 0; k < G.nfucode && G.colorH0; k++)
+		if(G.fline[k] >= 0 && strstr(G.lines[G.fline[k]], "o[COLH]")) {
+			h->flags |= RSX_SHADER_FP_COLOR_H0;		/* written there by ColorToH0Fp */
+			break;
+		}
+	if((G.reserved & TBIT(REG_FPOUT_DEPTH)) && OutputWritten(REG_FPOUT_DEPTH, 1 << RSX_FP_DEPTH_COMPONENT))
+		h->flags |= RSX_SHADER_FP_DEPTH;
+}
+
+static int WriteFpBinary(FILE *out, Symbol *program)
+{
+	RsxCgBinary bin;
+	RsxCgFpHeader header;
+	unsigned int *words;
+	int *offset;
+	const char *err = NULL;
+	int i, j, n, ok;
+
+	RsxCgInit(&bin);
+	CollectParameters(&bin, program);
+	for(i = 0; i < G.nfucode; i++) {		/* a uniform's slot starts out with its default value */
+		RsxFpInsn *in = &G.fucode[i];
+
+		if(in->constParam < 0)
+			continue;
+		for(j = 0; j < bin.nparams; j++) {
+			if(G.paramReg[j] == in->constParam && bin.params[j].hasDefault)
+				memcpy(in->constVal, bin.params[j].defaultValue, sizeof(in->constVal));
+		}
+	}
+	G.fucode[G.nfucode - 1].end = 1;
+	words = (unsigned int *) malloc(G.nfucode * 8 * sizeof(unsigned int));
+	offset = (int *) malloc((G.nfucode + 1) * sizeof(int));
+	n = RsxFpEncode(G.fucode, G.nfucode, words, offset, &err);
+	if(n < 0) {
+		Internal(err);
+		RsxCgFree(&bin);
+		free(words);
+		free(offset);
+		return 0;
+	}
+	for(i = 0; i < G.nfucode; i++) {
+		if(G.fucode[i].constParam < 0 || !RsxFpHasConst(&G.fucode[i]))
+			continue;
+		for(j = 0; j < bin.nparams; j++) {
+			if(G.paramReg[j] == G.fucode[i].constParam)
+				RsxCgAddConstOffset(&bin.params[j], (offset[i] + 4) * 4);
+		}
+	}
+	FpProgramHeader(&header);
+	ok = RsxCgWriteFragmentProgram(out, &bin, &header, words, n);
+	RsxCgFree(&bin);
+	free(words);
+	free(offset);
+	if(!ok)
+		FatalError("Error writing output file.");
+	return ok;
+}
+
+/* Fragment programs: closes the code. A flow instruction's target must be an instruction, and
+   the program needs one at all; MOV R0, R0 serves (COLOR0 is always in R0). */
+/*
+ * Fragment programs: register reallocation on the finished code. Each register component's
+ * lifetime splits into values (a write and the reads up to the next write); the values one
+ * operand names move together, and the groups are packed into as few registers as their
+ * lifetimes allow, components unchanged. The code generator holds a register per level of a
+ * nested expression and a register per variable; this gives back what they do not need.
+ *
+ * A group that only H or X precision instructions write holds values fp16 represents exactly:
+ * it may live in an H register, half of an R register (H2n is Rn.xy, H2n+1 is Rn.zw; H0 to H47
+ * and R0 to R47 exist).
+ *
+ * Without a flow graph, a write starts a new value only outside IF and loop bodies and when it
+ * is unconditional; any other write continues the value there (so a value written in one
+ * branch and read after ENDIF stays one value). A group that overlaps a loop body is live
+ * through all of it.
+ *
+ * An instruction outside IF and loop bodies computing what an earlier one computed, from the
+ * same values, goes: its readers read the earlier result ("b * p.x" written out in several
+ * statements). Vertex programs run this too (VpReallocate).
+ */
+/* AllocateAndScheduleFp: output registers hold nothing else, also before they are written (a
+   lookup into one then need not wait for temps there) */
+static int FpOutputsWhole;
+
+typedef struct FpWeb { int parent, start, end, startDef, comps, color, hBad, hsel, units, reg, pref, shared, joined; } FpWeb;
+
+/* The 16-bit units of an R register a value of the given components takes, as R or as H half
+   hsel. */
+static int WebUnits(int comps, int hsel)
+{
+	int c, u = 0;
+
+	for(c = 0; c < 4; c++) {
+		if(comps & (1 << c))
+			u |= hsel < 0 ? 3 << (2 * c) : 1 << (4 * hsel + c);
+	}
+	return u;
+}
+
+static int WebFind(FpWeb *w, int i)
+{
+	while(w[i].parent != i)
+		i = w[i].parent = w[w[i].parent].parent;
+	return i;
+}
+
+static void WebUnion(FpWeb *w, int a, int b)
+{
+	a = WebFind(w, a);
+	b = WebFind(w, b);
+	if(a != b)
+		w[b].parent = a;
+}
+
+static int NewWeb(FpWeb *w, int *n, int i, int def, int comp, int reg)
+{
+	w[*n].reg = reg;
+	w[*n].parent = *n;
+	w[*n].start = w[*n].end = i;
+	w[*n].startDef = def;
+	w[*n].comps = 1 << comp;
+	w[*n].color = -1;
+	w[*n].hBad = 0;
+	w[*n].hsel = -1;
+	w[*n].units = 0;
+	w[*n].pref = -1;
+	w[*n].shared = w[*n].joined = 0;
+	return (*n)++;
+}
+
+/*
+ * Schedules each straight-line stretch of fragment code (between flow instructions and their
+ * targets) for register pressure: of the instructions whose operands are ready, the one that
+ * frees the most register units for the fewest new ones goes first ("TEX a; TEX b; ADD;
+ * TEX c; ADD" rather than all lookups before the sum); when each would add a value, the one
+ * that comes first in the original order goes. Groups are the values ReallocateTemps
+ * found; an instruction only waits for others that touch the same group in the same
+ * component with a write between them, and for the instructions before it that set or test
+ * the condition register. A stretch keeps its order unless the new one lowers its peak.
+ */
+static int GroupUnits(FpWeb *w, int g)
+{
+	int c, u = 0;
+
+	if((G.reserved >> w[g].reg) & 1)
+		return 8;
+	for(c = 0; c < 4; c++) {
+		if(w[g].comps & (1 << c))
+			u += w[g].hBad ? 2 : 1;
+	}
+	return u;
+}
+
+/* The groups instruction i names (at most 4: three sources and the destination). */
+static int InsnGroups(FpWeb *w, const int *dstWeb, const int *srcWeb, int i, int *gs)
+{
+	int k, j, g, n = 0;
+
+	for(k = 0; k < 4; k++) {
+		int web = k < 3 ? srcWeb[i * 3 + k] : dstWeb[i];
+
+		if(web < 0)
+			continue;
+		g = WebFind(w, web);
+		for(j = 0; j < n && gs[j] != g; j++)
+			;
+		if(j == n)
+			gs[n++] = g;
+	}
+	return n;
+}
+
+/* The groups instruction a + i names, as ScheduleSegment found them (InsnGroups). */
+static int SegGroups(const int *grp, int i, int *gs)
+{
+	memcpy(gs, grp + i * 5 + 1, 4 * sizeof(int));
+	return grp[i * 5];
+}
+
+/* Fragment programs: does instruction d run whenever instruction j (after it) runs? Not if d
+   is in a branch or loop body j is not in. */
+static int FpDominates(int d, int j)
+{
+	int f;
+
+	for(f = 0; f < G.nfucode; f++) {
+		RsxFpInsn *in = &G.fucode[f];
+		int e;
+
+		if(!in->flow || f > d)
+			continue;
+		if(in->op == RSX_FP_IFE) {
+			e = in->elseTarget >= 0 && in->elseTarget < in->endTarget ? in->elseTarget : in->endTarget;
+			if(d > f && d < e && !(j > f && j < e))
+				return 0;
+			if(d >= e && d < in->endTarget && !(j >= e && j < in->endTarget))
+				return 0;
+		} else if(in->op == RSX_FP_LOOP || in->op == RSX_FP_REP) {
+			if(d > f && d < in->endTarget && !(j > f && j < in->endTarget))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/* Fragment programs: are instructions d and j in one loop body? */
+static int FpInLoopWith(int d, int j)
+{
+	int f;
+
+	for(f = 0; f < G.nfucode; f++) {
+		RsxFpInsn *in = &G.fucode[f];
+
+		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP) && d > f && d < in->endTarget &&
+		   j > f && j < in->endTarget)
+			return 1;
+	}
+	return 0;
+}
+
+/* Fragment programs: is the value of register r component c that instruction i (in an if,
+   outside loops) overwrites read nowhere later, other than after i on every path? A write in a
+   branch then starts a new value, as one outside does. */
+static int FpOldValueDead(int i, int r, int c)
+{
+	int j, k, f;
+
+	for(f = 0; f < G.nfucode; f++) {
+		RsxFpInsn *in = &G.fucode[f];
+
+		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP) && i > f && i < in->endTarget)
+			return 0;
+	}
+	if((G.reserved >> r) & 1)
+		return 0;
+	for(j = i + 1; j < G.nfucode; j++) {
+		RsxFpInsn *in = &G.fucode[j];
+		int depth = 0;
+
+		if(in->flow)
+			continue;
+		for(k = 0; k < in->nsrc; k++) {
+			if(in->src[k].type == RSX_FP_SRC_TEMP && in->src[k].index == r && !in->src[k].half &&
+			   (in->src[k].swz[0] == c || in->src[k].swz[1] == c || in->src[k].swz[2] == c ||
+				in->src[k].swz[3] == c) && !FpDominates(i, j))
+				return 0;
+		}
+		if(in->dst == r && !in->dstHalf && (in->mask & (1 << c)) && in->cond == RSX_FP_COND_TR) {
+			for(f = 0; f < G.nfucode; f++) {
+				RsxFpInsn *fl = &G.fucode[f];
+
+				if(fl->flow && (fl->op == RSX_FP_IFE || fl->op == RSX_FP_LOOP || fl->op == RSX_FP_REP) &&
+				   j > f && j < fl->endTarget)
+					depth++;
+			}
+			if(!depth)
+				return 1;		/* overwritten on every path */
+		}
+	}
+	return 1;
+}
+
+/* Fragment program scheduling rules, which ReallocateTemps tries in turn: FP_SCHED_PARTIAL also
+   works towards instructions that only take values closer to their last reads when that beats
+   freeing one far ahead; FP_SCHED_NET counts what a target frees less the value it starts */
+enum { FP_SCHED_PARTIAL = 1, FP_SCHED_NET = 2 };
+static int FpSchedRule;
+
+/* Fragment programs: a full copy of an input register ("MOV R1, f[TEX2]"), unconditional and
+   unchanged, into a temp of its own (web dw)? */
+/* Can instruction i's result stand in for a later instruction computing the same? Arithmetic
+   writing a temp unconditionally, nothing else; vertex programs: what VpReallocate keeps in
+   order does not count. */
+static int FpPureInsn(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k;
+
+	if(in->flow || in->dst == RSX_FP_NO_DST || in->dstHalf || in->cond != RSX_FP_COND_TR || in->ccUpdate ||
+	   (G.reserved >> in->dst) & 1 || (in->tag & 1))
+		return 0;
+	if(G.fp && (in->op == RSX_FP_KIL || in->op == RSX_FP_TEX || in->op == RSX_FP_TXP || in->op == RSX_FP_TXD ||
+				in->op == RSX_FP_TXB || in->op == RSX_FP_TXL || in->op == RSX_FP_DDX || in->op == RSX_FP_DDY))
+		return 0;
+	if(!G.fp && G.ucode[in->tag >> 1].vecOp == RSX_VEC_TXL)
+		return 0;
+	for(k = 0; k < in->nsrc; k++) {
+		if(in->src[k].half)
+			return 0;
+	}
+	return 1;
+}
+
+/* Do instructions i and j compute the same, given that their temp sources read the same values
+   (vn: the web of each component each source reads; a web a write keeping the old value has
+   joined holds more than one value)? */
+static int FpSameInsn(int i, int j, const int *vn, const FpWeb *w)
+{
+	const RsxFpInsn *a = &G.fucode[i], *b = &G.fucode[j];
+	int k, c;
+
+	if(a->mask != b->mask || a->nsrc != b->nsrc)
+		return 0;
+	for(k = 0; k < a->nsrc; k++) {
+		if(a->src[k].type != b->src[k].type)
+			return 0;
+		if(a->src[k].type == RSX_FP_SRC_TEMP) {
+			for(c = 0; c < 4; c++) {
+				if(vn[i * 12 + k * 4 + c] != vn[j * 12 + k * 4 + c] ||
+				   (vn[i * 12 + k * 4 + c] >= 0 && w[vn[i * 12 + k * 4 + c]].joined))
+					return 0;
+			}
+		}
+	}
+	if(!G.fp) {
+		/* the vertex instructions themselves, temp registers aside */
+		RsxVpInsn x = G.ucode[a->tag >> 1], y = G.ucode[b->tag >> 1];
+
+		for(k = 0; k < 3; k++) {
+			if(x.src[k].type == RSX_SRC_TEMP)
+				x.src[k].index = 0;
+			if(y.src[k].type == RSX_SRC_TEMP)
+				y.src[k].index = 0;
+			if(x.src[k].rel || y.src[k].rel)
+				return 0;
+		}
+		x.vec.temp = x.vec.temp == RSX_VP_NO_REG ? RSX_VP_NO_REG : 0;
+		x.sca.temp = x.sca.temp == RSX_VP_NO_REG ? RSX_VP_NO_REG : 0;
+		y.vec.temp = y.vec.temp == RSX_VP_NO_REG ? RSX_VP_NO_REG : 0;
+		y.sca.temp = y.sca.temp == RSX_VP_NO_REG ? RSX_VP_NO_REG : 0;
+		x.last = y.last = 0;
+		return x.vecOp == y.vecOp && x.scaOp == y.scaOp && x.sat == y.sat && x.vec.out == y.vec.out &&
+			   x.sca.out == y.sca.out && x.vec.mask == y.vec.mask && x.sca.mask == y.sca.mask &&
+			   x.vec.temp == y.vec.temp && x.sca.temp == y.sca.temp && !memcmp(x.src, y.src, sizeof(x.src));
+	}
+	if(a->op != b->op || a->prec != b->prec || a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2 ||
+	   a->halfOut != b->halfOut)
+		return 0;
+	for(k = 0; k < a->nsrc; k++) {
+		if(memcmp(a->src[k].swz, b->src[k].swz, 4) || a->src[k].neg != b->src[k].neg ||
+		   a->src[k].abs != b->src[k].abs)
+			return 0;
+		if(a->src[k].type == RSX_FP_SRC_INPUT && a->input != b->input)
+			return 0;
+		if(a->src[k].type == RSX_FP_SRC_CONST &&
+		   (a->constParam != b->constParam || memcmp(a->constVal, b->constVal, sizeof(a->constVal))))
+			return 0;
+	}
+	return 1;
+}
+
+static int InputCopy(const RsxFpInsn *in, int dw)
+{
+	return !in->flow && in->op == RSX_FP_MOV && in->nsrc == 1 && dw >= 0 && in->mask == 0xf &&
+		   in->cond == RSX_FP_COND_TR && !in->sat && !in->scale && !in->bx2 && !in->ccUpdate &&
+		   in->dst != RSX_FP_NO_DST && !((G.reserved >> in->dst) & 1) &&
+		   in->src[0].type == RSX_FP_SRC_INPUT && !in->src[0].neg && !in->src[0].abs &&
+		   in->src[0].swz[0] == 0 && in->src[0].swz[1] == 1 && in->src[0].swz[2] == 2 && in->src[0].swz[3] == 3;
+}
+
+/* Does instruction i add to the value of group g it reads, "MAD g, x, y, g" or "ADD g, g, x",
+   with x and y not reading g? Such additions may run in any order: the sum is reassociated. */
+static int AccumGroup(FpWeb *w, const int *dstWeb, const int *srcWeb, int i)
+{
+	RsxFpInsn *in = &G.fucode[i];
+	int g, k, acc, c;
+
+	if(in->flow || dstWeb[i] < 0 || in->cond != RSX_FP_COND_TR || in->ccUpdate || in->sat || in->scale ||
+	   in->bx2 || (in->op != RSX_FP_MAD && in->op != RSX_FP_ADD))
+		return -1;
+	g = WebFind(w, dstWeb[i]);
+	acc = -1;
+	for(k = 0; k < in->nsrc; k++) {
+		if(srcWeb[i * 3 + k] < 0 || WebFind(w, srcWeb[i * 3 + k]) != g)
+			continue;
+		if(acc >= 0 || (in->op == RSX_FP_MAD && k != 2))
+			return -1;
+		acc = k;
+	}
+	if(acc < 0 || in->src[acc].neg || in->src[acc].abs || in->src[acc].half != in->dstHalf)
+		return -1;
+	for(c = 0; c < 4; c++) {
+		if((in->mask & (1 << c)) && in->src[acc].swz[c] != c)
+			return -1;
+	}
+	return g;
+}
+
+static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt, int a, int b)
+{
+	int m = b - a, i, j, k, c, r, g, ng, best, bestScore, peak, origPeak, live, area = 0, origArea = 0;
+	char *edge, *done;
+	int *preds, *perm, *refs, *later, *isLive, gs[4];
+	RsxFpInsn *in, *code;
+	int *lineSlot, *tmp;
+	unsigned *anc = NULL;
+	char **lines;
+	struct Ev { int i, g, write, prev; } *ev;
+	int nev, *grp, *evHead, *evComp, words = (m + 31) / 32, *gu, *uOff, *uList, *dstG, *potOf;
+	unsigned *doneBits;
+
+	if(m < 3)
+		return;
+	for(i = a; i + 1 < b; i++) {
+		if(G.fline[i + 1] != G.fline[i] + 1)
+			return;			/* lines not in step with the code: leave it */
+	}
+	edge = (char *) calloc((size_t) m * m, 1);
+	preds = (int *) calloc(m, sizeof(int));
+	done = (char *) calloc(m, 1);
+	perm = (int *) malloc(m * sizeof(int));
+	refs = (int *) calloc(nw, sizeof(int));
+	later = (int *) calloc(nw, sizeof(int));
+	isLive = (int *) calloc(nw, sizeof(int));
+	ev = (struct Ev *) malloc((size_t) m * 16 * sizeof(*ev));
+	/* the groups each instruction names (grp[i * 5]: how many), the same all along */
+	grp = (int *) calloc((size_t) m * 5, sizeof(int));
+	for(i = 0; i < m; i++)
+		grp[i * 5] = InsnGroups(w, dstWeb, srcWeb, a + i, grp + i * 5 + 1);
+	/* for the list scheduling: each group's units; the instructions naming it, in order
+	   (uList[uOff[g] .. uOff[g + 1]]); the group each instruction writes; which have run */
+	gu = (int *) malloc(nw * sizeof(int));
+	uOff = (int *) calloc(nw + 1, sizeof(int));
+	uList = (int *) malloc((size_t) m * 4 * sizeof(int));
+	dstG = (int *) malloc(m * sizeof(int));
+	potOf = (int *) calloc(m, sizeof(int));
+	doneBits = (unsigned *) calloc(words, sizeof(unsigned));
+	for(g = 0; g < nw; g++)
+		gu[g] = GroupUnits(w, g);
+	for(i = 0; i < m; i++) {
+		for(k = 0; k < grp[i * 5]; k++)
+			uOff[grp[i * 5 + 1 + k] + 1]++;
+		dstG[i] = dstWeb[a + i] >= 0 ? WebFind(w, dstWeb[a + i]) : -1;
+	}
+	for(g = 0; g < nw; g++)
+		uOff[g + 1] += uOff[g];
+	{
+		int *fill = (int *) malloc(nw * sizeof(int));
+
+		memcpy(fill, uOff, nw * sizeof(int));
+		for(i = 0; i < m; i++)
+			for(k = 0; k < grp[i * 5]; k++)
+				uList[fill[grp[i * 5 + 1 + k]]++] = i;
+		free(fill);
+	}
+	/* dependences: per component, events of one group with a write between them. Per group, not
+	   per register the code names: a group may span several of them (a copy joined with its
+	   source, a sum with what it adds to), all one register in the end ("MOV R3, c[3]; MOV R4.w,
+	   R3.x; MOV R7.x, R0.w" with R7 joined to R3: R7.x is written after R3.x is read) */
+	/* evHead[g]: the last event of group g in component evComp[g]; ev[].prev: the one before */
+	evHead = (int *) malloc(nw * sizeof(int));
+	evComp = (int *) malloc(nw * sizeof(int));
+	for(g = 0; g < nw; g++)
+		evComp[g] = -1;
+	nev = 0;
+	for(c = 0; c < 4; c++) {
+		int first = nev;
+
+		for(i = a; i < b; i++) {
+			in = &G.fucode[i];
+			for(k = 0; k <= in->nsrc; k++) {
+				int write = k == in->nsrc, web, used = 0;
+
+				if(write) {
+					if(in->dst == RSX_FP_NO_DST || !(in->mask & (1 << c)) || dstWeb[i] < 0)
+						continue;
+					web = dstWeb[i];
+				} else {
+					if(in->src[k].type != RSX_FP_SRC_TEMP || srcWeb[i * 3 + k] < 0)
+						continue;
+					for(j = 0; j < 4; j++)
+						used |= in->src[k].swz[j] == c;
+					if(!used)
+						continue;
+					web = srcWeb[i * 3 + k];
+				}
+				g = WebFind(w, web);
+				for(j = evComp[g] == c ? evHead[g] : -1; j >= first; j = ev[j].prev) {
+					if((ev[j].write || write) && ev[j].i != i)
+						edge[(ev[j].i - a) * m + (i - a)] = 1;
+				}
+				if(nev < m * 16) {
+					ev[nev].i = i;
+					ev[nev].g = g;
+					ev[nev].write = write;
+					ev[nev].prev = evComp[g] == c ? evHead[g] : -1;
+					evHead[g] = nev;
+					evComp[g] = c;
+					nev++;
+				}
+			}
+		}
+		nev = first;		/* events of one component only */
+	}
+	/* a shared input copy, and a result standing in for a later same computation (see
+	   ReallocateTemps), come before every reader, also those naming the register of the
+	   instruction that went */
+	for(i = a; i < b; i++) {
+		int n2, gs2[4], x;
+
+		if(!InputCopy(&G.fucode[i], dstWeb[i]) && !(dstWeb[i] >= 0 && w[WebFind(w, dstWeb[i])].shared))
+			continue;
+		g = WebFind(w, dstWeb[i]);
+		for(j = i + 1; j < b; j++) {
+			n2 = SegGroups(grp, j - a, gs2);
+			for(x = 0; x < n2 && gs2[x] != g; x++)
+				;
+			if(x < n2)
+				edge[(i - a) * m + (j - a)] = 1;
+		}
+	}
+	/* additions to one sum ("s += x * y" each time) may run in any order among themselves; every
+	   other instruction touching the sum keeps its place relative to each of them. The sum's
+	   values may lie in several registers, so these edges are set here, not per register. */
+	{
+		int *accG = (int *) malloc(m * sizeof(int)), n2, gs2[4], x;
+
+		for(i = 0; i < m; i++)
+			accG[i] = AccumGroup(w, dstWeb, srcWeb, a + i);
+		for(i = 0; i < m; i++) {
+			if(accG[i] < 0)
+				continue;
+			for(j = 0; j < m; j++) {
+				if(j == i)
+					continue;
+				if(accG[j] == accG[i]) {
+					edge[i * m + j] = 0;
+					continue;
+				}
+				n2 = SegGroups(grp, j, gs2);
+				for(x = 0; x < n2 && gs2[x] != accG[i]; x++)
+					;
+				if(x < n2) {
+					if(j < i)
+						edge[j * m + i] = 1;
+					else
+						edge[i * m + j] = 1;
+				}
+			}
+		}
+		free(accG);
+	}
+	/* the condition register, and what tag bit 0 marks (VpReallocate: outputs, A0): kept in order */
+	for(i = a, j = -1; i < b; i++) {
+		in = &G.fucode[i];
+		if(in->ccUpdate || in->cond != RSX_FP_COND_TR || in->op == RSX_FP_KIL || (in->tag & 1)) {
+			if(j >= 0)
+				edge[(j - a) * m + (i - a)] = 1;
+			j = i;
+		}
+	}
+	for(i = 0; i < m; i++)
+		for(j = 0; j < m; j++)
+			preds[j] += edge[i * m + j];
+	/* references in the stretch, and liveness around it */
+	for(i = 0; i < G.nfucode; i++) {
+		if(G.fucode[i].flow)
+			continue;
+		ng = InsnGroups(w, dstWeb, srcWeb, i, gs);
+		for(k = 0; k < ng; k++) {
+			if(i >= a && i < b)
+				refs[gs[k]]++;
+			else if(i >= b || ((G.reserved >> w[gs[k]].reg) & 1))
+				later[gs[k]] = 1;
+			else
+				isLive[gs[k]] = 1;
+		}
+	}
+	for(g = 0; g < nw; g++) {
+		if((G.reserved >> w[g].reg) & 1)
+			later[g] = 1;
+		if(!refs[g])
+			isLive[g] = 0;		/* not touched here: the same either way */
+	}
+	/* the original order's peak */
+	{
+		int *rem = (int *) malloc(nw * sizeof(int)), *lv = (int *) malloc(nw * sizeof(int));
+
+		memcpy(rem, refs, nw * sizeof(int));
+		memcpy(lv, isLive, nw * sizeof(int));
+		live = 0;
+		for(g = 0; g < nw; g++)
+			if(lv[g])
+				live += GroupUnits(w, g);
+		origPeak = live;
+		for(i = a; i < b; i++) {
+			ng = SegGroups(grp, i - a, gs);
+			for(k = 0; k < ng; k++) {
+				if(!lv[gs[k]]) {
+					lv[gs[k]] = 1;
+					live += GroupUnits(w, gs[k]);
+				}
+			}
+			if(live > origPeak)
+				origPeak = live;
+			origArea += live;
+			for(k = 0; k < ng; k++) {
+				if(--rem[gs[k]] == 0 && !later[gs[k]]) {
+					lv[gs[k]] = 0;
+					live -= GroupUnits(w, gs[k]);
+				}
+			}
+		}
+		free(rem);
+		free(lv);
+	}
+	/* list scheduling */
+	live = 0;
+	for(g = 0; g < nw; g++)
+		if(isLive[g])
+			live += GroupUnits(w, g);
+	peak = live;
+	/* anc[t]: the instructions t waits for, directly or not (the original order is a schedule) */
+	anc = (unsigned *) calloc((size_t) m * words, sizeof(unsigned));
+	for(i = 0; i < m; i++) {
+		for(j = 0; j < i; j++) {
+			if(edge[j * m + i]) {
+				for(k = 0; k < words; k++)
+					anc[i * words + k] |= anc[j * words + k];
+				anc[i * words + j / 32] |= 1u << (j % 32);
+			}
+		}
+	}
+	for(j = 0; j < m; j++) {
+		int first = -1;
+
+		best = -1;
+		bestScore = 0;
+		for(i = 0; i < m; i++) {
+			int score = 0;
+
+			if(done[i] || preds[i])
+				continue;
+			ng = SegGroups(grp, i, gs);
+			for(k = 0; k < ng; k++) {
+				g = gs[k];
+				if(!isLive[g])
+					score -= gu[g];
+				if(refs[g] == 1 && !later[g])
+					score += gu[g];
+			}
+			if(best < 0 || score > bestScore) {
+				best = i;
+				bestScore = score;
+			}
+			if(first < 0)
+				first = i;
+		}
+		if(best < 0)
+			break;			/* cannot happen: the original order is a schedule */
+		if(bestScore < 0 && m <= 1024) {
+			/* everything adds a value: work towards the instruction that frees the most for the
+			   fewest instructions still to run before it ("s += v3 * v7" once v3 and v7 are
+			   there), and run the first of those that is ready */
+			int t, bestT = -1, q, partT = -1;
+			double bestRatio = 0.0, partRatio = 0.0;
+
+			for(t = 0; t < m; t++) {
+				const unsigned *at = anc + t * words;
+				int cost = 0, pot = 0, ngt, gt[4], u;
+				double part = 0.0;
+
+				if(done[t])
+					continue;
+				for(k = 0; k < words; k++)
+					cost += __builtin_popcount(at[k] & ~doneBits[k]);
+				ngt = SegGroups(grp, t, gt);
+				for(k = 0; k < ngt; k++) {
+					int in2 = 0;
+
+					if(later[gt[k]] || refs[gt[k]] <= 0)
+						continue;
+					/* every remaining reference of the group is t or comes before it */
+					for(u = uOff[gt[k]]; u < uOff[gt[k] + 1]; u++) {
+						q = uList[u];
+						if(!done[q] && (q == t || (at[q / 32] >> (q % 32)) & 1))
+							in2++;
+					}
+					if(in2 == refs[gt[k]])
+						pot += gu[gt[k]];
+					part += (double) gu[gt[k]] * in2 / refs[gt[k]];
+				}
+				/* less the value t starts: "MUL R1, c[0], R0" frees R0 for an R1 as large; not if
+				   an instruction before it writes the group */
+				if((FpSchedRule & FP_SCHED_NET) && dstG[t] >= 0) {
+					g = dstG[t];
+					for(u = uOff[g]; u < uOff[g + 1]; u++) {
+						q = uList[u];
+						if(!done[q] && q != t && (at[q / 32] >> (q % 32)) & 1 && dstG[q] == g)
+							break;
+					}
+					if(!isLive[g] && u == uOff[g + 1] && (later[g] || refs[g] > 1))
+						pot -= gu[g];
+				}
+				potOf[t] = pot;
+				if(pot > 0 && (bestT < 0 || (double) pot / (cost + 1) > bestRatio)) {
+					bestRatio = (double) pot / (cost + 1);
+					bestT = t;
+				}
+				if(cost > 0 && part > 0.0 && (partT < 0 || part / (cost + 1) > partRatio)) {
+					partRatio = part / (cost + 1);
+					partT = t;
+				}
+			}
+			/* nothing can be freed (or, with FP_SCHED_PARTIAL, only by far: the sum at the end of the
+			   program) while "s += v3 * v7" would take v3 and v7 towards their last reads: work
+			   towards the instruction that does that most for the fewest instructions */
+			if(partT >= 0 && (bestT < 0 || ((FpSchedRule & FP_SCHED_PARTIAL) && partRatio > bestRatio)))
+				bestT = partT;
+			if(bestT >= 0) {
+				/* of its ready predecessors, the one that adds the least; of those, one others wait
+				   for before one only the target reads (a lone lookup last: its value then lives
+				   the shortest), then the one leading to an instruction that frees the most on the
+				   way; the first one on a tie */
+				int bestAdd = 0, bestDesc = 0, bestWay = 0;
+
+				best = -1;
+				for(i = 0; i < m; i++) {
+					int add = 0, desc = 0, way = 0;
+
+					if(done[i] || preds[i] || !(i == bestT || (anc[bestT * words + i / 32] >> (i % 32)) & 1))
+						continue;
+					ng = SegGroups(grp, i, gs);
+					for(k = 0; k < ng; k++) {
+						if(!isLive[gs[k]])
+							add += gu[gs[k]];
+						if(refs[gs[k]] == 1 && !later[gs[k]])
+							add -= gu[gs[k]];
+					}
+					/* the instructions still to run before the target that wait for i */
+					for(k = 0; k < words; k++) {
+						unsigned bits = anc[bestT * words + k] & ~doneBits[k];
+
+						while(bits) {
+							q = k * 32 + __builtin_ctz(bits);
+							bits &= bits - 1;
+							if((anc[q * words + i / 32] >> (i % 32)) & 1) {
+								desc = 1;
+								if(potOf[q] > way)
+									way = potOf[q];
+							}
+						}
+					}
+					if(best < 0 || add < bestAdd || (add == bestAdd && (desc > bestDesc ||
+																		(desc == bestDesc && way > bestWay)))) {
+						bestAdd = add;
+						bestDesc = desc;
+						bestWay = way;
+						best = i;
+					}
+				}
+				if(best >= 0)
+					bestScore = 0;
+			}
+		}
+		if(bestScore < 0) {
+			/* everything adds a value: the one that lets an instruction free the most next, or
+			   else the one that comes first */
+			int bestGain = 0;
+
+			best = first;
+			for(i = 0; i < m; i++) {
+				int t, gain;
+
+				if(done[i] || preds[i])
+					continue;
+				for(t = 0; t < m; t++) {
+					int ngt, gt[4], q;
+
+					if(done[t] || !edge[i * m + t] || preds[t] != 1)
+						continue;
+					ngt = SegGroups(grp, t, gt);
+					gain = 0;
+					for(k = 0; k < ngt; k++) {
+						if(refs[gt[k]] == 1 && !later[gt[k]])
+							gain += GroupUnits(w, gt[k]);
+						else if(refs[gt[k]] == 2 && !later[gt[k]]) {
+							/* read by i and t only */
+							ng = SegGroups(grp, i, gs);
+							for(q = 0; q < ng && gs[q] != gt[k]; q++)
+								;
+							if(q < ng)
+								gain += GroupUnits(w, gt[k]);
+						}
+					}
+					if(gain > bestGain) {
+						bestGain = gain;
+						best = i;
+					}
+				}
+			}
+		}
+		perm[j] = best;
+		done[best] = 1;
+		doneBits[best / 32] |= 1u << (best % 32);
+		for(i = 0; i < m; i++)
+			preds[i] -= edge[best * m + i];
+		ng = SegGroups(grp, best, gs);
+		for(k = 0; k < ng; k++) {
+			if(!isLive[gs[k]]) {
+				isLive[gs[k]] = 1;
+				live += GroupUnits(w, gs[k]);
+			}
+		}
+		if(live > peak)
+			peak = live;
+		area += live;
+		for(k = 0; k < ng; k++) {
+			if(--refs[gs[k]] == 0 && !later[gs[k]]) {
+				isLive[gs[k]] = 0;
+				live -= GroupUnits(w, gs[k]);
+			}
+		}
+	}
+	/* kept if its peak is lower, or as high but clearly less (a tenth) is live over the stretch:
+	   the units only estimate the colouring, so a small gain may be none */
+	if(j == m && (peak < origPeak || (peak == origPeak && area * 10 <= origArea * 9))) {
+		code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
+		lineSlot = (int *) malloc(m * sizeof(int));
+		tmp = (int *) malloc(m * 5 * sizeof(int));
+		lines = (char **) malloc(m * sizeof(char *));
+
+		for(i = 0; i < m; i++) {
+			code[i] = G.fucode[a + perm[i]];
+			lineSlot[i] = G.fline[a];		/* contiguous: slot a + i */
+			lines[i] = G.lines[G.fline[a + perm[i]]];
+			tmp[i * 5] = dstWeb[a + perm[i]];
+			tmp[i * 5 + 1] = srcWeb[(a + perm[i]) * 3];
+			tmp[i * 5 + 2] = srcWeb[(a + perm[i]) * 3 + 1];
+			tmp[i * 5 + 3] = srcWeb[(a + perm[i]) * 3 + 2];
+			tmp[i * 5 + 4] = killAt[a + perm[i]];
+		}
+		for(i = 0; i < m; i++) {
+			G.fucode[a + i] = code[i];
+			G.lines[lineSlot[i] + i] = lines[i];
+			dstWeb[a + i] = tmp[i * 5];
+			srcWeb[(a + i) * 3] = tmp[i * 5 + 1];
+			srcWeb[(a + i) * 3 + 1] = tmp[i * 5 + 2];
+			srcWeb[(a + i) * 3 + 2] = tmp[i * 5 + 3];
+			killAt[a + i] = tmp[i * 5 + 4];
+		}
+		free(code);
+		free(lineSlot);
+		free(tmp);
+		free(lines);
+	}
+	free(edge); free(anc); free(preds); free(done); free(perm); free(refs); free(later); free(isLive);
+	free(ev);
+	free(evHead);
+	free(evComp);
+	free(grp);
+	free(gu); free(uOff); free(uList); free(dstG); free(potOf); free(doneBits);
+}
+
+static void ScheduleFp(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt)
+{
+	char *boundary = (char *) calloc(G.nfucode + 1, 1);
+	int i, a;
+
+	for(i = 0; i < G.nfucode; i++) {
+		RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow || G.fline[i] < 0) {
+			boundary[i] = 1;
+			boundary[i + 1] = 1;
+			if(in->flow) {
+				if(in->elseTarget >= 0 && in->elseTarget <= G.nfucode)
+					boundary[in->elseTarget] = 1;
+				if(in->endTarget >= 0 && in->endTarget <= G.nfucode)
+					boundary[in->endTarget] = 1;
+			}
+		}
+	}
+	for(a = 0; a < G.nfucode; a = i) {
+		if(G.fucode[a].flow || G.fline[a] < 0) {
+			i = a + 1;
+			continue;
+		}
+		for(i = a + 1; i < G.nfucode && !boundary[i]; i++)
+			;
+		ScheduleSegment(w, nw, dstWeb, srcWeb, killAt, a, i);
+	}
+	free(boundary);
+}
+
+/* Fragment programs: lifetimes of the groups in the code's current order, then a register (or
+   half register) for each. Returns the registers used, or -1 if they do not fit. */
+static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
+{
+	enum { NREG = RSX_FP_MAX_TEMPS };
+	RsxFpInsn *in;
+	int n = G.nfucode, i, j, k, c, r, a, b, changed, g, ng, maxTemp;
+
+	/* lifetimes, in the scheduled order: a group starting with an unconditional write that does
+	   not also read it may share a register with one whose last read is that instruction */
+	for(i = 0; i < nw; i++) {
+		w[i].start = n + 1;
+		w[i].end = -1;
+		w[i].startDef = 0;
+	}
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(in->flow)
+			continue;
+		for(k = 0; k < in->nsrc; k++) {
+			if(srcWeb[i * 3 + k] < 0)
+				continue;
+			g = WebFind(w, srcWeb[i * 3 + k]);
+			if(i < w[g].start) {
+				w[g].start = i;
+				w[g].startDef = 0;
+			}
+			if(i > w[g].end)
+				w[g].end = i;
+		}
+		if(dstWeb[i] >= 0) {
+			g = WebFind(w, dstWeb[i]);
+			if(i < w[g].start) {
+				w[g].start = i;
+				w[g].startDef = killAt[i];
+			}
+			if(i > w[g].end)
+				w[g].end = i;
+		}
+	}
+	for(i = 0; i < nw; i++) {
+		if(WebFind(w, i) != i || !((G.reserved >> w[i].reg) & 1))
+			continue;
+		if(w[i].start > n || FpOutputsWhole) {
+			w[i].start = 0;		/* (FpOutputsWhole: no temps in it before its first write) */
+			w[i].startDef = 0;
+		}
+		w[i].end = n;		/* an output lives to the end */
+	}
+	do {
+		changed = 0;
+		for(i = 0; i < n; i++) {
+			in = &G.fucode[i];
+			if(!in->flow || (in->op != RSX_FP_LOOP && in->op != RSX_FP_REP))
+				continue;
+			a = i;
+			b = in->endTarget;
+			for(j = 0; j < nw; j++) {
+				if(WebFind(w, j) != j || w[j].end < a || w[j].start > b)
+					continue;
+				if(w[j].start > a) {
+					w[j].start = a;
+					w[j].startDef = 0;
+					changed = 1;
+				}
+				if(w[j].end < b) {
+					w[j].end = b;
+					changed = 1;
+				}
+			}
+		}
+	} while(changed);
+	/* colour the groups in order of their start */
+	ng = 0;
+	for(i = 0; i < nw; i++) {
+		if(WebFind(w, i) == i)
+			order[ng++] = i;
+	}
+	for(i = 1; i < ng; i++) {
+		g = order[i];
+		for(j = i; j > 0 && w[order[j - 1]].start > w[g].start; j--)
+			order[j] = order[j - 1];
+		order[j] = g;
+	}
+	/* output groups first, in their registers; then the groups copied unchanged into an output
+	   ("MOV o[COLR], R1"), which try that register first: the copy then goes */
+	maxTemp = 0;
+	for(i = 0, k = 0; i < ng; i++) {
+		g = order[i];
+		if(!((G.reserved >> w[g].reg) & 1))
+			continue;
+		memmove(order + k + 1, order + k, (i - k) * sizeof(int));
+		order[k++] = g;
+		w[g].color = w[g].reg;
+		w[g].hsel = -1;
+		w[g].units = 0xff;
+		if(w[g].reg + 1 > maxTemp)
+			maxTemp = w[g].reg + 1;
+	}
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(in->flow || in->op != RSX_FP_MOV || in->dst == RSX_FP_NO_DST || !((G.reserved >> in->dst) & 1) ||
+		   in->cond != RSX_FP_COND_TR || in->sat || in->scale || in->bx2 || in->ccUpdate ||
+		   in->src[0].type != RSX_FP_SRC_TEMP || in->src[0].neg || in->src[0].abs || srcWeb[i * 3] < 0)
+			continue;
+		g = WebFind(w, srcWeb[i * 3]);
+		if((G.reserved >> w[g].reg) & 1)
+			continue;		/* a MOVH's rounding may go: the output is then only more exact */
+		for(c = 0; c < 4 && (!(in->mask & (1 << c)) || in->src[0].swz[c] == c); c++)
+			;
+		if(c == 4 && !(w[g].comps & ~in->mask))
+			w[g].pref = in->dst;
+	}
+	for(i = k, j = k; i < ng; i++) {
+		g = order[i];
+		if(w[g].pref < 0)
+			continue;
+		memmove(order + j + 1, order + j, (i - j) * sizeof(int));
+		order[j++] = g;
+	}
+	for(i = k; i < ng; i++) {
+		static const int tryR[] = { -1, 2 }, tryH[] = { 0, 1, -1, 2 };
+		const int *try = w[g = order[i]].hBad ? tryR : tryH;
+		int h = -1, t, units = 0;
+
+		for(r = w[g].pref >= 0 ? -1 : 0; r < NREG; r++) {
+			int rr = r < 0 ? w[g].pref : r;
+
+			for(t = 0; (h = try[t]) != 2; t++) {
+				if(h >= 0 && (r < 0 || 2 * rr + h >= RSX_FP_MAX_HALF_TEMPS))
+					continue;		/* the output register is an R register */
+				units = WebUnits(w[g].comps, h);
+				for(j = 0; j < i; j++) {
+					FpWeb *o = &w[order[j]];
+
+					/* overlapping lifetimes, unless one's last read is the instruction whose
+					   write starts the other */
+					if(o->color == rr && (o->units & units) && o->end >= w[g].start &&
+					   w[g].end >= o->start && !(o->end == w[g].start && w[g].startDef) &&
+					   !(w[g].end == o->start && o->startDef))
+						break;
+				}
+				if(j == i)
+					break;
+			}
+			if(h < 2) {
+				r = rr;
+				break;
+			}
+		}
+		if(r == NREG)
+			return -1;			/* too many values live at once */
+		w[g].color = r;
+		w[g].hsel = h;
+		w[g].units = units;
+		if(r + 1 > maxTemp)
+			maxTemp = r + 1;
+	}
+	return maxTemp;
+}
+
+/* A plain copy of a temp: it holds what its source holds (a value fp16 represents exactly, where
+   the source does). */
+static int FpTempCopy(const RsxFpInsn *in)
+{
+	return G.fp && !in->flow && in->op == RSX_FP_MOV && in->nsrc == 1 && in->src[0].type == RSX_FP_SRC_TEMP &&
+		   !in->src[0].half && !in->scale && !in->bx2;
+}
+
+/* Fragment programs: does another path join the code before instruction t (an else branch's start,
+   or where an if, else or loop ends: a loop's body runs again from its start, and a BRK lands
+   there)? A straight run of instructions ends there as at a flow instruction. */
+static int FpJoins(int t)
+{
+	int i;
+
+	for(i = 0; i < G.nfucode; i++)
+		if(G.fucode[i].flow && (G.fucode[i].endTarget == t || G.fucode[i].elseTarget == t))
+			return 1;
+	return 0;
+}
+
+/* The groups copies (FpTempCopy) write need an R register where their sources do, through chains of
+   copies. A copy whose source no write reaches keeps one. */
+static void CopyPrecision(FpWeb *w, const int *dstWeb, const int *srcWeb)
+{
+	int i, changed;
+
+	do {
+		changed = 0;
+		for(i = 0; i < G.nfucode; i++) {
+			int d, sg;
+
+			if(dstWeb[i] < 0 || !FpTempCopy(&G.fucode[i]) || G.fucode[i].prec)
+				continue;
+			d = WebFind(w, dstWeb[i]);
+			sg = srcWeb[i * 3] >= 0 ? WebFind(w, srcWeb[i * 3]) : -1;
+			if(!w[d].hBad && (sg < 0 || w[sg].hBad)) {
+				w[d].hBad = 1;
+				changed = 1;
+			}
+		}
+	} while(changed);
+}
+
+static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
+static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
+static int FpOrderRegs;				/* and the registers its colouring takes; */
+static int FpOrderCandRegs[5];		/* those of each order (-1: not coloured, or as an earlier one) */
+
+static void ReallocateTemps(void)
+{
+	enum { NREG = RSX_FP_MAX_TEMPS };
+	FpWeb *w;
+	RsxFpInsn *in;
+	int cur[NREG][4], *dstWeb, *srcWeb, *depth, *order, *killAt, savedMaxTemp = G.maxTemp;
+	RsxFpInsn *saved, *orig;
+	char **savedLines, **origLines;
+	int nw = 0, n = G.nfucode, i, j, k, c, r, a, b, kill, changed, g, ng, *vn, *defWeb;
+	char buf[512], *l, *q, *same, *dirty;
+
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(in->flow)
+			continue;
+		if(in->dstHalf || (in->dst != RSX_FP_NO_DST && in->dst >= NREG))
+			return;
+		for(k = 0; k < in->nsrc; k++) {
+			if(in->src[k].type == RSX_FP_SRC_TEMP && (in->src[k].half || in->src[k].index >= NREG))
+				return;
+		}
+		if(G.fline[i] < 0 && (in->dst != RSX_FP_NO_DST || in->nsrc))
+			return;
+	}
+	w = (FpWeb *) malloc((n * 8 + NREG + 1) * sizeof(FpWeb));
+	dstWeb = (int *) malloc((n + 1) * sizeof(int));
+	srcWeb = (int *) malloc((n * 3 + 1) * sizeof(int));
+	depth = (int *) calloc(n + 1, sizeof(int));
+	order = (int *) malloc((n * 8 + NREG + 1) * sizeof(int));
+	killAt = (int *) calloc(n + 1, sizeof(int));
+	vn = (int *) malloc((n * 12 + 1) * sizeof(int));
+	defWeb = (int *) malloc((n * 4 + 1) * sizeof(int));
+	same = (char *) calloc(n + 1, 1);
+	dirty = (char *) calloc(n + 1, 1);
+	/* IF and loop bodies */
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(in->flow && (in->op == RSX_FP_IFE || in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
+			for(j = i + 1; j < in->endTarget && j < n; j++)
+				depth[j]++;
+		}
+	}
+	/* results that cannot stand in for a later same computation (dirty): those a write keeping
+	   the old value elsewhere (a condition, a branch) later changes, which hold more than one
+	   value; and those an instruction reads together with other values of the register (its
+	   other components), which would make one group of values that may live at once */
+	for(r = 0; r < NREG; r++)
+		for(c = 0; c < 4; c++)
+			cur[r][c] = -1;
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(in->flow)
+			continue;
+		for(k = 0; k < in->nsrc; k++) {
+			int d = -2, mixed = 0, x;
+
+			if(in->src[k].type != RSX_FP_SRC_TEMP)
+				continue;
+			r = in->src[k].index;
+			for(j = 0; j < in->nsrc; j++) {
+				if(in->src[j].type != RSX_FP_SRC_TEMP || in->src[j].index != r)
+					continue;
+				for(c = 0; c < 4; c++) {
+					x = cur[r][in->src[j].swz[c]];
+					if(d == -2)
+						d = x;
+					else if(x != d)
+						mixed = 1;
+				}
+			}
+			if(mixed || d < 0) {
+				for(j = 0; j < in->nsrc; j++) {
+					if(in->src[j].type != RSX_FP_SRC_TEMP || in->src[j].index != r)
+						continue;
+					for(c = 0; c < 4; c++) {
+						if(cur[r][in->src[j].swz[c]] >= 0)
+							dirty[cur[r][in->src[j].swz[c]]] = 1;
+					}
+				}
+			}
+		}
+		if(in->dst == RSX_FP_NO_DST)
+			continue;
+		r = in->dst;
+		kill = in->cond == RSX_FP_COND_TR && depth[i] == 0;
+		if(!kill && in->cond == RSX_FP_COND_TR) {
+			for(c = 0; c < 4 && (!(in->mask & (1 << c)) || FpOldValueDead(i, r, c)); c++)
+				;
+			kill = c == 4;
+		}
+		for(c = 0; c < 4; c++) {
+			if(!(in->mask & (1 << c)))
+				continue;
+			if(!kill && cur[r][c] >= 0)
+				dirty[cur[r][c]] = 1;
+			if(kill)
+				cur[r][c] = i;
+		}
+	}
+	for(r = 0; r < NREG; r++)
+		for(c = 0; c < 4; c++)
+			cur[r][c] = -1;
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		dstWeb[i] = -1;
+		for(k = 0; k < 3; k++)
+			srcWeb[i * 3 + k] = -1;
+		if(in->flow)
+			continue;
+		/* reads: every component the swizzle names */
+		for(k = 0; k < in->nsrc; k++) {
+			if(in->src[k].type != RSX_FP_SRC_TEMP)
+				continue;
+			r = in->src[k].index;
+			for(j = 0; j < 4; j++) {
+				c = in->src[k].swz[j];
+				if(cur[r][c] < 0)
+					cur[r][c] = NewWeb(w, &nw, i, 0, c, r);
+				w[cur[r][c]].end = i;
+				if(srcWeb[i * 3 + k] < 0)
+					srcWeb[i * 3 + k] = cur[r][c];
+				else
+					WebUnion(w, srcWeb[i * 3 + k], cur[r][c]);
+			}
+			for(j = 0; j < k; j++) {	/* one register name per instruction */
+				if(srcWeb[i * 3 + j] >= 0 && in->src[j].type == RSX_FP_SRC_TEMP && in->src[j].index == r)
+					WebUnion(w, srcWeb[i * 3 + j], srcWeb[i * 3 + k]);
+			}
+		}
+		for(k = 0; k < 12; k++)
+			vn[i * 12 + k] = -1;
+		for(k = 0; k < in->nsrc; k++) {
+			if(in->src[k].type == RSX_FP_SRC_TEMP) {
+				for(j = 0; j < 4; j++)
+					vn[i * 12 + k * 4 + j] = cur[in->src[k].index][in->src[k].swz[j]];
+			}
+		}
+		for(c = 0; c < 4; c++)
+			defWeb[i * 4 + c] = -1;
+		if(in->dst == RSX_FP_NO_DST)
+			continue;
+		r = in->dst;
+		/* the same computation as an earlier one, from the same values: its readers read that
+		   one's result (one group), and it becomes a copy onto itself (below) */
+		if(depth[i] == 0 && !dirty[i] && FpPureInsn(i)) {
+			for(j = i - 1; j >= 0; j--) {
+				if(!same[j] && !dirty[j] && depth[j] == 0 && killAt[j] && FpPureInsn(j) &&
+				   FpSameInsn(j, i, vn, w))
+					break;
+			}
+			if(j >= 0) {
+				for(c = 0; c < 4; c++) {
+					if(in->mask & (1 << c)) {
+						cur[r][c] = defWeb[j * 4 + c];
+						w[cur[r][c]].shared = 1;
+					}
+				}
+				same[i] = 1;
+				for(k = 0; k < in->nsrc; k++)
+					srcWeb[i * 3 + k] = -1;
+				continue;
+			}
+		}
+		kill = in->cond == RSX_FP_COND_TR && depth[i] == 0;
+		if(!kill && in->cond == RSX_FP_COND_TR) {
+			/* in a branch: as good as unconditional if nothing later reads what it overwrites */
+			for(c = 0; c < 4 && (!(in->mask & (1 << c)) || FpOldValueDead(i, r, c)); c++)
+				;
+			kill = c == 4;
+		}
+		killAt[i] = kill;
+		for(c = 0; c < 4; c++) {
+			if(!(in->mask & (1 << c)))
+				continue;
+			if(!kill && cur[r][c] >= 0)
+				w[cur[r][c]].joined = 1;
+			if(kill || cur[r][c] < 0)
+				cur[r][c] = NewWeb(w, &nw, i, kill, c, r);
+			w[cur[r][c]].end = i;
+			if(kill)
+				defWeb[i * 4 + c] = cur[r][c];
+			if(in->prec == 0 && !in->halfOut && !FpTempCopy(in))
+				w[cur[r][c]].hBad = 1;		/* a copy: as its source (CopyPrecision) */
+			if(dstWeb[i] < 0)
+				dstWeb[i] = cur[r][c];
+			else
+				WebUnion(w, dstWeb[i], cur[r][c]);
+		}
+	}
+	CopyPrecision(w, dstWeb, srcWeb);
+	/* an output register holds one group, from its first write to the end of the program; a
+	   reserved register the program never writes is kept for all of it */
+	for(r = 0; r < NREG; r++) {
+		if(!((G.reserved >> r) & 1))
+			continue;
+		for(i = 0, g = -1; i < nw; i++) {
+			if(w[i].reg != r)
+				continue;
+			if(g < 0)
+				g = i;
+			else
+				WebUnion(w, g, i);
+		}
+		if(g < 0)
+			g = NewWeb(w, &nw, 0, 0, 0, r);
+		w[g].end = n;
+	}
+	/* the code as it was, in case the groups do not fit */
+	orig = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
+	origLines = (char **) malloc((G.nlines + 1) * sizeof(char *));
+	memcpy(orig, G.fucode, n * sizeof(RsxFpInsn));
+	memcpy(origLines, G.lines, G.nlines * sizeof(char *));
+	for(i = 0; i < n; i++) {
+		if(!same[i])
+			continue;
+		in = &G.fucode[i];
+		in->op = RSX_FP_MOV;
+		in->nsrc = 1;
+		in->prec = in->sat = in->scale = in->bx2 = 0;
+		memset(&in->src[0], 0, sizeof(in->src[0]));
+		in->src[0].type = RSX_FP_SRC_TEMP;
+		in->src[0].index = in->dst;
+		for(c = 0; c < 4; c++)
+			in->src[0].swz[c] = c;
+	}
+	/* full copies of one input hold the same value: with nothing branching in between and the
+	   first always run before the later (ELSE is no instruction of its own), a later copy's
+	   readers read the first one (one group), and the later copy becomes a copy of its register
+	   onto itself, which RemoveSelfMoves drops */
+	{
+		int *defs = (int *) calloc(nw + 1, sizeof(int));
+
+		for(i = 0; i < n; i++) {
+			if(dstWeb[i] >= 0)
+				defs[WebFind(w, dstWeb[i])]++;
+		}
+		for(i = 0; i < n; i++) {
+			RsxFpInsn *ci = &G.fucode[i];
+
+			if(!InputCopy(ci, dstWeb[i]) || defs[WebFind(w, dstWeb[i])] != 1)
+				continue;
+			for(j = i + 1; j < n && !G.fucode[j].flow && G.fline[j] >= 0 && !FpJoins(j); j++) {
+				RsxFpInsn *cj = &G.fucode[j];
+
+				if(!InputCopy(cj, dstWeb[j]) || cj->input != ci->input || cj->prec != ci->prec ||
+				   defs[WebFind(w, dstWeb[j])] != 1 || WebFind(w, dstWeb[j]) == WebFind(w, dstWeb[i]) ||
+				   !FpDominates(i, j))
+					continue;		/* not one in each arm of an IF (no flow instruction between) */
+				defs[WebFind(w, dstWeb[j])] = 0;
+				WebUnion(w, WebFind(w, dstWeb[i]), WebFind(w, dstWeb[j]));
+				defs[WebFind(w, dstWeb[i])] = 1;
+				dstWeb[j] = -1;
+				killAt[j] = 0;
+				cj->src[0].type = RSX_FP_SRC_TEMP;
+				cj->src[0].index = cj->dst;
+				cj->src[0].half = cj->dstHalf;
+			}
+		}
+		free(defs);
+	}
+	/* an instruction reading no other input reads an input copy's input itself, unless another
+	   write to the copy's register may come first; a copy left without readers goes
+	   (RemoveSelfMoves). Writes in a branch join the copy's group: a reader such a write
+	   always comes before reads that write's value, not the copy. An input with perspective
+	   correction (f[]) stays copied when two or more instructions read the copy: each
+	   instruction reading f[] takes SCT's interpolation in its shader pass, so the reads
+	   would cost passes (the reference compiler reads only g[] in several instructions). */
+	{
+		for(i = 0; i < n; i++) {
+			RsxFpInsn *ci = &G.fucode[i];
+			int left = 0, nreaders = 0;
+
+			if(!InputCopy(ci, dstWeb[i]))
+				continue;
+			g = WebFind(w, dstWeb[i]);
+			for(j = 0; j < n && !ci->noPersp && nreaders < 2; j++) {
+				if(G.fucode[j].flow)
+					continue;
+				for(k = 0; k < G.fucode[j].nsrc; k++) {
+					if(G.fucode[j].src[k].type == RSX_FP_SRC_TEMP && srcWeb[j * 3 + k] >= 0 &&
+					   WebFind(w, srcWeb[j * 3 + k]) == g) {
+						nreaders++;
+						break;
+					}
+				}
+			}
+			if(nreaders > 1)
+				continue;
+			for(j = 0; j < n; j++) {
+				RsxFpInsn *rj = &G.fucode[j];
+				int other = 0, cover = 0, unsure = 0, x, d, used, readers;
+
+				if(rj->flow)
+					continue;
+				for(k = 0, used = 0, readers = 0; k < rj->nsrc; k++) {
+					if(rj->src[k].type == RSX_FP_SRC_TEMP && srcWeb[j * 3 + k] >= 0 &&
+					   WebFind(w, srcWeb[j * 3 + k]) == g) {
+						for(c = 0; c < 4; c++)
+							used |= 1 << rj->src[k].swz[c];
+						readers++;
+						if(!FpSourceMayReadInput(rj->op, k, ci->input))
+							other = 1;
+					}
+					/* any input read already, or the copy read in two sources: the input may be
+					   read in one source only (Legalize) */
+					other |= rj->src[k].type == RSX_FP_SRC_INPUT;
+				}
+				other |= readers > 1;
+				if(!used)
+					continue;
+				/* the group's other writes: one always before j writing all it reads hides the copy;
+				   any other before j, or after j in a loop around both, may reach it */
+				for(d = 0; d < n; d++) {
+					if(d == i || dstWeb[d] < 0 || WebFind(w, dstWeb[d]) != g)
+						continue;
+					if(d < j && G.fucode[d].cond == RSX_FP_COND_TR && !(used & ~G.fucode[d].mask) &&
+					   FpDominates(d, j))
+						cover = 1;
+					else if(d < j || d < i || FpInLoopWith(d, j))
+						unsure = 1;
+				}
+				if(cover && !unsure)
+					continue;
+				for(k = 0; k < rj->nsrc; k++) {
+					if(rj->src[k].type != RSX_FP_SRC_TEMP || srcWeb[j * 3 + k] < 0 ||
+					   WebFind(w, srcWeb[j * 3 + k]) != g)
+						continue;
+					/* a half precision copy only for a reader as coarse, reading it as the same
+					   register */
+					if(other || unsure || cover || rj->src[k].half != ci->dstHalf || j < i ||
+					   (ci->prec && rj->prec < ci->prec)) {
+						left++;
+						continue;
+					}
+					rj->src[k].type = RSX_FP_SRC_INPUT;
+					rj->input = ci->input;
+					rj->noPersp = ci->noPersp;
+					srcWeb[j * 3 + k] = -1;
+				}
+				(void) x;
+			}
+			if(!left && !((G.reserved >> w[g].reg) & 1)) {
+				dstWeb[i] = -1;
+				killAt[i] = 0;
+				ci->src[0].type = RSX_FP_SRC_TEMP;
+				ci->src[0].index = ci->dst;
+				ci->src[0].half = ci->dstHalf;
+				ci->prec = 0;			/* nothing reads it: no rounding to keep */
+			}
+		}
+	}
+	/* a sum ("MAD s1, x, y, s0" each time, s0 read only there) is one group, so the scheduler
+	   may reorder its additions (AccumGroup). The groups are joined after all are checked, so
+	   every check sees the groups as they were. */
+	{
+		int *readers = (int *) calloc(nw + 1, sizeof(int)), *join = (int *) malloc((2 * n + 1) * sizeof(int));
+		int njoin = 0;
+
+		for(i = 0; i < n * 3; i++) {
+			if(srcWeb[i] >= 0)
+				readers[WebFind(w, srcWeb[i])]++;
+		}
+		for(i = 0; i < n; i++) {
+			RsxFpInsn *ai = &G.fucode[i];
+			int acc = ai->op == RSX_FP_MAD ? 2 : ai->op == RSX_FP_ADD ? 1 : -1, sw;
+
+			if(acc == 1 && srcWeb[i * 3] >= 0 && readers[WebFind(w, srcWeb[i * 3])] == 1 &&
+			   !(srcWeb[i * 3 + 1] >= 0 && readers[WebFind(w, srcWeb[i * 3 + 1])] == 1 &&
+				 ai->src[1].index == ai->dst))
+				acc = 0;
+			if(acc < 0 || ai->flow || dstWeb[i] < 0 || srcWeb[i * 3 + acc] < 0 ||
+			   readers[WebFind(w, srcWeb[i * 3 + acc])] != 1 ||
+			   ai->cond != RSX_FP_COND_TR || ai->ccUpdate || ai->sat || ai->scale || ai->bx2 ||
+			   ai->src[acc].type != RSX_FP_SRC_TEMP || ai->src[acc].half != ai->dstHalf || ai->src[acc].neg ||
+			   ai->src[acc].abs || (G.reserved >> ai->dst) & 1 || (G.reserved >> ai->src[acc].index) & 1)
+				continue;
+			for(c = 0; c < 4 && (!(ai->mask & (1 << c)) || ai->src[acc].swz[c] == c); c++)
+				;
+			for(k = 0; c == 4 && k < ai->nsrc; k++) {
+				if(k != acc && ai->src[k].type == RSX_FP_SRC_TEMP && srcWeb[i * 3 + k] >= 0 &&
+				   WebFind(w, srcWeb[i * 3 + k]) == WebFind(w, srcWeb[i * 3 + acc]))
+					c = 0;			/* reads the sum twice */
+			}
+			for(k = 0; c == 4 && k < ai->nsrc; k++) {
+				if(srcWeb[i * 3 + k] >= 0 && WebFind(w, srcWeb[i * 3 + k]) == WebFind(w, dstWeb[i]))
+					c = 0;			/* already one group with an operand (a loop's sum): that is the
+									   sum, and the other operand must stay apart */
+			}
+			sw = srcWeb[i * 3 + acc];
+			if(c == 4 && !(w[WebFind(w, sw)].comps & ~ai->mask) &&
+			   w[WebFind(w, sw)].hBad == w[WebFind(w, dstWeb[i])].hBad) {	/* not an R value into an H sum */
+				join[njoin++] = dstWeb[i];
+				join[njoin++] = sw;
+			}
+		}
+		for(i = 0; i < njoin; i += 2) {
+			if(WebFind(w, join[i]) != WebFind(w, join[i + 1]))
+				WebUnion(w, WebFind(w, join[i]), WebFind(w, join[i + 1]));
+		}
+		free(readers);
+		free(join);
+	}
+	/* a plain copy of a temp in the same components ("MOV R0.xyz, R1.xyz"): the copy and its
+	   source become one group when no component of the two groups holds two values at once,
+	   and the copy becomes a copy of its register onto itself (dropped) */
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *mi = &G.fucode[i];
+		int sg, dg, x, y, conflict = 0;
+
+		if(mi->flow || mi->op != RSX_FP_MOV || mi->nsrc != 1 || mi->cond != RSX_FP_COND_TR || depth[i] ||
+		   mi->sat || mi->scale || mi->bx2 || mi->ccUpdate || mi->prec || same[i] || !killAt[i] ||
+		   mi->dst == RSX_FP_NO_DST || dstWeb[i] < 0 || srcWeb[i * 3] < 0 ||
+		   mi->src[0].type != RSX_FP_SRC_TEMP || mi->src[0].neg || mi->src[0].abs || mi->src[0].half ||
+		   (G.reserved >> mi->dst) & 1 || (G.reserved >> mi->src[0].index) & 1)
+			continue;
+		for(c = 0; c < 4 && (!(mi->mask & (1 << c)) || mi->src[0].swz[c] == c); c++)
+			;
+		sg = WebFind(w, srcWeb[i * 3]);
+		dg = WebFind(w, dstWeb[i]);
+		if(c < 4 || sg == dg || w[sg].hBad != w[dg].hBad)
+			continue;
+		for(x = 0; x < nw && !conflict; x++) {
+			if(WebFind(w, x) != sg)
+				continue;
+			for(y = 0; y < nw && !conflict; y++) {
+				if(WebFind(w, y) == dg && (w[x].comps & w[y].comps) &&
+				   w[x].start < w[y].end && w[y].start < w[x].end)
+					conflict = 1;
+			}
+		}
+		if(!conflict)
+			WebUnion(w, sg, dg);
+	}
+	/* groups: components and precision */
+	for(i = 0; i < nw; i++) {
+		g = WebFind(w, i);
+		if(g == i)
+			continue;
+		w[g].comps |= w[i].comps;
+		w[g].hBad |= w[i].hBad;
+		w[g].shared |= w[i].shared;
+	}
+	CopyPrecision(w, dstWeb, srcWeb);		/* the groups now joined */
+	/* the order before scheduling, in case the groups then do not fit */
+	saved = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
+	savedLines = (char **) malloc((G.nlines + 1) * sizeof(char *));
+	memcpy(saved, G.fucode, n * sizeof(RsxFpInsn));
+	memcpy(savedLines, G.lines, G.nlines * sizeof(char *));
+	/* schedule with each set of rules (FpSchedRule) and colour the results and the order before
+	   scheduling: the units the scheduler counts only estimate the colouring (half registers
+	   pair up, a scalar takes one component of a register), so the order needing fewest
+	   registers is kept; the plain rules' on a tie, the others only if fewer */
+	{
+		int *oDst = (int *) malloc((n + 1) * sizeof(int)), *oSrc = (int *) malloc((n * 3 + 1) * sizeof(int));
+		int *oKill = (int *) malloc((n + 1) * sizeof(int)), *bDst = (int *) malloc((n + 1) * sizeof(int));
+		int *bSrc = (int *) malloc((n * 3 + 1) * sizeof(int)), *bKill = (int *) malloc((n + 1) * sizeof(int));
+		RsxFpInsn *bCode = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
+		char **bLines = (char **) malloc((G.nlines + 1) * sizeof(char *));
+		int cand, regs, bestRegs = -1;
+
+		memcpy(oDst, dstWeb, n * sizeof(int));
+		memcpy(oSrc, srcWeb, n * 3 * sizeof(int));
+		memcpy(oKill, killAt, n * sizeof(int));
+		FpOrderKept = -1;
+		for(cand = 0; cand < 5; cand++)
+			FpOrderCandRegs[cand] = -1;
+		for(cand = 0; cand < 5; cand++) {
+			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3 */
+			if(FpOrderOnly >= 0 && cand != FpOrderOnly)
+				continue;
+			memcpy(G.fucode, saved, n * sizeof(RsxFpInsn));
+			memcpy(G.lines, savedLines, G.nlines * sizeof(char *));
+			memcpy(dstWeb, oDst, n * sizeof(int));
+			memcpy(srcWeb, oSrc, n * 3 * sizeof(int));
+			memcpy(killAt, oKill, n * sizeof(int));
+			if(cand != 1) {
+				FpSchedRule = cand ? cand - 1 : 0;
+				ScheduleFp(w, nw, dstWeb, srcWeb, killAt);
+				FpSchedRule = 0;
+				if(cand >= 2 && FpOrderOnly < 0 && !memcmp(G.fucode, bCode, n * sizeof(RsxFpInsn)))
+					continue;		/* the same order as the best so far */
+			}
+			regs = ColourGroups(w, nw, dstWeb, srcWeb, killAt, order);
+			FpOrderCandRegs[cand] = regs;
+			if(regs >= 0 && (bestRegs < 0 || regs < bestRegs)) {
+				FpOrderKept = cand;
+				FpOrderRegs = regs;
+				bestRegs = regs;
+				memcpy(bCode, G.fucode, n * sizeof(RsxFpInsn));
+				memcpy(bLines, G.lines, G.nlines * sizeof(char *));
+				memcpy(bDst, dstWeb, n * sizeof(int));
+				memcpy(bSrc, srcWeb, n * 3 * sizeof(int));
+				memcpy(bKill, killAt, n * sizeof(int));
+			}
+		}
+		if(bestRegs >= 0) {
+			memcpy(G.fucode, bCode, n * sizeof(RsxFpInsn));
+			memcpy(G.lines, bLines, G.nlines * sizeof(char *));
+			memcpy(dstWeb, bDst, n * sizeof(int));
+			memcpy(srcWeb, bSrc, n * 3 * sizeof(int));
+			memcpy(killAt, bKill, n * sizeof(int));
+			bestRegs = ColourGroups(w, nw, dstWeb, srcWeb, killAt, order);
+		}
+		free(oDst); free(oSrc); free(oKill); free(bDst); free(bSrc); free(bKill); free(bCode); free(bLines);
+		if(bestRegs < 0) {			/* too many values live at once: keep the code as it was */
+			memcpy(G.fucode, orig, n * sizeof(RsxFpInsn));
+			memcpy(G.lines, origLines, G.nlines * sizeof(char *));
+			G.maxTemp = savedMaxTemp;
+			free(w); free(dstWeb); free(srcWeb); free(depth); free(order); free(killAt);
+			free(saved); free(savedLines); free(orig); free(origLines);
+			free(vn); free(defWeb); free(same); free(dirty);
+			return;
+		}
+		G.maxTemp = bestRegs;
+	}
+	/* rewrite the code and the listing */
+	for(i = 0; i < n; i++) {
+		int newDst = -1, dstH = 0, map[NREG], mapH[NREG];
+
+		in = &G.fucode[i];
+		if(in->flow || G.fline[i] < 0)
+			continue;
+		for(r = 0; r < NREG; r++) {
+			map[r] = r;
+			mapH[r] = 0;
+		}
+		for(k = 0; k < in->nsrc; k++) {
+			if(srcWeb[i * 3 + k] >= 0) {
+				FpWeb *o = &w[WebFind(w, srcWeb[i * 3 + k])];
+
+				r = in->src[k].index;
+				map[r] = o->hsel < 0 ? o->color : 2 * o->color + o->hsel;
+				mapH[r] = o->hsel >= 0;
+				in->src[k].index = map[r];
+				in->src[k].half = mapH[r];
+			}
+		}
+		if(dstWeb[i] >= 0) {
+			FpWeb *o = &w[WebFind(w, dstWeb[i])];
+
+			newDst = o->hsel < 0 ? o->color : 2 * o->color + o->hsel;
+			dstH = o->hsel >= 0;
+		}
+		l = G.lines[G.fline[i]];
+		q = buf;
+		/* the destination is the first operand */
+		while(*l && *l != ' ')
+			*q++ = *l++;
+		while(*l == ' ')
+			*q++ = *l++;
+		if(newDst >= 0 && l[0] == 'R' && l[1] >= '0' && l[1] <= '9') {
+			strtol(l + 1, &l, 10);
+			q += sprintf(q, "%c%d", dstH ? 'H' : 'R', newDst);
+		}
+		while(*l && q < buf + sizeof(buf) - 8) {
+			if(l[0] == 'R' && l[1] >= '0' && l[1] <= '9' && !(isalnum((unsigned char) l[-1]) || l[-1] == '_')) {
+				r = (int) strtol(l + 1, &l, 10);
+				q += sprintf(q, "%c%d", r < NREG && mapH[r] ? 'H' : 'R', r < NREG ? map[r] : r);
+			} else {
+				*q++ = *l++;
+			}
+		}
+		*q = '\0';
+		for(k = 0; k < in->nsrc; k++) {
+			char *op = buf, tail[512];
+			int field = 0;
+
+			if(in->src[k].type != RSX_FP_SRC_INPUT)
+				continue;
+			/* source k is the text's operand k + 1: where it still names a register (a source now
+			   reading the input a copy held; the scheduler has moved the instructions since), that
+			   becomes f[name] */
+			while(*op && field < k + 1) {
+				if(*op++ == ',')
+					field++;
+			}
+			while(*op && !(op[0] == 'R' || op[0] == 'H') && *op != ',')
+				op++;
+			if(!(op[0] == 'R' || op[0] == 'H') || !isdigit((unsigned char) op[1]))
+				continue;
+			l = op + 1;
+			while(isdigit((unsigned char) *l))
+				l++;
+			snprintf(tail, sizeof(tail), "%s", l);
+			if(G.fp)
+				snprintf(op, buf + sizeof(buf) - op, "f[%s]%s", FpInputName(in->input), tail);
+			else
+				snprintf(op, buf + sizeof(buf) - op, "v[%d]%s", in->input, tail);
+		}
+		free(G.lines[G.fline[i]]);
+		G.lines[G.fline[i]] = strdup(buf);
+		if(newDst >= 0) {
+			in->dst = newDst;
+			in->dstHalf = dstH;
+		}
+		if(in->op == RSX_FP_MOV && in->prec && srcWeb[i * 3] >= 0 && !in->dstHalf && !in->src[0].half &&
+		   in->src[0].index == in->dst &&
+		   (!w[WebFind(w, srcWeb[i * 3])].hBad || ((G.reserved >> in->dst) & 1)))
+			in->prec = 0;		/* copies a value fp16 holds exactly onto itself, or a result onto
+								   itself in the output register (rounding it is not needed):
+								   RemoveSelfMoves */
+	}
+	free(w); free(dstWeb); free(srcWeb); free(depth); free(order); free(killAt);
+	free(saved); free(savedLines); free(orig); free(origLines);
+	free(vn); free(defWeb); free(same); free(dirty);
+}
+
+/*
+ * Vertex programs: the reordering and register choice of ReallocateTemps, run on a fragment
+ * view of the code (each vertex instruction uses one unit: one op, one destination). Programs
+ * with branches, and instructions using both units, are left as they are. Writes of outputs
+ * and of A0, and reads through A0, keep their order (tag bit 0); the tag's other bits name the
+ * vertex instruction. Copies the pass turned into "MOV R1, R1" go: they include computations
+ * an earlier same one stands in for.
+ */
+static void VpReallocate(void)
+{
+	int n = G.nucode, i, k, c, slot, nk, *slotOf, saveN, saveMax, *saveLine, kept, *lineGone;
+	char *drop;
+	RsxFpInsn *view, *saveCode;
+	RsxVpInsn *old;
+
+	if(n < 2)
+		return;
+	for(i = 0; i < n; i++) {
+		RsxVpInsn *in = &G.ucode[i];
+
+		if(G.uline[i] < 0 || (in->vecOp != RSX_VEC_NOP) == (in->scaOp != RSX_SCA_NOP) ||
+		   in->scaOp == RSX_SCA_BRI || in->scaOp == RSX_SCA_BRB || in->scaOp == RSX_SCA_CAL ||
+		   in->scaOp == RSX_SCA_RET || in->scaOp == RSX_SCA_PUSHA || in->scaOp == RSX_SCA_POPA)
+			return;
+	}
+	view = (RsxFpInsn *) calloc(n + 1, sizeof(RsxFpInsn));
+	slotOf = (int *) malloc((n * 3 + 1) * sizeof(int));
+	for(i = 0; i < n; i++) {
+		RsxVpInsn *in = &G.ucode[i];
+		RsxFpInsn *f = &view[i];
+		const RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+		int slots = RsxVpSlots(in), keep = 0, addr = in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR ||
+																in->vecOp == RSX_VEC_ARA;
+
+		RsxFpInitInsn(f);
+		f->op = in->vecOp == RSX_VEC_MOV ? RSX_FP_MOV : in->vecOp == RSX_VEC_MAD ? RSX_FP_MAD :
+				in->vecOp == RSX_VEC_ADD ? RSX_FP_ADD : RSX_FP_MUL;
+		f->sat = in->sat;
+		f->ccUpdate = in->ccUpdate;
+		f->cond = in->ccTest ? RSX_FP_COND_NE : RSX_FP_COND_TR;
+		memcpy(f->ccSwz, in->ccSwz, 4);
+		f->mask = d->mask;
+		f->dst = !addr && d->temp != RSX_VP_NO_REG ? d->temp : RSX_FP_NO_DST;
+		f->input = -1;
+		keep = addr || d->out != RSX_VP_NO_REG;
+		for(slot = 0, nk = 0; slot < 3; slot++) {
+			const RsxVpSrc *vs = &in->src[slot];
+			RsxFpSrc *fs;
+
+			if(!(slots & (1 << slot)))
+				continue;
+			fs = &f->src[nk];
+			slotOf[i * 3 + nk++] = slot;
+			fs->type = vs->type == RSX_SRC_TEMP ? RSX_FP_SRC_TEMP : vs->type == RSX_SRC_INPUT ? RSX_FP_SRC_INPUT :
+					   RSX_FP_SRC_CONST;
+			fs->index = vs->type == RSX_SRC_TEMP ? vs->index : 0;
+			memcpy(fs->swz, vs->swz, 4);
+			fs->neg = vs->neg;
+			fs->abs = vs->abs;
+			if(vs->type == RSX_SRC_INPUT)
+				f->input = vs->index;
+			if(vs->type == RSX_SRC_CONST && vs->rel)
+				keep = 1;
+		}
+		f->nsrc = nk;
+		f->tag = (i << 1) | keep;
+	}
+	/* run the pass on the view */
+	saveCode = G.fucode;
+	saveN = G.nfucode;
+	saveMax = G.maxfucode;
+	saveLine = G.fline;
+	G.fucode = view;
+	G.nfucode = n;
+	G.maxfucode = n + 1;
+	G.fline = (int *) malloc((n + 1) * sizeof(int));
+	memcpy(G.fline, G.uline, n * sizeof(int));
+	ReallocateTemps();
+	/* back to vertex instructions, in the new order and registers */
+	old = (RsxVpInsn *) malloc(n * sizeof(RsxVpInsn));
+	memcpy(old, G.ucode, n * sizeof(RsxVpInsn));
+	drop = (char *) calloc(n + 1, 1);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *f = &G.fucode[i];
+		int o = f->tag >> 1;
+		RsxVpInsn *in = &G.ucode[i];
+		RsxVpDst *d;
+
+		*in = old[o];
+		/* a copy onto itself: an input copy another one stands in for, or a computation an
+		   earlier one's result stands in for */
+		if(f->op == RSX_FP_MOV && f->nsrc == 1 && f->dst != RSX_FP_NO_DST && f->src[0].type == RSX_FP_SRC_TEMP &&
+		   f->src[0].index == f->dst && !f->src[0].neg && !f->src[0].abs && !(f->tag & 1) && !f->sat &&
+		   !f->ccUpdate && f->cond == RSX_FP_COND_TR) {
+			for(c = 0; c < 4 && (!(f->mask & (1 << c)) || f->src[0].swz[c] == c); c++)
+				;
+			if(c == 4) {
+				drop[i] = 1;
+				continue;
+			}
+		}
+		d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+		if(f->dst != RSX_FP_NO_DST && d->temp != RSX_VP_NO_REG)
+			d->temp = f->dst;
+		for(k = 0; k < f->nsrc; k++) {
+			RsxVpSrc *vs = &in->src[slotOf[o * 3 + k]];
+
+			if(f->src[k].type == RSX_FP_SRC_TEMP) {
+				vs->type = RSX_SRC_TEMP;
+				vs->index = f->src[k].index;
+			} else if(f->src[k].type == RSX_FP_SRC_INPUT && vs->type == RSX_SRC_TEMP) {
+				vs->type = RSX_SRC_INPUT;
+				vs->index = f->input;
+			}
+		}
+	}
+	free(G.fline);
+	G.fucode = saveCode;
+	G.nfucode = saveN;
+	G.maxfucode = saveMax;
+	G.fline = saveLine;
+	/* the copies onto themselves go */
+	lineGone = (int *) calloc(G.nlines + 1, sizeof(int));
+	for(i = 0, kept = 0; i < n; i++) {
+		if(drop[i]) {
+			lineGone[G.uline[i]] = 1;
+			G.ninsns--;
+			continue;
+		}
+		G.uline[kept] = G.uline[i];
+		G.ucode[kept++] = G.ucode[i];
+	}
+	G.nucode = kept;
+	{
+		int l, nl = 0, *newLine = (int *) malloc((G.nlines + 1) * sizeof(int));
+
+		for(l = 0; l < G.nlines; l++) {
+			newLine[l] = nl;
+			if(lineGone[l])
+				free(G.lines[l]);
+			else
+				G.lines[nl++] = G.lines[l];
+		}
+		for(i = 0; i < G.nucode; i++)
+			G.uline[i] = newLine[G.uline[i]];
+		G.nlines = nl;
+		free(newLine);
+	}
+	free(lineGone);
+	free(drop);
+	free(old);
+	free(view);
+	free(slotOf);
+}
+
+/* Fragment programs: drops the MOVs reallocation left copying a register onto itself (the
+   final "MOV o[COLR], R1" once the result is computed in R0). */
+/* The register a destination or temp source is in: H registers are halves of R ones. */
+static int FpRegOf(int index, int half)
+{
+	return half ? index >> 1 : index;
+}
+
+/*
+ * Is instruction j the same dot product as i (the one before it) into other elements of the
+ * same register, "DP2 R1.x, a, b; DP2 R1.y, a, b" (mul() of a matrix with equal rows)? i then
+ * writes them all.
+ */
+static int FpDotTwin(int i, int j)
+{
+	RsxFpInsn *a = &G.fucode[i], *b = &G.fucode[j];
+	int k, c;
+
+	if(a->flow || b->flow || a->op != b->op || (a->op != RSX_FP_DP2 && a->op != RSX_FP_DP3 && a->op != RSX_FP_DP4) ||
+	   a->dst == RSX_FP_NO_DST || a->dst != b->dst || a->dstHalf != b->dstHalf || (a->mask & b->mask) ||
+	   a->cond != RSX_FP_COND_TR || b->cond != RSX_FP_COND_TR || a->ccUpdate || b->ccUpdate ||
+	   a->prec != b->prec || a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2 ||
+	   a->nsrc != b->nsrc || G.fline[i] < 0 || G.fline[j] < 0)
+		return 0;
+	for(k = 0; k < a->nsrc; k++) {
+		const RsxFpSrc *s = &a->src[k], *t = &b->src[k];
+
+		if(s->type != t->type || s->neg != t->neg || s->abs != t->abs || memcmp(s->swz, t->swz, 4))
+			return 0;
+		if(s->type == RSX_FP_SRC_TEMP && (s->index != t->index || s->half != t->half ||
+										  FpRegOf(t->index, t->half) == FpRegOf(a->dst, a->dstHalf)))
+			return 0;			/* i writes what j reads */
+		if(s->type == RSX_FP_SRC_INPUT && (a->input != b->input || a->noPersp != b->noPersp))
+			return 0;
+		if(s->type == RSX_FP_SRC_CONST && (a->constParam != b->constParam ||
+										   memcmp(a->constVal, b->constVal, sizeof(a->constVal))))
+			return 0;
+	}
+	for(c = 0; c < G.nfucode; c++) {
+		if(G.fucode[c].flow && (G.fucode[c].elseTarget == j || G.fucode[c].endTarget == j))
+			return 0;			/* a branch lands on j */
+	}
+	return 1;
+}
+
+/* The listing line of instruction i, its destination now writing mask. */
+static void FpSetLineMask(int i, int mask)
+{
+	char *line = G.lines[G.fline[i]], *comma, *dot, buf[256];
+	int c, n;
+
+	if(!(comma = strchr(line, ',')))
+		return;
+	for(dot = comma; dot > line && dot[-1] != '.' && dot[-1] != ' ' && dot[-1] != ']'; dot--)
+		;
+	if(dot == line || dot[-1] != '.')
+		dot = comma;			/* no mask written: all elements */
+	else
+		dot--;
+	n = snprintf(buf, sizeof(buf), "%.*s", (int) (dot - line), line);
+	if(mask != 15) {
+		buf[n++] = '.';
+		for(c = 0; c < 4; c++) {
+			if(mask & (1 << c))
+				buf[n++] = "xyzw"[c];
+		}
+	}
+	snprintf(buf + n, sizeof(buf) - n, "%s", comma);
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/*
+ * Is instruction i a MOV of literal zeros to components of a temp that nothing before it wrote,
+ * outside a loop? Temps start out zero: the reference compiler leaves such writes out ("float n
+ * = 0" before a loop counting in n), and so do we.
+ */
+static int FpZeroInit(int i, const int *written, const char *inLoop)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int c;
+
+	if(in->flow || in->op != RSX_FP_MOV || in->nsrc != 1 || in->ccUpdate || in->dst == RSX_FP_NO_DST ||
+	   inLoop[i] || G.fline[i] < 0 || in->src[0].type != RSX_FP_SRC_CONST || in->constParam >= 0 ||
+	   (written[FpRegOf(in->dst, in->dstHalf)] & (in->dstHalf ? 15 : in->mask)))
+		return 0;			/* H2n is Rn.xy, H2n+1 Rn.zw: for a half, all of Rn */
+	for(c = 0; c < 4; c++) {
+		if((in->mask & (1 << c)) && in->constVal[in->src[0].swz[c]] != 0.0f)
+			return 0;
+	}
+	return 1;
+}
+
+static void RemoveFpInsns(const char *gone);
+
+static void RemoveSelfMoves(void)
+{
+	RsxFpInsn *in;
+	int i, j, c, n = G.nfucode, kept = 0;
+	int written[MAX_TEMPS];
+	char *gone, *inLoop;
+
+	gone = (char *) calloc(n + 1, 1);
+	inLoop = (char *) calloc(n + 1, 1);
+	memset(written, 0, sizeof(written));
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
+			for(j = i + 1; j < in->endTarget && j < n; j++)
+				inLoop[j] = 1;
+		}
+	}
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(gone[i])
+			continue;
+		if(FpZeroInit(i, written, inLoop)) {
+			gone[i] = 1;
+			continue;
+		}
+		if(!in->flow && in->dst != RSX_FP_NO_DST && FpRegOf(in->dst, in->dstHalf) < MAX_TEMPS)
+			written[FpRegOf(in->dst, in->dstHalf)] |= in->dstHalf ? 15 : in->mask;
+		/* "DP2 R1.x, a, b; DP2 R1.y, a, b": "DP2 R1.xy, a, b" */
+		for(j = i + 1; j < n && FpDotTwin(i, j); j++) {
+			in->mask |= G.fucode[j].mask;
+			FpSetLineMask(i, in->mask);
+			gone[j] = 1;
+		}
+		if(!in->flow && in->op == RSX_FP_MOV && in->nsrc == 1 && !in->sat && !in->scale && !in->bx2 &&
+		   !in->ccUpdate && in->cond == RSX_FP_COND_TR && in->dst != RSX_FP_NO_DST && G.fline[i] >= 0 &&
+		   in->src[0].type == RSX_FP_SRC_TEMP && in->src[0].index == in->dst &&
+		   in->src[0].half == in->dstHalf && !in->src[0].neg && !in->src[0].abs &&
+		   (in->prec == 0 || in->dstHalf)) {
+			for(c = 0; c < 4 && (!(in->mask & (1 << c)) || in->src[0].swz[c] == c); c++)
+				;
+			if(c == 4) {
+				gone[i] = 1;
+				continue;
+			}
+		}
+		kept++;
+	}
+	free(inLoop);
+	if(kept < n)
+		RemoveFpInsns(gone);
+	free(gone);
+}
+
+/* Fragment programs: does instruction i read element c of R register r (or an H register in it)? */
+static int FpReadsReg(int i, int r, int c)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, p;
+
+	if(in->flow)
+		return 0;
+	for(k = 0; k < in->nsrc; k++) {
+		const RsxFpSrc *s = &in->src[k];
+
+		if(s->type != RSX_FP_SRC_TEMP)
+			continue;
+		if(s->half && s->index >> 1 == r)
+			return 1;
+		for(p = 0; p < 4 && !s->half && s->index == r; p++)
+			if(s->swz[p] == c)
+				return 1;
+	}
+	return 0;
+}
+
+/* Fragment programs: does instruction i write element c of R register r (or an H register in it)? */
+static int FpWritesReg(int i, int r, int c)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+
+	return !in->flow && in->op != RSX_FP_KIL && in->dst != RSX_FP_NO_DST && FpRegOf(in->dst, in->dstHalf) == r &&
+		   (in->dstHalf || (in->mask >> c) & 1);
+}
+
+/* Fragment programs: does instruction i test the condition register (and with all it tests,
+   element c alone, NE or EQ)? 1: so; 2: it tests something else; 0: it tests nothing. */
+static int FpTestsCC(int i, int c)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k;
+
+	if(in->cond == RSX_FP_COND_TR)
+		return 0;
+	if(in->cond != RSX_FP_COND_NE && in->cond != RSX_FP_COND_EQ)
+		return 2;
+	for(k = 0; k < 4; k++)
+		if((in->flow || in->op == RSX_FP_KIL || (in->mask >> k) & 1) && in->ccSwz[k] != c)
+			return 2;
+	return 1;
+}
+
+/* Fragment programs: replaces the condition test of instruction i's listing line ("NE.x") by
+   cond on element c. Returns 0 where the line has no such test. */
+static int FpSetLineCond(int i, int cond, int c, int dry)
+{
+	char *line = G.lines[G.fline[i]], *t, buf[256];
+	const char *old = CondName(G.fucode[i].cond);
+	int n;
+
+	for(t = line; (t = strstr(t, old)); t++) {
+		if(t[2] != '.' || !strchr("xyzw", t[3]) || (t > line && isalnum((unsigned char) t[-1])))
+			continue;
+		for(n = 3; t[n] && strchr("xyzw", t[n]); n++)
+			;
+		if(dry)
+			return 1;
+		snprintf(buf, sizeof(buf), "%.*s%s.%c%s", (int) (t - line), line, CondName(cond), "xyzw"[c], t + n);
+		free(G.lines[G.fline[i]]);
+		G.lines[G.fline[i]] = strdup(buf);
+		return 1;
+	}
+	return 0;
+}
+
+/* Fragment programs: is element c of R register r, as it stands after instruction from - 1, read
+   nowhere after (skip aside) before it is written again? Not where it is read on another path. */
+static int FpDeadAfter(int from, int r, int c, int skip, const char *gone, const int *loopEnd)
+{
+	int t, k;
+
+	for(t = from; t < G.nfucode; t++) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(gone[t] || t == skip)
+			continue;
+		if(t == loopEnd[from - 1] || FpReadsReg(t, r, c) || (q->flow && (q->op == RSX_FP_RET || q->op == RSX_FP_CAL)))
+			return 0;
+		if(FpWritesReg(t, r, c) && !q->dstHalf && q->cond == RSX_FP_COND_TR) {
+			for(k = from; k < t && !G.fucode[k].flow; k++)
+				;
+			if(k == t)
+				return 1;		/* overwritten in the same straight run */
+		}
+	}
+	return !((G.reserved >> r) & 1);
+}
+
+/* Fragment programs: may the instruction before from set element k of the condition register
+   for the tests test[0..ntest-1]? Nothing else after it, on any path out of its flow but a
+   loop's way back, reads that element before it is set again. */
+static int FpCCFree(int from, int k, int skip, const int *test, int ntest, const char *gone, const int *loopEnd)
+{
+	int t, i, depth = 0, ends[64];
+
+	for(t = from; t < G.nfucode; t++) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		while(depth && ends[depth - 1] <= t)
+			depth--;
+		if(t == loopEnd[from - 1] || (q->flow && (q->op == RSX_FP_RET || q->op == RSX_FP_CAL || q->op == RSX_FP_BRK)))
+			return 0;
+		if(gone[t] || t == skip)
+			continue;
+		for(i = 0; i < ntest && test[i] != t; i++)
+			;
+		if(i == ntest && q->cond != RSX_FP_COND_TR) {
+			for(i = 0; i < 4; i++)
+				if((q->flow || q->op == RSX_FP_KIL || (q->mask >> i) & 1) && q->ccSwz[i] == k)
+					return 0;
+		}
+		if(q->flow && q->op == RSX_FP_IFE && depth < 64)
+			ends[depth++] = q->endTarget;
+		if(!q->flow && q->op != RSX_FP_KIL && q->ccUpdate && (q->mask >> k) & 1 && q->cond == RSX_FP_COND_TR && !depth)
+			return 1;
+	}
+	return 1;
+}
+
+/* Fragment programs: makes the instruction of a listing line write the condition register
+   elements mask alone ("DP2C R4.x, ..." to "DP2C RC.y, ..."), keeping a condition test. */
+static void FpSetLineCCMask(int l, int mask)
+{
+	char *line = G.lines[l], *a, *b, *paren, buf[256], m[6];
+	int c, k = 0;
+
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	if(!(b = strchr(a, ',')))
+		return;
+	if((paren = strchr(a, '(')) && paren < b)
+		b = paren;
+	m[k++] = '.';
+	for(c = 0; c < 4; c++)
+		if((mask >> c) & 1)
+			m[k++] = "xyzw"[c];
+	m[k] = '\0';
+	snprintf(buf, sizeof(buf), "%.*sRC%s%s", (int) (a - line), line, mask == 15 ? "" : m, b);
+	free(G.lines[l]);
+	G.lines[l] = strdup(buf);
+}
+
+static void FpSetLineCCDst(int l, int c)
+{
+	FpSetLineCCMask(l, 1 << c);
+}
+
+/* Fragment programs: makes the instruction of a listing line one that leaves the condition
+   register alone ("SGEC" to "SGE"). */
+static void FpClearLineCC(int l)
+{
+	char *line = G.lines[l], *sp, buf[256];
+
+	if(!(sp = strchr(line, ' ')))
+		return;
+	if(sp - line > 5 && !strncmp(sp - 4, "_SAT", 4))
+		sp -= 4;
+	if(sp[-1] != 'C')
+		return;
+	snprintf(buf, sizeof(buf), "%.*s%s", (int) (sp - 1 - line), line, sp);
+	if((sp = strchr(buf, ' ')) && sp - buf < 8 && strlen(buf) < sizeof(buf) - 1)
+		memmove(sp + 1, sp, strlen(sp) + 1);		/* the operands stay in their column */
+	free(G.lines[l]);
+	G.lines[l] = strdup(buf);
+}
+
+/*
+ * Fragment programs: "DP2 R4.x, a, b; SLTC R0.x, 0, R4.x; ADD R1(NE.x), ..." becomes
+ * "DP2C R4.x, a, b; ADD R1(GT.x), ...", as the reference compiler writes it. An if statement
+ * made into conditional writes keeps its condition in a temporary (FlattenIfStatements), which
+ * the condition register then takes from the comparison; where the comparison is with zero and
+ * only the condition register used its result, the instruction computing the other side sets
+ * the condition register instead, tested the way the comparison tested it. That instruction
+ * writes that element alone, and nothing in between touches the condition register or the
+ * value; the tests that follow, up to where the element is set again, test it alone.
+ */
+static void FoldZeroComparesFp(void)
+{
+	static const int condOf[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+								  RSX_FP_COND_LT, RSX_FP_COND_GE, RSX_FP_COND_LE, RSX_FP_COND_GT,
+								  RSX_FP_COND_NE, RSX_FP_COND_EQ };
+	int n = G.nfucode, i, j, t, k, e, c, x, z, cond, depth, ok, any = 0, cc, lastCC = -1;
+	int *loopEnd, *bound, *ifEnd, *test, ntest;
+	char *gone;
+
+	gone = (char *) calloc(n + 1, 1);
+	loopEnd = (int *) malloc((n + 1) * sizeof(int));	/* the end of the innermost loop around i, or n */
+	bound = (int *) malloc((n + 1) * sizeof(int));	/* where the flow around i first joins other paths */
+	ifEnd = (int *) malloc((n + 1) * sizeof(int));
+	test = (int *) malloc((n + 1) * sizeof(int));
+	for(i = 0; i < n; i++)
+		loopEnd[i] = bound[i] = n;
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
+			for(j = i + 1; j < in->endTarget && j < n; j++) {
+				loopEnd[j] = in->endTarget;
+				if(in->endTarget < bound[j])
+					bound[j] = in->endTarget;
+			}
+		}
+		if(in->flow && in->op == RSX_FP_IFE) {
+			int mid = in->elseTarget >= 0 && in->elseTarget < in->endTarget ? in->elseTarget : in->endTarget;
+
+			for(j = i + 1; j < in->endTarget && j < n; j++) {
+				int b = j < mid ? mid : in->endTarget;
+
+				if(b < bound[j])
+					bound[j] = b;
+			}
+		}
+	}
+	for(i = 1; i < n; i++) {
+		RsxFpInsn *s = &G.fucode[i], *p;
+
+		if(s->flow || s->op < RSX_FP_SLT || s->op > RSX_FP_SEQ || !s->ccUpdate || s->cond != RSX_FP_COND_TR ||
+		   s->dst == RSX_FP_NO_DST || s->dstHalf || s->sat || s->scale || s->prec || s->nsrc != 2 ||
+		   G.fline[i] < 0 || (s->mask & (s->mask - 1)))
+			continue;
+		for(e = 0; !((s->mask >> e) & 1); e++)
+			;
+		/* one side the literal zero, the other an element of an R register */
+		for(z = 0; z < 2; z++) {
+			const RsxFpSrc *a = &s->src[z], *b = &s->src[1 - z];
+
+			if(a->type == RSX_FP_SRC_CONST && s->constParam < 0 && s->constVal[a->swz[e]] == 0.0f &&
+			   b->type == RSX_FP_SRC_TEMP && !b->half && !b->neg && !b->abs)
+				break;
+		}
+		if(z == 2)
+			continue;
+		x = s->src[1 - z].index;
+		c = s->src[1 - z].swz[e];
+		cond = condOf[s->op];
+		if(!z)
+			cond = cond == RSX_FP_COND_LT ? RSX_FP_COND_GT : cond == RSX_FP_COND_GT ? RSX_FP_COND_LT :
+				   cond == RSX_FP_COND_LE ? RSX_FP_COND_GE : cond == RSX_FP_COND_GE ? RSX_FP_COND_LE : cond;
+		/* the instruction that computed it, just before as far as the value and CC go */
+		for(j = i - 1; j >= 0; j--) {
+			const RsxFpInsn *q = &G.fucode[j];
+
+			if(gone[j])
+				continue;
+			if(q->flow || G.fline[j] < 0 || q->cond != RSX_FP_COND_TR || q->ccUpdate || FpWritesReg(j, x, c))
+				break;
+		}
+		if(j < 0 || !FpWritesReg(j, x, c))
+			continue;
+		p = &G.fucode[j];
+		if(p->dstHalf || p->dst != x || p->mask != 1 << c || p->ccUpdate || p->cond != RSX_FP_COND_TR ||
+		   p->op == RSX_FP_KIL || p->op == RSX_FP_TEX || p->op == RSX_FP_TXP || p->op == RSX_FP_TXL ||
+		   p->op == RSX_FP_TXB || p->op == RSX_FP_TXD || loopEnd[j] != loopEnd[i])
+			continue;
+		/* the tests of element e that follow, up to where it is set again */
+		ok = 1;
+		ntest = 0;
+		depth = 0;
+		for(t = i + 1; t < n && ok; t++) {
+			const RsxFpInsn *q = &G.fucode[t];
+
+			while(depth && ifEnd[depth - 1] <= t)
+				depth--;
+			if(t >= bound[i] || (q->flow && (q->op == RSX_FP_RET || q->op == RSX_FP_CAL || q->op == RSX_FP_BRK))) {
+				ok = 0;
+				break;
+			}
+			if(gone[t])
+				continue;
+			k = FpTestsCC(t, e);
+			if(k == 2 || (k == 1 && (G.fline[t] < 0 || !FpSetLineCond(t, 0, 0, 1))))
+				ok = 0;
+			else if(k == 1)
+				test[ntest++] = t;
+			if(q->flow && q->op == RSX_FP_IFE)
+				ifEnd[depth++] = q->endTarget;
+			if(!q->flow && q->ccUpdate && (q->mask >> e) & 1 && q->cond == RSX_FP_COND_TR && !depth)
+				break;
+		}
+		if(!ok)
+			continue;
+		/* the comparison's own result: unused */
+		if(!FpDeadAfter(i + 1, s->dst, e, -1, gone, loopEnd))
+			continue;
+		/* the element of the condition register: where the computed value is not needed but for
+		   the comparison, the instruction sets the condition register alone, in an element the
+		   last fold did not take (iterations of a loop then overlap, as the reference compiler
+		   has them), else in the element it writes */
+		cc = -1;
+		if(FpDeadAfter(j + 1, x, c, i, gone, loopEnd)) {
+			for(k = 0; k < 5 && cc < 0; k++) {
+				int kk = k < 4 ? k : lastCC;
+
+				if(kk >= 0 && (k == 4 || kk != lastCC) && FpCCFree(j + 1, kk, i, test, ntest, gone, loopEnd))
+					cc = kk;
+			}
+		}
+		if(cc >= 0) {
+			p->dst = RSX_FP_NO_DST;
+			p->mask = 1 << cc;
+			FpSetLineCCDst(G.fline[j], cc);
+		} else if(FpCCFree(j + 1, c, i, test, ntest, gone, loopEnd)) {
+			cc = c;
+		} else {
+			continue;
+		}
+		/* fold */
+		lastCC = cc;
+		SetLineCC(G.fline[j]);
+		p->ccUpdate = 1;
+		for(k = 0; k < ntest; k++) {
+			RsxFpInsn *q = &G.fucode[test[k]];
+			int nc = q->cond == RSX_FP_COND_NE ? cond : InverseCond(cond);
+
+			FpSetLineCond(test[k], nc, cc, 0);
+			q->cond = nc;
+			for(t = 0; t < 4; t++)
+				q->ccSwz[t] = (unsigned char) cc;
+		}
+		gone[i] = 1;
+		any = 1;
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(gone);
+	free(loopEnd);
+	free(bound);
+	free(ifEnd);
+	free(test);
+}
+
+/*
+ * Fragment program liveness, per element of each R register (bit r * 4 + c of FP_LIVE_WORDS words;
+ * an H register counts as the elements of the R register it is half of) and of the condition
+ * register (bits FP_LIVE_CC + c). live[i * FP_LIVE_WORDS ..] receives what is live where
+ * instruction i begins. Flow is structured: an IFE's then part runs from it to its
+ * elseTarget and then on at its endTarget, a loop's body goes back to its start, a BRK leaves the
+ * loop around it, a RET the program; the output registers are live where it ends.
+ */
+#define FP_LIVE_REGS	RSX_FP_MAX_TEMPS
+#define FP_LIVE_CC		(FP_LIVE_REGS * 4)
+#define FP_LIVE_WORDS	((FP_LIVE_CC + 4 + 63) / 64)
+
+/* the scheduler's register count is the hardware's, and fits its 64-bit register masks */
+typedef char FpSchedNregsCheck[RSX_FP_SCHED_NREGS == RSX_FP_MAX_TEMPS && RSX_FP_MAX_TEMPS <= 64 ? 1 : -1];
+#define FP_LIVE_BIT(set, b)	(((set)[(b) >> 6] >> ((b) & 63)) & 1)
+#define FP_LIVE_ADD(set, b)	((set)[(b) >> 6] |= 1ull << ((b) & 63))
+
+/* FpUsefulLiveness: the elements of each instruction's result (bits of its write mask) found
+   needed so far; its reads count for those alone (NULL: all of them). */
+static const int *fpUseful;
+
+static void FpLiveSets(int i, unsigned long long *use, unsigned long long *def)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, p, c, r, m = in->mask;
+
+	memset(use, 0, FP_LIVE_WORDS * sizeof(*use));
+	memset(def, 0, FP_LIVE_WORDS * sizeof(*def));
+	if(fpUseful && !in->flow && !in->ccUpdate && in->op != RSX_FP_KIL)
+		m &= fpUseful[i];
+	if(in->cond != RSX_FP_COND_TR)		/* the condition register elements it tests */
+		for(c = 0; c < 4; c++)
+			if(in->flow || in->op == RSX_FP_KIL || (m >> c) & 1)
+				FP_LIVE_ADD(use, FP_LIVE_CC + in->ccSwz[c]);
+	if(in->flow)
+		return;
+	if(in->ccUpdate && in->op != RSX_FP_KIL)
+		for(c = 0; c < 4; c++)
+			if((in->mask >> c) & 1) {
+				if(in->cond != RSX_FP_COND_TR)
+					FP_LIVE_ADD(use, FP_LIVE_CC + c);
+				else
+					FP_LIVE_ADD(def, FP_LIVE_CC + c);
+			}
+	for(k = 0; k < in->nsrc; k++) {
+		const RsxFpSrc *s = &in->src[k];
+		int pos = m ? RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : m) : 0;
+
+		if(s->type != RSX_FP_SRC_TEMP)
+			continue;
+		r = FpRegOf(s->index, s->half);
+		for(p = 0; p < 4 && r < FP_LIVE_REGS; p++) {
+			if(!((pos >> p) & 1))
+				continue;
+			c = s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p];
+			FP_LIVE_ADD(use, r * 4 + c);
+		}
+	}
+	if(in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST || (r = FpRegOf(in->dst, in->dstHalf)) >= FP_LIVE_REGS)
+		return;
+	for(c = 0; c < 4; c++) {
+		int e = in->dstHalf ? (in->dst & 1) * 2 + (c >> 1) : c;
+
+		if(!((in->mask >> c) & 1))
+			continue;
+		if(in->cond != RSX_FP_COND_TR || in->dstHalf) {
+			if((m >> c) & 1)
+				FP_LIVE_ADD(use, r * 4 + e);	/* keeps what it does not write */
+		} else
+			FP_LIVE_ADD(def, r * 4 + e);
+	}
+}
+
+static void FpLiveness(unsigned long long *live, unsigned long long *liveOut)
+{
+	int n = G.nfucode, i, j, w, changed, nsucc, succ[4];
+	unsigned long long use[FP_LIVE_WORDS], def[FP_LIVE_WORDS], out[FP_LIVE_WORDS], exitLive[FP_LIVE_WORDS];
+	int *loopOf = (int *) malloc((n + 1) * sizeof(int));	/* the innermost loop instruction around i */
+	int *nextOf = (int *) malloc((n + 1) * sizeof(int));	/* where i goes on without a jump */
+
+	memset(exitLive, 0, sizeof(exitLive));
+	for(i = 0; i < FP_LIVE_REGS && i < 32; i++)
+		if((G.reserved >> i) & 1)
+			exitLive[(i * 4) >> 6] |= 15ull << ((i * 4) & 63);	/* (never across a word) */
+	for(i = 0; i < n; i++) {
+		loopOf[i] = -1;
+		nextOf[i] = i + 1;
+	}
+	/* the end of a then part goes on past the else part (and past an outer one it ends too) */
+	do {
+		changed = 0;
+		for(i = 0; i < n; i++) {
+			const RsxFpInsn *f = &G.fucode[i];
+
+			if(!f->flow || f->op != RSX_FP_IFE || f->elseTarget >= f->endTarget || f->elseTarget <= i + 1)
+				continue;
+			for(j = i + 1; j < f->elseTarget; j++) {
+				if(nextOf[j] == f->elseTarget) {
+					nextOf[j] = f->endTarget;
+					changed = 1;
+				}
+			}
+		}
+	} while(changed);
+	for(i = 0; i < n; i++)
+		if(G.fucode[i].flow && (G.fucode[i].op == RSX_FP_LOOP || G.fucode[i].op == RSX_FP_REP))
+			for(j = i + 1; j < G.fucode[i].endTarget && j < n; j++)
+				loopOf[j] = i;
+	memset(live, 0, (size_t) n * FP_LIVE_WORDS * sizeof(*live));
+	do {
+		changed = 0;
+		for(i = n - 1; i >= 0; i--) {
+			const RsxFpInsn *in = &G.fucode[i];
+			int next = nextOf[i], a;
+
+			/* where it goes on; the end of a loop's body goes back to its start as well */
+			nsucc = 0;
+			if(in->flow && in->op == RSX_FP_BRK) {
+				if(loopOf[i] >= 0)
+					succ[nsucc++] = G.fucode[loopOf[i]].endTarget;
+				if(in->cond == RSX_FP_COND_TR)
+					next = -1;
+			} else if(in->flow && in->op == RSX_FP_RET) {
+				succ[nsucc++] = n;
+				if(in->cond == RSX_FP_COND_TR)
+					next = -1;
+			} else if(in->flow && in->op == RSX_FP_IFE) {
+				succ[nsucc++] = in->elseTarget;
+			} else if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
+				succ[nsucc++] = in->endTarget;
+			}
+			for(a = loopOf[i]; next >= 0 && a >= 0; a = loopOf[a])
+				if(next == G.fucode[a].endTarget)
+					succ[nsucc++] = a + 1;		/* back to the body's start */
+			if(next >= 0)
+				succ[nsucc++] = next;
+			memset(out, 0, sizeof(out));
+			for(j = 0; j < nsucc; j++)
+				for(w = 0; w < FP_LIVE_WORDS; w++)
+					out[w] |= succ[j] >= n || succ[j] < 0 ? exitLive[w] : live[succ[j] * FP_LIVE_WORDS + w];
+			FpLiveSets(i, use, def);
+			if(liveOut)
+				memcpy(liveOut + i * FP_LIVE_WORDS, out, sizeof(out));
+			for(w = 0; w < FP_LIVE_WORDS; w++) {
+				unsigned long long v = use[w] | (out[w] & ~def[w]);
+
+				if(v != live[i * FP_LIVE_WORDS + w]) {
+					live[i * FP_LIVE_WORDS + w] = v;
+					changed = 1;
+				}
+			}
+		}
+	} while(changed);
+	free(loopOf);
+	free(nextOf);
+}
+
+/*
+ * FpLiveness without the values only their own computation reads ("s = s * 1.5 + 0.25" in a loop
+ * whose s.w nothing else reads): an instruction's reads count only for the elements of its result
+ * something counted reads, starting from none (outputs, kills, flow and the condition register
+ * count from the start), until that settles.
+ */
+static void FpUsefulLiveness(unsigned long long *live, unsigned long long *liveOut)
+{
+	int n = G.nfucode, i, c, r, changed;
+	int *useful = (int *) calloc(n + 1, sizeof(int));
+
+	fpUseful = useful;
+	do {
+		changed = 0;
+		FpLiveness(live, liveOut);
+		for(i = 0; i < n; i++) {
+			const RsxFpInsn *in = &G.fucode[i];
+			const unsigned long long *out = liveOut + (size_t) i * FP_LIVE_WORDS;
+			int u = 0;
+
+			if(in->flow || in->dst == RSX_FP_NO_DST || (r = FpRegOf(in->dst, in->dstHalf)) >= FP_LIVE_REGS)
+				continue;
+			for(c = 0; c < 4; c++)
+				if(((in->mask >> c) & 1) && FP_LIVE_BIT(out, r * 4 + (in->dstHalf ? (in->dst & 1) * 2 + (c >> 1) : c)))
+					u |= 1 << c;
+			if(u & ~useful[i]) {
+				useful[i] |= u;
+				changed = 1;
+			}
+		}
+	} while(changed);
+	fpUseful = NULL;
+	free(useful);
+}
+
+/* Fragment programs: replaces source k of instruction i's listing line. */
+static void FpSetLineSrc(int i, int k)
+{
+	const RsxFpSrc *s = &G.fucode[i].src[k];
+	char *line = G.lines[G.fline[i]], *a, *b, buf[256], name[16], swz[8];
+	int t;
+
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	for(t = 0; t <= k; t++) {		/* past the destination and the sources before */
+		if(!(a = strstr(a, ", ")))
+			return;
+		a += 2;
+	}
+	for(b = a; *b && *b != ',' && *b != ';'; b++)
+		;
+	snprintf(name, sizeof(name), "%c%d", s->half ? 'H' : 'R', s->index);
+	SwizzleText(swz, s->swz);
+	if(s->abs)
+		snprintf(buf, sizeof(buf), "%.*s%s|%s%s|%s", (int) (a - line), line, s->neg ? "-" : "", name, swz, b);
+	else
+		snprintf(buf, sizeof(buf), "%.*s%s%s%s%s", (int) (a - line), line, s->neg ? "-" : "", name, swz, b);
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/*
+ * Fragment programs: "ADD t, a, -b; SGT u, t, -t" (code generation's sign(a - b) compares t with
+ * zero that way) becomes "SGT u, a, b": the comparison need not wait for the subtraction, which
+ * stays where something else reads it (DropDeadResultsFp drops it otherwise), as the reference
+ * compiler has it. A comparison of t with -t (or -t with t) whose elements the one unconditional
+ * ADD before it in its straight run wrote, its operands written by nothing in between; the
+ * comparison then reads at most the one input and the one constant the ADD read.
+ */
+/*
+ * Fragment programs: writes on a condition the other branch's write covers. An if/else assigning
+ * the same register comes out as writes on "NE.c" and then on "EQ.c" (or the other way round):
+ * where the later write covers every element the earlier one writes, in the same straight run,
+ * with nothing reading those elements (the later write included) or setting the condition
+ * register in between, the earlier
+ * one may write unconditionally (the later overwrites it wherever its own condition fails). It
+ * then needs not wait for the comparison, as the reference compiler computes "ADDR/4 R1.xyz"
+ * beside the "SLTHC" and then has the one "MOVR R1(EQ.w)".
+ */
+static void UncondThenFp(void)
+{
+	int n = G.nfucode, i, j, c, e, r, tested, covered;
+
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *d = &G.fucode[i];
+
+		if(d->flow || G.fline[i] < 0 || d->op == RSX_FP_KIL || d->dst == RSX_FP_NO_DST || d->ccUpdate ||
+		   (d->cond != RSX_FP_COND_NE && d->cond != RSX_FP_COND_EQ))
+			continue;
+		for(c = 0; c < 4 && !((d->mask >> c) & 1); c++)
+			;
+		tested = d->ccSwz[c];
+		if(FpTestsCC(i, tested) != 1)
+			continue;
+		r = FpRegOf(d->dst, d->dstHalf);
+		covered = 0;
+		for(j = i + 1; j < n; j++) {
+			const RsxFpInsn *q = &G.fucode[j];
+			int reads = 0;
+
+			if(q->flow || G.fline[j] < 0 || FpJoins(j) || q->ccUpdate)
+				break;
+			for(e = 0; e < 4; e++)
+				if(d->dstHalf ? 1 : (d->mask >> e) & 1)
+					reads |= FpReadsReg(j, r, e);
+			if(reads)
+				break;			/* (the other branch's write too: it reads what it covers) */
+			if(q->op != RSX_FP_KIL && q->dst == d->dst && q->dstHalf == d->dstHalf && (q->mask & d->mask) == d->mask &&
+			   q->cond == (d->cond == RSX_FP_COND_NE ? RSX_FP_COND_EQ : RSX_FP_COND_NE) && FpTestsCC(j, tested) == 1) {
+				covered = 1;	/* the other branch's write */
+				break;
+			}
+		}
+		if(!covered)
+			continue;
+		{
+			char *line = G.lines[G.fline[i]], *a = strchr(line, '('), *b, buf[256];
+
+			if(!a || !(b = strchr(a, ')')) || (a[1] != 'N' && a[1] != 'E'))
+				continue;
+			snprintf(buf, sizeof(buf), "%.*s%s", (int) (a - line), line, b + 1);
+			free(G.lines[G.fline[i]]);
+			G.lines[G.fline[i]] = strdup(buf);
+		}
+		d->cond = RSX_FP_COND_TR;
+		for(e = 0; e < 4; e++)
+			d->ccSwz[e] = (unsigned char) e;
+	}
+}
+
+static void FpSetLineAnySrc(int i, int k);
+static void FpSetLineDst(int i);
+
+/* A temp register no instruction names (ReallocateTemps colours them all again later); -1: none. */
+static int FpUnusedTemp(void)
+{
+	int i, k, top = -1;
+
+	for(i = 0; i < G.nfucode; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow)
+			continue;
+		if(in->dst != RSX_FP_NO_DST && in->op != RSX_FP_KIL && FpRegOf(in->dst, in->dstHalf) > top)
+			top = FpRegOf(in->dst, in->dstHalf);
+		for(k = 0; k < in->nsrc; k++)
+			if(in->src[k].type == RSX_FP_SRC_TEMP && FpRegOf(in->src[k].index, in->src[k].half) > top)
+				top = FpRegOf(in->src[k].index, in->src[k].half);
+	}
+	for(k = 0; k < FP_LIVE_REGS && k < 64; k++)
+		if(((G.reserved >> k) & 1) && k > top)
+			top = k;
+	return top + 1 < FP_LIVE_REGS ? top + 1 : -1;
+}
+
+/* Moves the value instruction i writes (all of R register r it writes, not in place) to register
+   f, with its readers up to where its run ends or each element is written again: where every
+   reader reads only those elements of r, and none is live past the run. Returns whether it did. */
+static int FpMoveValue(int i, int r, int f, int dry)
+{
+	int n = G.nfucode, m = G.fucode[i].mask, left = m, t, k, p, c, ok = 1;
+	unsigned long long *lv;
+
+	for(t = i + 1; t < n && left && ok; t++) {
+		RsxFpInsn *q = &G.fucode[t];
+
+		if(q->flow || G.fline[t] < 0 || FpJoins(t))
+			break;
+		for(k = 0; k < q->nsrc; k++) {
+			RsxFpSrc *x = &q->src[k];
+			int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask), rd = 0;
+
+			if(x->type != RSX_FP_SRC_TEMP || FpRegOf(x->index, x->half) != r)
+				continue;
+			if(x->half) {
+				ok = 0;
+				break;
+			}
+			for(p = 0; p < 4; p++)
+				if((pos >> p) & 1)
+					rd |= 1 << x->swz[p];
+			if(!(rd & left))
+				continue;
+			if(rd & ~left) {
+				ok = 0;
+				break;
+			}
+			if(!dry) {
+				x->index = f;
+				FpSetLineSrc(t, k);
+			}
+		}
+		for(c = 0; c < 4; c++)
+			if(FpWritesReg(t, r, c))
+				left &= ~(1 << c);
+	}
+	if(ok && left && t <= n) {
+		lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long) * 2);
+		FpLiveness(lv, lv + ((size_t) n + 1) * FP_LIVE_WORDS);
+		for(c = 0; c < 4; c++)
+			if(((left >> c) & 1) && FP_LIVE_BIT(lv + (size_t) t * FP_LIVE_WORDS, r * 4 + c))
+				ok = 0;
+		free(lv);
+	}
+	if(ok && !dry) {
+		G.fucode[i].dst = f;
+		FpSetLineDst(i);
+	}
+	return ok;
+}
+
+static void CompareOperandsFp(void)
+{
+	int n = G.nfucode, i, j, k, p, c, e, r, ok, f, nmv, mv[4], mvr[4];
+
+	for(j = 1; j < n; j++) {
+		RsxFpInsn *q = &G.fucode[j], *a;
+		RsxFpSrc s0, s1, P, Q;
+
+		if(q->flow || q->op < RSX_FP_SLT || q->op > RSX_FP_SEQ || q->nsrc != 2 || G.fline[j] < 0 ||
+		   q->src[0].type != RSX_FP_SRC_TEMP || q->src[1].type != RSX_FP_SRC_TEMP || q->src[0].half ||
+		   q->src[1].half || q->src[0].index != q->src[1].index || q->src[0].abs || q->src[1].abs ||
+		   q->src[0].neg == q->src[1].neg)
+			continue;
+		r = q->src[0].index;
+		for(p = 0; p < 4 && (!((q->mask >> p) & 1) || q->src[0].swz[p] == q->src[1].swz[p]); p++)
+			;
+		if(p < 4)
+			continue;
+		/* the ADD that wrote the elements read */
+		for(i = j - 1; i >= 0; i--) {
+			const RsxFpInsn *w = &G.fucode[i];
+
+			if(w->flow || G.fline[i] < 0 || FpJoins(i + 1))
+				break;
+			for(p = 0; p < 4 && !(((q->mask >> p) & 1) && FpWritesReg(i, r, q->src[0].swz[p])); p++)
+				;
+			if(p < 4)
+				break;
+		}
+		if(i < 0 || G.fucode[i].flow || G.fline[i] < 0 || FpJoins(i + 1))
+			continue;
+		a = &G.fucode[i];
+		if(a->op != RSX_FP_ADD || a->dstHalf || a->dst != r || a->cond != RSX_FP_COND_TR || a->sat || a->scale ||
+		   a->ccUpdate || a->nsrc != 2)
+			continue;
+		ok = 1;
+		for(p = 0; p < 4 && ok; p++)
+			if((q->mask >> p) & 1)
+				ok = (a->mask >> q->src[0].swz[p]) & 1;
+		/* its operands unchanged up to the comparison: where something in between writes one, its
+		   value moves to a register of its own */
+		nmv = 0;
+		for(k = 0; k < 2 && ok; k++) {
+			const RsxFpSrc *x = &a->src[k];
+			int t, xr;
+
+			if(x->type != RSX_FP_SRC_TEMP)
+				continue;
+			xr = FpRegOf(x->index, x->half);
+			for(t = i + 1; t < j && ok; t++)
+				for(c = 0; c < 4 && ok; c++)
+					if(FpWritesReg(t, xr, c)) {
+						const RsxFpInsn *w = &G.fucode[t];
+
+						/* (reading xr itself is fine: it reads before it writes) */
+						ok = !w->dstHalf && w->dst == xr && !x->half && w->cond == RSX_FP_COND_TR &&
+							 !((G.reserved >> xr) & 1) && nmv < 4 && FpMoveValue(t, xr, 0, 1);
+						if(ok) {
+							mv[nmv] = t;
+							mvr[nmv++] = xr;
+						}
+						break;
+					}
+		}
+		if(!ok)
+			continue;
+		for(k = 0; k < nmv; k++)
+			if((f = FpUnusedTemp()) >= 0)
+				FpMoveValue(mv[k], mvr[k], f, 0);
+		/* an ADD overwriting its own operand: its result moves to a register of its own */
+		if((a->src[0].type == RSX_FP_SRC_TEMP && FpRegOf(a->src[0].index, a->src[0].half) == r) ||
+		   (a->src[1].type == RSX_FP_SRC_TEMP && FpRegOf(a->src[1].index, a->src[1].half) == r)) {
+			if((G.reserved >> r) & 1 || (f = FpUnusedTemp()) < 0 || !FpMoveValue(i, r, f, 1))
+				continue;
+			FpMoveValue(i, r, f, 0);
+		}
+		/* t = P + Q: t OP -t is P OP -Q; -t OP t is -Q OP P */
+		P = a->src[0];
+		Q = a->src[1];
+		Q.neg = !Q.neg;
+		s0 = q->src[0].neg ? Q : P;
+		s1 = q->src[0].neg ? P : Q;
+		for(p = 0; p < 4; p++) {
+			e = q->src[0].swz[(q->mask >> p) & 1 ? p : 0];
+			s0.swz[p] = (q->src[0].neg ? Q : P).swz[e];
+			s1.swz[p] = (q->src[0].neg ? P : Q).swz[e];
+		}
+		q->src[0] = s0;
+		q->src[1] = s1;
+		q->input = a->input;
+		q->noPersp = a->noPersp;
+		memcpy(q->constVal, a->constVal, sizeof(q->constVal));
+		q->constParam = a->constParam;
+		q->poolReg = a->poolReg;
+		FpSetLineAnySrc(j, 0);
+		FpSetLineAnySrc(j, 1);
+	}
+}
+
+/*
+ * Fragment programs: "MOV R6, R5.z; MUL R8, R7.x, R6" becomes "MUL R8, R7.x, R5.z". A plain copy
+ * of a temp (to a temp of the same precision) is read in its place by the instructions of the
+ * same straight run that read it, where the copy holds all they read and its source is still
+ * as it was; the copy goes where nothing reads it after that. Code generation copies a value
+ * into a variable's register each time a loop unrolled into copies of its body assigns it
+ * (PropagateCopies leaves loops alone).
+ */
+/* Do the elements source s of instruction i reads hold values rounded to half already: written
+   last, in i's straight run, by unconditional half-precision instructions? (A copy rounding them
+   to half changes nothing then.) */
+static int FpReadMask(int i, int r);
+static int FpWriteMask(int i, int r);
+static int IsFpLookup(int op);
+
+static int FpHalfValue(int i, const RsxFpSrc *s)
+{
+	int r = FpRegOf(s->index, s->half), need = FpReadMask(i, r), t, w;
+
+	for(t = i - 1; t >= 0 && need; t--) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(q->flow || G.fline[t] < 0)
+			return 0;
+		if(!(w = FpWriteMask(t, r) & need))
+			continue;
+		if(q->prec != 1 || q->cond != RSX_FP_COND_TR || IsFpLookup(q->op))
+			return 0;
+		need &= ~w;
+	}
+	return !need;
+}
+
+static void ForwardMovesFp(int inPlaceOnly)
+{
+	int n = G.nfucode, i, t, k, p, live, condOver, srcGone, ok, any = 0, nuse;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *useT = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = useT + (n + 1) * 2;
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, NULL);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *m = &G.fucode[i];
+		const RsxFpSrc *ms = &m->src[0];
+		int d, sr, readMask = 0;
+
+		if(gone[i] || m->flow || m->op != RSX_FP_MOV || m->nsrc != 1 || m->sat || m->scale || m->bx2 ||
+		   m->ccUpdate || m->cond != RSX_FP_COND_TR || m->dst == RSX_FP_NO_DST || G.fline[i] < 0 ||
+		   ms->type != RSX_FP_SRC_TEMP || ms->half != m->dstHalf || m->prec == 2 ||
+		   (m->prec && !m->dstHalf && !FpHalfValue(i, ms)) ||
+		   FpRegOf(m->dst, m->dstHalf) >= FP_LIVE_REGS)
+			continue;
+		if(inPlaceOnly && FpRegOf(ms->index, ms->half) != FpRegOf(m->dst, m->dstHalf))
+			continue;
+		if(FpRegOf(ms->index, ms->half) == FpRegOf(m->dst, m->dstHalf)) {
+			/* in place, "MOVH H0.xyz, |H0|": its readers may take |H0| themselves (also in an
+			   output register: the elements must be dead after the readers, see below) */
+			if(ms->index != m->dst || !(ms->abs || ms->neg))
+				continue;
+			for(k = 0; k < 4 && (!((m->mask >> k) & 1) || ms->swz[k] == k); k++)
+				;
+			if(k < 4)
+				continue;
+		}
+		else if((G.reserved >> FpRegOf(m->dst, m->dstHalf)) & 1)
+			continue;
+		d = m->dst;
+		sr = ms->index;
+		for(k = 0; k < 4; k++)
+			if((m->mask >> k) & 1)
+				readMask |= 1 << ms->swz[k];
+		live = m->mask;		/* the elements of d still holding the copy */
+		condOver = 0;		/* of those, written under a condition since: read no more */
+		srcGone = 0;
+		ok = 1;
+		nuse = 0;
+		for(t = i + 1; t < n && live && ok; t++) {
+			RsxFpInsn *q = &G.fucode[t];
+
+			if(gone[t])
+				continue;
+			if(q->flow)
+				break;
+			for(k = 0; k < q->nsrc && ok; k++) {
+				const RsxFpSrc *s = &q->src[k];
+				int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask);
+
+				if(s->type != RSX_FP_SRC_TEMP || FpRegOf(s->index, s->half) != FpRegOf(d, m->dstHalf))
+					continue;
+				{
+					/* an operand reading none of what is left of the copy reads another value
+					   (elements of the R register both name) */
+					int rr = 0, rc = 0, c;
+
+					for(p = 0; p < 4; p++)
+						if((pos >> p) & 1)
+							rr |= 1 << (s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p]);
+					for(c = 0; c < 4; c++)
+						if(((live | condOver) >> c) & 1)
+							rc |= 1 << (m->dstHalf ? (d & 1) * 2 + (c >> 1) : c);
+					if(!(rr & rc))
+						continue;
+				}
+				if(sr == d && s->half == m->dstHalf && s->index == d) {
+					/* in place: an operand reading none of the copy's elements reads what was
+					   there all along */
+					int hits = 0;
+
+					for(p = 0; p < 4; p++)
+						if(((pos >> p) & 1) && ((live >> s->swz[p]) & 1))
+							hits = 1;
+					if(!hits)
+						continue;
+				}
+				if(s->half != m->dstHalf || (s->half && s->index != d) || G.fline[t] < 0) {
+					ok = 0;
+					break;
+				}
+				for(p = 0; p < 4; p++)
+					if(((pos >> p) & 1) && (!((live >> s->swz[p]) & 1) || ((condOver >> s->swz[p]) & 1) ||
+											 ((srcGone >> ms->swz[s->swz[p]]) & 1)))
+						ok = 0;
+				useT[nuse] = t;
+				useK[nuse++] = k;
+			}
+			if(!ok)
+				break;
+			if(!q->flow && q->op != RSX_FP_KIL && q->dst != RSX_FP_NO_DST) {
+				if(FpRegOf(q->dst, q->dstHalf) == FpRegOf(d, m->dstHalf)) {
+					int over = q->mask, c;
+
+					if(q->dstHalf != m->dstHalf) {
+						/* the other precision: the elements of the copy it overlaps */
+						int rw = FpWriteMask(t, FpRegOf(d, m->dstHalf));
+
+						if(q->dstHalf) {
+							ok = 0;		/* an H register written over an R copy */
+							break;
+						}
+						over = 0;
+						for(c = 0; c < 4; c++)
+							if((rw >> ((d & 1) * 2 + (c >> 1))) & 1)
+								over |= 1 << c;
+					} else if(q->dstHalf && q->dst != d)
+						over = 0;
+					if(q->cond != RSX_FP_COND_TR) {
+						condOver |= over & live;	/* the copy or the new value: not read after */
+						over = 0;
+					}
+					live &= ~over;
+				}
+				if(FpRegOf(q->dst, q->dstHalf) == FpRegOf(sr, ms->half)) {
+					/* the source's elements written: reads of them after this cannot take it */
+					int rw = FpWriteMask(t, FpRegOf(sr, ms->half)), c;
+
+					if(q->dstHalf == ms->half && (!q->dstHalf || q->dst == sr))
+						srcGone |= q->mask & readMask;
+					else
+						for(c = 0; c < 4; c++)
+							if((rw >> (ms->half ? (sr & 1) * 2 + (c >> 1) : c)) & 1)
+								srcGone |= (1 << c) & readMask;
+				}
+			}
+		}
+		if(!ok || !nuse)
+			continue;
+		if(live) {
+			/* what is left of the copy: read nowhere after */
+			int r = FpRegOf(d, m->dstHalf), c;
+
+			for(c = 0; c < 4 && ok; c++) {
+				int e = m->dstHalf ? (d & 1) * 2 + (c >> 1) : c;
+
+				if(((live >> c) & 1) && t < n && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + e))
+					ok = 0;
+			}
+			if(!ok)
+				continue;
+		}
+		for(k = 0; k < nuse; k++) {
+			RsxFpSrc *s = &G.fucode[useT[k]].src[useK[k]];
+
+			s->index = sr;
+			for(p = 0; p < 4; p++)
+				s->swz[p] = ms->swz[s->swz[p]];
+			if(s->abs) {
+				/* |x| of the copy: |source| */
+			} else {
+				s->abs = ms->abs;
+				s->neg ^= ms->neg;
+			}
+			FpSetLineSrc(useT[k], useK[k]);
+		}
+		gone[i] = 1;
+		any = 1;
+		FpLiveness(lv, NULL);
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(useT);
+	free(gone);
+}
+
+static int IsFpLookup(int op)
+{
+	return op == RSX_FP_TEX || op == RSX_FP_TXP || op == RSX_FP_TXB || op == RSX_FP_TXL || op == RSX_FP_TXD;
+}
+
+/* Fragment programs: rewrites the destination of instruction i's listing line from its register
+   and mask. */
+static void FpSetLineDst(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	char *line = G.lines[G.fline[i]], *a, *b, buf[256], m[8];
+	int c, k = 0;
+
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	for(b = a; *b && *b != ',' && *b != '(' && *b != ';'; b++)
+		;
+	if(in->mask != 15) {
+		m[k++] = '.';
+		for(c = 0; c < 4; c++)
+			if((in->mask >> c) & 1)
+				m[k++] = "xyzw"[c];
+	}
+	m[k] = '\0';
+	snprintf(buf, sizeof(buf), "%.*s%c%d%s%s", (int) (a - line), line, in->dstHalf ? 'H' : 'R', in->dst, m, b);
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/*
+ * Fragment programs: a scalar lookup whose result only half-precision instructions read, all in
+ * its straight run, may write an H register (halfOut): they compute with half values anyway.
+ * Two such lookups then share an R register as H2n.x and H2n+1.x, as the reference compiler
+ * keeps them, and fewer registers hide more of the lookups' latency. (Not lookups of vectors:
+ * their H registers measured as many cycles worse as better.)
+ */
+static int FpReadMask(int i, int r);
+
+static void HalfReadLookupsFp(void)
+{
+	int n = G.nfucode, i, j, c;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i];
+		int r, left, ok = 1, readers = 0;
+
+		if(x->flow || !IsFpLookup(x->op) || x->dst == RSX_FP_NO_DST || x->dstHalf || x->cond != RSX_FP_COND_TR ||
+		   x->ccUpdate || x->sat || x->scale || x->bx2 || x->halfOut || G.fline[i] < 0 ||
+		   x->dst >= FP_LIVE_REGS || ((G.reserved >> x->dst) & 1) || (x->mask & (x->mask - 1)))
+			continue;
+		r = x->dst;
+		left = x->mask;		/* the elements still holding its result */
+		for(j = i + 1; j < n && left && ok; j++) {
+			const RsxFpInsn *q = &G.fucode[j];
+
+			if(q->flow || FpJoins(j)) {
+				ok = 0;
+				break;
+			}
+			if(FpReadMask(j, r) & left) {
+				readers++;
+				if(q->prec != 1 || IsFpLookup(q->op) || q->op == RSX_FP_KIL)
+					ok = 0;
+			}
+			for(c = 0; c < 4; c++)
+				if(((left >> c) & 1) && FpWritesReg(j, r, c) && q->cond == RSX_FP_COND_TR && !q->dstHalf)
+					left &= ~(1 << c);
+		}
+		if(ok && left)		/* still holding it where the run ends: read there? */
+			for(c = 0; c < 4; c++)
+				if(((left >> c) & 1) && FP_LIVE_BIT(lo + (j - 1) * FP_LIVE_WORDS, r * 4 + c))
+					ok = 0;
+		if(ok && readers)
+			x->halfOut = 1;
+	}
+	free(lv);
+	free(lo);
+}
+
+/*
+ * Fragment programs: "TEX R1.xyz, ...; MOVH R2.xyz, R1" (a half vector of lookups: "half3x3 m =
+ * half3x3(h3tex2D(...).rgb, ...)") becomes "TEX R2.xyz, ..." where nothing else reads the lookup:
+ * the lookup may then write an H register (halfOut), as the reference compiler's "TEXR H0.xyz",
+ * which rounds as the copy did. Where register allocation keeps it in an R register, it is only
+ * more exact.
+ */
+static void LookupsIntoHalvesFp(void)
+{
+	int n = G.nfucode, i, j, t, k, c, p, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i];
+		int r, ok = 1;
+
+		if(x->flow || !IsFpLookup(x->op) || x->dst == RSX_FP_NO_DST || x->dstHalf || x->cond != RSX_FP_COND_TR ||
+		   x->ccUpdate || x->sat || x->scale || x->bx2 || x->halfOut || G.fline[i] < 0 ||
+		   x->dst >= FP_LIVE_REGS || ((G.reserved >> x->dst) & 1))
+			continue;
+		r = x->dst;
+		/* its one reader, in the same straight run */
+		for(j = i + 1; j < n && ok; j++) {
+			const RsxFpInsn *q = &G.fucode[j];
+			int reads = 0;
+
+			if(q->flow || gone[j]) {
+				ok = !q->flow;
+				continue;
+			}
+			for(k = 0; k < q->nsrc; k++) {
+				int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask);
+
+				if(q->src[k].type == RSX_FP_SRC_TEMP && FpRegOf(q->src[k].index, q->src[k].half) == r)
+					for(p = 0; p < 4; p++)
+						if((pos >> p) & 1)
+							reads |= 1 << (q->src[k].half ? (q->src[k].index & 1) * 2 + (q->src[k].swz[p] >> 1) : q->src[k].swz[p]);
+			}
+			if(reads & x->mask)
+				break;
+			for(c = 0; c < 4; c++)
+				if(((x->mask >> c) & 1) && FpWritesReg(j, r, c))
+					ok = 0;
+		}
+		if(!ok || j == n)
+			continue;
+		{
+			RsxFpInsn *m = &G.fucode[j];
+			const RsxFpSrc *s = &m->src[0];
+			int d = m->dst;
+
+			if(m->op != RSX_FP_MOV || m->nsrc != 1 || m->prec != 1 || m->dstHalf || m->cond != RSX_FP_COND_TR ||
+			   m->ccUpdate || m->sat || m->scale || m->bx2 || d == RSX_FP_NO_DST || d == r || d >= FP_LIVE_REGS ||
+			   ((G.reserved >> d) & 1) || s->type != RSX_FP_SRC_TEMP || s->half || s->index != r || s->neg ||
+			   s->abs || (m->mask & ~x->mask) || G.fline[j] < 0)
+				continue;
+			for(c = 0; c < 4; c++)
+				if(((m->mask >> c) & 1) && s->swz[c] != c)
+					break;
+			if(c < 4)
+				continue;
+			/* the lookup's other elements and the copy read nothing after; nothing reads or writes
+			   the copy's elements between the two */
+			for(c = 0; c < 4; c++)
+				if(((x->mask >> c) & 1) && FP_LIVE_BIT(lo + j * FP_LIVE_WORDS, r * 4 + c))
+					ok = 0;
+			for(c = 0; c < 4; c++)
+				if(((x->mask & ~m->mask) >> c) & 1 && FP_LIVE_BIT(lo + i * FP_LIVE_WORDS, r * 4 + c))
+					ok = 0;
+			for(t = i + 1; t < j && ok; t++) {
+				const RsxFpInsn *q = &G.fucode[t];
+
+				if(gone[t])
+					continue;
+				for(c = 0; c < 4; c++)
+					if(((m->mask >> c) & 1) && (FpWritesReg(t, d, c) || FpReadsReg(t, d, c)))
+						ok = 0;
+				if(q->flow)
+					ok = 0;
+			}
+			if(!ok)
+				continue;
+			x->dst = d;
+			x->mask = m->mask;
+			x->halfOut = 1;
+			FpSetLineDst(i);
+			gone[j] = 1;
+			any = 1;
+			FpLiveness(lv, lo);
+		}
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(gone);
+}
+
+/* Fragment programs: rewrites the text of source k of instruction i from the instruction (a
+   temp, an input or a constant register). */
+static void FpSetLineAnySrc(int i, int k)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	const RsxFpSrc *s = &in->src[k];
+	char *line = G.lines[G.fline[i]], *a, *b, buf[256], name[32], swz[8];
+	int t;
+
+	if(s->type == RSX_FP_SRC_TEMP) {
+		FpSetLineSrc(i, k);
+		return;
+	}
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	for(t = 0; t <= k; t++) {
+		if(!(a = strstr(a, ", ")))
+			return;
+		a += 2;
+	}
+	for(b = a; *b && *b != ',' && *b != ';'; b++)
+		;
+	if(s->type == RSX_FP_SRC_INPUT)
+		snprintf(name, sizeof(name), "f[%s]", FpInputName(in->input));
+	else
+		snprintf(name, sizeof(name), "c[%d]", in->poolReg ? G.firstConst + in->poolReg - 1 : in->constParam);
+	SwizzleText(swz, s->swz);
+	if(s->abs)
+		snprintf(buf, sizeof(buf), "%.*s%s|%s%s|%s", (int) (a - line), line, s->neg ? "-" : "", name, swz, b);
+	else
+		snprintf(buf, sizeof(buf), "%.*s%s%s%s%s", (int) (a - line), line, s->neg ? "-" : "", name, swz, b);
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/* Does the instruction compute each element it writes from the same element of each source
+   (where its sources are read)? */
+static int FpPerElement(const RsxFpInsn *in, int mask)
+{
+	int k;
+
+	if(in->flow || in->op == RSX_FP_KIL || IsFpLookup(in->op))
+		return 0;
+	for(k = 0; k < in->nsrc; k++)
+		if(RsxFpReadPositions(in->op, k, mask) != mask)
+			return 0;
+	return 1;
+}
+
+/* The elements of register r instruction i reads. */
+static int FpReadMask(int i, int r)
+{
+	const RsxFpInsn *q = &G.fucode[i];
+	int k, p, reads = 0;
+
+	if(q->flow)
+		return 0;
+	for(k = 0; k < q->nsrc; k++) {
+		int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask);
+
+		if(q->src[k].type != RSX_FP_SRC_TEMP || FpRegOf(q->src[k].index, q->src[k].half) != r)
+			continue;
+		for(p = 0; p < 4; p++)
+			if((pos >> p) & 1)
+				reads |= 1 << (q->src[k].half ? (q->src[k].index & 1) * 2 + (q->src[k].swz[p] >> 1) : q->src[k].swz[p]);
+	}
+	return reads;
+}
+
+/* The elements of register r instruction i writes. */
+static int FpWriteMask(int i, int r)
+{
+	const RsxFpInsn *q = &G.fucode[i];
+	int c, m = 0;
+
+	if(q->flow || q->op == RSX_FP_KIL || q->dst == RSX_FP_NO_DST || FpRegOf(q->dst, q->dstHalf) != r)
+		return 0;
+	for(c = 0; c < 4; c++)
+		if((q->mask >> c) & 1)
+			m |= q->dstHalf ? 1 << ((q->dst & 1) * 2 + (c >> 1)) : 1 << c;
+	return m;
+}
+
+/* A copy m as the add of a literal 0 shaped like a, an add of a literal: "MOV R2.y, R1.y" as "ADD
+   R2.y, R1.y, 0", the register in the operand where a has its register. 0 where m or a is not
+   such. */
+static int FpCopyAsAdd(const RsxFpInsn *m, const RsxFpInsn *a, RsxFpInsn *out)
+{
+	int kc;
+
+	if(m->op != RSX_FP_MOV || a->op != RSX_FP_ADD || a->nsrc != 2 || !a->poolReg || m->nsrc != 1 ||
+	   m->src[0].type == RSX_FP_SRC_CONST)
+		return 0;
+	kc = a->src[0].type == RSX_FP_SRC_CONST ? 0 : 1;
+	if(a->src[1 - kc].type == RSX_FP_SRC_CONST)
+		return 0;
+	*out = *m;
+	out->op = RSX_FP_ADD;
+	out->nsrc = 2;
+	out->src[1 - kc] = m->src[0];
+	memset(&out->src[kc], 0, sizeof(out->src[kc]));
+	out->src[kc].type = RSX_FP_SRC_CONST;
+	memset(out->constVal, 0, sizeof(out->constVal));
+	out->poolReg = a->poolReg;		/* (a literal; the joined instruction gets its own) */
+	return 1;
+}
+
+/* The listing line of instruction i, a copy made an add (FpCopyAsAdd), as an add: "MOV_SAT R2.x,
+   R1.x;" becomes "ADD_SAT R2.x, R1.x, 0;" (or "0, R1.x"), the operands then rewritten. */
+static void FpLineCopyToAdd(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	char *line = G.lines[G.fline[i]], *op, *a, *e, buf[256];
+
+	for(op = line; *op == ' ' || *op == '\t'; op++)
+		;
+	if(strncmp(op, "MOV", 3) || !(a = strstr(op, ", ")) || !(e = strchr(a, ';')))
+		return;
+	if(in->src[0].type == RSX_FP_SRC_CONST)
+		snprintf(buf, sizeof(buf), "%.*sADD%.*s, 0, %.*s%s", (int) (op - line), line, (int) (a - op - 3), op + 3,
+				 (int) (e - a - 2), a + 2, e);
+	else
+		snprintf(buf, sizeof(buf), "%.*sADD%.*s, 0%s", (int) (op - line), line, (int) (e - op - 3), op + 3, e);
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/* Where in (instruction i or j of a straight run, or a copy of it) reads an input as operand k
+   and other reads a temp there, reads instead the R register a "MOV Rn, f[...]" ahead of i copied
+   all of that input into, if nothing up to j writes it again: the two then read the same. (A
+   copy rounded to half, "MOVH", serves an instruction computing in half precision.) */
+static void FpInputAsCopy(int i, int j, RsxFpInsn *in, const RsxFpInsn *other)
+{
+	int k, t, c, r;
+
+	for(k = 0; k < in->nsrc; k++) {
+		RsxFpSrc *s = &in->src[k];
+
+		if(s->type != RSX_FP_SRC_INPUT || other->src[k].type != RSX_FP_SRC_TEMP || other->src[k].half)
+			continue;
+		r = FpRegOf(other->src[k].index, 0);
+		for(t = i - 1; t >= 0; t--) {
+			const RsxFpInsn *m = &G.fucode[t];
+
+			if(m->flow)
+				break;
+			if(!FpWriteMask(t, r))
+				continue;
+			if(m->op == RSX_FP_MOV && m->dst == r && !m->dstHalf && !m->halfOut && (m->prec == 0 || (m->prec == 1 && in->prec >= 1)) &&
+			   m->mask == 15 && m->cond == RSX_FP_COND_TR && !m->sat && !m->scale &&
+			   m->src[0].type == RSX_FP_SRC_INPUT && m->input == in->input && m->noPersp == in->noPersp &&
+			   !m->src[0].neg && !m->src[0].abs) {
+				for(c = 0; c < 4 && m->src[0].swz[c] == c; c++)
+					;
+				if(c == 4)
+					break;
+			}
+			t = -1;
+			break;
+		}
+		if(t < 0)
+			continue;
+		for(c = t + 1; c <= j; c++)
+			if(c != i && c != j && FpWriteMask(c, r))
+				break;
+		if(c <= j)
+			continue;
+		s->type = RSX_FP_SRC_TEMP;
+		s->index = r;
+		s->half = 0;
+	}
+}
+
+/* Joins instruction j (as y) into instruction i (as x; either may be a copy made an add, see
+   CombineScalarsFp); 0 if it may not join. */
+static int JoinScalars(int i, int j, const RsxFpInsn *x, const RsxFpInsn *y, char *gone)
+{
+	int d = x->dst, k, c, t, both, ok = 1, nconst = 0, copyWas, dr, ym = 0;
+	RsxFpInsn *z;
+
+	if(y->op != x->op || y->dst != d || y->dstHalf != x->dstHalf || (y->mask & x->mask) || y->prec != x->prec ||
+	   y->sat != x->sat || y->scale != x->scale || y->bx2 != x->bx2 || y->cond != RSX_FP_COND_TR ||
+	   y->ccUpdate || y->nsrc != x->nsrc || G.fline[j] < 0 || y->halfOut != x->halfOut)
+		return 0;
+	both = x->mask | y->mask;
+	if(!FpPerElement(y, y->mask) || !FpPerElement(x, both))
+		return 0;
+	for(k = 0; k < x->nsrc && ok; k++) {
+		const RsxFpSrc *a = &x->src[k], *b = &y->src[k];
+
+		if(a->type != b->type)
+			ok = 0;
+		else if(a->type == RSX_FP_SRC_CONST) {
+			nconst++;
+			if((x->poolReg != 0) != (y->poolReg != 0) ||
+			   (!x->poolReg && (x->constParam != y->constParam || a->neg != b->neg || a->abs != b->abs)))
+				ok = 0;
+		} else if(a->neg != b->neg || a->abs != b->abs || a->half != b->half ||
+				  (a->type == RSX_FP_SRC_TEMP && a->index != b->index) ||
+				  (a->type == RSX_FP_SRC_INPUT && (x->input != y->input || x->noPersp != y->noPersp)))
+			ok = 0;
+	}
+	if(!ok || nconst > 1)
+		return 0;
+	/* the second moves up to the first (an H register is half of an R register: its elements) */
+	dr = FpRegOf(d, y->dstHalf);
+	for(c = 0; c < 4; c++)
+		if((y->mask >> c) & 1)
+			ym |= y->dstHalf ? 1 << ((d & 1) * 2 + (c >> 1)) : 1 << c;
+	for(t = i + 1; t < j && ok; t++) {
+		int r;
+
+		if(gone[t])
+			continue;
+		if(G.fucode[t].flow || (FpReadMask(t, dr) | FpWriteMask(t, dr)) & ym)
+			ok = 0;
+		for(k = 0; k < y->nsrc && ok; k++)
+			if(y->src[k].type == RSX_FP_SRC_TEMP) {
+				r = FpRegOf(y->src[k].index, y->src[k].half);
+				if(FpWriteMask(t, r) & FpReadMask(j, r))
+					ok = 0;
+			}
+	}
+	if(!ok)
+		return 0;
+	/* one instruction */
+	z = &G.fucode[i];
+	copyWas = z->op == RSX_FP_MOV && x->op == RSX_FP_ADD;
+	*z = *x;
+	for(k = 0; k < z->nsrc; k++) {
+		RsxFpSrc *a = &z->src[k];
+		const RsxFpSrc *b = &y->src[k];
+
+		if(a->type == RSX_FP_SRC_CONST && z->poolReg) {
+			float val[4], v;
+			int el[4], m = 0;
+			Operand o;
+
+			for(c = 0; c < 4; c++) {
+				const RsxFpInsn *from = (z->mask >> c) & 1 ? z : (y->mask >> c) & 1 ? y : NULL;
+				const RsxFpSrc *fs;
+
+				if(!from)
+					continue;
+				fs = &from->src[k];
+				v = from->constVal[fs->swz[c]];
+				if(fs->abs && v < 0)
+					v = -v;
+				if(fs->neg)
+					v = -v;
+				val[m] = v;
+				el[m++] = c;
+			}
+			o = OpConst(val, m);
+			for(c = 0; c < m; c++)
+				a->swz[el[c]] = (unsigned char) o.swz[c];
+			a->neg = a->abs = 0;
+			z->poolReg = o.index - G.firstConst + 1;
+			memcpy(z->constVal, G.pool[o.index - G.firstConst].v, sizeof(z->constVal));
+		} else {
+			for(c = 0; c < 4; c++)
+				if((y->mask >> c) & 1)
+					a->swz[c] = b->swz[c];
+		}
+	}
+	z->mask = both;
+	if(copyWas)
+		FpLineCopyToAdd(i);
+	for(k = 0; k < z->nsrc; k++) {
+		int last = -1;
+
+		/* the positions it does not write repeat the last one it does ("R1.xyyy") */
+		for(c = 0; c < 4; c++)
+			if((both >> c) & 1)
+				last = z->src[k].swz[c];
+			else if(last >= 0)
+				z->src[k].swz[c] = (unsigned char) last;
+		FpSetLineAnySrc(i, k);
+	}
+	FpSetLineDst(i);
+	gone[j] = 1;
+	return 1;
+}
+
+/*
+ * Fragment programs: "ADDH R2.x, R1.x, -c[3].y; ADDH R2.y, R1.y, c[3].y" becomes "ADDH R2.xy, R1,
+ * c[3].zy" (c[3].z now -1). Two instructions of a straight run computing other elements of one
+ * register the same way (one operation, the same modifiers, each source the same register or
+ * input with the same sign, or a constant) become one: the second's elements join the first,
+ * where nothing between writes what the second reads, nor reads or writes what it writes, and
+ * the second does not read the first's result. A copy joins an add of a literal as the add of 0
+ * ("MOV R2.x, R1.x; ADD R2.y, R1.y, -1" becomes "ADD R2.xy, R1, {0, -1}"). Code generation
+ * computes a vector constructor ("half2(uv.x - 1, uv.y + 1)") an element at a time; the reference
+ * compiler computes it at once, in one ALU slot.
+ */
+static void CombineScalarsFp(void)
+{
+	int n = G.nfucode, i, j, any = 0;
+	char *gone = (char *) calloc(n + 1, 1);
+
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i];
+		int d, xm;
+
+		if(gone[i] || x->flow || x->dst == RSX_FP_NO_DST || x->cond != RSX_FP_COND_TR || x->ccUpdate ||
+		   G.fline[i] < 0 || !FpPerElement(x, x->mask))
+			continue;
+		d = FpRegOf(x->dst, x->dstHalf);		/* (an H register: half of an R register) */
+		if(d >= FP_LIVE_REGS || ((G.reserved >> d) & 1))
+			continue;
+		xm = FpWriteMask(i, d);
+		for(j = i + 1; j < n; j++) {
+			RsxFpInsn *y = &G.fucode[j], xc, yc;
+
+			if(gone[j])
+				continue;
+			if(y->flow)
+				break;
+			if(!FpWriteMask(j, d)) {
+				if(FpReadMask(j, d) & xm)
+					break;		/* reads the first one's result: no later one may join */
+				continue;
+			}
+			/* a write to the register: it joins, or nothing later may */
+			if(FpReadMask(j, d) & xm)
+				break;
+			/* (on copies: JoinScalars changes the program only where they join) */
+			xc = *x;
+			yc = *y;
+			if(xc.op != yc.op && !FpCopyAsAdd(&xc, &yc, &xc))
+				FpCopyAsAdd(&yc, &xc, &yc);
+			FpInputAsCopy(i, j, &xc, &yc);
+			FpInputAsCopy(i, j, &yc, &xc);
+			if(!JoinScalars(i, j, &xc, &yc, gone))
+				break;
+			any = 1;
+		}
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(gone);
+}
+
+/*
+ * Fragment programs: a lookup repeated ("tex2D(t, uv).rgb" and later "tex2D(t, uv).a"), the same
+ * unit read with the same coordinates in one straight run: the first writes the elements the
+ * second does too, where those of its register hold nothing in between, and the second reads
+ * them from it ("TEXR R0; MOVR R0.w, R0", as the reference compiler does), or goes when it
+ * writes them to the same register. Not for halves, nor widening a lookup into an output.
+ */
+static int SameFpSrc(const RsxFpInsn *a, const RsxFpInsn *b, int k)
+{
+	const RsxFpSrc *x = &a->src[k], *y = &b->src[k];
+
+	if(x->type != y->type || x->neg != y->neg || x->abs != y->abs || memcmp(x->swz, y->swz, 4))
+		return 0;
+	if(x->type == RSX_FP_SRC_TEMP)
+		return x->index == y->index && x->half == y->half;
+	if(x->type == RSX_FP_SRC_INPUT)
+		return a->input == b->input && a->noPersp == b->noPersp;
+	if(x->type == RSX_FP_SRC_CONST)
+		return a->constParam == b->constParam && !memcmp(a->constVal, b->constVal, sizeof(a->constVal));
+	return 0;
+}
+
+/* MergeLookupsFp: lookup i writes R register r2 that lookup j (the same, later) writes, also its
+   elements need there; i's readers, each reading only i's elements of i's register, up to where
+   those are written again or dead, read them in r2. Where r2's elements hold nothing else
+   meanwhile; returns whether so (j then goes). */
+static int LookupIntoOther(int i, int j, int need, const unsigned long long *lv, const unsigned long long *lo)
+{
+	RsxFpInsn *a = &G.fucode[i];
+	int n = G.nfucode, r1 = a->dst, r2 = G.fucode[j].dst, m1 = a->mask, t, k, p, c, last = i, stop, inRun, nuse = 0;
+	int *use = (int *) malloc((size_t) (n + 1) * 2 * sizeof(int)), *useK = use + n + 1;
+
+	for(t = i + 1; t < n && !G.fucode[t].flow && G.fline[t] >= 0 && !FpJoins(t); t++) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		for(k = 0; k < q->nsrc; k++) {
+			const RsxFpSrc *s = &q->src[k];
+			int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask), reads = 0;
+
+			if(s->type != RSX_FP_SRC_TEMP || FpRegOf(s->index, s->half) != r1)
+				continue;
+			for(p = 0; p < 4; p++)
+				if((pos >> p) & 1)
+					reads |= 1 << (s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p]);
+			if(!(reads & m1))
+				continue;
+			if(s->half || (reads & ~m1)) {
+				free(use);
+				return 0;		/* read with other elements of its register */
+			}
+			use[nuse] = t;
+			useK[nuse++] = k;
+			last = t;
+		}
+		if(FpWriteMask(t, r1) & m1)
+			break;
+	}
+	stop = t;
+	inRun = stop < n && !G.fucode[stop].flow && G.fline[stop] >= 0 && !FpJoins(stop);
+	/* what is left of the value at the stop: dead */
+	for(c = 0; c < 4; c++) {
+		if(!((m1 >> c) & 1) || (inRun && FpWritesReg(stop, r1, c)))
+			continue;
+		if(inRun ? FP_LIVE_BIT(lo + (size_t) stop * FP_LIVE_WORDS, r1 * 4 + c) :
+			stop < n && FP_LIVE_BIT(lv + (size_t) stop * FP_LIVE_WORDS, r1 * 4 + c)) {
+			free(use);
+			return 0;
+		}
+	}
+	if(!nuse) {
+		free(use);
+		return 0;
+	}
+	/* r2: i's elements free from i up to the last reader, j's up to j */
+	for(c = 0; c < 4; c++) {
+		int end = (m1 >> c) & 1 ? last : (need >> c) & 1 ? j : -1;
+
+		if(end < 0)
+			continue;
+		if(FP_LIVE_BIT(lo + (size_t) i * FP_LIVE_WORDS, r2 * 4 + c)) {
+			free(use);
+			return 0;
+		}
+		for(t = i + 1; t <= end; t++)
+			if(FP_LIVE_BIT(lv + (size_t) t * FP_LIVE_WORDS, r2 * 4 + c) || (t < end && FpWritesReg(t, r2, c))) {
+				free(use);
+				return 0;
+			}
+	}
+	a->dst = r2;
+	a->mask = m1 | need;
+	FpSetLineDst(i);
+	for(k = 0; k < nuse; k++) {
+		G.fucode[use[k]].src[useK[k]].index = r2;
+		FpSetLineSrc(use[k], useK[k]);
+	}
+	free(use);
+	return 1;
+}
+
+static void MergeLookupsFp(void)
+{
+	int n = G.nfucode, i, j, k, t, c, r1, r2, add, need, ok, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, lo);
+	for(j = 0; j < n; j++) {
+		RsxFpInsn *b = &G.fucode[j];
+
+		if(!IsFpLookup(b->op) || b->flow || G.fline[j] < 0 || b->dst == RSX_FP_NO_DST || b->dstHalf ||
+		   b->cond != RSX_FP_COND_TR || b->ccUpdate || b->sat || b->scale || (r2 = b->dst) >= FP_LIVE_REGS)
+			continue;
+		/* the elements read after it (dead ones go later: DropDeadResultsFp) */
+		for(need = 0, c = 0; c < 4; c++)
+			if(((b->mask >> c) & 1) && FP_LIVE_BIT(lo + (size_t) j * FP_LIVE_WORDS, r2 * 4 + c))
+				need |= 1 << c;
+		if(!need)
+			continue;
+		for(i = j - 1; i >= 0 && !G.fucode[i].flow && G.fline[i] >= 0 && !FpJoins(i + 1); i--) {
+			RsxFpInsn *a = &G.fucode[i];
+
+			if(gone[i] || a->op != b->op || a->texUnit != b->texUnit || a->prec != b->prec || a->halfOut != b->halfOut ||
+			   a->nsrc != b->nsrc || a->dst == RSX_FP_NO_DST || a->dstHalf || a->cond != RSX_FP_COND_TR ||
+			   a->ccUpdate || a->sat || a->scale || (r1 = a->dst) >= FP_LIVE_REGS || ((G.reserved >> r1) & 1))
+				continue;
+			for(k = 0; k < a->nsrc && SameFpSrc(a, b, k); k++)
+				;
+			if(k < a->nsrc)
+				continue;
+			/* the coordinates as they were, the first's elements kept, the new ones free */
+			add = need & ~a->mask;
+			ok = 1;
+			for(t = i + 1; t < j && ok; t++) {
+				for(k = 0; k < a->nsrc; k++)
+					if(a->src[k].type == RSX_FP_SRC_TEMP && FpWriteMask(t, FpRegOf(a->src[k].index, a->src[k].half)))
+						ok = 0;
+				if(FpWriteMask(t, r1) & (need & a->mask))
+					ok = 0;
+				for(c = 0; c < 4; c++)
+					if(((add >> c) & 1) && (FpWritesReg(t, r1, c) || FP_LIVE_BIT(lv + (size_t) t * FP_LIVE_WORDS, r1 * 4 + c)))
+						ok = 0;
+			}
+			for(c = 0; c < 4 && ok; c++)
+				if(((add >> c) & 1) && FP_LIVE_BIT(lo + (size_t) i * FP_LIVE_WORDS, r1 * 4 + c))
+					ok = 0;
+			if(!ok) {
+				/* or the first writes the second's register, its own readers reading it there */
+				if(r1 != r2 && !((G.reserved >> r2) & 1) && !((G.reserved >> r1) & 1) && !(a->mask & need) &&
+				   LookupIntoOther(i, j, need, lv, lo)) {
+					gone[j] = 1;
+					any = 1;
+					FpLiveness(lv, lo);
+				}
+				break;
+			}
+			a->mask |= need;
+			FpSetLineDst(i);
+			b->mask = need;
+			if(r1 == r2) {
+				gone[j] = 1;
+			} else {
+				char *line = G.lines[G.fline[j]], *o, *dt, *de, buf[256];
+
+				b->op = RSX_FP_MOV;
+				b->texUnit = -1;
+				b->halfOut = 0;
+				b->nsrc = 1;
+				b->src[0].type = RSX_FP_SRC_TEMP;
+				b->src[0].index = r1;
+				b->src[0].half = 0;
+				b->src[0].neg = b->src[0].abs = 0;
+				for(c = 0; c < 4; c++)
+					b->src[0].swz[c] = (unsigned char) c;
+				/* its destination as it was written (an output's name), reading R r1 */
+				for(o = line; *o == ' ' || *o == '\t'; o++)
+					;
+				for(dt = o; *dt && *dt != ' '; dt++)
+					;
+				while(*dt == ' ')
+					dt++;
+				if(!(de = strstr(dt, ", ")))
+					de = dt;
+				snprintf(buf, sizeof(buf), "%.*s%-7s %.*s, R%d;", (int) (o - line), line,
+						 b->prec == 1 ? "MOVH" : b->prec == 2 ? "MOVX" : "MOV", (int) (de - dt), dt, r1);
+				free(G.lines[G.fline[j]]);
+				G.lines[G.fline[j]] = strdup(buf);
+			}
+			any = 1;
+			FpLiveness(lv, lo);
+			break;
+		}
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(gone);
+}
+
+/*
+ * Fragment programs: results nothing reads (FpUsefulLiveness: nor only their own computation). An
+ * instruction that sets the condition register and
+ * whose register result is dead writes the condition register alone ("MAXC R5.x" to "MAXC
+ * RC.x"), as the reference compiler writes it: the register no longer ties it to the other
+ * values of that register. One whose condition register elements are overwritten before any
+ * test leaves the condition register alone; one with neither result goes.
+ */
+static void DropDeadResultsFp(void)
+{
+	int n, i, c, changed;
+	unsigned long long *lv, *lo;
+	char *gone, *inLoop;
+
+	do {
+		n = G.nfucode;
+		changed = 0;
+		lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+		lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+		gone = (char *) calloc(n + 1, 1);
+		inLoop = (char *) calloc(n + 1, 1);
+		for(i = 0; i < n; i++) {
+			const RsxFpInsn *in = &G.fucode[i];
+
+			if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP))
+				for(c = i; c < n && c <= in->endTarget; c++)
+					inLoop[c] = 1;
+		}
+		FpUsefulLiveness(lv, lo);
+		for(i = 0; i < n; i++) {
+			RsxFpInsn *in = &G.fucode[i];
+			const unsigned long long *out = lo + i * FP_LIVE_WORDS;
+			int regLive = 0, ccLive = 0, r;
+
+			if(in->flow || in->op == RSX_FP_KIL || G.fline[i] < 0)
+				continue;
+			if(in->dst != RSX_FP_NO_DST) {
+				r = FpRegOf(in->dst, in->dstHalf);
+				if(r >= FP_LIVE_REGS)
+					continue;
+				for(c = 0; c < 4; c++)
+					if((in->mask >> c) & 1)
+						regLive |= (int) FP_LIVE_BIT(out, r * 4 + (in->dstHalf ? (in->dst & 1) * 2 + (c >> 1) : c));
+			}
+			if(in->ccUpdate)
+				for(c = 0; c < 4; c++)
+					if((in->mask >> c) & 1)
+						ccLive |= (int) FP_LIVE_BIT(out, FP_LIVE_CC + c);
+			if(!regLive && !ccLive) {
+				gone[i] = 1;
+				changed = 1;
+			} else if(regLive && !in->ccUpdate && !in->dstHalf && in->cond == RSX_FP_COND_TR &&
+					  IsFpLookup(in->op) && !inLoop[i]) {
+				/* elements nothing reads: not written ("TEX R1.z" for a lookup read in z), as the
+				   reference compiler writes them. (Not in a loop: the elements freed take other
+				   values there, which measured as tying the lookups down.) */
+				int live = 0;
+
+				r = FpRegOf(in->dst, 0);
+				for(c = 0; c < 4; c++)
+					if(((in->mask >> c) & 1) && FP_LIVE_BIT(out, r * 4 + c))
+						live |= 1 << c;
+				if(live != in->mask && !((G.reserved >> r) & 1)) {
+					in->mask = live;
+					FpSetLineDst(i);
+					changed = 1;
+				}
+			} else if(regLive && !in->ccUpdate && !in->dstHalf && in->cond == RSX_FP_COND_TR &&
+					  !IsFpLookup(in->op) && inLoop[i]) {
+				/* elements of a computation nothing needs, in a loop: not written ("MAD R2.xyz"
+				   for a value whose w only its own computation reads), which frees the other half
+				   of its pass. (Out of loops what is computed there already fits; narrowing more
+				   measured as more passes.) */
+				int live = 0;
+
+				r = FpRegOf(in->dst, 0);
+				for(c = 0; c < 4; c++)
+					if(((in->mask >> c) & 1) && FP_LIVE_BIT(out, r * 4 + c))
+						live |= 1 << c;
+				if(live != in->mask && !((G.reserved >> r) & 1)) {
+					in->mask = live;
+					FpSetLineDst(i);
+					changed = 1;
+				}
+			} else if(in->ccUpdate && !ccLive) {
+				in->ccUpdate = 0;
+				FpClearLineCC(G.fline[i]);
+				changed = 1;
+			} else if(in->dst != RSX_FP_NO_DST && !regLive && in->ccUpdate && !in->dstHalf) {
+				in->dst = RSX_FP_NO_DST;
+				FpSetLineCCMask(G.fline[i], in->mask);
+				changed = 1;
+			}
+		}
+		if(changed)
+			RemoveFpInsns(gone);
+		free(lv);
+		free(lo);
+		free(gone);
+		free(inLoop);
+	} while(changed);
+}
+
+/* Fragment programs: rewrites the swizzle of source k in instruction i's listing line from the
+   instruction. */
+static void FpSetLineSwz(int i, int k)
+{
+	const RsxFpSrc *s = &G.fucode[i].src[k];
+	char *line = G.lines[G.fline[i]], *a, *b, *e, buf[256], swz[8];
+	int t;
+
+	if(!(a = strchr(line, ' ')))
+		return;
+	while(*a == ' ')
+		a++;
+	for(t = 0; t <= k; t++) {
+		if(!(a = strstr(a, ", ")))
+			return;
+		a += 2;
+	}
+	for(b = a; *b && *b != ',' && *b != ';'; b++)
+		;
+	e = b;
+	if(e > a && e[-1] == '|')
+		e--;
+	/* the end of the register's name: past a closing bracket, or the letters and digits */
+	{
+		char *d = e;
+
+		while(d > a && strchr("xyzw", d[-1]))
+			d--;
+		if(d > a && d[-1] == '.')
+			e = d - 1;
+	}
+	SwizzleText(swz, s->swz);
+	snprintf(buf, sizeof(buf), "%.*s%s%s", (int) (e - line), line, swz, e + (b > e && *e == '.' ? (int) strspn(e + 1, "xyzw") + 1 : 0));
+	free(G.lines[G.fline[i]]);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/* Does an instruction computing element c alone compute it in element e, each source read where
+   the result goes (a per-element operation) or where it was (a dot product, a scalar
+   operation)? */
+static int FpMovesElement(const RsxFpInsn *in, int c, int e)
+{
+	int k, a, b;
+
+	for(k = 0; k < in->nsrc; k++) {
+		a = RsxFpReadPositions(in->op, k, 1 << c);
+		b = RsxFpReadPositions(in->op, k, 1 << e);
+		if(!(a == 1 << c && b == 1 << e) && a != b)
+			return 0;
+	}
+	return 1;
+}
+
+/* Can instruction i write its one element to another element of its register, its sources
+   following? */
+static int FpMovableDef(const RsxFpInsn *in)
+{
+	if(in->flow || in->ccUpdate || in->cond != RSX_FP_COND_TR || in->dstHalf || in->dst == RSX_FP_NO_DST ||
+	   (in->mask & (in->mask - 1)) || !in->mask)
+		return 0;
+	switch(in->op) {
+	case RSX_FP_MOV: case RSX_FP_MUL: case RSX_FP_ADD: case RSX_FP_MAD: case RSX_FP_MIN: case RSX_FP_MAX:
+	case RSX_FP_SLT: case RSX_FP_SGE: case RSX_FP_SLE: case RSX_FP_SGT: case RSX_FP_SNE: case RSX_FP_SEQ:
+	case RSX_FP_FRC: case RSX_FP_FLR: case RSX_FP_LRP: case RSX_FP_DIV: case RSX_FP_DIVSQ:
+	case RSX_FP_DP2: case RSX_FP_DP3: case RSX_FP_DP4: case RSX_FP_DP2A:
+	case RSX_FP_RCP: case RSX_FP_RSQ: case RSX_FP_EX2: case RSX_FP_LG2: case RSX_FP_SIN: case RSX_FP_COS:
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * Fragment programs: values read together in one register. SCB of a pass and SCT of the next
+ * read at most two registers together, so an instruction reading two registers costs more
+ * than one reading two elements of one (the reference compiler keeps a loop's scalars in the
+ * elements of one register). A scalar value written and read within one straight run moves to
+ * a free element of a register its readers read anyway, where that element holds nothing all
+ * along the value's life, within the registers the program has. Its write moves to that element
+ * (a per-element operation's sources follow); its readers read only it of its register.
+ */
+/*
+ * The readers of the one element c that instruction i writes to R register r, in its straight
+ * run, up to where the element is written again or dead (use[k], reading it as source useK[k]),
+ * each reading that element alone of r; their number, -1 if the value cannot move (read some
+ * other way, or past the run). *last: the last reader.
+ */
+static int FpScalarReaders(int i, int r, int c, const unsigned long long *lv, const unsigned long long *lo,
+						   int *use, int *useK, int *last)
+{
+	int n = G.nfucode, t, k, p, ok = 1, nuse = 0;
+
+	*last = -1;
+	for(t = i + 1; t < n && ok; t++) {
+			const RsxFpInsn *q = &G.fucode[t];
+
+			if(q->flow || FpJoins(t)) {
+				ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + c);
+				break;
+			}
+			for(k = 0; k < q->nsrc; k++) {
+				const RsxFpSrc *s = &q->src[k];
+				int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask), reads = 0;
+
+				if(s->type != RSX_FP_SRC_TEMP || FpRegOf(s->index, s->half) != r)
+					continue;
+				for(p = 0; p < 4; p++)
+					if((pos >> p) & 1)
+						reads |= 1 << (s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p]);
+				if(!(reads & (1 << c)))
+					continue;
+				if(s->half || reads != 1 << c || G.fline[t] < 0) {
+					ok = 0;			/* read with other elements of its register */
+					break;
+				}
+				use[nuse] = t;
+				useK[nuse++] = k;
+				*last = t;
+			}
+			if(FpWritesReg(t, r, c) || !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c))
+				break;
+	}
+	if(!ok || t == n || !nuse || G.fucode[t].flow)
+		return -1;
+	if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c) &&
+	   (!FpWritesReg(t, r, c) || G.fucode[t].cond != RSX_FP_COND_TR || G.fucode[t].dstHalf))
+		return -1;			/* a write keeping it where it does not run: read later */
+	return nuse;
+}
+
+/* Is element e of R register rr free from instruction i's write to its reader last: nothing live
+   in it, nothing writing it? */
+static int FpElementFree(int i, int last, int rr, int e, const unsigned long long *lv, const unsigned long long *lo)
+{
+	int t;
+
+	for(t = i; t <= last; t++) {
+		if(t > i && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, rr * 4 + e))
+			return 0;
+		if(t > i && t < last && FpWritesReg(t, rr, e))
+			return 0;
+		if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, rr * 4 + e) && t < last)
+			return 0;
+	}
+	return 1;
+}
+
+/* Moves the one element c instruction i writes to element e of R register rr, and its readers
+   use[0..nuse-1] (source useK[k]) along (in code, and in the listing where lines). */
+static void FpMoveScalar(RsxFpInsn *code, int i, int c, int rr, int e, const int *use, const int *useK, int nuse,
+						 int lines)
+{
+	RsxFpInsn *d = &code[i];
+	int k, p;
+
+	if(e != c) {
+		for(k = 0; k < d->nsrc; k++)
+			if(RsxFpReadPositions(d->op, k, 1 << c) == 1 << c) {
+				d->src[k].swz[e] = d->src[k].swz[c];		/* follows the result */
+				if(lines && (d->src[k].type == RSX_FP_SRC_TEMP || d->src[k].type == RSX_FP_SRC_INPUT ||
+							 d->src[k].type == RSX_FP_SRC_CONST))
+					FpSetLineSwz(i, k);
+			}
+		d->mask = 1 << e;
+	}
+	d->dst = rr;
+	if(lines) {
+		char *l = G.lines[G.fline[i]], *a = strchr(l, ' '), *b, buf[256];
+
+		if(a) {
+			while(*a == ' ')
+				a++;
+			for(b = a; *b && *b != ',' && *b != '('; b++)
+				;
+			snprintf(buf, sizeof(buf), "%.*sR%d.%c%s", (int) (a - l), l, rr, "xyzw"[e], b);
+			free(G.lines[G.fline[i]]);
+			G.lines[G.fline[i]] = strdup(buf);
+		}
+	}
+	for(k = 0; k < nuse; k++) {
+		RsxFpSrc *s = &code[use[k]].src[useK[k]];
+
+		s->index = rr;
+		for(p = 0; p < 4; p++)
+			s->swz[p] = (unsigned char) e;
+		if(lines)
+			FpSetLineSrc(use[k], useK[k]);
+	}
+}
+
+static void PackScalarsFp(void)
+{
+	int n = G.nfucode, i, t, k, c, any = 0, moved;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2, nuse;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *d = &G.fucode[i];
+		int r, last = -1, best = -1, bestC = -1, bestScore, score, rr, cc, cur;
+
+		if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS || ((G.reserved >> d->dst) & 1))
+			continue;
+		r = d->dst;
+		for(c = 0; !((d->mask >> c) & 1); c++)
+			;
+		nuse = FpScalarReaders(i, r, c, lv, lo, use, useK, &last);
+		if(nuse < 0)
+			continue;
+		/* the registers its readers read besides it */
+		cur = 0;
+		for(k = 0; k < nuse; k++) {
+			const RsxFpInsn *q = &G.fucode[use[k]];
+			int j;
+
+			for(j = 0; j < q->nsrc; j++)
+				if(j != useK[k] && q->src[j].type == RSX_FP_SRC_TEMP && FpRegOf(q->src[j].index, q->src[j].half) == r)
+					cur++;
+		}
+		bestScore = cur;
+		for(rr = 0; rr < G.maxTemp && rr < FP_LIVE_REGS; rr++) {
+			if(rr == r)
+				continue;
+			score = 0;
+			for(k = 0; k < nuse; k++) {
+				const RsxFpInsn *q = &G.fucode[use[k]];
+				int j;
+
+				for(j = 0; j < q->nsrc; j++)
+					if(j != useK[k] && q->src[j].type == RSX_FP_SRC_TEMP && FpRegOf(q->src[j].index, q->src[j].half) == rr) {
+						score++;
+						break;
+					}
+			}
+			if(score <= bestScore)
+				continue;
+			for(cc = 0; cc < 4; cc++) {
+				int e = (c + cc) & 3;
+
+				if(e != c && !FpMovesElement(d, c, e))
+					continue;
+				if(FpElementFree(i, last, rr, e, lv, lo)) {
+					best = rr;
+					bestC = e;
+					bestScore = score;
+					break;
+				}
+			}
+		}
+		if(best < 0)
+			continue;
+		FpMoveScalar(G.fucode, i, c, best, bestC, use, useK, nuse, 1);
+		any = 1;
+		FpLiveness(lv, lo);
+	}
+	(void) moved;
+	(void) any;
+	free(lv);
+	free(lo);
+	free(use);
+}
+
+/*
+ * Fragment programs: scalars in the other half. A pass runs one instruction on half 0 (xyz) and
+ * one on half 1 (w) of each unit together, so two scalars of x, y or z computed side by side
+ * take two passes where one in w would share one (the reference compiler puts a loop's
+ * comparison results in x and w). A scalar value written and read within one straight run moves
+ * to w (or from w to x) of its register where that element holds nothing all along its life, if
+ * the pass model gives its run fewer passes that way.
+ */
+/* The pass model's cycles for instructions a..b-1 of run, a copy of the program (RsxFpStretchCycles). */
+static int FpRunCost(const RsxFpInsn *run, int a, int b)
+{
+	return RsxFpStretchCycles(run, G.nfucode, a, b, (unsigned long long) G.reserved);
+}
+
+static int FpStretchCost(int a, int b)
+{
+	return FpRunCost(G.fucode, a, b);
+}
+
+static void SplitHalvesFp(void)
+{
+	int n = G.nfucode, i, a, b, c, e, k, nuse, last, before, best;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	RsxFpInsn *run = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
+	char *inLoop = (char *) calloc(n + 1, 1);
+
+	for(i = 0; i < n; i++)
+		if(G.fucode[i].flow && (G.fucode[i].op == RSX_FP_LOOP || G.fucode[i].op == RSX_FP_REP))
+			for(a = i; a < n && a <= G.fucode[i].endTarget; a++)
+				inLoop[a] = 1;
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *d = &G.fucode[i];
+
+		if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS)
+			continue;
+		for(c = 0; !((d->mask >> c) & 1); c++)
+			;
+		nuse = FpScalarReaders(i, d->dst, c, lv, lo, use, useK, &last);
+		if(nuse < 0)
+			continue;
+		/* its straight run, and a copy of the program to try the moves in */
+		for(a = i; a > 0 && !G.fucode[a - 1].flow && G.fline[a - 1] >= 0 && !FpJoins(a); a--)
+			;
+		for(b = i + 1; b < n && !G.fucode[b].flow && G.fline[b] >= 0 && !FpJoins(b); b++)
+			;
+		before = FpStretchCost(a, b);
+		best = -1;
+		for(e = 0; e < 4; e++) {
+			if(e == c || (inLoop[i] && e != (c == 3 ? 0 : 3)) || !FpMovesElement(d, c, e) ||
+			   !FpElementFree(i, last, d->dst, e, lv, lo))
+				continue;
+			memcpy(run, G.fucode, n * sizeof(RsxFpInsn));
+			FpMoveScalar(run, i, c, d->dst, e, use, useK, nuse, 0);
+			if((k = FpRunCost(run, a, b)) < before) {
+				before = k;
+				best = e;
+			}
+		}
+		if(best < 0)
+			continue;
+		FpMoveScalar(G.fucode, i, c, d->dst, best, use, useK, nuse, 1);
+		FpLiveness(lv, lo);
+	}
+	free(lv);
+	free(lo);
+	free(use);
+	free(run);
+	free(inLoop);
+}
+
+/* The readers of the elements m instruction i writes to R register r, in its straight run, up to
+   where each is written again or dead (use[k], reading it as source useK[k]), each reading only
+   elements of m of r; their number, -1 if the value cannot move. *last: the last reader. */
+static int FpValueReaders(int i, int r, int m, const unsigned long long *lv, const unsigned long long *lo,
+						  int *use, int *useK, int *last)
+{
+	int n = G.nfucode, t, k, p, c, left = m, nuse = 0;
+
+	*last = -1;
+	for(t = i + 1; t < n; t++) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(q->flow || G.fline[t] < 0 || FpJoins(t)) {
+			for(c = 0; c < 4; c++)
+				if(((left >> c) & 1) && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + c))
+					return -1;
+			break;
+		}
+		for(k = 0; k < q->nsrc; k++) {
+			const RsxFpSrc *s = &q->src[k];
+			int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask), reads = 0;
+
+			if(s->type != RSX_FP_SRC_TEMP || FpRegOf(s->index, s->half) != r)
+				continue;
+			for(p = 0; p < 4; p++)
+				if((pos >> p) & 1)
+					reads |= 1 << (s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p]);
+			if(!(reads & left))
+				continue;
+			if(s->half || (reads & ~left))
+				return -1;			/* read with other elements of its register */
+			use[nuse] = t;
+			useK[nuse++] = k;
+			*last = t;
+		}
+		for(c = 0; c < 4; c++)
+			if(((left >> c) & 1) && (FpWritesReg(t, r, c) || !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c))) {
+				if(FpWritesReg(t, r, c) && G.fucode[t].cond != RSX_FP_COND_TR &&
+				   FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c))
+					return -1;		/* a write keeping it where it does not run */
+				left &= ~(1 << c);
+			}
+		if(!left)
+			break;
+	}
+	if(t == n && left)
+		return -1;
+	return nuse ? nuse : -1;
+}
+
+/* Moves the elements instruction i writes by map (element c to map[c]) into R register rr, with
+   its readers. */
+static void FpMovePair(RsxFpInsn *code, int i, const int *map, int rr, const int *use, const int *useK, int nuse,
+					   int lines)
+{
+	RsxFpInsn *d = &code[i];
+	unsigned char sw[4];
+	int k, p, c, m = 0;
+
+	for(k = 0; k < d->nsrc; k++) {
+		memcpy(sw, d->src[k].swz, 4);
+		for(c = 0; c < 4; c++)
+			if((d->mask >> c) & 1)
+				d->src[k].swz[map[c]] = sw[c];		/* follows the result */
+		if(lines && (d->src[k].type == RSX_FP_SRC_TEMP || d->src[k].type == RSX_FP_SRC_INPUT ||
+					 d->src[k].type == RSX_FP_SRC_CONST))
+			FpSetLineSwz(i, k);
+	}
+	for(c = 0; c < 4; c++)
+		if((d->mask >> c) & 1)
+			m |= 1 << map[c];
+	d->mask = m;
+	d->dst = rr;
+	if(lines)
+		FpSetLineDst(i);
+	for(k = 0; k < nuse; k++) {
+		RsxFpInsn *q = &code[use[k]];
+		RsxFpSrc *s = &q->src[useK[k]];
+		int pos = RsxFpReadPositions(q->op, useK[k], q->op == RSX_FP_KIL ? 15 : q->mask);
+
+		for(p = 0; p < 4; p++)
+			if((pos >> p) & 1)
+				s->swz[p] = (unsigned char) map[s->swz[p]];
+		s->index = rr;
+		if(lines)
+			FpSetLineAnySrc(use[k], useK[k]);
+	}
+}
+
+/*
+ * Fragment programs: values in the other half. As SplitHalvesFp for scalars: a value of two
+ * elements x and y a per-element instruction writes moves to z and w of its register, or the z of
+ * a value without w moves to w (of its register, or of an unused one where its own w is taken),
+ * where those hold nothing all along its life and its readers read only it of the register, if the
+ * pass model gives its run fewer cycles that way. A full-precision z and w go on half 1: two such
+ * values side by side share a pass, as the reference compiler has "SGT H2.xy" and "SLT H2.zw"; and
+ * a full-precision z on SCT costs the last pass a cycle, where w does not ("MULR R1.xyw"). Not in
+ * loops; from the last instruction back.
+ */
+static void SplitPairsFp(void)
+{
+	static const int toZW[4] = { 2, 3, 0, 1 }, zToW[4] = { 0, 1, 3, 2 };
+	int n = G.nfucode, i, a, b, k, c, nuse, last, ok, rr;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	RsxFpInsn *run = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
+	char *inLoop = (char *) calloc(n + 1, 1);
+	const int *map;
+
+	for(i = 0; i < n; i++)
+		if(G.fucode[i].flow && (G.fucode[i].op == RSX_FP_LOOP || G.fucode[i].op == RSX_FP_REP))
+			for(a = i; a < n && a <= G.fucode[i].endTarget; a++)
+				inLoop[a] = 1;
+	FpLiveness(lv, lo);
+	for(i = n - 1; i >= 0; i--) {
+		RsxFpInsn *d = &G.fucode[i];
+
+		if(inLoop[i] || d->flow || G.fline[i] < 0 || d->ccUpdate || d->cond != RSX_FP_COND_TR || d->dstHalf ||
+		   d->dst == RSX_FP_NO_DST || d->dst >= FP_LIVE_REGS || !FpPerElement(d, d->mask) || d->op == RSX_FP_KIL)
+			continue;
+		if(d->mask == 3)
+			map = toZW;
+		else if((d->mask & 12) == 4 && d->prec == 0)
+			map = zToW;
+		else
+			continue;
+		nuse = FpValueReaders(i, d->dst, d->mask, lv, lo, use, useK, &last);
+		if(nuse < 0)
+			continue;
+		rr = d->dst;
+		ok = 1;
+		for(c = 0; c < 4 && ok; c++)
+			if(((d->mask >> c) & 1) && map[c] != c)
+				ok = FpElementFree(i, last, rr, map[c], lv, lo);
+		if(!ok && map == zToW && !((G.reserved >> rr) & 1) && (rr = FpUnusedTemp()) >= 0)
+			ok = 1;
+		if(!ok)
+			continue;
+		for(a = i; a > 0 && !G.fucode[a - 1].flow && G.fline[a - 1] >= 0 && !FpJoins(a); a--)
+			;
+		for(b = i + 1; b < n && !G.fucode[b].flow && G.fline[b] >= 0 && !FpJoins(b); b++)
+			;
+		memcpy(run, G.fucode, n * sizeof(RsxFpInsn));
+		FpMovePair(run, i, map, rr, use, useK, nuse, 0);
+		if(FpRunCost(run, a, b) >= FpStretchCost(a, b))
+			continue;
+		FpMovePair(G.fucode, i, map, rr, use, useK, nuse, 1);
+		if(rr + 1 > G.maxTemp)
+			G.maxTemp = rr + 1;
+		FpLiveness(lv, lo);
+	}
+	free(lv);
+	free(lo);
+	free(use);
+	free(run);
+	free(inLoop);
+}
+
+/* The condition register elements instruction i tests (0: none). */
+static int FpTestedCC(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, m = 0;
+
+	if(in->cond == RSX_FP_COND_TR)
+		return 0;
+	for(k = 0; k < 4; k++)
+		if(in->flow || in->op == RSX_FP_KIL || (in->mask >> k) & 1)
+			m |= 1 << in->ccSwz[k];
+	return m;
+}
+
+/* The condition register elements instruction i sets. */
+static int FpSetCC(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+
+	return !in->flow && in->ccUpdate ? in->mask : 0;
+}
+
+/*
+ * Fragment programs: the elements of the condition register, spread. Code generation and
+ * FoldZeroComparesFp set a condition in the element their result is written to; where each of
+ * several unrolled "if(d > 0)" does that in one element ("DP3HC H1.w" four times), each waits for
+ * the tests of the one before, and the scheduler cannot overlap them (the reference compiler
+ * uses RC.x, RC.y, RC.z and RC.w). An instruction setting one element whose tests, in the same
+ * straight run, test that element alone moves to the element used longest ago, where that is
+ * free from it to its last test. Its register result moves to that element of an R register
+ * free all along the value's life (a register within the program's count; an H-precision reader
+ * reading the R register reads the same value). With otherHalves, also to an element on other
+ * ALU halves (a full-precision z or w beside an x: on half 1, beside half 0), which takes other
+ * places and pays only sometimes: the caller schedules both. Returns the number of such moves.
+ */
+static int SpreadCCFp(int otherHalves)
+{
+	int n = G.nfucode, i, t, k, p, c, e, last[4] = { -1, -1, -1, -1 }, moved = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *rd = (int *) malloc((size_t) (n + 1) * 2 * sizeof(int)), *rk = rd + n + 1;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *w = &G.fucode[i];
+		int ok = 1, lastTest = -1, nrd = 0, lastVal = i, r = -1, rbit = -1, best = -1, rr = -1, order[4];
+
+		if(w->flow || !w->ccUpdate || w->cond != RSX_FP_COND_TR || !w->mask || (w->mask & (w->mask - 1)) ||
+		   G.fline[i] < 0)
+			goto next;
+		for(c = 0; !((w->mask >> c) & 1); c++)
+			;
+		/* its tests */
+		for(t = i + 1; t < n && ok; t++) {
+			int tm = FpTestedCC(t);
+
+			if(FpJoins(t)) {
+				ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, FP_LIVE_CC + c);
+				break;
+			}
+			if(tm & (1 << c)) {
+				if(tm != 1 << c || (G.fucode[t].flow && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, FP_LIVE_CC + c)))
+					ok = 0;
+				lastTest = t;
+			} else if(G.fucode[t].flow) {
+				ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, FP_LIVE_CC + c);
+				break;
+			}
+			if(G.fucode[t].flow || (FpSetCC(t) & (1 << c)) || !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, FP_LIVE_CC + c))
+				break;
+		}
+		if(!ok || lastTest < 0)
+			goto next;
+		/* its register result's readers, reading that element alone */
+		if(w->dst != RSX_FP_NO_DST) {
+			r = FpRegOf(w->dst, w->dstHalf);
+			if(r >= FP_LIVE_REGS || w->cond != RSX_FP_COND_TR)
+				goto next;
+			rbit = w->dstHalf ? (w->dst & 1) * 2 + (c >> 1) : c;
+			for(t = i + 1; t < n && ok; t++) {
+				const RsxFpInsn *q = &G.fucode[t];
+
+				if(q->flow || FpJoins(t)) {
+					ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + rbit);
+					break;
+				}
+				for(k = 0; k < q->nsrc; k++) {
+					const RsxFpSrc *sk = &q->src[k];
+					int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask), hit = 0, other = 0;
+
+					if(sk->type != RSX_FP_SRC_TEMP || sk->half != w->dstHalf || sk->index != w->dst)
+						continue;
+					for(p = 0; p < 4; p++)
+						if((pos >> p) & 1) {
+							if(sk->swz[p] == c)
+								hit = 1;
+							else
+								other = 1;
+						}
+					if(!hit)
+						continue;
+					if(other || G.fline[t] < 0)
+						ok = 0;
+					rd[nrd] = t;
+					rk[nrd++] = k;
+					lastVal = t;
+				}
+				if(FpWritesReg(t, r, rbit) && (w->dstHalf ? (q->dstHalf && q->dst == w->dst && ((q->mask >> c) & 1)) : 1)) {
+					if(q->cond != RSX_FP_COND_TR)
+						ok = 0;
+					break;
+				}
+				if(!w->dstHalf && !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + rbit))
+					break;		/* (an H element shares its R element with another: no end there) */
+			}
+			if(!ok || (t == n && ((G.reserved >> r) & 1)))
+				goto next;		/* (in the output register: written again before the end) */
+		}
+		/* the element used longest ago, free from the write to the last test */
+		for(e = 0; e < 4; e++)
+			order[e] = e;
+		for(e = 1; e < 4; e++)
+			for(k = e; k > 0 && last[order[k]] < last[order[k - 1]]; k--) {
+				p = order[k];
+				order[k] = order[k - 1];
+				order[k - 1] = p;
+			}
+		for(p = 0; p < 4 && best < 0; p++) {
+			int ce = order[p], free_ = 1;
+
+			if(ce == c || (last[ce] >= last[c] && !(otherHalves && ce == 3)))
+				continue;		/* (and with otherHalves, w beside x, y or z: once alone) */
+			if(!FpMovesElement(w, c, ce) ||
+			   (RsxFpHalves(w, 1 << ce) != RsxFpHalves(w, 1 << c) && !otherHalves))
+				continue;		/* (on other ALU halves it takes other places: tried apart) */
+
+			for(t = i; t <= lastTest && free_; t++) {
+				if(t > i && (FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, FP_LIVE_CC + ce) || (FpSetCC(t) & (1 << ce))))
+					free_ = 0;
+				if(t < lastTest && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, FP_LIVE_CC + ce))
+					free_ = 0;
+			}
+			if(!free_)
+				continue;
+			if(w->dst == RSX_FP_NO_DST) {
+				best = ce;
+				break;
+			}
+			/* an R register whose element ce is free all along the value */
+			for(rr = 0; rr < G.maxTemp && rr < FP_LIVE_REGS && best < 0; rr++) {
+				int fr = !((G.reserved >> rr) & 1);
+
+				for(t = i; t <= lastVal && fr; t++) {
+					if(t > i && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, rr * 4 + ce))
+						fr = 0;
+					if(t > i && t < lastVal && FpWritesReg(t, rr, ce))
+						fr = 0;
+					if(t < lastVal && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, rr * 4 + ce))
+						fr = 0;
+				}
+				if(fr)
+					best = ce;
+			}
+			rr--;
+		}
+		if(best < 0)
+			goto next;
+		moved += RsxFpHalves(w, 1 << best) != RsxFpHalves(w, 1 << c);
+		/* move: the write (its sources follow, as PackScalarsFp), the tests, the readers */
+		for(k = 0; k < w->nsrc; k++)
+			if(RsxFpReadPositions(w->op, k, 1 << c) == 1 << c) {
+				w->src[k].swz[best] = w->src[k].swz[c];
+				if(w->src[k].type == RSX_FP_SRC_TEMP || w->src[k].type == RSX_FP_SRC_INPUT ||
+				   w->src[k].type == RSX_FP_SRC_CONST)
+					FpSetLineAnySrc(i, k);
+			}
+		w->mask = 1 << best;
+		if(w->dst == RSX_FP_NO_DST)
+			FpSetLineCCMask(G.fline[i], w->mask);
+		else {
+			w->dst = rr;
+			w->dstHalf = 0;
+			FpSetLineDst(i);
+			for(k = 0; k < nrd; k++) {
+				RsxFpSrc *sk = &G.fucode[rd[k]].src[rk[k]];
+
+				sk->index = rr;
+				sk->half = 0;
+				for(p = 0; p < 4; p++)
+					sk->swz[p] = (unsigned char) best;
+				FpSetLineSrc(rd[k], rk[k]);
+			}
+		}
+		for(t = i + 1; t <= lastTest; t++)
+			if(FpTestedCC(t) == 1 << c) {
+				for(k = 0; k < 4; k++)
+					G.fucode[t].ccSwz[k] = (unsigned char) best;
+				if(G.fline[t] >= 0)
+					FpSetLineCond(t, G.fucode[t].cond, best, 0);
+			}
+		FpLiveness(lv, lo);
+next:
+		for(e = 0; e < 4; e++)
+			if(((FpTestedCC(i) | FpSetCC(i)) >> e) & 1)
+				last[e] = i;
+	}
+	free(lv);
+	free(lo);
+	free(rd);
+	return moved;
+}
+
+/* Fragment programs: removes the instructions gone marks, with their listing lines. */
+static void RemoveFpInsns(const char *gone)
+{
+	RsxFpInsn *in;
+	int *newIndex, i, j, c, n = G.nfucode, kept = 0, line;
+
+	newIndex = (int *) malloc((n + 1) * sizeof(int));
+	for(i = 0; i < n; i++) {
+		newIndex[i] = kept;
+		kept += !gone[i];
+	}
+	newIndex[n] = kept;
+	/* newIndex[i] of a removed instruction is that of the next one kept */
+	for(i = 0, j = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(gone[i]) {
+			/* removed: drop its listing line */
+			line = G.fline[i];
+			free(G.lines[line]);
+			memmove(G.lines + line, G.lines + line + 1, (G.nlines - line - 1) * sizeof(char *));
+			G.nlines--;
+			for(c = 0; c < n; c++) {
+				if(G.fline[c] > line)
+					G.fline[c]--;
+			}
+			G.ninsns--;
+			continue;
+		}
+		if(in->flow) {
+			in->elseTarget = in->elseTarget >= 0 && in->elseTarget <= n ? newIndex[in->elseTarget] : in->elseTarget;
+			in->endTarget = in->endTarget >= 0 && in->endTarget <= n ? newIndex[in->endTarget] : in->endTarget;
+		}
+		G.fline[j] = G.fline[i];
+		G.fucode[j++] = *in;
+	}
+	G.nfucode = j;
+	free(newIndex);
+}
+
+/* Fragment programs: renames the registers of a listing line (map: rsx_fp_sched.h). */
+static void RenameLineRegs(int line, const unsigned char *map)
+{
+	char buf[512], *l = G.lines[line], *q = buf;
+	int r;
+
+	while(*l && q < buf + sizeof(buf) - 8) {
+		if((l[0] == 'R' || l[0] == 'H') && l[1] >= '0' && l[1] <= '9' && l > G.lines[line] &&
+		   !(isalnum((unsigned char) l[-1]) || l[-1] == '_')) {
+			char kind = l[0];
+
+			r = (int) strtol(l + 1, &l, 10);
+			if(kind == 'H' && r / 2 < RSX_FP_SCHED_NREGS)
+				r = 2 * map[r / 2] + (r & 1);
+			else if(kind == 'R' && r < RSX_FP_SCHED_NREGS)
+				r = map[r];
+			q += sprintf(q, "%c%d", kind, r);
+		} else {
+			*q++ = *l++;
+		}
+	}
+	*q = '\0';
+	free(G.lines[line]);
+	G.lines[line] = strdup(buf);
+}
+
+/*
+ * Fragment programs: orders each straight-line stretch of the finished code for fewer passes
+ * (rsx_fp_sched.c), moving values to other registers where that helps, within the registers
+ * reallocation gave the program. A stretch ends at flow instructions and their targets, as for
+ * ScheduleFp; one whose listing lines are not in step with the code keeps its order.
+ */
+/*
+ * Fragment programs: a half colour (COLOR0 declared half) written in H0, not R0, as the reference
+ * compiler does: the instructions writing it write H0 (rounding to half there, which the output
+ * does anyway), so a full-precision result there is no full-precision z on SCT of the last pass
+ * (RsxFpFinalFence, the pass model's lanes). Only where nothing reads R0 back.
+ */
+static int FpNoColorH0;		/* ColorToH0Fp leaves the colour in R0 (the other choice tried) */
+static int FpColorH0Done;		/* SchedulePassesFp's ColorToH0Fp moved the colour to H0 */
+
+static int ColorToH0Fp(void)
+{
+	int n = G.nfucode, i, k, from = 0, early = 0, cover = 0;
+
+	if(!G.colorH0 || FpNoColorH0)
+		return 0;
+	/* the colour's writes: those after the last read of R0, with no flow from there */
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow) {
+			from = i + 1;
+			continue;
+		}
+		for(k = 0; k < in->nsrc; k++)
+			if(in->src[k].type == RSX_FP_SRC_TEMP && FpRegOf(in->src[k].index, in->src[k].half) == REG_FPOUT_COLOR0)
+				from = in->dst == REG_FPOUT_COLOR0 && !in->dstHalf && in->op != RSX_FP_KIL ? i : i + 1;
+	}		/* (an instruction reads before it writes: the last read may be by a write of the colour) */
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow || in->dst == RSX_FP_NO_DST || in->op == RSX_FP_KIL || FpRegOf(in->dst, in->dstHalf) != REG_FPOUT_COLOR0)
+			continue;
+		if(i < from) {
+			/* a temp there before, or an element written early: the elements of R0 */
+			int c;
+
+			for(c = 0; c < 4; c++)
+				if((in->mask >> c) & 1)
+					early |= in->dstHalf ? 1 << ((in->dst & 1) * 2 + (c >> 1)) : 1 << c;
+			continue;
+		}
+		if(in->dstHalf || G.fline[i] < 0)
+			return 0;		/* (H0 or H1 already: as it is) */
+		if(in->cond == RSX_FP_COND_TR)
+			cover |= in->mask;
+	}
+	if(early & ~cover)
+		return 0;		/* an element the colour does not write again after: R0 it stays */
+	for(i = from; i < n; i++) {
+		RsxFpInsn *in = &G.fucode[i];
+		char *line, *a, *b, buf[256], m[8];
+		int c, j = 0;
+
+		if(in->dst != REG_FPOUT_COLOR0 || in->op == RSX_FP_KIL || in->dstHalf)
+			continue;
+		in->dstHalf = 1;
+		line = G.lines[G.fline[i]];
+		if(!(a = strchr(line, ' ')))
+			continue;
+		while(*a == ' ')
+			a++;
+		for(b = a; *b && *b != ',' && *b != '(' && *b != ';'; b++)
+			;
+		if(in->mask != 15) {
+			m[j++] = '.';
+			for(c = 0; c < 4; c++)
+				if((in->mask >> c) & 1)
+					m[j++] = "xyzw"[c];
+		}
+		m[j] = '\0';
+		snprintf(buf, sizeof(buf), "%.*so[COLH]%s%s", (int) (a - line), line, m, b);
+		free(G.lines[G.fline[i]]);
+		G.lines[G.fline[i]] = strdup(buf);
+	}
+	return 1;
+}
+
+static void SchedulePassesFp(void)
+{
+	char *boundary;
+	int i, a, b, k, m, nregs = 0;
+
+	FpColorH0Done = ColorToH0Fp();
+	boundary = (char *) calloc(G.nfucode + 1, 1);
+
+	for(i = 0; i < G.nfucode; i++) {
+		RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow || G.fline[i] < 0) {
+			boundary[i] = boundary[i + 1] = 1;
+			if(in->flow) {
+				if(in->elseTarget >= 0 && in->elseTarget <= G.nfucode)
+					boundary[in->elseTarget] = 1;
+				if(in->endTarget >= 0 && in->endTarget <= G.nfucode)
+					boundary[in->endTarget] = 1;
+			}
+			continue;
+		}
+		if(in->dst != RSX_FP_NO_DST && in->op != RSX_FP_KIL && (in->dstHalf ? in->dst / 2 : in->dst) + 1 > nregs)
+			nregs = (in->dstHalf ? in->dst / 2 : in->dst) + 1;
+		for(k = 0; k < in->nsrc; k++) {
+			if(in->src[k].type == RSX_FP_SRC_TEMP &&
+			   (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) + 1 > nregs)
+				nregs = (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) + 1;
+		}
+	}
+	for(a = 0; a < G.nfucode; a = b) {
+		int *perm, contiguous = 1, how;
+		unsigned char *map;
+		RsxFpInsn *code;
+		char **lines;
+
+		if(G.fucode[a].flow || G.fline[a] < 0) {
+			b = a + 1;
+			continue;
+		}
+		for(b = a + 1; b < G.nfucode && !boundary[b]; b++)
+			;
+		m = b - a;
+		for(i = a; i + 1 < b; i++)
+			contiguous &= G.fline[i + 1] == G.fline[i] + 1;
+		if(m < 3 || !contiguous)
+			continue;
+		perm = (int *) malloc(m * sizeof(int));
+		map = (unsigned char *) malloc((size_t) m * RSX_FP_SCHED_NREGS);
+		how = RsxFpRenamePasses(G.fucode, G.nfucode, a, b, nregs, (unsigned long long) G.reserved, perm, map);
+		if(how == 2) {
+			for(k = 0; k < m; k++)
+				RenameLineRegs(G.fline[a + k], map + (size_t) k * RSX_FP_SCHED_NREGS);
+		}
+		if(how) {
+			code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
+			lines = (char **) malloc(m * sizeof(char *));
+			for(k = 0; k < m; k++) {
+				code[k] = G.fucode[a + perm[k]];
+				lines[k] = G.lines[G.fline[a + perm[k]]];
+			}
+			for(k = 0; k < m; k++) {
+				G.fucode[a + k] = code[k];
+				G.lines[G.fline[a] + k] = lines[k];
+			}
+			free(code);
+			free(lines);
+		}
+		free(map);
+		free(perm);
+	}
+	free(boundary);
+}
+
+/* The fragment program's code and listing, for AllocateAndScheduleFp to go back to (kept in the
+   arena: it saves and drops them by the hundred). */
+typedef struct FpState {
+	RsxFpInsn *code;
+	int *fline;
+	char **lines;
+	int ncode, nlines, ninsns, maxTemp;
+} FpState;
+
+static void FpSaveState(FpState *st)
+{
+	int i;
+
+	st->ncode = G.nfucode;
+	st->nlines = G.nlines;
+	st->ninsns = G.ninsns;
+	st->maxTemp = G.maxTemp;
+	st->code = (RsxFpInsn *) RsxArenaAlloc((st->ncode + 1) * sizeof(RsxFpInsn));
+	st->fline = (int *) RsxArenaAlloc((st->ncode + 1) * sizeof(int));
+	st->lines = (char **) RsxArenaAlloc((st->nlines + 1) * sizeof(char *));
+	memcpy(st->code, G.fucode, st->ncode * sizeof(RsxFpInsn));
+	memcpy(st->fline, G.fline, st->ncode * sizeof(int));
+	for(i = 0; i < st->nlines; i++)
+		st->lines[i] = G.lines[i] ? RsxArenaStrdup(G.lines[i]) : NULL;
+}
+
+/* Back to st (which stays as it is). */
+static void FpLoadState(const FpState *st)
+{
+	int i;
+
+	for(i = 0; i < G.nlines; i++)
+		free(G.lines[i]);
+	while(G.maxfucode < st->ncode)
+		NewFpInsn();
+	memcpy(G.fucode, st->code, st->ncode * sizeof(RsxFpInsn));
+	memcpy(G.fline, st->fline, st->ncode * sizeof(int));
+	G.nfucode = st->ncode;
+	for(i = 0; i < st->nlines; i++)
+		G.lines[i] = st->lines[i] ? strdup(st->lines[i]) : NULL;
+	G.nlines = st->nlines;
+	G.ninsns = st->ninsns;
+	G.maxTemp = st->maxTemp;
+}
+
+static void FpFreeState(FpState *st)
+{
+	int i;
+
+	for(i = 0; i < st->nlines; i++)
+		RsxArenaFree(st->lines[i]);
+	RsxArenaFree(st->code);
+	RsxArenaFree(st->fline);
+	RsxArenaFree(st->lines);
+}
+
+/* What the pass model gives the code: the cycles of each straight stretch (its passes, and what
+   ending the program or a branch costs), those in a loop counted eight times, and one for each
+   flow instruction. */
+static int FpCodeCost(void)
+{
+	int n = G.nfucode, i, a, cost = 0, depth = 0;
+	char *inLoop = (char *) calloc(n + 1, 1);
+
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP))
+			for(a = i; a < n && a <= in->endTarget; a++)
+				inLoop[a] = 1;
+	}
+	for(a = 0; a < n; a = i) {
+		if(G.fucode[a].flow) {
+			cost += inLoop[a] ? 8 : 1;
+			i = a + 1;
+			continue;
+		}
+		for(i = a + 1; i < n && !G.fucode[i].flow && !FpJoins(i); i++)
+			;
+		cost += RsxFpStretchCycles(G.fucode, n, a, i, (unsigned long long) G.reserved) * (inLoop[a] ? 8 : 1);
+	}
+	(void) depth;
+	free(inLoop);
+	return cost;
+}
+
+/*
+ * Fragment programs: registers, then the order of each stretch for the hardware's passes. The
+ * registers come from one of the instruction orders ReallocateTemps tries; it keeps the one
+ * needing fewest registers, which is not always the one the pass scheduler can do most with:
+ * each order goes through to the scheduled code, and the one the pass model gives fewest
+ * passes is kept (the fewest registers' on a tie). Registers cost too, which the pass model does
+ * not see (more of them hide less of a lookup's latency; very many slow any program): an order
+ * may take at most two more than the fewest, and more than eight only where that one does.
+ */
+/*
+ * Fragment programs: elements of computations nothing needs (FpUsefulLiveness) not written,
+ * outside loops and in output registers too ("MAD R0.xyz" for an R0 whose w is written again
+ * before anything reads it). A narrower instruction may leave the other half of its pass free; it
+ * may also tie the scheduler down, so AllocateAndScheduleFp keeps it only where the pass model
+ * gives fewer passes. Not lookups (DropDeadResultsFp), packs, conditional writes or half results.
+ * Returns whether any changed.
+ */
+static int NarrowDeadFp(void)
+{
+	int n = G.nfucode, i, c, r, live, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+
+	FpUsefulLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *in = &G.fucode[i];
+		const unsigned long long *out = lo + (size_t) i * FP_LIVE_WORDS;
+
+		if(in->flow || in->op == RSX_FP_KIL || IsFpLookup(in->op) || G.fline[i] < 0 || in->dst == RSX_FP_NO_DST ||
+		   in->dstHalf || in->ccUpdate || in->cond != RSX_FP_COND_TR || in->halfOut ||
+		   in->op == RSX_FP_PK4 || in->op == RSX_FP_UP4 || in->op == RSX_FP_PK2 || in->op == RSX_FP_UP2 ||
+		   in->op == RSX_FP_PKB || in->op == RSX_FP_UPB || in->op == RSX_FP_PK16 || in->op == RSX_FP_UP16 || (r = FpRegOf(in->dst, 0)) >= FP_LIVE_REGS)
+			continue;
+		live = 0;
+		for(c = 0; c < 4; c++)
+			if(((in->mask >> c) & 1) && FP_LIVE_BIT(out, r * 4 + c))
+				live |= 1 << c;
+		if(live && live != in->mask) {
+			in->mask = live;
+			FpSetLineDst(i);
+			any = 1;
+		}
+	}
+	free(lv);
+	free(lo);
+	return any;
+}
+
+/* Schedules the code as it is and keeps it in *best if cheaper; with a half colour moved to H0
+   (ColorToH0Fp), as the reference compiler has it, also left in R0, kept where the pass model
+   finds that cheaper. */
+static void ScheduleCandidateFp(FpState *best, int *bestCost)
+{
+	FpState pre;
+	int cost, h0;
+
+	FpSaveState(&pre);
+	SchedulePassesFp();
+	h0 = FpColorH0Done;
+	cost = FpCodeCost();
+	if(*bestCost < 0 || cost < *bestCost) {
+		if(*bestCost >= 0)
+			FpFreeState(best);
+		FpSaveState(best);
+		*bestCost = cost;
+	}
+	if(h0) {
+		FpLoadState(&pre);
+		FpNoColorH0 = 1;
+		SchedulePassesFp();
+		FpNoColorH0 = 0;
+		cost = FpCodeCost();
+		if(cost < *bestCost) {
+			FpFreeState(best);
+			FpSaveState(best);
+			*bestCost = cost;
+		}
+	}
+	FpFreeState(&pre);
+}
+
+static void AllocateAndScheduleFp(void)
+{
+	FpState start, best;
+	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 4, ntried = 0, t;
+	RsxFpInsn *tried[12];
+	int ntriedCode[12], candRegs[5];
+
+	FpSaveState(&start);
+	for(FpOutputsWhole = 0; FpOutputsWhole < 2 && !G.failed; FpOutputsWhole++) {
+	if(FpOutputsWhole)
+		last = 4;
+	for(order = -1; order <= last && !G.failed; order++) {
+		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
+						  (candRegs[order] > 8 && candRegs[order] > minRegs)))
+			continue;		/* the one the first round kept, or one not coloured or taking too many */
+		if(order >= 0 || FpOutputsWhole)
+			FpLoadState(&start);
+		FpOrderOnly = order;
+		FpOrderKept = -1;
+		ReallocateTemps();
+		FpOrderOnly = -1;
+		if(G.failed)
+			break;
+		regs = FpOrderRegs;		/* (renaming in the pass scheduler adds none) */
+		if(FpOutputsWhole && regs > baseRegs && regs > 6)
+			continue;		/* not into the registers that slow the program, for this */
+		if(order < 0) {
+			minRegs = regs;
+			if(!FpOutputsWhole)
+				baseRegs = regs;
+			kept = FpOrderKept;
+			memcpy(candRegs, FpOrderCandRegs, sizeof(candRegs));
+			if(kept < 0)
+				last = -1;		/* it chose no order (none fitted, or none to choose): just this */
+		} else if(FpOrderKept != order || regs > minRegs + 2 || (regs > 8 && regs > minRegs))
+			continue;
+		/* registers as an order tried already gave: the same from here on */
+		for(t = 0; t < ntried; t++)
+			if(ntriedCode[t] == G.nfucode && !memcmp(tried[t], G.fucode, G.nfucode * sizeof(RsxFpInsn)))
+				break;
+		if(t < ntried)
+			continue;
+		tried[ntried] = (RsxFpInsn *) malloc((G.nfucode + 1) * sizeof(RsxFpInsn));
+		memcpy(tried[ntried], G.fucode, G.nfucode * sizeof(RsxFpInsn));
+		ntriedCode[ntried++] = G.nfucode;
+		RemoveSelfMoves();
+		ForwardMovesFp(1);		/* copies in place the registers made ("MOVH H0, |H0|") */
+		PackScalarsFp();
+		SplitHalvesFp();
+		SplitPairsFp();
+		{
+			FpState pre;
+			int halves;
+
+			/* the conditions spread over elements on the same ALU halves, then also on others */
+			FpSaveState(&pre);
+			for(halves = 0; halves < 2; halves++) {
+				FpState wide;
+
+				if(halves) {
+					FpLoadState(&pre);
+					if(!SpreadCCFp(1))
+						break;
+				} else
+					SpreadCCFp(0);
+
+				FpSaveState(&wide);
+				ScheduleCandidateFp(&best, &bestCost);
+				/* again with the elements nothing needs not written (NarrowDeadFp) */
+				FpLoadState(&wide);
+				FpFreeState(&wide);
+				if(NarrowDeadFp())
+					ScheduleCandidateFp(&best, &bestCost);
+		}
+			FpFreeState(&pre);
+		}
+	}
+	}
+	FpOutputsWhole = 0;
+	if(bestCost >= 0 && !G.failed)
+		FpLoadState(&best);
+	if(bestCost >= 0)
+		FpFreeState(&best);
+	FpFreeState(&start);
+	for(t = 0; t < ntried; t++)
+		free(tried[t]);
+}
+
+/*
+ * Fragment programs: a FENCB before the last instruction when it writes an output and would
+ * otherwise issue on SCT of the last pass, where it costs the hardware a pass to hand the output
+ * over (RsxFpFinalFence). The reference compiler does the same.
+ */
+static void FenceOutputFp(void)
+{
+	int n = G.nfucode, line, i;
+	RsxFpInsn *in;
+	char *text;
+
+	if(n < 1 || G.fline[n - 1] < 0 || !RsxFpFinalFence(G.fucode, n, (unsigned long long) G.reserved))
+		return;
+	line = G.fline[n - 1];
+	in = NewFpInsn();				/* room for one more; the last moves up */
+	*in = G.fucode[n - 1];
+	G.fline[n] = line + 1;
+	in = &G.fucode[n - 1];
+	RsxFpInitInsn(in);
+	in->op = RSX_FP_FENCB;
+	in->dst = RSX_FP_NO_DST;
+	G.fline[n - 1] = line;
+	Line("FENCB;");					/* appended: moved to before the last instruction's line */
+	text = G.lines[G.nlines - 1];
+	memmove(G.lines + line + 1, G.lines + line, (G.nlines - 1 - line) * sizeof(char *));
+	G.lines[line] = text;
+	for(i = 0; i < n - 1; i++) {
+		if(G.fline[i] >= line)
+			G.fline[i]++;
+	}
+	CountInsn();
+}
+
+static void FinishFp(void)
+{
+	RsxFpInsn *in;
+	int i, need = G.nfucode == 0;
+
+	if(G.nopen)
+		Internal("unbalanced flow control");
+	for(i = 0; i < G.nfucode; i++) {
+		if(G.fucode[i].flow && (G.fucode[i].endTarget == G.nfucode || G.fucode[i].elseTarget == G.nfucode))
+			need = 1;
+	}
+	if(need) {
+		Line("MOV     R0, R0;");
+		in = NewFpInsn();
+		in->op = RSX_FP_MOV;
+		in->dst = 0;
+		in->nsrc = 1;
+		CountInsn();
+	}
+}
+
+/* Vertex programs: TEXCOORD9 takes all of o[6], where the point size and clip planes 3-5 go
+   otherwise. Notes whether the program has it (G.tex9); 0 if it also has one of those. */
+static int CheckTex9(SourceLoc *loc)
+{
+	Symbol *out = Cg->theHAL->varyingOut, *m;
+	int psize = 0, clip = 0, regno;
+
+	if(!out || !out->type || !out->type->str.members)
+		return 1;
+	for(m = out->type->str.members->symbols; m; m = m->next) {
+		if(!m->details.var.bind || m->details.var.bind->none.kind != BK_CONNECTOR)
+			continue;
+		regno = m->details.var.bind->conn.regno;
+		if(regno == REG_V2FR_TEX9)
+			G.tex9 = 1;
+		else if(regno == REG_V2FR_PSIZ)
+			psize = 1;
+		else if(regno >= REG_V2FR_CLP0 && RSX_VP_CLP_HWREG(regno - REG_V2FR_CLP0) == REG_V2FR_PSIZ)
+			clip = 1;
+	}
+	if(G.tex9 && psize)
+		SemanticError(loc, ERROR_RSX_VP_TEX9_PSIZE);
+	if(G.tex9 && clip)
+		SemanticError(loc, ERROR_RSX_VP_TEX9_CLP);
+	return !(G.tex9 && (psize || clip));
+}
+
+static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg, int fp)
+{
+	FILE *out = Cg->options.outfd;
+	slHAL *hal = Cg->theHAL;
+	Binding *b;
+	int s, i, maxInsns;
+
+	memset(&G, 0, sizeof(G));
+	G.loc = loc;
+	G.fp = fp;
+	G.firstConst = firstFreeConstReg;
+	G.cAtom = LookUpAddString(atable, "c");
+	for(i = 0; i < RSX_FP_MAX_TEXUNITS; i++)
+		G.texTarget[i] = TYPE_BASE_SAMPLER2D;
+	if(!fp && !CheckTex9(loc)) {
+		G.failed = 1;
+		return 0;
+	}
+
+	ApplyToTopExpressions(StripPrecCasts, program->details.fun.statements, NULL, 0);
+	LowerDynamicLocalIndexing(fScope, program);
+	/* loops that CompileProgram did not unroll become real loops (CollectLoop) */
+	CollectStatements(program->details.fun.statements);
+	G.labelInsn = (int *) malloc((G.nlabels + 1) * sizeof(int));
+	for(i = 0; i < G.nlabels; i++)
+		G.labelInsn[i] = -1;
+	G.removed = (char *) calloc(G.nstmts + 1, 1);
+
+	UncondLocalWrites();
+	RenameVersions();
+	CountRefs();
+	PropagateCopies();
+	if(FoldConstConds()) {
+		/* a value folded to a constant ("x * 0") can be propagated in its turn */
+		CountRefs();
+		PropagateCopies();
+		FoldConstConds();
+	}
+	if(fp)
+		MergeKills();
+	if(fp)
+		RcpToDiv();
+	RemoveDeadStores();
+	FindOverwrittenComps();
+	SinkSingleUses();
+	ForwardOutputs();
+	CountRefs();
+	ExtendLoopRanges();
+	ReserveOutputs();
+	AllocateVariables();
+
+	for(s = 0; s < G.nstmts && !G.failed; s++) {
+		if(G.removed[s])
+			continue;
+		G.cur = s;
+		G.busyMask = BusyTemps(s);
+		G.tempMask = 0;
+		G.addrStmtMask = 0;
+		GenStatement(s);
+	}
+	G.loc = loc;
+	if(!G.failed && fp) {
+		FoldZeroComparesFp();
+		CompareOperandsFp();
+		UncondThenFp();
+		ForwardMovesFp(0);
+		MergeLookupsFp();
+		DropDeadResultsFp();
+		LookupsIntoHalvesFp();
+		HalfReadLookupsFp();
+		CombineScalarsFp();
+		AllocateAndScheduleFp();
+		FenceOutputFp();
+	}
+	if(!G.failed && !fp)
+		VpReallocate();
+	if(!G.failed)
+		fp ? FinishFp() : ResolveBranches();
+
+	if(!G.failed && !fp && G.firstConst + G.npool > RSX_VP_MAX_CONSTANTS) {
+		SemanticError(G.poolFull ? &G.poolFullLoc : loc, ERROR_D_RSX_VP_LITERALS_EXHAUSTED, RSX_VP_MAX_CONSTANTS);
+		G.failed = 1;
+	}
+	maxInsns = fp ? RSX_FP_MAX_INSTRUCTIONS : RSX_VP_MAX_INSTRUCTIONS;
+	if(!G.failed && G.ninsns > maxInsns) {
+		if(fp)
+			SemanticError(G.insnsFull ? &G.insnsFullLoc : loc, ERROR_DD_RSX_FP_TOO_MANY_INSNS, G.ninsns, maxInsns);
+		else
+			SemanticError(G.insnsFull ? &G.insnsFullLoc : loc, ERROR_DD_RSX_VP_TOO_MANY_INSNS, G.ninsns, maxInsns);
+		G.failed = 1;
+	}
+	if(G.failed || GetErrorCount()) {
+		FreeState();
+		return 0;
+	}
+
+	for(i = 0; i < G.npool; i++) {
+		b = NewConstDefaultBinding(0, 0, G.pool[i].n, G.cAtom, G.firstConst + i, G.pool[i].v);
+		AddConstantBinding(b);
+	}
+	if(Cg->options.BinaryOutput) {
+		i = fp ? WriteFpBinary(out, program) : WriteBinary(out, program);
+		FreeState();
+		return i;
+	}
+	OutputBindings(out, hal, program);
+	for(i = 0; i < G.maxTemp; i++)
+		fprintf(out, "TEMP R%d;\n", i);
+	if(!fp)
+		fprintf(out, "TEMP RC;\n");
+	if(G.usedAddr)
+		fprintf(out, "ADDRESS A0;\n");
+	for(i = 0; i < G.nlines; i++)
+		fprintf(out, "%s\n", G.lines[i]);
+	fprintf(out, "END\n");
+	fprintf(out, "# %d instructions, %d R-regs\n", G.ninsns, G.maxTemp);
+	FreeState();
+	return 1;
+}
+
+int RsxVpGenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg)
+{
+	return GenerateCode(loc, fScope, program, firstFreeConstReg, 0);
+}
+
+int RsxFpGenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg)
+{
+	return GenerateCode(loc, fScope, program, firstFreeConstReg, 1);
+}

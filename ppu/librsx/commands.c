@@ -19,6 +19,17 @@ static __inline__ f32 swapF32_16(f32 v)
 	return d.f;
 }
 
+/* NV40TCL_FP_CONTROL for a fragment program: its temporaries (at least 2), whether it writes the
+   colour from R0 rather than H0 (0x40), replaces the depth (0xe) or can discard (0x80) */
+static __inline__ u32 __rsxFragmentProgramControl(const rsxFragmentProgram *program)
+{
+	const rsxShaderFragmentProgram *fp = __rsxFragmentProgramHeader(program);
+	u32 num_regs = fp->registerCount > 2 ? fp->registerCount : 2;
+
+	return ((fp->flags&RSX_SHADER_FP_COLOR_H0) ? 0 : 0x40) | ((fp->flags&RSX_SHADER_FP_DEPTH) ? 0xe : 0) |
+		   ((fp->flags&RSX_SHADER_FP_KILL) ? 0x80 : 0) | (num_regs << NV40TCL_FP_CONTROL_TEMP_COUNT_SHIFT) | (1<<10);
+}
+
 #define RSX_UNSAFE	1
 #define RSX_FUNCTION_MACROS
 #include <rsx_function_macros.h>

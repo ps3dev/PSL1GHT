@@ -1,0 +1,10 @@
+// Flat color: marks where a light is
+void main
+(
+	uniform float3 color,
+
+	out float4 oColor
+)
+{
+	oColor = float4(color,1.0f);
+}
