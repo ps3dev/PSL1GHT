@@ -13,8 +13,9 @@
  *     later pass,
  *   - the register reads fit: SCB of one pass and SCT of the next read at most two registers
  *     from the register file between them (a value SCT, TEX or SRB of the same pass wrote reaches
- *     SCB without that); SCB on its own reads two, and a third read takes SCT's read in the same
- *     pass, or else SCB again in the next pass.
+ *     SCB without that); SCB on its own reads two, all its instructions together, and a third
+ *     read of one instruction takes SCT's read in the same pass, or else SCB again in the next
+ *     pass.
  * What each kind of instruction takes was measured against the passes the reference tools give
  * programs; the comments in UnitOptions say what.
  *
@@ -238,6 +239,12 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 			ALT(f, SCB, 0, SCT, interp, SCB, 3);
 		return;
 	}
+	if(input == 'g' && !SctOnly(op) && op != RSX_FP_MOV) {
+		/* SCT interpolates, SCB computes in the halves it takes */
+		ALT(f, SCT, 0, SCT, h);
+		ALT(f, SCB, 0, SCT, mask == 15 ? 3 : 1, SCB, h);
+		return;
+	}
 	if(input == 'g' || SctOnly(op)) {
 		ALT(f, SCT, 0, SCT, h);
 		return;
@@ -427,6 +434,8 @@ static int Find(Sched *s, const Info *f, Place *best)
 				ok = BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | f->regs) <= 2;
 			else if(ok && alt->out == SCB && SctReadOf(s, p + 1))
 				ok = BitCount(ScbFileOf(s, p) | FileRegs(s, f, p) | SctReadOf(s, p + 1)) <= 2;
+			if(ok && alt->out == SCB && BitCount(FileRegs(s, f, p)) < 3)
+				ok = BitCount(ScbFileOf(s, p) | FileRegs(s, f, p)) <= 2;	/* SCB's two, between its instructions */
 			if(ok && alt->fwd) {
 				int any = 0;
 
