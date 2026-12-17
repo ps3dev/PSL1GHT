@@ -11797,9 +11797,12 @@ static void FoldZeroComparesFp(void)
  * elseTarget and then on at its endTarget, a loop's body goes back to its start, a BRK leaves the
  * loop around it, a RET the program; the output registers are live where it ends.
  */
-#define FP_LIVE_REGS	64
+#define FP_LIVE_REGS	RSX_FP_MAX_TEMPS
 #define FP_LIVE_CC		(FP_LIVE_REGS * 4)
-#define FP_LIVE_WORDS	5
+#define FP_LIVE_WORDS	((FP_LIVE_CC + 4 + 63) / 64)
+
+/* the scheduler's register count is the hardware's, and fits its 64-bit register masks */
+typedef char FpSchedNregsCheck[RSX_FP_SCHED_NREGS == RSX_FP_MAX_TEMPS && RSX_FP_MAX_TEMPS <= 64 ? 1 : -1];
 #define FP_LIVE_BIT(set, b)	(((set)[(b) >> 6] >> ((b) & 63)) & 1)
 #define FP_LIVE_ADD(set, b)	((set)[(b) >> 6] |= 1ull << ((b) & 63))
 

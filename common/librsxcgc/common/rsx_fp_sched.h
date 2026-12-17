@@ -34,7 +34,8 @@ int RsxFpHalves(const RsxFpInsn *in, int mask);
  * map[i * RSX_FP_SCHED_NREGS + r] is the register that R register r (H registers: the R register
  * they are half of) of instruction a + i became.
  */
-#define RSX_FP_SCHED_NREGS 64
+#define RSX_FP_SCHED_NREGS 48		/* R0..R47: RSX_FP_MAX_TEMPS (rsx_codegen.c checks they agree);
+									   at most 64, the scheduler's register masks being 64 bits */
 int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 					  unsigned char *map);
 
