@@ -423,17 +423,50 @@ static void SchedInit(Sched *s)
 		GetPass(s, 0)->used[SCT] = 3;
 }
 
+/* Pass arrays schedules are done with, emptied, for the next ones: a compile starts thousands of
+   schedules, and on the PPU each allocation takes a lock. */
+#define NSPARE 32
+static Pass *sparePass[NSPARE];
+static int spareCap[NSPARE], nSpare;
+
+/* Room in s for passes 0..p (the new ones empty). */
+static void PassRoom(Sched *s, int p)
+{
+	int cap;
+
+	if(!s->pass && nSpare) {
+		s->pass = sparePass[--nSpare];
+		s->cap = spareCap[nSpare];
+	}
+	if(p < s->cap)
+		return;
+	cap = s->cap ? s->cap * 2 : 16;
+	while(cap <= p)
+		cap *= 2;
+	s->pass = (Pass *) realloc(s->pass, cap * sizeof(Pass));
+	memset(s->pass + s->cap, 0, (cap - s->cap) * sizeof(Pass));
+	s->cap = cap;
+}
+
+/* s is done with: its passes go back, emptied (those from npass on are empty already). */
+static void SchedFree(Sched *s)
+{
+	if(!s->pass)
+		return;
+	if(nSpare < NSPARE) {
+		memset(s->pass, 0, s->npass * sizeof(Pass));
+		sparePass[nSpare] = s->pass;
+		spareCap[nSpare++] = s->cap;
+	} else
+		free(s->pass);
+	s->pass = NULL;
+	s->cap = s->npass = 0;
+}
+
 static Pass *GetPass(Sched *s, int p)
 {
-	if(p >= s->cap) {
-		int cap = s->cap ? s->cap * 2 : 16;
-
-		while(cap <= p)
-			cap *= 2;
-		s->pass = (Pass *) realloc(s->pass, cap * sizeof(Pass));
-		memset(s->pass + s->cap, 0, (cap - s->cap) * sizeof(Pass));
-		s->cap = cap;
-	}
+	if(p >= s->cap)
+		PassRoom(s, p);
 	if(p >= s->npass)
 		s->npass = p + 1;
 	return &s->pass[p];
@@ -629,7 +662,7 @@ static int CountInfo(const Info *f, const int *order, int n)
 			Commit(&s, g, &pl);
 	}
 	passes = PassCount(&s);
-	free(s.pass);
+	SchedFree(&s);
 	return passes;
 }
 
@@ -683,8 +716,8 @@ static void RunPlace(Run *r, const Info *g, int i)
 
 static void RunFree(Run *r)
 {
-	free(r->s.pass);
-	free(r->before.pass);
+	SchedFree(&r->s);
+	SchedFree(&r->before);
 	free(r->at);
 }
 
@@ -692,14 +725,13 @@ static void RunFree(Run *r)
    gives out passes), and so are the register parts from hi on: what neither has stays empty. */
 static void SchedCopy(Sched *to, const Sched *from)
 {
-	Pass *pass = to->pass;
-	int cap = to->cap, n = from->npass;
+	Pass *pass;
+	int cap, n = from->npass;
 
-	if(cap < n) {
-		pass = (Pass *) realloc(pass, from->cap * sizeof(Pass));
-		memset(pass + cap, 0, (from->cap - cap) * sizeof(Pass));
-		cap = from->cap;
-	}
+	if(n)
+		PassRoom(to, n - 1);
+	pass = to->pass;
+	cap = to->cap;
 	memcpy(pass, from->pass, n * sizeof(Pass));
 	if(to->npass > n)
 		memset(pass + n, 0, (to->npass - n) * sizeof(Pass));
@@ -791,7 +823,7 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 			if(r->beforeOf)
 				SchedCopy(s, r->beforeOf);		/* (what the commits below give) */
 			else {
-				free(s->pass);
+				SchedFree(s);
 				SchedInit(s);
 				for(i = 0; i < n - 1; i++)
 					if(at[i].pass >= 0)
@@ -859,7 +891,7 @@ int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
 				onScb.alt[onScb.nalts++] = f[n - 1].alt[a];
 		fence = onScb.nalts && Find(&s, &onScb, &pb) && pb.pass == pl.pass;
 	}
-	free(s.pass);
+	SchedFree(&s);
 	free(f);
 	return fence;
 }
@@ -970,7 +1002,7 @@ static void ListSchedule(const RsxFpInsn *code, const Info *f, int n, int *perm)
 		for(j = 0; j < n; j++)
 			preds[j] -= dep[bestI * n + j];
 	}
-	free(s.pass);
+	SchedFree(&s);
 	free(dep);
 	free(preds);
 	free(height);
@@ -1526,7 +1558,7 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 		}
 	}
 	memcpy(color, st.color, nseg * sizeof(int));
-	free(s.pass);
+	SchedFree(&s);
 	free(cands);
 	free(regs);
 	free(infoMap);
@@ -1647,7 +1679,7 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 	}
 	RunFree(&w);
 	for(k = 0; k <= n; k++)
-		free(snap[k].pass);
+		SchedFree(&snap[k]);
 	free(snap);
 	free(baseAt);
 	free(prevAt);
@@ -1715,6 +1747,8 @@ void RsxFpRenameForget(void)
 {
 	int i;
 
+	while(nSpare)
+		free(sparePass[--nSpare]);
 	for(i = 0; i < nRenMemo; i++) {
 		free(renMemo[i].code);
 		free(renMemo[i].perm);
