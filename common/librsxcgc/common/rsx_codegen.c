@@ -11962,16 +11962,22 @@ typedef char FpSchedNregsCheck[RSX_FP_SCHED_NREGS == RSX_FP_MAX_TEMPS && RSX_FP_
 #define FP_LIVE_BIT(set, b)	(((set)[(b) >> 6] >> ((b) & 63)) & 1)
 #define FP_LIVE_ADD(set, b)	((set)[(b) >> 6] |= 1ull << ((b) & 63))
 
+/* FpUsefulLiveness: the elements of each instruction's result (bits of its write mask) found
+   needed so far; its reads count for those alone (NULL: all of them). */
+static const int *fpUseful;
+
 static void FpLiveSets(int i, unsigned long long *use, unsigned long long *def)
 {
 	const RsxFpInsn *in = &G.fucode[i];
-	int k, p, c, r;
+	int k, p, c, r, m = in->mask;
 
 	memset(use, 0, FP_LIVE_WORDS * sizeof(*use));
 	memset(def, 0, FP_LIVE_WORDS * sizeof(*def));
+	if(fpUseful && !in->flow && !in->ccUpdate && in->op != RSX_FP_KIL)
+		m &= fpUseful[i];
 	if(in->cond != RSX_FP_COND_TR)		/* the condition register elements it tests */
 		for(c = 0; c < 4; c++)
-			if(in->flow || in->op == RSX_FP_KIL || (in->mask >> c) & 1)
+			if(in->flow || in->op == RSX_FP_KIL || (m >> c) & 1)
 				FP_LIVE_ADD(use, FP_LIVE_CC + in->ccSwz[c]);
 	if(in->flow)
 		return;
@@ -11985,7 +11991,7 @@ static void FpLiveSets(int i, unsigned long long *use, unsigned long long *def)
 			}
 	for(k = 0; k < in->nsrc; k++) {
 		const RsxFpSrc *s = &in->src[k];
-		int pos = RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : in->mask);
+		int pos = m ? RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : m) : 0;
 
 		if(s->type != RSX_FP_SRC_TEMP)
 			continue;
@@ -12004,9 +12010,10 @@ static void FpLiveSets(int i, unsigned long long *use, unsigned long long *def)
 
 		if(!((in->mask >> c) & 1))
 			continue;
-		if(in->cond != RSX_FP_COND_TR || in->dstHalf)
-			FP_LIVE_ADD(use, r * 4 + e);	/* keeps what it does not write */
-		else
+		if(in->cond != RSX_FP_COND_TR || in->dstHalf) {
+			if((m >> c) & 1)
+				FP_LIVE_ADD(use, r * 4 + e);	/* keeps what it does not write */
+		} else
 			FP_LIVE_ADD(def, r * 4 + e);
 	}
 }
@@ -12093,6 +12100,41 @@ static void FpLiveness(unsigned long long *live, unsigned long long *liveOut)
 	} while(changed);
 	free(loopOf);
 	free(nextOf);
+}
+
+/*
+ * FpLiveness without the values only their own computation reads ("s = s * 1.5 + 0.25" in a loop
+ * whose s.w nothing else reads): an instruction's reads count only for the elements of its result
+ * something counted reads, starting from none (outputs, kills, flow and the condition register
+ * count from the start), until that settles.
+ */
+static void FpUsefulLiveness(unsigned long long *live, unsigned long long *liveOut)
+{
+	int n = G.nfucode, i, c, r, changed;
+	int *useful = (int *) calloc(n + 1, sizeof(int));
+
+	fpUseful = useful;
+	do {
+		changed = 0;
+		FpLiveness(live, liveOut);
+		for(i = 0; i < n; i++) {
+			const RsxFpInsn *in = &G.fucode[i];
+			const unsigned long long *out = liveOut + (size_t) i * FP_LIVE_WORDS;
+			int u = 0;
+
+			if(in->flow || in->dst == RSX_FP_NO_DST || (r = FpRegOf(in->dst, in->dstHalf)) >= FP_LIVE_REGS)
+				continue;
+			for(c = 0; c < 4; c++)
+				if(((in->mask >> c) & 1) && FP_LIVE_BIT(out, r * 4 + (in->dstHalf ? (in->dst & 1) * 2 + (c >> 1) : c)))
+					u |= 1 << c;
+			if(u & ~useful[i]) {
+				useful[i] |= u;
+				changed = 1;
+			}
+		}
+	} while(changed);
+	fpUseful = NULL;
+	free(useful);
 }
 
 /* Fragment programs: replaces source k of instruction i's listing line. */
@@ -12834,7 +12876,8 @@ static void CombineScalarsFp(void)
 }
 
 /*
- * Fragment programs: results nothing reads. An instruction that sets the condition register and
+ * Fragment programs: results nothing reads (FpUsefulLiveness: nor only their own computation). An
+ * instruction that sets the condition register and
  * whose register result is dead writes the condition register alone ("MAXC R5.x" to "MAXC
  * RC.x"), as the reference compiler writes it: the register no longer ties it to the other
  * values of that register. One whose condition register elements are overwritten before any
@@ -12860,7 +12903,7 @@ static void DropDeadResultsFp(void)
 				for(c = i; c < n && c <= in->endTarget; c++)
 					inLoop[c] = 1;
 		}
-		FpLiveness(lv, lo);
+		FpUsefulLiveness(lv, lo);
 		for(i = 0; i < n; i++) {
 			RsxFpInsn *in = &G.fucode[i];
 			const unsigned long long *out = lo + i * FP_LIVE_WORDS;
@@ -12888,6 +12931,23 @@ static void DropDeadResultsFp(void)
 				/* elements nothing reads: not written ("TEX R1.z" for a lookup read in z), as the
 				   reference compiler writes them. (Not in a loop: the elements freed take other
 				   values there, which measured as tying the lookups down.) */
+				int live = 0;
+
+				r = FpRegOf(in->dst, 0);
+				for(c = 0; c < 4; c++)
+					if(((in->mask >> c) & 1) && FP_LIVE_BIT(out, r * 4 + c))
+						live |= 1 << c;
+				if(live != in->mask && !((G.reserved >> r) & 1)) {
+					in->mask = live;
+					FpSetLineDst(i);
+					changed = 1;
+				}
+			} else if(regLive && !in->ccUpdate && !in->dstHalf && in->cond == RSX_FP_COND_TR &&
+					  !IsFpLookup(in->op) && inLoop[i]) {
+				/* elements of a computation nothing needs, in a loop: not written ("MAD R2.xyz"
+				   for a value whose w only its own computation reads), which frees the other half
+				   of its pass. (Out of loops what is computed there already fits; narrowing more
+				   measured as more passes.) */
 				int live = 0;
 
 				r = FpRegOf(in->dst, 0);
