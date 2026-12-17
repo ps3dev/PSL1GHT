@@ -50,14 +50,15 @@ s32 rsxFragmentProgramGetAttribIndex(const rsxFragmentProgram *fp,const char *na
 	const rsxShaderParameter *p = __rsxGetParam(fp,name);
 
 	if(!p) return -1;
-	if(p->res>=RSX_CG_TEXUNIT0 && p->res<RSX_CG_TEXUNIT0 + 16)
-		return p->res - RSX_CG_TEXUNIT0;
-	if(p->var==RSX_CG_VARYING && p->direction==RSX_CG_IN && p->res>=RSX_CG_TEXCOORD0 && p->res<RSX_CG_TEXCOORD0 + 10)
-		return p->res - RSX_CG_TEXCOORD0;
+	if(p->res==RSX_SHADER_RES_TEXUNIT)
+		return p->index;
+	if(p->var==RSX_SHADER_VARYING && !(p->flags&RSX_SHADER_PARAM_OUTPUT) && p->res==RSX_SHADER_RES_TEXCOORD)
+		return p->index;
 	return -1;
 }
 
-rsxShaderEmbeddedConstant* rsxFragmentProgramGetEmbeddedConstant(const rsxFragmentProgram *fp,const rsxProgramConst *param)
+const u32* rsxFragmentProgramGetConstOffsets(const rsxFragmentProgram *fp,const rsxProgramConst *param,u32 *count)
 {
-	return param->embeddedConst ? (rsxShaderEmbeddedConstant*)__rsxAt(fp,param->embeddedConst) : NULL;
+	*count = param->ucodeOffsets ? param->ucodeOffsetCount : 0;
+	return param->ucodeOffsets ? (const u32*)__rsxAt(fp,param->ucodeOffsets) : NULL;
 }

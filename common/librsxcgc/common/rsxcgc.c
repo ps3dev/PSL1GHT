@@ -92,6 +92,10 @@ int rsxCgcCompile(const char *name, const char *source, const char *const *args,
 		res->log = strdup("rsx-cgc: out of memory\n");
 		return res->errors;
 	}
+	/* newlib's open_memstream may leave the position past the start (its seek function sets it
+	   to 0); elsewhere it is 0 already and this does nothing */
+	fseek(outStream, 0, SEEK_SET);
+	fseek(listStream, 0, SEEK_SET);
 	/* closes the three streams */
 	res->errors = CgcCompile(argc, argv, in, name ? name : "<source>", outStream, listStream);
 	for(i = 0; i < argc; i++)

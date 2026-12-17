@@ -1972,6 +1972,9 @@ static stmt *FlattenStructAssignments(Scope *fScope, stmt *fStmt)
  *     $if2 = !$if1 && !$ife2;
  *     N@@($if2) = P;
  *
+ * An if one level deeper combines its own condition with the enclosing if's combined one:
+ * "$if3 = $if2 && $ife3".
+ *
  * Existing conditional assignments:
  *
  *     A@@XZ = B;
@@ -2160,7 +2163,8 @@ static stmt *FlattenIfStatementsStmt(stmt *fStmt, void *arg1, int flevel)
             // Compute effective Boolean expression if necessary:
 
             if (level > 0) {
-                lExpr = GenSymb(lFlatten->ifSymbParent);
+                // The enclosing if's combined condition ($if1 && $ife2 for an if three deep), not its own:
+                lExpr = GenSymb(ifSymbTotalSave);
                 if (flevel == -1) {
                     // Top level if's don't create a negated value:
                     lExpr = GenBoolNot(lExpr);
@@ -2189,7 +2193,7 @@ static stmt *FlattenIfStatementsStmt(stmt *fStmt, void *arg1, int flevel)
                 // Compute effective Boolean expression if necessary:
 
                 if (level > 0) {
-                    lExpr = GenSymb(lFlatten->ifSymbParent);
+                    lExpr = GenSymb(ifSymbTotalSave);
                     if (flevel == -1)
                         lExpr = GenBoolNot(lExpr);
                     rExpr = GenSymb(lSymbLocal);

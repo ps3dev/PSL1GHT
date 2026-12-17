@@ -1,25 +1,16 @@
 /*
  * rsx_cgbin.c
  *
- * rsxShaderProgram writer (see rsx_cgbin.h). Layout:
- *
- *   0x00  header: profile, binaryFormatRevision, totalSize, parameterCount, parameterArray,
- *         program, ucodeSize, ucode (8 words)
- *   0x20  parameter records, 12 words each: type, res, var, resIndex, name, defaultValue,
- *         embeddedConst, semantic, direction, paramno, isReferenced, isShared
- *         strings and default values, per parameter: semantic, then the default value (4 floats,
- *         16-byte aligned), then the embedded constant offsets (count, then byte offsets into the
- *         microcode; fragment programs only, 4-byte aligned), then the name
- *         profile program header (16-byte aligned)
- *         microcode (16-byte aligned)
- *
- * Offsets are from the start of the file; 0 means "none".
+ * rsxShaderProgram writer (see rsx_cgbin.h; the layout is rsx_shader_program.h): the header with
+ * the program's own, the microcode, the parameter table, the vertex program's literal constants,
+ * the fragment program uniforms' microcode offsets, the default values and the string table.
  */
 
 #include <stdlib.h>
 #include <string.h>
 
 #include "rsx_cgbin.h"
+#include "rsx_shader_program.h"
 
 /*
  * memory.h, when included by the compiler's other files, maps malloc to the current scope's pool;
@@ -60,14 +51,6 @@ static void SetWord(Buf *b, size_t off, unsigned int w)
 	b->p[off + 1] = (unsigned char) (w >> 16);
 	b->p[off + 2] = (unsigned char) (w >> 8);
 	b->p[off + 3] = (unsigned char) w;
-}
-
-static void Align(Buf *b, size_t a)
-{
-	static const unsigned char zero[16];
-
-	while(b->len % a)
-		PutBytes(b, zero, 1);
 }
 
 static unsigned int FloatBits(float f)
@@ -139,106 +122,215 @@ void RsxCgAddConstOffset(RsxCgParam *p, int offset)
 	p->constOffsets[p->nconst++] = offset;
 }
 
-static int Write(FILE *out, const RsxCgBinary *bin, unsigned int profile, const unsigned int *header,
-				 int nheader, const unsigned int *ucode, int nwords)
+/* The container's type and shape for a CGtype code. */
+static void TypeShape(int cg, unsigned int *type, unsigned int *rows, unsigned int *cols)
 {
-	Buf b = { NULL, 0, 0 };
-	size_t paramArray = 32, rec, program, code;
-	int i, k, ok;
+	*rows = 0;
+	*cols = 1;
+	if(cg >= RSX_CG_FLOAT && cg < RSX_CG_FLOAT1x1) {
+		*type = RSX_SHADER_TYPE_FLOAT;
+		*cols = (unsigned int) (cg - RSX_CG_FLOAT + 1);
+	} else if(cg >= RSX_CG_FLOAT1x1 && cg < RSX_CG_FLOAT1x1 + 16) {
+		*type = RSX_SHADER_TYPE_FLOAT;
+		*rows = (unsigned int) (cg - RSX_CG_FLOAT1x1) / 4 + 1;
+		*cols = (unsigned int) (cg - RSX_CG_FLOAT1x1) % 4 + 1;
+	} else if(cg == RSX_CG_FLOAT1) {
+		*type = RSX_SHADER_TYPE_FLOAT;
+	} else if(cg >= RSX_CG_INT && cg <= RSX_CG_INT + 4) {
+		*type = RSX_SHADER_TYPE_INT;
+		*cols = cg == RSX_CG_INT ? 1 : (unsigned int) (cg - RSX_CG_INT);
+	} else if(cg >= RSX_CG_BOOL && cg <= RSX_CG_BOOL + 4) {
+		*type = RSX_SHADER_TYPE_BOOL;
+		*cols = cg == RSX_CG_BOOL ? 1 : (unsigned int) (cg - RSX_CG_BOOL);
+	} else {
+		*cols = 0;
+		switch(cg) {
+		case RSX_CG_SAMPLER1D: *type = RSX_SHADER_TYPE_SAMPLER1D; break;
+		case RSX_CG_SAMPLER2D: *type = RSX_SHADER_TYPE_SAMPLER2D; break;
+		case RSX_CG_SAMPLER3D: *type = RSX_SHADER_TYPE_SAMPLER3D; break;
+		case RSX_CG_SAMPLERRECT: *type = RSX_SHADER_TYPE_SAMPLERRECT; break;
+		case RSX_CG_SAMPLERCUBE: *type = RSX_SHADER_TYPE_SAMPLERCUBE; break;
+		default: *type = RSX_SHADER_TYPE_NONE; break;
+		}
+	}
+}
 
-	for(i = 0; i < 8; i++)
-		PutWord(&b, 0);
-	for(i = 0; i < bin->nparams * 12; i++)
-		PutWord(&b, 0);
+/* The container's resource kind and number for a CGresource code (resIndex: the register of C). */
+static void Resource(int cg, int resIndex, unsigned int *res, unsigned int *index)
+{
+	static const struct { int first, count; unsigned int res; } ranges[] = {
+		{ RSX_CG_TEXUNIT0, 16, RSX_SHADER_RES_TEXUNIT },
+		{ RSX_CG_ATTR0, 16, RSX_SHADER_RES_ATTR },
+		{ RSX_CG_HPOS, 1, RSX_SHADER_RES_HPOS },
+		{ RSX_CG_COL0, 2, RSX_SHADER_RES_COL },
+		{ RSX_CG_BCOL0, 2, RSX_SHADER_RES_BCOL },
+		{ RSX_CG_FOGCOORD, 1, RSX_SHADER_RES_FOG },
+		{ RSX_CG_PSIZ, 1, RSX_SHADER_RES_PSIZ },
+		{ RSX_CG_CLP0, 6, RSX_SHADER_RES_CLP },
+		{ RSX_CG_TEXCOORD0, 10, RSX_SHADER_RES_TEXCOORD },
+		{ RSX_CG_WPOS, 1, RSX_SHADER_RES_WPOS },
+		{ RSX_CG_FACE, 1, RSX_SHADER_RES_FACE },
+		{ RSX_CG_COLOR0, 4, RSX_SHADER_RES_COLOR },
+		{ RSX_CG_DEPTH0, 1, RSX_SHADER_RES_DEPTH },
+	};
+	size_t i;
+
+	*res = RSX_SHADER_RES_NONE;
+	*index = 0;
+	if(cg == RSX_CG_C) {
+		*res = RSX_SHADER_RES_CONST;
+		*index = (unsigned int) resIndex;
+		return;
+	}
+	for(i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+		if(cg >= ranges[i].first && cg < ranges[i].first + ranges[i].count) {
+			*res = ranges[i].res;
+			*index = (unsigned int) (cg - ranges[i].first);
+			return;
+		}
+	}
+}
+
+static unsigned int AddString(Buf *strings, const char *s)
+{
+	unsigned int off;
+
+	if(!s || !*s)
+		return 0;
+	off = (unsigned int) strings->len;
+	PutBytes(strings, s, strlen(s) + 1);
+	return off;
+}
+
+#define HEADER_SIZE		64
+#define PARAM_SIZE		28
+#define CONST_SIZE		20
+
+static int IsConstant(const RsxCgParam *p)
+{
+	return p->var == RSX_CG_CONSTANT;
+}
+
+static int Write(FILE *out, const RsxCgBinary *bin, unsigned int profile, const unsigned char *header,
+				 const unsigned int *ucode, int nwords)
+{
+	Buf b = { NULL, 0, 0 }, strings = { NULL, 0, 0 };
+	size_t params, consts, offsets, defaults, rec;
+	unsigned int nparams = 0, nconsts = 0, noffsets = 0, ndefaults = 0, type, rows, cols, res, index;
+	unsigned int offsetAt, defaultAt, constAt, var, flags;
+	int i, k, ok;
 
 	for(i = 0; i < bin->nparams; i++) {
 		const RsxCgParam *p = &bin->params[i];
-		unsigned int semOff = 0, defOff = 0, embOff = 0, nameOff;
 
-		if(p->semantic) {
-			semOff = (unsigned int) b.len;
-			PutBytes(&b, p->semantic, strlen(p->semantic) + 1);
+		if(IsConstant(p)) {
+			nconsts++;
+			continue;
 		}
-		if(p->hasDefault) {
-			Align(&b, 16);
-			defOff = (unsigned int) b.len;
-			for(k = 0; k < 4; k++)
-				PutWord(&b, FloatBits(p->defaultValue[k]));
-		}
-		if(p->nconst) {
-			Align(&b, 4);
-			embOff = (unsigned int) b.len;
-			PutWord(&b, (unsigned int) p->nconst);
-			for(k = 0; k < p->nconst; k++)
-				PutWord(&b, (unsigned int) p->constOffsets[k]);
-		}
-		nameOff = (unsigned int) b.len;
-		PutBytes(&b, p->name, strlen(p->name) + 1);
-
-		rec = paramArray + 48 * (size_t) i;
-		SetWord(&b, rec, (unsigned int) p->type);
-		SetWord(&b, rec + 4, (unsigned int) p->res);
-		SetWord(&b, rec + 8, (unsigned int) p->var);
-		SetWord(&b, rec + 12, (unsigned int) p->resIndex);
-		SetWord(&b, rec + 16, nameOff);
-		SetWord(&b, rec + 20, defOff);
-		SetWord(&b, rec + 24, embOff);
-		SetWord(&b, rec + 28, semOff);
-		SetWord(&b, rec + 32, (unsigned int) p->direction);
-		SetWord(&b, rec + 36, (unsigned int) p->paramno);
-		SetWord(&b, rec + 40, (unsigned int) p->isReferenced);
-		SetWord(&b, rec + 44, (unsigned int) p->isShared);
+		nparams++;
+		noffsets += (unsigned int) p->nconst;
+		ndefaults += p->hasDefault ? 1 : 0;
 	}
 
-	Align(&b, 16);
-	program = b.len;
-	for(i = 0; i < nheader; i++)
-		PutWord(&b, header[i]);
-	Align(&b, 16);
-	code = b.len;
+	PutBytes(&b, header, HEADER_SIZE);
 	for(i = 0; i < nwords; i++)
 		PutWord(&b, ucode[i]);
+	params = b.len;
+	consts = params + PARAM_SIZE * (size_t) nparams;
+	offsets = consts + CONST_SIZE * (size_t) nconsts;
+	defaults = offsets + 4 * (size_t) noffsets;
+	Reserve(&b, defaults + 16 * (size_t) ndefaults - b.len);
+	memset(b.p + b.len, 0, defaults + 16 * (size_t) ndefaults - b.len);
+	b.len = defaults + 16 * (size_t) ndefaults;
+	PutBytes(&strings, "", 1);
 
-	SetWord(&b, 0, profile);
-	SetWord(&b, 4, RSX_CGBIN_REVISION);
+	rec = params;
+	constAt = (unsigned int) consts;
+	offsetAt = (unsigned int) offsets;
+	defaultAt = (unsigned int) defaults;
+	for(i = 0; i < bin->nparams; i++) {
+		const RsxCgParam *p = &bin->params[i];
+
+		if(IsConstant(p)) {
+			SetWord(&b, constAt, (unsigned int) p->resIndex);
+			for(k = 0; k < 4; k++)
+				SetWord(&b, constAt + 4 + 4 * k, FloatBits(p->defaultValue[k]));
+			constAt += CONST_SIZE;
+			continue;
+		}
+		TypeShape(p->type, &type, &rows, &cols);
+		Resource(p->res, p->resIndex, &res, &index);
+		SetWord(&b, rec, AddString(&strings, p->name));
+		SetWord(&b, rec + 4, AddString(&strings, p->semantic));
+		if(p->hasDefault) {
+			SetWord(&b, rec + 8, defaultAt);
+			for(k = 0; k < 4; k++)
+				SetWord(&b, defaultAt + 4 * k, FloatBits(p->defaultValue[k]));
+			defaultAt += 16;
+		}
+		if(p->nconst) {
+			SetWord(&b, rec + 12, offsetAt);
+			for(k = 0; k < p->nconst; k++, offsetAt += 4)
+				SetWord(&b, offsetAt, (unsigned int) p->constOffsets[k]);
+		}
+		SetWord(&b, rec + 16, (unsigned int) p->nconst << 16 | index);
+		SetWord(&b, rec + 20, type << 24 | rows << 16 | cols << 8 | res);
+		var = p->var == RSX_CG_VARYING ? RSX_SHADER_VARYING : RSX_SHADER_UNIFORM;
+		flags = (p->direction == RSX_CG_OUT ? RSX_SHADER_PARAM_OUTPUT : 0) |
+				(p->isReferenced ? RSX_SHADER_PARAM_REFERENCED : 0);
+		SetWord(&b, rec + 24, var << 24 | flags << 16 | ((unsigned int) p->paramno & 0xffff));
+		rec += PARAM_SIZE;
+	}
+
+	SetWord(&b, 0, RSX_SHADER_MAGIC);
+	SetWord(&b, 4, RSX_SHADER_VERSION << 16 | profile);
+	SetWord(&b, 12, HEADER_SIZE);
+	SetWord(&b, 16, (unsigned int) nwords * 4);
+	SetWord(&b, 20, nparams ? (unsigned int) params : 0);
+	SetWord(&b, 24, nparams << 16 | nconsts);
+	SetWord(&b, 28, nconsts ? (unsigned int) consts : 0);
+	SetWord(&b, 32, (unsigned int) b.len);
+	PutBytes(&b, strings.p, strings.len);
 	SetWord(&b, 8, (unsigned int) b.len);
-	SetWord(&b, 12, (unsigned int) bin->nparams);
-	SetWord(&b, 16, (unsigned int) paramArray);
-	SetWord(&b, 20, (unsigned int) program);
-	SetWord(&b, 24, (unsigned int) nwords * 4);
-	SetWord(&b, 28, (unsigned int) code);
 
 	ok = fwrite(b.p, 1, b.len, out) == b.len;
 	free(b.p);
+	free(strings.p);
 	return ok;
 }
 
+static void PutHeaderWord(unsigned char *h, size_t off, unsigned int w)
+{
+	h[off] = (unsigned char) (w >> 24);
+	h[off + 1] = (unsigned char) (w >> 16);
+	h[off + 2] = (unsigned char) (w >> 8);
+	h[off + 3] = (unsigned char) w;
+}
+
+/* The program's own header sits at offset 36 of the container header. */
 int RsxCgWriteVertexProgram(FILE *out, const RsxCgBinary *bin, const RsxCgVpHeader *h,
 							const unsigned int *ucode, int nwords)
 {
-	unsigned int w[6];
+	unsigned char header[HEADER_SIZE];
 
-	w[0] = h->instructionCount;
-	w[1] = h->instructionSlot;
-	w[2] = h->registerCount;
-	w[3] = h->attributeInputMask;
-	w[4] = h->attributeOutputMask;
-	w[5] = h->userClipMask;
-	return Write(out, bin, RSX_CGBIN_PROFILE_VP, w, 6, ucode, nwords);
+	memset(header, 0, sizeof(header));
+	PutHeaderWord(header, 36, h->attributeInputMask);
+	PutHeaderWord(header, 40, h->attributeOutputMask);
+	PutHeaderWord(header, 44, h->userClipMask);
+	PutHeaderWord(header, 48, h->instructionCount << 16 | (h->instructionSlot & 0xffff));
+	header[52] = (unsigned char) h->registerCount;
+	return Write(out, bin, RSX_SHADER_VERTEX, header, ucode, nwords);
 }
 
 int RsxCgWriteFragmentProgram(FILE *out, const RsxCgBinary *bin, const RsxCgFpHeader *h,
 							  const unsigned int *ucode, int nwords)
 {
-	unsigned int w[8];
+	unsigned char header[HEADER_SIZE];
 
-	w[0] = h->instructionCount;
-	w[1] = h->attributeInputMask;
-	w[2] = h->partialTexType;
-	w[3] = h->texCoords;
-	w[4] = h->registerCount;
-	w[5] = h->flags;
-	w[6] = 0;
-	w[7] = 0;
-	return Write(out, bin, RSX_CGBIN_PROFILE_FP, w, 8, ucode, nwords);
+	memset(header, 0, sizeof(header));
+	PutHeaderWord(header, 36, h->attributeInputMask);
+	PutHeaderWord(header, 40, h->texCoordsInputMask << 16 | (h->texCoords2D & 0xffff));
+	PutHeaderWord(header, 44, h->texCoordsCentroid << 16 | (h->registerCount & 0xff) << 8 |
+				  (h->flags & 0xff));
+	return Write(out, bin, RSX_SHADER_FRAGMENT, header, ucode, nwords);
 }

@@ -540,27 +540,53 @@ static int IsStdlibCall(expr *fExpr, const char *name)
  * A local matrix assigned "T = transpose(M)" once, with M a variable the program never writes,
  * used only as the matrix of "mul(T, v)" or "mul(v, T)": those read M as the transposed mul does
  * ("float4x4 T = transpose(M); oT = mul(T, p) + mul(T, q)"), and T is left unused.
+ *
+ * The same for a product, "T = mul(M, M2)" with M and M2 variables the program never writes:
+ * each "mul(T, v)" becomes "mul(M, mul(M2, v))" (ReassociateMul), as long as that is shorter
+ * than building the product: up to MAX_PRODUCT_USES uses, none in a loop.
  */
 
 #define MAX_TRANSPOSED 8
+#define MAX_PRODUCT_USES 3
 
 typedef struct TransposedVars_Rec {
     int n;
     Symbol *t[MAX_TRANSPOSED], *m[MAX_TRANSPOSED];
+    Symbol *m2[MAX_TRANSPOSED];     // a product's second matrix; NULL: a transpose
     expr *assign[MAX_TRANSPOSED];
     int bad[MAX_TRANSPOSED];
+    int uses[MAX_TRANSPOSED];       // a product's uses as the matrix of a mul
+    int inLoop;                     // CheckTransposedUses is in a loop
 } TransposedVars;
 
+// The candidate whose T (matrix 0) or whose M or M2 (matrix 1) is fSymb.
 static int TransposedIndex(TransposedVars *tv, Symbol *fSymb, int matrix)
 {
     int i;
 
     for (i = 0; tv && i < tv->n; i++) {
-        if ((matrix ? tv->m[i] : tv->t[i]) == fSymb)
+        if (matrix ? tv->m[i] == fSymb || tv->m2[i] == fSymb : tv->t[i] == fSymb)
             return i;
     }
     return -1;
 } // TransposedIndex
+
+// The candidate T is ruled out or a write of fSymb rules out the candidates that read it.
+static void TransposedWritten(TransposedVars *tv, Symbol *fSymb)
+{
+    int i;
+
+    for (i = 0; fSymb && i < tv->n; i++) {
+        if (tv->m[i] == fSymb || tv->m2[i] == fSymb)
+            tv->bad[i] = 1;
+    }
+} // TransposedWritten
+
+// fExpr is a plain variable.
+static int IsVariableNode(expr *fExpr)
+{
+    return fExpr && fExpr->common.kind == SYMB_N && fExpr->sym.op == VARIABLE_OP;
+} // IsVariableNode
 
 static int IsAssignOp(expr *fExpr)
 {
@@ -607,20 +633,25 @@ static Symbol *LvalueBase(expr *fExpr)
 
 static int IsStdlibCall(expr *fExpr, const char *name);
 
-// Candidates: a top-level "T = transpose(M)" with T and M plain matrix variables.
+// Candidates: a top-level "T = transpose(M)" or "T = mul(M, M2)" with T, M and M2 plain matrix
+// variables.
 static expr *FindTransposedVars(expr *fExpr, void *arg1, int arg2)
 {
     TransposedVars *tv = (TransposedVars *) arg1;
-    expr *r;
-    int i;
+    expr *r, *l;
+    int i, product;
 
     if (!fExpr || fExpr->common.kind != BINARY_N || (fExpr->bin.op != ASSIGN_OP && fExpr->bin.op != ASSIGN_GEN_OP) ||
-        fExpr->bin.left->common.kind != SYMB_N || fExpr->bin.left->sym.op != VARIABLE_OP)
+        !IsVariableNode(fExpr->bin.left) || !IsMatrix(fExpr->bin.left->common.type, NULL, NULL))
         return fExpr;
     r = fExpr->bin.right;
-    if (!IsStdlibCall(r, "transpose") || !r->bin.right || r->bin.right->bin.right ||
-        r->bin.right->bin.left->common.kind != SYMB_N || r->bin.right->bin.left->sym.op != VARIABLE_OP ||
-        !IsMatrix(fExpr->bin.left->common.type, NULL, NULL))
+    l = r && r->common.kind == BINARY_N ? r->bin.right : NULL;
+    product = IsStdlibCall(r, "mul");
+    if ((!product && !IsStdlibCall(r, "transpose")) || !l || !IsVariableNode(l->bin.left) ||
+        (product ? !l->bin.right || l->bin.right->bin.right || !IsVariableNode(l->bin.right->bin.left) ||
+                   !IsMatrix(l->bin.left->common.type, NULL, NULL) ||
+                   !IsMatrix(l->bin.right->bin.left->common.type, NULL, NULL)
+                 : l->bin.right != NULL))
         return fExpr;
     if ((i = TransposedIndex(tv, fExpr->bin.left->sym.symbol, 0)) >= 0) {
         tv->bad[i] = 1;     // assigned twice
@@ -629,18 +660,20 @@ static expr *FindTransposedVars(expr *fExpr, void *arg1, int arg2)
     if (tv->n == MAX_TRANSPOSED)
         return fExpr;
     tv->t[tv->n] = fExpr->bin.left->sym.symbol;
-    tv->m[tv->n] = r->bin.right->bin.left->sym.symbol;
+    tv->m[tv->n] = l->bin.left->sym.symbol;
+    tv->m2[tv->n] = product ? l->bin.right->bin.left->sym.symbol : NULL;
     tv->assign[tv->n] = fExpr;
+    tv->uses[tv->n] = 0;
     tv->bad[tv->n++] = 0;
     return fExpr;
 } // FindTransposedVars
 
 // Every use of a candidate T other than its assignment and the matrix of a mul with a vector,
-// and every write of its M (or M passed to a function that is not the library's), rules it out.
+// and every write of its M or M2 (or one passed to a function that is not the library's), rules
+// it out.
 static void CheckTransposedUses(expr *fExpr, TransposedVars *tv)
 {
     expr *l, *a;
-    Symbol *lSymb;
     int i, k;
 
     if (!fExpr)
@@ -660,17 +693,16 @@ static void CheckTransposedUses(expr *fExpr, TransposedVars *tv)
                 return;
             }
         }
-        if (IsAssignOp(fExpr) && (lSymb = LvalueBase(fExpr->bin.left)) != NULL &&
-            (i = TransposedIndex(tv, lSymb, 1)) >= 0)
-            tv->bad[i] = 1;
+        if (IsAssignOp(fExpr))
+            TransposedWritten(tv, LvalueBase(fExpr->bin.left));
         if (fExpr->bin.op == FUN_CALL_OP) {
             l = fExpr->bin.right;
             if (IsStdlibCall(fExpr, "mul") && l && l->bin.right && !l->bin.right->bin.right) {
                 for (k = 0; k < 2; k++) {
                     a = k == 0 ? l->bin.left : l->bin.right->bin.left;
-                    if (a->common.kind == SYMB_N && a->sym.op == VARIABLE_OP &&
-                        TransposedIndex(tv, a->sym.symbol, 0) >= 0 &&
+                    if (IsVariableNode(a) && (i = TransposedIndex(tv, a->sym.symbol, 0)) >= 0 &&
                         IsVector((k == 0 ? l->bin.right->bin.left : l->bin.left)->common.type, NULL)) {
+                        tv->uses[i] += tv->inLoop ? MAX_PRODUCT_USES + 1 : 1;
                         CheckTransposedUses(k == 0 ? l->bin.right->bin.left : l->bin.left, tv);
                         return;
                     }
@@ -678,10 +710,8 @@ static void CheckTransposedUses(expr *fExpr, TransposedVars *tv)
             }
             if (fExpr->bin.left->common.kind != SYMB_N ||
                 fExpr->bin.left->sym.symbol->loc.file != LookUpAddString(atable, "<stdlib>")) {
-                for (; l; l = l->bin.right) {   // an out parameter may write it
-                    if ((lSymb = LvalueBase(l->bin.left)) != NULL && (i = TransposedIndex(tv, lSymb, 1)) >= 0)
-                        tv->bad[i] = 1;
-                }
+                for (; l; l = l->bin.right)     // an out parameter may write it
+                    TransposedWritten(tv, LvalueBase(l->bin.left));
             }
             CheckTransposedUses(fExpr->bin.right, tv);
             return;
@@ -690,9 +720,8 @@ static void CheckTransposedUses(expr *fExpr, TransposedVars *tv)
         CheckTransposedUses(fExpr->bin.right, tv);
         return;
     case TRINARY_N:
-        if (IsAssignOp(fExpr) && (lSymb = LvalueBase(fExpr->tri.arg1)) != NULL &&
-            (i = TransposedIndex(tv, lSymb, 1)) >= 0)
-            tv->bad[i] = 1;
+        if (IsAssignOp(fExpr))
+            TransposedWritten(tv, LvalueBase(fExpr->tri.arg1));
         CheckTransposedUses(fExpr->tri.arg1, tv);
         CheckTransposedUses(fExpr->tri.arg2, tv);
         CheckTransposedUses(fExpr->tri.arg3, tv);
@@ -702,11 +731,173 @@ static void CheckTransposedUses(expr *fExpr, TransposedVars *tv)
     }
 } // CheckTransposedUses
 
-static expr *CheckTransposedUsesTop(expr *fExpr, void *arg1, int arg2)
+// fun on every statement, with tv->inLoop set for those in a loop (run more than once): a loop's
+// condition, body and step, not a for loop's init.
+static void ApplyToMulStatements(void (*fun)(stmt *, TransposedVars *), stmt *fStmt, TransposedVars *tv)
 {
-    CheckTransposedUses(fExpr, (TransposedVars *) arg1);
+    int lInLoop;
+
+    for (; fStmt; fStmt = fStmt->exprst.next) {
+        lInLoop = tv->inLoop;
+        switch (fStmt->exprst.kind) {
+        case FOR_STMT:
+            ApplyToMulStatements(fun, fStmt->forst.init, tv);
+            tv->inLoop = 1;
+            fun(fStmt, tv);
+            ApplyToMulStatements(fun, fStmt->forst.body, tv);
+            ApplyToMulStatements(fun, fStmt->forst.step, tv);
+            break;
+        case WHILE_STMT:
+        case DO_STMT:
+            tv->inLoop = 1;
+            fun(fStmt, tv);
+            ApplyToMulStatements(fun, fStmt->whilest.body, tv);
+            break;
+        case IF_STMT:
+            fun(fStmt, tv);
+            ApplyToMulStatements(fun, fStmt->ifst.thenstmt, tv);
+            ApplyToMulStatements(fun, fStmt->ifst.elsestmt, tv);
+            break;
+        case BLOCK_STMT:
+            ApplyToMulStatements(fun, fStmt->blockst.body, tv);
+            break;
+        default:
+            fun(fStmt, tv);
+            break;
+        }
+        tv->inLoop = lInLoop;
+    }
+} // ApplyToMulStatements
+
+// CheckTransposedUses on a statement's own expression.
+static void CheckTransposedUsesStmt(stmt *fStmt, TransposedVars *tv)
+{
+    switch (fStmt->exprst.kind) {
+    case EXPR_STMT:
+        CheckTransposedUses(fStmt->exprst.exp, tv);
+        break;
+    case IF_STMT:
+        CheckTransposedUses(fStmt->ifst.cond, tv);
+        break;
+    case WHILE_STMT:
+    case DO_STMT:
+        CheckTransposedUses(fStmt->whilest.cond, tv);
+        break;
+    case FOR_STMT:
+        CheckTransposedUses(fStmt->forst.cond, tv);
+        break;
+    case RETURN_STMT:
+        CheckTransposedUses(fStmt->returnst.exp, tv);
+        break;
+    case DISCARD_STMT:
+        CheckTransposedUses(fStmt->discardst.cond, tv);
+        break;
+    default:
+        break;
+    }
+} // CheckTransposedUsesStmt
+
+// A product candidate stands for its mul.
+static int IsProductVar(TransposedVars *tv, expr *fExpr)
+{
+    int i;
+
+    return IsVariableNode(fExpr) && (i = TransposedIndex(tv, fExpr->sym.symbol, 0)) >= 0 &&
+           tv->m2[i] && !tv->bad[i] && tv->uses[i] <= MAX_PRODUCT_USES;
+} // IsProductVar
+
+// The library's mul for these operand types, exactly; NULL if there is none.
+static Symbol *FindMul(Symbol *fMul, Type *fA, Type *fB)
+{
+    Symbol *lSymb;
+    TypeList *p;
+
+    for (lSymb = LookUpSymbol(CurrentScope, fMul->name); lSymb; lSymb = lSymb->details.fun.overload) {
+        p = lSymb->type->fun.paramtypes;
+        if (p && p->next && !p->next->next && IsSameUnqualifiedType(p->type, fA) &&
+            IsSameUnqualifiedType(p->next->type, fB))
+            return lSymb;
+    }
+    return NULL;
+} // FindMul
+
+// A new call "mul(a, b)"; NULL if the library has no mul for exactly these operand types.
+static expr *NewMulCall(Symbol *fMul, expr *a, expr *b)
+{
+    Symbol *lSymb = FindMul(fMul, a->common.type, b->common.type);
+    expr *lFun;
+
+    if (!lSymb)
+        return NULL;
+    lFun = (expr *) NewSymbNode(VARIABLE_OP, lSymb);
+    return NewFunctionCallOperator(Cg->tokenLoc, lFun, ArgumentList(Cg->tokenLoc, ArgumentList(Cg->tokenLoc, NULL, a), b));
+} // NewMulCall
+
+/*
+ * ReassociateMul() - "mul(mul(A, B), v)" is "mul(A, mul(B, v))" and "mul(v, mul(A, B))" is
+ *         "mul(mul(v, A), B)": two matrix-vector products in place of building the matrix product
+ *         (16 MUL/MAD for 4x4 matrices) and multiplying the vector by it. The product may also be
+ *         a candidate T above. Applied again until no product is left, so that longer chains
+ *         become a product per matrix. Not in a loop: unrolled, the loop would multiply by the
+ *         matrices in every iteration, where the product is built once (the same expression).
+ */
+
+static expr *ReassociateMul(expr *fExpr, TransposedVars *tv)
+{
+    expr *a, *b, *m, *v, *lList, *lInner, *lOuter, *ma, *mb;
+    Symbol *lMul;
+    int k, i;
+
+    while (!tv->inLoop && IsStdlibCall(fExpr, "mul")) {
+        lMul = fExpr->bin.left->sym.symbol;
+        lList = fExpr->bin.right;
+        if (!lList || !lList->bin.right || lList->bin.right->bin.right)
+            return fExpr;
+        a = lList->bin.left;
+        b = lList->bin.right->bin.left;
+        lOuter = NULL;
+        for (k = 0; k < 2 && !lOuter; k++) {
+            m = k == 0 ? a : b;
+            v = k == 0 ? b : a;
+            if (!IsVector(v->common.type, NULL))
+                continue;
+            if (IsProductVar(tv, m)) {
+                i = TransposedIndex(tv, m->sym.symbol, 0);
+                ma = (expr *) NewSymbNode(VARIABLE_OP, tv->m[i]);
+                mb = (expr *) NewSymbNode(VARIABLE_OP, tv->m2[i]);
+            } else if (IsStdlibCall(m, "mul") && m->bin.right && m->bin.right->bin.right &&
+                       !m->bin.right->bin.right->bin.right && IsMatrix(m->common.type, NULL, NULL)) {
+                ma = m->bin.right->bin.left;
+                mb = m->bin.right->bin.right->bin.left;
+                if (!IsMatrix(ma->common.type, NULL, NULL) || !IsMatrix(mb->common.type, NULL, NULL))
+                    continue;
+            } else {
+                continue;
+            }
+            if (k == 0) {
+                lInner = NewMulCall(lMul, mb, v);
+                lOuter = lInner ? NewMulCall(lMul, ma, lInner) : NULL;
+            } else {
+                lInner = NewMulCall(lMul, v, ma);
+                lOuter = lInner ? NewMulCall(lMul, lInner, mb) : NULL;
+            }
+            if (lOuter && !IsSameUnqualifiedType(lOuter->common.type, fExpr->common.type))
+                lOuter = NULL;
+            if (lOuter) {
+                // the vector's side may again be a product: "mul(A, mul(mul(B, C), v))"
+                lList = lOuter->bin.right;
+                if (k == 0)
+                    lList->bin.right->bin.left = ReassociateMul(lInner, tv);
+                else
+                    lList->bin.left = ReassociateMul(lInner, tv);
+            }
+        }
+        if (!lOuter)
+            return fExpr;
+        fExpr = lOuter;
+    }
     return fExpr;
-} // CheckTransposedUsesTop
+} // ReassociateMul
 
 static expr *RewriteTransposedMul(expr *fExpr, void *arg1, int arg2)
 {
@@ -728,8 +919,8 @@ static expr *RewriteTransposedMul(expr *fExpr, void *arg1, int arg2)
         v = k == 0 ? b : a;
         if (!IsVector(v->common.type, NULL))
             continue;
-        if (m->common.kind == SYMB_N && m->sym.op == VARIABLE_OP &&
-            (i = TransposedIndex(tv, m->sym.symbol, 0)) >= 0 && !tv->bad[i]) {
+        if (IsVariableNode(m) && (i = TransposedIndex(tv, m->sym.symbol, 0)) >= 0 && !tv->bad[i] &&
+            !tv->m2[i]) {
             m = (expr *) NewSymbNode(VARIABLE_OP, tv->m[i]);    // T stands for transpose(M)
             m->common.type = tv->assign[i]->bin.right->bin.right->bin.left->common.type;
         } else if (IsStdlibCall(m, "transpose") && m->bin.right && !m->bin.right->bin.right) {
@@ -754,13 +945,12 @@ static expr *RewriteTransposedMul(expr *fExpr, void *arg1, int arg2)
         lList->bin.right->bin.left = k == 0 ? m : v;
         break;
     }
-    return fExpr;
+    return ReassociateMul(fExpr, tv);
 } // RewriteTransposedMul
 
-static stmt *RewriteTransposedMulStmt(stmt *fStmt, void *arg1, int arg2)
+static void RewriteTransposedMulStmt(stmt *fStmt, TransposedVars *tv)
 {
-    PostApplyToExpressionsLocal(RewriteTransposedMul, fStmt, arg1, arg2);
-    return fStmt;
+    PostApplyToExpressionsLocal(RewriteTransposedMul, fStmt, tv, 0);
 } // RewriteTransposedMulStmt
 
 /*
@@ -825,9 +1015,10 @@ stmt *ExpandInlineFunctionCalls(Scope *fscope, stmt *body, InlineFunData *fFunDa
 
         tv.n = 0;
         ApplyToTopExpressions(FindTransposedVars, body, &tv, 0);
+        tv.inLoop = 0;
         if (tv.n)
-            ApplyToTopExpressions(CheckTransposedUsesTop, body, &tv, 0);
-        body = PostApplyToStatements(RewriteTransposedMulStmt, body, &tv, 0);
+            ApplyToMulStatements(CheckTransposedUsesStmt, body, &tv);
+        ApplyToMulStatements(RewriteTransposedMulStmt, body, &tv);
     }
     lStmt = PostApplyToStatements(ExpandInlineFunctionCallsStmt, body, &lFunData, 0);
     return lStmt;

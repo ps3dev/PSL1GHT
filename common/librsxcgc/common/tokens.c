@@ -442,6 +442,309 @@ void UngetToken(int token) {
 
 #if defined(CGC_ENABLE_TOOLS)
 
+/*
+ * The library's declarations (StdlibChunk): TokenizeInput splits the tokens of stdlib.cg into
+ * chunks, each a declaration, a preprocessor line, or a line of macro calls, with the newlines
+ * after it, and files each under the names it declares. A function's (declared or defined), and
+ * a line of _MR calls (the matrix constructors' __mrows, filed under the matrix types it names,
+ * and under packed: a packed array of vectors is a matrix too), may be left out of a compilation
+ * that names none of them (StdlibStream). The others are kept always: preprocessor lines (cpp
+ * needs all of them), typedefs and structs, variables, anything without a name before its
+ * parameters; a #define is filed under its macro, a typedef under its type, so that what they
+ * read is needed only where they are.
+ */
+
+typedef struct lChunk {
+    int start, size, lines, always;
+    int name;                       // atom: the name before the first parameters
+    int *names, numNames, maxNames; // atoms it is filed under
+    int *refs, numRefs, maxRefs;    // atoms of the identifiers it reads
+    int ifs;                        // #if minus #endif lines inside it
+} lChunk;
+
+static struct {
+    lChunk *chunk;
+    int num, max;
+    int macros[64], numMacros;      // the library's #define names
+    int open;                       // a declaration not ended yet
+    int directive;                  // in a preprocessor line: its tokens so far, and 1
+    int dirWord;                    // its first word (define, if, ...)
+    int lineStart, paren, brace, prevIdent, first, macroCall;
+    int braceFirst;                 // not a function: a '{' or '=' before any name
+    int typeName;                   // a typedef's: the last name before '[' or ';'
+} lSplit;
+
+static int lStreamSize(TokenStream *s)
+{
+    TokenBlock *b;
+    int n = 0;
+
+    for (b = s->head; b; b = b->next)
+        n += b->count;
+    return n;
+} // lStreamSize
+
+static int lIsMacro(int atom)
+{
+    int i;
+
+    for (i = 0; i < lSplit.numMacros; i++)
+        if (lSplit.macros[i] == atom)
+            return 1;
+    return 0;
+} // lIsMacro
+
+static void lNewChunk(int start)
+{
+    lChunk *c;
+
+    if (lSplit.num) {
+        c = &lSplit.chunk[lSplit.num - 1];
+        c->size = start - c->start;
+        if (c->ifs || lSplit.paren || lSplit.brace) {
+            fprintf(stderr, "tokenize: a library declaration ending in line %d is not whole "
+                    "(parentheses, braces or #if lines)\n", Cg->currentInput->line);
+            exit(1);
+        }
+    }
+    if (lSplit.num == lSplit.max) {
+        lSplit.max = lSplit.max ? lSplit.max * 2 : 256;
+        lSplit.chunk = (realloc)(lSplit.chunk, lSplit.max * sizeof(lChunk));
+    }
+    c = &lSplit.chunk[lSplit.num++];
+    memset(c, 0, sizeof(*c));
+    c->start = start;
+} // lNewChunk
+
+static void lAddAtom(int **list, int *num, int *max, int atom)
+{
+    int i;
+
+    for (i = 0; i < *num; i++)
+        if ((*list)[i] == atom)
+            return;
+    if (*num == *max) {
+        *max = *max ? *max * 2 : 16;
+        *list = (realloc)(*list, *max * sizeof(int));
+    }
+    (*list)[(*num)++] = atom;
+} // lAddAtom
+
+static void lAddRef(lChunk *c, int atom) { lAddAtom(&c->refs, &c->numRefs, &c->maxRefs, atom); }
+static void lAddName(lChunk *c, int atom) { lAddAtom(&c->names, &c->numNames, &c->maxNames, atom); }
+
+/* float3x3, half1x4, ...: a matrix type's name */
+static int lIsMatrixName(int atom)
+{
+    const char *s = GetAtomString(atable, atom);
+    size_t n = strlen(s);
+
+    return n > 3 && s[n - 3] >= '1' && s[n - 3] <= '4' && s[n - 2] == 'x' && s[n - 1] >= '1' &&
+           s[n - 1] <= '4';
+} // lIsMatrixName
+
+/* token (its value in yylval), at byte offset of the stream, goes to the chunks */
+static void lSplitToken(int token, int offset)
+{
+    lChunk *c;
+    int ident = token == IDENT_SY ? yylval.sc_ident : 0, endDecl = 0;
+
+    if (!lSplit.num) {
+        lNewChunk(0);           // (the newlines before the first)
+        lSplit.chunk[0].always = 1;
+    }
+    if (token == '\n') {
+        lSplit.chunk[lSplit.num - 1].lines++;
+        lSplit.lineStart = 1;
+        lSplit.directive = 0;
+        return;
+    }
+    if (lSplit.lineStart && token == '#') {
+        if (!lSplit.open) {
+            lNewChunk(offset);
+            lSplit.chunk[lSplit.num - 1].always = 1;
+        }
+        lSplit.directive = 1;
+        lSplit.lineStart = 0;
+        return;
+    }
+    lSplit.lineStart = 0;
+    c = &lSplit.chunk[lSplit.num - 1];
+    if (lSplit.directive) {
+        if (lSplit.directive == 1) {
+            lSplit.dirWord = ident;
+            if (ident && lSplit.open) {
+                const char *w = GetAtomString(atable, ident);
+
+                if (!strncmp(w, "if", 2))
+                    c->ifs++;
+                else if (!strcmp(w, "endif"))
+                    c->ifs--;
+            }
+        } else if (lSplit.directive == 2 && ident && lSplit.dirWord &&
+                   !strcmp(GetAtomString(atable, lSplit.dirWord), "define")) {
+            if (lSplit.numMacros == sizeof(lSplit.macros) / sizeof(lSplit.macros[0])) {
+                fprintf(stderr, "tokenize: too many macros\n");
+                exit(1);
+            }
+            lSplit.macros[lSplit.numMacros++] = ident;
+            if (!lSplit.open)
+                lAddName(c, ident);
+        }
+        if (ident)
+            lAddRef(c, ident);
+        lSplit.directive++;
+        return;
+    }
+    if (!lSplit.open) {
+        lNewChunk(offset);
+        c = &lSplit.chunk[lSplit.num - 1];
+        lSplit.open = 1;
+        lSplit.paren = lSplit.brace = lSplit.braceFirst = lSplit.macroCall = lSplit.typeName = 0;
+        lSplit.first = ident;
+    }
+    if (!lSplit.paren && !lSplit.brace && !c->name && (token == '[' || token == ';') &&
+        lSplit.prevIdent)
+        lSplit.typeName = lSplit.prevIdent;
+    if (ident)
+        lAddRef(c, ident);
+    switch (token) {
+    case '(':
+        if (!lSplit.paren && !lSplit.brace && !c->name && lSplit.prevIdent) {
+            c->name = lSplit.prevIdent;
+            lSplit.macroCall = c->name == lSplit.first && lIsMacro(c->name);
+        }
+        lSplit.paren++;
+        break;
+    case ')':
+        lSplit.paren--;
+        endDecl = lSplit.macroCall && !lSplit.paren && !lSplit.brace;
+        break;
+    case '{':
+        if (!lSplit.brace && !c->name)
+            lSplit.braceFirst = 1;
+        lSplit.brace++;
+        break;
+    case '}':
+        lSplit.brace--;
+        endDecl = !lSplit.brace && !lSplit.paren && c->name && !lSplit.braceFirst;
+        break;
+    case ';':
+        endDecl = !lSplit.paren && !lSplit.brace;
+        break;
+    case '=':
+        if (!lSplit.paren && !lSplit.brace && !c->name)
+            lSplit.braceFirst = 1;  // a variable ("uniform float3 v = float3(..)"), not a function
+        break;
+    }
+    lSplit.prevIdent = ident;
+    if (endDecl) {
+        const char *f = lSplit.first ? GetAtomString(atable, lSplit.first) : "";
+        int i;
+
+        lSplit.open = 0;
+        if (!strcmp(f, "typedef")) {
+            c->always = 1;
+            if (lSplit.typeName)
+                lAddName(c, lSplit.typeName);
+        } else if (lSplit.macroCall) {
+            for (i = 0; i < c->numRefs; i++)
+                if (lIsMatrixName(c->refs[i]))
+                    lAddName(c, c->refs[i]);
+            if (c->numNames)
+                lAddName(c, LookUpAddString(atable, "packed"));
+            else
+                c->always = 1;
+        } else if (!c->name || lSplit.braceFirst || !strcmp(f, "struct")) {
+            c->always = 1;
+        } else {
+            lAddName(c, c->name);
+        }
+    }
+} // lSplitToken
+
+static int lNameCompare(const void *a, const void *b)
+{
+    return strcmp(GetAtomString(atable, *(const int *) a), GetAtomString(atable, *(const int *) b));
+} // lNameCompare
+
+static void lPrintIndex(int *n, int v)
+{
+    printf("%s%d,", *n % 16 ? " " : "    ", v);
+    if (++*n % 16 == 0)
+        printf("\n");
+} // lPrintIndex
+
+static int lFiled(const lChunk *c, int atom)
+{
+    int i;
+
+    for (i = 0; i < c->numNames; i++)
+        if (c->names[i] == atom)
+            return 1;
+    return 0;
+} // lFiled
+
+/* the chunk tables (StdlibChunk, StdlibName) of stream name, of size bytes */
+static void lPrintChunks(const char *name, int size)
+{
+    int *names = NULL, numNames = 0, maxNames = 0, i, j, k, n;
+
+    if (lSplit.open || !lSplit.num) {
+        fprintf(stderr, "tokenize: the library ends inside a declaration\n");
+        exit(1);
+    }
+    lNewChunk(size);            // (ends the last)
+    lSplit.num--;
+    // the names chunks are filed under, sorted
+    for (i = 0; i < lSplit.num; i++)
+        for (k = 0; k < lSplit.chunk[i].numNames; k++)
+            lAddAtom(&names, &numNames, &maxNames, lSplit.chunk[i].names[k]);
+    qsort(names, numNames, sizeof(int), lNameCompare);
+    printf("\n// the declarations (StdlibChunk) and the names they are filed under (StdlibName)\n\n");
+    printf("const unsigned short %s_refs[] = {\n", name);
+    for (i = n = 0; i < lSplit.num; i++) {
+        lChunk *c = &lSplit.chunk[i];
+        int first = n;
+
+        for (k = 0; k < c->numRefs; k++) {
+            for (j = 0; j < numNames && names[j] != c->refs[k]; j++)
+                ;
+            if (j < numNames && !lFiled(c, names[j]))
+                lPrintIndex(&n, j);
+        }
+        c->ifs = first;         // (no longer needed: now the first of its refs in the table)
+        c->numRefs = n - first;
+    }
+    printf("%s0\n};\n", n % 16 ? " " : "    ");
+    printf("const StdlibChunk %s_chunks[] = {\n", name);
+    for (i = 0; i < lSplit.num; i++) {
+        lChunk *c = &lSplit.chunk[i];
+
+        printf("    { %d, %d, %d, %d, %d, %d },", c->start, c->size, c->lines,
+               c->always ? (c->numNames ? 2 : 1) : 0, c->ifs, c->numRefs);
+        for (k = 0; k < c->numNames; k++)
+            printf("%s%s", k ? " " : " // ", GetAtomString(atable, c->names[k]));
+        printf("\n");
+    }
+    printf("};\nconst int %s_numchunks = %d;\n", name, lSplit.num);
+    printf("const unsigned short %s_namechunks[] = {\n", name);
+    for (j = n = 0; j < numNames; j++)
+        for (i = 0; i < lSplit.num; i++)
+            if (lFiled(&lSplit.chunk[i], names[j]))
+                lPrintIndex(&n, i);
+    printf("%s0\n};\n", n % 16 ? " " : "    ");
+    printf("const StdlibName %s_names[] = {\n", name);
+    for (j = n = 0; j < numNames; j++) {
+        for (i = k = 0; i < lSplit.num; i++)
+            k += lFiled(&lSplit.chunk[i], names[j]);
+        printf("    { \"%s\", %d, %d },\n", GetAtomString(atable, names[j]), n, k);
+        n += k;
+    }
+    printf("};\nconst int %s_numnames = %d;\n", name, numNames);
+    (free)(names);
+} // lPrintChunks
+
 void TokenizeInput(void)
 {
     int ltoken, index, count;
@@ -450,6 +753,7 @@ void TokenizeInput(void)
     while ((ltoken = Cg->currentInput->scan(Cg->currentInput)) > 0 &&
            ltoken != ERROR_SY
     ) {
+        lSplitToken(ltoken, lStreamSize(RecordedTokens));
         RecordToken(RecordedTokens, ltoken);
     }
 
@@ -530,6 +834,7 @@ void TokenizeInput(void)
     printf("    &%s_blockdata, // head\n", RecordedTokens->name);
     printf("    &%s_blockdata // current\n", RecordedTokens->name);
     printf("};\n");
+    lPrintChunks(RecordedTokens->name, count);
 
 } // TokenizeInput
 
