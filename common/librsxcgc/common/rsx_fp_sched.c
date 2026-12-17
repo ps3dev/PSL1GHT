@@ -199,8 +199,10 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 
 	if(IsLookup(op)) {
 		/* coordinates from a register: TEX alone, reading what SCT of the same pass computed, or
-		   SCT and TEX */
-		if(!input)
+		   SCT and TEX. (Reading it in the same pass only into the register they came from: the
+		   hardware's schedules have a lookup into another register wait for the next pass.) */
+		if(!input && in->src[0].type == RSX_FP_SRC_TEMP && in->dst != RSX_FP_NO_DST &&
+		   (in->dstHalf ? in->dst >> 1 : in->dst) == (in->src[0].half ? in->src[0].index >> 1 : in->src[0].index))
 			ALT(f, TEX, 1, TEX, 1);
 		ALT(f, TEX, 0, SCT, 1, TEX, 1);
 		return;
