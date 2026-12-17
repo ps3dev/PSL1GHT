@@ -2071,6 +2071,38 @@ static int SplitConstSide(expr *e, int n, expr **x, float *k, int *sx)
 	return 1;
 }
 
+/* The value a vector constructor rebuilds from its elements in order, "half2(uv.x, uv.y)" is uv
+   (of the constructor's type); NULL if it builds anything else. */
+static expr *WholeOfElements(expr *e)
+{
+	expr *li, *a, *v = NULL;
+	int n = TypeLen(e->common.type), i = 0, mask, len, k;
+
+	for(li = e->un.arg; li; li = li->bin.right) {
+		if(li->common.kind != BINARY_N || li->bin.op != EXPR_LIST_OP)
+			return NULL;
+		a = li->bin.left;
+		if(!a || a->common.kind != UNARY_N || a->un.op != SWIZZLE_Z_OP)
+			return NULL;
+		mask = SUBOP_GET_MASK(a->un.subop);
+		len = TypeLen(a->common.type);
+		for(k = 0; k < len; k++)
+			if(((mask >> (2 * k)) & 3) != i + k)
+				return NULL;
+		i += len;
+		if(!v) {
+			v = a->un.arg;
+			if(!PlainRefBase(v))
+				return NULL;
+		} else if(PlainRefBase(a->un.arg) != PlainRefBase(v) || PlainRef(a->un.arg) != PlainRef(v))
+			return NULL;
+	}
+	if(!v || i != n || TypeLen(v->common.type) != n || GetBase(v->common.type) != GetBase(e->common.type) ||
+	   !IsVector(v->common.type, &k))
+		return NULL;
+	return v;
+}
+
 static int foldStmt = -1, foldDef;		/* FoldConstExprs: the statement folded; one it read through */
 
 /* Does e compute the same at statement t as at statement s < t: reads only inputs, uniforms and
@@ -2154,6 +2186,10 @@ static void FoldConstExprs(expr **pe)
 	switch(e->common.kind) {
 	case UNARY_N:
 		FoldConstExprs(&e->un.arg);
+		if(e->un.op == VECTOR_V_OP && (x = WholeOfElements(e)) != NULL) {
+			*pe = x;
+			return;
+		}
 		break;
 	case BINARY_N:
 		if(IsAssignOp(e->bin.op)) {
@@ -2249,9 +2285,15 @@ static void FoldConstExprs(expr **pe)
 		for(i = 0; i < n; i++)
 			val[i] = k1[i] * k2[i];
 	}
-	k = ConstNodeOf(e, val, n);
 	if(foldDef >= 0)
 		G.removed[foldDef] = 1;		/* read only here: computed here now */
+	for(i = 0; i < n && val[i] == (add ? 0.0f : 1.0f); i++)
+		;
+	if(i == n && (!add || s1 > 0)) {	/* "(x + 1) - 1", "(x * 2) * 0.5": x */
+		*pe = x;
+		return;
+	}
+	k = ConstNodeOf(e, val, n);
 	if(!add) {
 		*pe = (expr *) NewBinopSubNode(n == 1 ? MUL_OP : MUL_V_OP, n == 1 ? SUBOP_S(GetBase(e->common.type))
 									   : SUBOP_V(n, GetBase(e->common.type)), x, k);
@@ -5066,12 +5108,13 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 	expr *l = e->bin.left, *r = e->bin.right, *x;
 	int n = TypeLen(e->common.type);
 
-	/* x + 0, 0 + x, x - 0: the first iteration of an unrolled "acc = 0; acc += ..." */
-	if(IsZeroConst(r) && TypeLen(l->common.type) == n) {
+	/* x + 0, 0 + x, x - 0: the first iteration of an unrolled "acc = 0; acc += ...", also of
+	   elements known to hold 0 ("r = 0; r.x += a; r.y += b") */
+	if((IsZeroConst(r) || IsZeroValue(r)) && TypeLen(l->common.type) == n) {
 		GenInto(l, d);
 		return;
 	}
-	if(!isSub && IsZeroConst(l) && TypeLen(r->common.type) == n) {
+	if(!isSub && (IsZeroConst(l) || IsZeroValue(l)) && TypeLen(r->common.type) == n) {
 		GenInto(r, d);
 		return;
 	}
@@ -7622,9 +7665,21 @@ static void NoteConstComps(expr *e)
 	x = Resolve(LValueBase(cnd ? e->tri.arg1 : e->bin.left));
 	if(!x)
 		return;
-	if(cnd || x->cls != VC_LOCAL || !x->hasHome || x->homeKind != RK_TEMP || x->nregs != 1 ||
-	   (n = ConstEval(e->bin.right, val)) < 1 || !GenLValue(e->bin.left, &lv)) {
+	if(x->cls != VC_LOCAL || !x->hasHome || x->homeKind != RK_TEMP || x->nregs != 1 ||
+	   !GenLValue(cnd ? e->tri.arg1 : e->bin.left, &lv)) {
 		x->kmask = 0;
+		return;
+	}
+	if(cnd || (n = ConstEval(e->bin.right, val)) < 1) {
+		/* a value not known: the elements written are no longer known ("r.x += a") */
+		for(i = 0; i < lv.len; i++) {
+			c = lv.el[i].comp - x->homeComp;
+			if(lv.el[i].kind != RK_TEMP || lv.el[i].index != x->homeIndex || c < 0 || c > 3) {
+				x->kmask = 0;
+				return;
+			}
+			x->kmask &= ~(1 << c);
+		}
 		return;
 	}
 	for(i = 0; i < lv.len; i++) {
@@ -12485,7 +12540,8 @@ static void FpLineCopyToAdd(int i)
 
 /* Where in (instruction i or j of a straight run, or a copy of it) reads an input as operand k
    and other reads a temp there, reads instead the R register a "MOV Rn, f[...]" ahead of i copied
-   all of that input into, if nothing up to j writes it again: the two then read the same. */
+   all of that input into, if nothing up to j writes it again: the two then read the same. (A
+   copy rounded to half, "MOVH", serves an instruction computing in half precision.) */
 static void FpInputAsCopy(int i, int j, RsxFpInsn *in, const RsxFpInsn *other)
 {
 	int k, t, c, r;
@@ -12503,7 +12559,7 @@ static void FpInputAsCopy(int i, int j, RsxFpInsn *in, const RsxFpInsn *other)
 				break;
 			if(!FpWriteMask(t, r))
 				continue;
-			if(m->op == RSX_FP_MOV && m->dst == r && !m->dstHalf && !m->halfOut && m->prec == 0 &&
+			if(m->op == RSX_FP_MOV && m->dst == r && !m->dstHalf && !m->halfOut && (m->prec == 0 || (m->prec == 1 && in->prec >= 1)) &&
 			   m->mask == 15 && m->cond == RSX_FP_COND_TR && !m->sat && !m->scale &&
 			   m->src[0].type == RSX_FP_SRC_INPUT && m->input == in->input && m->noPersp == in->noPersp &&
 			   !m->src[0].neg && !m->src[0].abs) {
@@ -12532,10 +12588,10 @@ static void FpInputAsCopy(int i, int j, RsxFpInsn *in, const RsxFpInsn *other)
    CombineScalarsFp); 0 if it may not join. */
 static int JoinScalars(int i, int j, const RsxFpInsn *x, const RsxFpInsn *y, char *gone)
 {
-	int d = x->dst, k, c, t, both, ok = 1, nconst = 0, copyWas;
+	int d = x->dst, k, c, t, both, ok = 1, nconst = 0, copyWas, dr, ym = 0;
 	RsxFpInsn *z;
 
-	if(y->op != x->op || y->dst != d || y->dstHalf || (y->mask & x->mask) || y->prec != x->prec ||
+	if(y->op != x->op || y->dst != d || y->dstHalf != x->dstHalf || (y->mask & x->mask) || y->prec != x->prec ||
 	   y->sat != x->sat || y->scale != x->scale || y->bx2 != x->bx2 || y->cond != RSX_FP_COND_TR ||
 	   y->ccUpdate || y->nsrc != x->nsrc || G.fline[j] < 0 || y->halfOut != x->halfOut)
 		return 0;
@@ -12559,13 +12615,17 @@ static int JoinScalars(int i, int j, const RsxFpInsn *x, const RsxFpInsn *y, cha
 	}
 	if(!ok || nconst > 1)
 		return 0;
-	/* the second moves up to the first */
+	/* the second moves up to the first (an H register is half of an R register: its elements) */
+	dr = FpRegOf(d, y->dstHalf);
+	for(c = 0; c < 4; c++)
+		if((y->mask >> c) & 1)
+			ym |= y->dstHalf ? 1 << ((d & 1) * 2 + (c >> 1)) : 1 << c;
 	for(t = i + 1; t < j && ok; t++) {
 		int r;
 
 		if(gone[t])
 			continue;
-		if(G.fucode[t].flow || (FpReadMask(t, d) | FpWriteMask(t, d)) & y->mask)
+		if(G.fucode[t].flow || (FpReadMask(t, dr) | FpWriteMask(t, dr)) & ym)
 			ok = 0;
 		for(k = 0; k < y->nsrc && ok; k++)
 			if(y->src[k].type == RSX_FP_SRC_TEMP) {
@@ -12653,13 +12713,15 @@ static void CombineScalarsFp(void)
 
 	for(i = 0; i < n; i++) {
 		RsxFpInsn *x = &G.fucode[i];
-		int d;
+		int d, xm;
 
-		if(gone[i] || x->flow || x->dst == RSX_FP_NO_DST || x->dstHalf || x->cond != RSX_FP_COND_TR ||
-		   x->ccUpdate || G.fline[i] < 0 || x->dst >= FP_LIVE_REGS || ((G.reserved >> x->dst) & 1) ||
-		   !FpPerElement(x, x->mask))
+		if(gone[i] || x->flow || x->dst == RSX_FP_NO_DST || x->cond != RSX_FP_COND_TR || x->ccUpdate ||
+		   G.fline[i] < 0 || !FpPerElement(x, x->mask))
 			continue;
-		d = x->dst;
+		d = FpRegOf(x->dst, x->dstHalf);		/* (an H register: half of an R register) */
+		if(d >= FP_LIVE_REGS || ((G.reserved >> d) & 1))
+			continue;
+		xm = FpWriteMask(i, d);
 		for(j = i + 1; j < n; j++) {
 			RsxFpInsn *y = &G.fucode[j], xc, yc;
 
@@ -12668,12 +12730,12 @@ static void CombineScalarsFp(void)
 			if(y->flow)
 				break;
 			if(!FpWriteMask(j, d)) {
-				if(FpReadMask(j, d) & x->mask)
+				if(FpReadMask(j, d) & xm)
 					break;		/* reads the first one's result: no later one may join */
 				continue;
 			}
 			/* a write to the register: it joins, or nothing later may */
-			if(FpReadMask(j, d) & x->mask)
+			if(FpReadMask(j, d) & xm)
 				break;
 			/* (on copies: JoinScalars changes the program only where they join) */
 			xc = *x;
