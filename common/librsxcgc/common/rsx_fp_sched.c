@@ -76,9 +76,18 @@ typedef struct Info {
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
 	int lane;				/* LANE_Z, LANE_W: what costs a cycle on SCT of the last pass (Cost) */
 	int cc;					/* sets the condition register */
+	int sctKind;			/* on SCT: SCT_ALU, SCT_COLOR or SCT_LOOKUP */
 	int nalts;
 	Alt alt[4];
 } Info;
+
+/*
+ * A colour input read on SCT shares the unit only with lookups on interpolated coordinates:
+ * the hardware's schedules never put it with other work on SCT, and have it wait a pass.
+ */
+#define SCT_ALU 0		/* anything else */
+#define SCT_COLOR 1		/* reads a colour input */
+#define SCT_LOOKUP 2	/* a lookup on interpolated coordinates */
 
 #define LANE_Z 1		/* computes a full-precision z */
 #define LANE_W 2		/* reads the w of an interpolated input */
@@ -199,10 +208,13 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 
 	if(IsLookup(op)) {
 		/* coordinates from a register: TEX alone, reading what SCT of the same pass computed, or
-		   SCT and TEX. (Reading it in the same pass only into the register they came from: the
-		   hardware's schedules have a lookup into another register wait for the next pass.) */
-		if(!input && in->src[0].type == RSX_FP_SRC_TEMP && in->dst != RSX_FP_NO_DST &&
-		   (in->dstHalf ? in->dst >> 1 : in->dst) == (in->src[0].half ? in->src[0].index >> 1 : in->src[0].index))
+		   SCT and TEX. (Reading it in the same pass only from an R register, into the elements
+		   they came from: the hardware's schedules have any other lookup wait for the next pass.) */
+		const RsxFpSrc *c = &in->src[0];
+		int read = 1 << c->swz[0] | 1 << c->swz[1] | 1 << c->swz[2] | 1 << c->swz[3];
+
+		if(!input && c->type == RSX_FP_SRC_TEMP && !c->half && in->dst != RSX_FP_NO_DST &&
+		   (in->dstHalf ? in->dst >> 1 : in->dst) == c->index && !(read & ~in->mask))
 			ALT(f, TEX, 1, TEX, 1);
 		ALT(f, TEX, 0, SCT, 1, TEX, 1);
 		return;
@@ -291,6 +303,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		for(c = 0; c < 4; c++)
 			if(in->op == RSX_FP_KIL || (mask >> c) & 1)
 				KeyAdd(&f->reads, CC_KEY + in->ccSwz[c]);
+	f->sctKind = input == 'c' ? SCT_COLOR : input && IsLookup(in->op) ? SCT_LOOKUP : SCT_ALU;
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
 	if(in->op == RSX_FP_NRM || ((IsPerComponent(in->op) || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) &&
 								(mask & 4) && f->dreg >= 0 && !in->dstHalf && input != 'c'))
@@ -330,6 +343,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 typedef struct Pass {
 	int used[NUNITS];
 	unsigned long long sctRead;		/* registers SCT ops read */
+	int sctKinds;					/* 1 << sctKind of the instructions on SCT */
 	unsigned long long scbFile;		/* registers SCB ops read from the register file */
 	KeySet fwd;						/* parts SCT, TEX and SRB wrote (SCB reads them without the file) */
 } Pass;
@@ -432,13 +446,16 @@ static int Find(Sched *s, const Info *f, Place *best)
 				continue;
 			u = GetPass(s, p);
 			ok = 1;
-			for(i = 0; i < alt->n && ok; i++)
+			for(i = 0; i < alt->n && ok; i++) {
 				ok = !(u->used[alt->unit[i]] & alt->halves[i]);
+				if(ok && alt->unit[i] == SCT && f->sctKind != SCT_LOOKUP)
+					ok = !(u->sctKinds & 1 << (f->sctKind == SCT_COLOR ? SCT_ALU : SCT_COLOR));
+			}
 			for(k = 0; k < NKEYS && ok; k++) {
 				int wp, wu;
 
-				if(!KeyHas(&f->reads, k) || s->readyPass[k] < 0)
-					continue;
+				if(!KeyHas(&f->reads, k) || (s->readyPass[k] < 0 && !alt->fwd))
+					continue;		/* (forwarding needs every part read from SCT of the pass) */
 				wp = s->readyPass[k];
 				wu = s->readyStage[k];
 				ok = alt->fwd ? wp == p && wu == 0 : wp < p || (wp == p && wu < rs);
@@ -514,8 +531,11 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	int i, k, p = pl->pass;
 	Pass *u;
 
-	for(i = 0; i < pl->n; i++)
+	for(i = 0; i < pl->n; i++) {
 		GetPass(s, p + pl->dp[i])->used[pl->unit[i]] |= pl->halves[i];
+		if(pl->unit[i] == SCT)
+			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind;
+	}
 	for(k = 0; k < NKEYS; k++) {
 		if(KeyHas(&f->writes, k)) {
 			s->readyPass[k] = p;
