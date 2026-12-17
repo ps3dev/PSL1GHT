@@ -15,6 +15,10 @@
  * "do { ... } while (false)", which the break leaves, and each copy first sets the counter, so
  * that it holds the value of the iteration that broke out.
  *
+ * A while or do loop is unrolled the same way where its condition is "i REL B", a constant set i
+ * just ahead of it, and its body steps i once, in a statement of its own that no break or
+ * continue comes before (UnrollWhile).
+ *
  * It runs before if statements are flattened (CAPS_UNROLL_LOOPS), so a loop inside an if that is
  * unrolled no longer keeps the if from becoming conditional assignments.
  *
@@ -122,7 +126,6 @@ static int IsFloatBase(int base)
 	return base == TYPE_BASE_FLOAT || base == TYPE_BASE_CFLOAT;
 }
 
-/* Does st hold a break or continue of the loop it is the body of (not of a loop inside it)? */
 /* Does st hold a statement of kind (BREAK_STMT, CONTINUE_STMT) of this loop, not of an inner one? */
 static int HasJump(stmt *st, int kind)
 {
@@ -457,6 +460,18 @@ static int AssignsIn(stmt *st, Symbol *s)
 	return found;
 }
 
+/* Does the statement st itself (not those after it) assign s? */
+static int AssignsInOne(stmt *st, Symbol *s)
+{
+	stmt *next = st->commonst.next;
+	int found;
+
+	st->commonst.next = NULL;
+	found = AssignsIn(st, s);
+	st->commonst.next = next;
+	return found;
+}
+
 /* The step "s = s + c", "s = c + s" or "s = s - c" somewhere in e's comma list: c, or 0 if none. */
 static int FindStep(expr *e, Symbol *s, double *step, int *nsteps)
 {
@@ -521,35 +536,54 @@ static expr *ValueNode(Type *t, double v)
 	return (expr *) NewIConstNode(ICONST_OP, (int) v, TYPE_BASE_INT);
 }
 
+/* The loop condition "i REL B" or "B REL i", B constant: the counter i (NULL if cond is not one). */
+static expr *CounterCondition(expr *cond, int *op, double *bound)
+{
+	expr *ctr = NULL;
+	int ok;
+
+	if(!cond || cond->common.kind != BINARY_N)
+		return NULL;
+	*op = cond->bin.op;
+	if(cond->bin.left->common.kind == SYMB_N && ConstValue(cond->bin.right, bound)) {
+		ctr = cond->bin.left;
+	} else if(cond->bin.right->common.kind == SYMB_N && ConstValue(cond->bin.left, bound)) {
+		ctr = cond->bin.right;
+		*op = Mirror(*op);
+	}
+	if(!ctr || ctr->sym.op != VARIABLE_OP || !IsScalar(ctr->common.type))
+		return NULL;
+	Compare(*op, 0, 0, &ok);
+	return ok ? ctr : NULL;
+}
+
+/* Copies of st with the counter s read as v. */
+static stmt *CopyWithCounter(stmt *st, Symbol *s, Type *t, double v)
+{
+	stmt *c = CopyStatements(st);
+
+	replSym = s;
+	replValue = ValueNode(t, v);
+	ReplaceInStatements(c);
+	return c;
+}
+
 /* Unrolls one for statement; returns the statements replacing it, or NULL to keep it. */
 static stmt *UnrollFor(stmt *st)
 {
-	expr *cond = st->forst.cond, *ctr = NULL, *lhs;
+	expr *ctr, *lhs;
 	stmt *init, *head = NULL, *last = NULL, *body, *s2;
 	Symbol *s;
 	double start = 0, bound, step = 0, v;
 	stmt *copies = NULL, *lastCopy = NULL;
 	int op, ok, n, nsteps = 0, found = 0, isFloat, hasBreak;
 
-	/* The condition "i REL B" or "B REL i" names the counter. */
-	if(!cond || cond->common.kind != BINARY_N)
-		return NULL;
 	hasBreak = HasJump(st->forst.body, BREAK_STMT);
 	if(hasBreak && !U.allowBreak)
 		return NULL;
-	op = cond->bin.op;
-	if(cond->bin.left->common.kind == SYMB_N && ConstValue(cond->bin.right, &bound)) {
-		ctr = cond->bin.left;
-	} else if(cond->bin.right->common.kind == SYMB_N && ConstValue(cond->bin.left, &bound)) {
-		ctr = cond->bin.right;
-		op = Mirror(op);
-	}
-	if(!ctr || ctr->sym.op != VARIABLE_OP || !IsScalar(ctr->common.type))
+	if(!(ctr = CounterCondition(st->forst.cond, &op, &bound)))
 		return NULL;
 	s = ctr->sym.symbol;
-	Compare(op, 0, 0, &ok);
-	if(!ok)
-		return NULL;
 
 	/* The init part must give it a constant start value. */
 	for(init = st->forst.init; init; init = init->commonst.next) {
@@ -587,10 +621,7 @@ static stmt *UnrollFor(stmt *st)
 			}
 			return NULL;
 		}
-		body = CopyStatements(st->forst.body);
-		replSym = s;
-		replValue = ValueNode(ctr->common.type, v);
-		ReplaceInStatements(body);
+		body = CopyWithCounter(st->forst.body, s, ctr->common.type, v);
 		if(hasBreak) {
 			s2 = NewSimpleAssignmentStmt(&st->commonst.loc, DupExpr(ctr), ValueNode(ctr->common.type, v), 0);
 			s2->commonst.next = body;
@@ -621,6 +652,92 @@ static stmt *UnrollFor(stmt *st)
 	return head;
 }
 
+/*
+ * Unrolls one while or do statement whose condition is "i REL B" (see CounterCondition), where
+ * before (the statements ahead of it in its list) ends with i set to a constant start value, and
+ * whose body steps i once, by a statement of its own (see FindStep) that no break or continue
+ * comes before. Each copy reads i as its value before the step up to the step, and as the stepped
+ * value after it. Returns the statements replacing it, or NULL to keep it.
+ */
+static stmt *UnrollWhile(stmt *st, stmt *before)
+{
+	expr *ctr, *e;
+	stmt *body = st->whilest.body, *pre, *prev = NULL, *inc = NULL, *post, *t, *copies = NULL;
+	Symbol *s;
+	Type *type;
+	double start = 0, bound, step = 0, v;
+	int op, ok, n, nsteps = 0, found = 0, isFloat, hasBreak;
+
+	if(!(ctr = CounterCondition(st->whilest.cond, &op, &bound)))
+		return NULL;
+	s = ctr->sym.symbol;
+	type = ctr->common.type;
+
+	/* The start value: the last assignment of i ahead of the loop stores a constant. */
+	for(t = before; t; t = t->commonst.next) {
+		if(!AssignsInOne(t, s))
+			continue;
+		e = t->commonst.kind == EXPR_STMT ? t->exprst.exp : NULL;
+		found = e && e->common.kind == BINARY_N && e->bin.op == ASSIGN_OP && IsVar(e->bin.left, s) &&
+				ConstValue(e->bin.right, &start);
+	}
+	if(!found)
+		return NULL;
+
+	/* The body: statements pre, the step inc, statements post. */
+	while(body && body->commonst.kind == BLOCK_STMT && !body->commonst.next)
+		body = body->blockst.body;
+	for(t = body; t; t = t->commonst.next) {
+		if(!AssignsInOne(t, s)) {
+			if(!inc)
+				prev = t;
+			continue;
+		}
+		e = t->commonst.kind == EXPR_STMT ? t->exprst.exp : NULL;
+		if(inc || !e || e->common.kind != BINARY_N || e->bin.op != ASSIGN_OP ||	/* the step alone: */
+		   !FindStep(e, s, &step, &nsteps) || nsteps != 1)							/* the copies drop it */
+			return NULL;
+		inc = t;
+	}
+	if(!inc || step == 0)
+		return NULL;
+	post = inc->commonst.next;
+	hasBreak = HasJump(post, BREAK_STMT);
+	if(hasBreak && !U.allowBreak)
+		return NULL;
+	if(prev)
+		prev->commonst.next = NULL;		/* (for a moment: body is then just the statements before inc) */
+	ok = !prev || !(HasJump(body, BREAK_STMT) || HasJump(body, CONTINUE_STMT));
+	pre = ok && prev ? CopyStatements(body) : NULL;
+	if(prev)
+		prev->commonst.next = inc;
+	if(!ok)
+		return NULL;
+	post = RemoveContinue(CopyStatements(post));
+
+	isFloat = IsFloatBase(GetBase(type));
+	for(v = start, n = 0; st->commonst.kind == DO_STMT ? (n == 0 || Compare(op, v, bound, &ok)) : Compare(op, v, bound, &ok); n++) {
+		double next = isFloat ? (double) (float) (v + step) : v + step;	/* as the program would count */
+
+		if(n == U.maxIterations) {
+			if(!U.tooLong) {
+				U.tooLong = 1;
+				U.tooLongLoc = st->commonst.loc;
+			}
+			return NULL;
+		}
+		copies = Append(copies, CopyWithCounter(pre, s, type, v));
+		if(hasBreak)	/* i holds the value of the iteration that broke out */
+			copies = Append(copies, NewSimpleAssignmentStmt(&st->commonst.loc, DupExpr(ctr), ValueNode(type, next), 0));
+		copies = Append(copies, CopyWithCounter(post, s, type, next));
+		v = next;
+	}
+	copies = Append(copies, NewSimpleAssignmentStmt(&st->commonst.loc, DupExpr(ctr), ValueNode(type, v), 0));
+	if(hasBreak)
+		copies = (stmt *) NewWhileStmt(&st->commonst.loc, DO_STMT, GenBoolConst(0), copies);
+	return copies;
+}
+
 static stmt *UnrollList(stmt *st)
 {
 	stmt *head = NULL, *last = NULL, *next, *repl, *t;
@@ -645,6 +762,10 @@ static stmt *UnrollList(stmt *st)
 			break;
 		case WHILE_STMT:
 		case DO_STMT:
+			if((t = UnrollWhile(st, head)) != NULL) {
+				repl = UnrollList(t);
+				break;
+			}
 			st->whilest.body = UnrollList(U.removeContinue ? RemoveContinue(st->whilest.body) : st->whilest.body);
 			break;
 		case BLOCK_STMT:

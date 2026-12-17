@@ -7482,11 +7482,13 @@ static void GenFlow(int s)
 			Line("BRK     (%s.%c);", CondText(in->cond), "xyzw"[G.ccBase]);
 		else
 			Line("BRK     (%s);", CondText(in->cond));
+		G.fline[G.nfucode - 1] = G.nlines - 1;	/* (its test changes with the condition element) */
 		break;
 	case FL_IF:
 		GenCC(st->exprst.exp);
 		Line("IF      %s.%c;", CondName(G.ccCond), "xyzw"[G.ccBase]);
 		in = EmitFlow(RSX_FP_IFE);
+		G.fline[G.nfucode - 1] = G.nlines - 1;
 		FpCond(in, G.ccCond, 1);
 		in->elseTarget = -1;
 		OpenFlow(0);
