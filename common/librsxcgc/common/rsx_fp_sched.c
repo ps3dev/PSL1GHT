@@ -98,6 +98,10 @@ typedef struct Info {
 	int sctMix;				/* on SCT: SCT_HALF_ALU, SCT_FULL_LOOKUP or 0 */
 	int nalts;
 	Alt alt[4];
+	/* reads and writes as lists, in key order, for the model's loops (at most 3 sources of 4
+	   elements of two parts and 4 condition elements; 4 elements of two parts and 4) */
+	unsigned short readKey[32], writeKey[16];
+	int nReadKeys, nWriteKeys;
 } Info;
 
 /*
@@ -373,6 +377,10 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		h = OpHalves(in, mask);
 		UnitOptions(in, f, input, mask, h);
 	}
+	for(c = NextKey(&f->reads, 0); c >= 0 && f->nReadKeys < 32; c = NextKey(&f->reads, c + 1))
+		f->readKey[f->nReadKeys++] = (unsigned short) c;
+	for(c = NextKey(&f->writes, 0); c >= 0 && f->nWriteKeys < 16; c = NextKey(&f->writes, c + 1))
+		f->writeKey[f->nWriteKeys++] = (unsigned short) c;
 }
 
 /* The model's state as instructions are placed. */
@@ -450,9 +458,9 @@ static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 {
 	unsigned long long r = 0;
 	const KeySet *fwd = p < s->cap ? &s->pass[p].fwd : NULL;
-	int k;
+	int i, k;
 
-	for(k = NextKey(&f->reads, 0); k >= 0 && k < CC_KEY; k = NextKey(&f->reads, k + 1))
+	for(i = 0; i < f->nReadKeys && (k = f->readKey[i]) < CC_KEY; i++)
 		if(!(fwd && KeyHas(fwd, k)))
 			r |= 1ull << (k >> 3);
 	return r;
@@ -460,7 +468,7 @@ static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 
 static int Find(Sched *s, const Info *f, Place *best)
 {
-	int a, i, k, found = 0;
+	int a, i, j, k, found = 0;
 
 	for(a = 0; a < f->nalts; a++) {
 		const Alt *alt = &f->alt[a];
@@ -490,9 +498,10 @@ static int Find(Sched *s, const Info *f, Place *best)
 				if(ok && alt->unit[i] == SCT && f->sctMix)
 					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
 			}
-			for(k = NextKey(&f->reads, 0); k >= 0 && ok; k = NextKey(&f->reads, k + 1)) {
+			for(j = 0; j < f->nReadKeys && ok; j++) {
 				int wp, wu;
 
+				k = f->readKey[j];
 				if(s->readyPass[k] < 0 && !alt->fwd)
 					continue;		/* (forwarding needs every part read from SCT of the pass) */
 				wp = s->readyPass[k];
@@ -510,8 +519,8 @@ static int Find(Sched *s, const Info *f, Place *best)
 			if(ok && alt->fwd) {
 				int any = 0;
 
-				for(k = NextKey(&f->reads, 0); k >= 0 && !any; k = NextKey(&f->reads, k + 1))
-					any = s->readyPass[k] == p && s->readyStage[k] == 0;
+				for(j = 0; j < f->nReadKeys && !any; j++)
+					any = s->readyPass[f->readKey[j]] == p && s->readyStage[f->readKey[j]] == 0;
 				ok = any;
 			}
 			rp = p;
@@ -577,9 +586,9 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		if(pl->unit[i] == SCT)
 			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind | (f->sctMix ? 1 << f->sctMix : 0);
 	}
-	for(k = NextKey(&f->writes, 0); k >= 0; k = NextKey(&f->writes, k + 1)) {
-		s->readyPass[k] = p;
-		s->readyStage[k] = Stage[pl->out];
+	for(i = 0; i < f->nWriteKeys; i++) {
+		s->readyPass[f->writeKey[i]] = p;
+		s->readyStage[f->writeKey[i]] = Stage[pl->out];
 	}
 	u = GetPass(s, p);
 	if(f->dreg >= 0 && f->dreg < 64)
@@ -589,7 +598,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	else if(pl->out == SCB)
 		u->scbFile |= FileRegs(s, f, p);
 	if(pl->out == SCT || pl->out == TEX || pl->out == SRB) {
-		for(k = NextKey(&f->writes, 0); k >= 0 && k < CC_KEY; k = NextKey(&f->writes, k + 1))
+		for(i = 0; i < f->nWriteKeys && (k = f->writeKey[i]) < CC_KEY; i++)
 			KeyAdd(&u->fwd, k);
 	}
 	s->curPass = p;
@@ -1192,6 +1201,9 @@ typedef struct RenCtx {
 	const Segment *seg;
 	const int *segOf;
 	const unsigned char *dep;
+	const unsigned char *regs;	/* regs[i * NREGS + t], t < nRegs[i]: the registers instruction i
+								   has a segment of (segOf), in order */
+	const int *nRegs;
 } RenCtx;
 
 typedef struct RenState {
@@ -1241,11 +1253,9 @@ static int RenOpening(const RenCtx *x, const RenState *st, int i, int *reg)
 		return -2;
 	/* segments this instruction ends free their registers for the one it begins */
 	memset(freeing, 0, sizeof(freeing));
-	for(r = 0; r < NREGS; r++) {
-		int sg = x->segOf[i * NREGS + r];
+	for(r = 0; r < x->nRegs[i]; r++) {
+		int sg = x->segOf[i * NREGS + x->regs[i * NREGS + r]];
 
-		if(sg < 0)
-			continue;
 		if(!st->isOpen[sg])
 			opening = sg;
 		else if(st->left[sg] == 1 && seg[sg].end <= x->n)
@@ -1299,10 +1309,10 @@ static void RenApply(const RenCtx *x, RenState *st, int i, int opening, int c, i
 		st->isOpen[opening] = 1;
 		st->occ[c]++;
 	}
-	for(k = 0; k < NREGS; k++) {
-		int sg = x->segOf[i * NREGS + k];
+	for(k = 0; k < x->nRegs[i]; k++) {
+		int sg = x->segOf[i * NREGS + x->regs[i * NREGS + k]];
 
-		if(sg < 0 || --st->left[sg] > 0 || seg[sg].end > x->n)
+		if(--st->left[sg] > 0 || seg[sg].end > x->n)
 			continue;
 		if(st->mover[st->color[sg]] == sg)
 			st->mover[st->color[sg]] = -1;
@@ -1329,6 +1339,33 @@ static int RenCompletes(const RenCtx *x, RenState *st, int step)
 	return 1;
 }
 
+/* infoOf[i]: instruction i analysed, renamed as the registers of its segments have it (segment
+   opening taking c); analysed again only where those changed (infoMap[i * NREGS + t]: the register
+   its t-th had; have[i]: analysed at all). map is r -> r for all r before and after. */
+static void RenInfo(const RenCtx *x, const RsxFpInsn *code, int i, int opening, int c, const int *color,
+					unsigned char *map, Info *infoOf, unsigned char *infoMap, char *have)
+{
+	int t, same = have[i];
+
+	for(t = 0; t < x->nRegs[i]; t++) {
+		int r = x->regs[i * NREGS + t], sg = x->segOf[i * NREGS + r];
+
+		map[r] = (unsigned char) (sg == opening ? c : color[sg]);
+		same &= infoMap[i * NREGS + t] == map[r];
+	}
+	if(!same) {
+		RsxFpInsn ren = code[i];
+
+		RenameInsn(&ren, map);
+		Analyse(&ren, &infoOf[i]);
+		for(t = 0; t < x->nRegs[i]; t++)
+			infoMap[i * NREGS + t] = map[x->regs[i * NREGS + t]];
+		have[i] = 1;
+	}
+	for(t = 0; t < x->nRegs[i]; t++)
+		map[x->regs[i * NREGS + t]] = (unsigned char) x->regs[i * NREGS + t];
+}
+
 /*
  * Schedules and renames at once: instructions wait only for those touching the same value
  * (segment) of a register, the condition register and kills as before, and an instruction that
@@ -1341,16 +1378,26 @@ static int RenCompletes(const RenCtx *x, RenState *st, int step)
 static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned long long fixed, const Segment *seg,
 							int nseg, const int *segOf, int *perm, int *color)
 {
-	Info *fo = (Info *) malloc(n * sizeof(Info)), cand;
+	Info *fo = (Info *) malloc(n * sizeof(Info));
 	struct { int i, opening, c; Place pl; } *cands = malloc(n * sizeof(*cands));
 	unsigned char *dep = (unsigned char *) calloc((size_t) n * n, 1);
 	int *height = (int *) calloc(n, sizeof(int)), i, j, k, step, ok = 1;
-	unsigned char map[NREGS];
+	unsigned char map[NREGS], *regs = (unsigned char *) malloc((size_t) n * NREGS);
+	unsigned char *infoMap = (unsigned char *) malloc((size_t) n * NREGS);
+	int *nRegs = (int *) calloc(n, sizeof(int));
+	Info *infoOf = (Info *) malloc(n * sizeof(Info));
+	char *have = (char *) calloc(n, 1);
 	RenCtx x;
 	RenState st, tmp;
 	Sched s;
 	Place pl;
 
+	for(k = 0; k < NREGS; k++)
+		map[k] = (unsigned char) k;
+	for(i = 0; i < n; i++)
+		for(k = 0; k < NREGS; k++)
+			if(segOf[i * NREGS + k] >= 0)
+				regs[i * NREGS + nRegs[i]++] = (unsigned char) k;
 	x.code = code;
 	x.n = n;
 	x.nregs = nregs;
@@ -1358,6 +1405,8 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 	x.seg = seg;
 	x.segOf = segOf;
 	x.dep = dep;
+	x.regs = regs;
+	x.nRegs = nRegs;
 	RenAlloc(&x, &st);
 	RenAlloc(&x, &tmp);
 	for(i = 0; i < n; i++)
@@ -1419,20 +1468,12 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 		   chain after it, the first of equals (whether the rest can go does not depend on which
 		   is best: those that can't are passed over best first) */
 		for(i = 0; i < n; i++) {
-			int r, opening, c;
-			RsxFpInsn ren;
+			int opening, c;
 
 			if((opening = RenOpening(&x, &st, i, &c)) == -2)
 				continue;
-			for(r = 0; r < NREGS; r++) {
-				int sg = segOf[i * NREGS + r];
-
-				map[r] = (unsigned char) (sg < 0 ? r : sg == opening ? c : st.color[sg]);
-			}
-			ren = code[i];
-			RenameInsn(&ren, map);
-			Analyse(&ren, &cand);
-			if(cand.skip || !Find(&s, &cand, &pl)) {
+			RenInfo(&x, code, i, opening, c, st.color, map, infoOf, infoMap, have);
+			if(infoOf[i].skip || !Find(&s, &infoOf[i], &pl)) {
 				pl.pass = s.curPass;
 				pl.last = 0;
 				pl.n = 0;
@@ -1477,21 +1518,18 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 		perm[step] = bestI;
 		RenApply(&x, &st, bestI, bestSeg, bestC, step);
 		if(bestPl.n) {
-			RsxFpInsn ren = code[bestI];
-
-			for(k = 0; k < NREGS; k++) {
-				int sg = segOf[bestI * NREGS + k];
-
-				map[k] = (unsigned char) (sg < 0 ? k : st.color[sg]);
-			}
-			RenameInsn(&ren, map);
-			Analyse(&ren, &cand);
-			Commit(&s, &cand, &bestPl);
+			RenInfo(&x, code, bestI, -1, 0, st.color, map, infoOf, infoMap, have);
+			Commit(&s, &infoOf[bestI], &bestPl);
 		}
 	}
 	memcpy(color, st.color, nseg * sizeof(int));
 	free(s.pass);
 	free(cands);
+	free(regs);
+	free(infoMap);
+	free(nRegs);
+	free(infoOf);
+	free(have);
 	free(fo);
 	free(dep);
 	free(height);
