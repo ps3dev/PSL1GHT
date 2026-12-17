@@ -10691,6 +10691,11 @@ static void CopyPrecision(FpWeb *w, const int *dstWeb, const int *srcWeb)
 	} while(changed);
 }
 
+static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
+static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
+static int FpOrderRegs;				/* and the registers its colouring takes; */
+static int FpOrderCandRegs[5];		/* those of each order (-1: not coloured, or as an earlier one) */
+
 static void ReallocateTemps(void)
 {
 	enum { NREG = RSX_FP_MAX_TEMPS };
@@ -11154,8 +11159,13 @@ static void ReallocateTemps(void)
 		memcpy(oDst, dstWeb, n * sizeof(int));
 		memcpy(oSrc, srcWeb, n * 3 * sizeof(int));
 		memcpy(oKill, killAt, n * sizeof(int));
+		FpOrderKept = -1;
+		for(cand = 0; cand < 5; cand++)
+			FpOrderCandRegs[cand] = -1;
 		for(cand = 0; cand < 5; cand++) {
 			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3 */
+			if(FpOrderOnly >= 0 && cand != FpOrderOnly)
+				continue;
 			memcpy(G.fucode, saved, n * sizeof(RsxFpInsn));
 			memcpy(G.lines, savedLines, G.nlines * sizeof(char *));
 			memcpy(dstWeb, oDst, n * sizeof(int));
@@ -11165,11 +11175,14 @@ static void ReallocateTemps(void)
 				FpSchedRule = cand ? cand - 1 : 0;
 				ScheduleFp(w, nw, dstWeb, srcWeb, killAt);
 				FpSchedRule = 0;
-				if(cand >= 2 && !memcmp(G.fucode, bCode, n * sizeof(RsxFpInsn)))
+				if(cand >= 2 && FpOrderOnly < 0 && !memcmp(G.fucode, bCode, n * sizeof(RsxFpInsn)))
 					continue;		/* the same order as the best so far */
 			}
 			regs = ColourGroups(w, nw, dstWeb, srcWeb, killAt, order);
+			FpOrderCandRegs[cand] = regs;
 			if(regs >= 0 && (bestRegs < 0 || regs < bestRegs)) {
+				FpOrderKept = cand;
+				FpOrderRegs = regs;
 				bestRegs = regs;
 				memcpy(bCode, G.fucode, n * sizeof(RsxFpInsn));
 				memcpy(bLines, G.lines, G.nlines * sizeof(char *));
@@ -13475,6 +13488,159 @@ static void SchedulePassesFp(void)
 	free(boundary);
 }
 
+/* The fragment program's code and listing, for AllocateAndScheduleFp to go back to. */
+typedef struct FpState {
+	RsxFpInsn *code;
+	int *fline;
+	char **lines;
+	int ncode, nlines, ninsns, maxTemp;
+} FpState;
+
+static void FpSaveState(FpState *st)
+{
+	int i;
+
+	st->ncode = G.nfucode;
+	st->nlines = G.nlines;
+	st->ninsns = G.ninsns;
+	st->maxTemp = G.maxTemp;
+	st->code = (RsxFpInsn *) malloc((st->ncode + 1) * sizeof(RsxFpInsn));
+	st->fline = (int *) malloc((st->ncode + 1) * sizeof(int));
+	st->lines = (char **) malloc((st->nlines + 1) * sizeof(char *));
+	memcpy(st->code, G.fucode, st->ncode * sizeof(RsxFpInsn));
+	memcpy(st->fline, G.fline, st->ncode * sizeof(int));
+	for(i = 0; i < st->nlines; i++)
+		st->lines[i] = G.lines[i] ? strdup(G.lines[i]) : NULL;
+}
+
+/* Back to st (which stays as it is). */
+static void FpLoadState(const FpState *st)
+{
+	int i;
+
+	for(i = 0; i < G.nlines; i++)
+		free(G.lines[i]);
+	while(G.maxfucode < st->ncode)
+		NewFpInsn();
+	memcpy(G.fucode, st->code, st->ncode * sizeof(RsxFpInsn));
+	memcpy(G.fline, st->fline, st->ncode * sizeof(int));
+	G.nfucode = st->ncode;
+	for(i = 0; i < st->nlines; i++)
+		G.lines[i] = st->lines[i] ? strdup(st->lines[i]) : NULL;
+	G.nlines = st->nlines;
+	G.ninsns = st->ninsns;
+	G.maxTemp = st->maxTemp;
+}
+
+static void FpFreeState(FpState *st)
+{
+	int i;
+
+	for(i = 0; i < st->nlines; i++)
+		free(st->lines[i]);
+	free(st->code);
+	free(st->fline);
+	free(st->lines);
+}
+
+/* What the pass model gives the code: the passes of each straight stretch, those in a loop
+   counted eight times, and one for each flow instruction. */
+static int FpCodeCost(void)
+{
+	int n = G.nfucode, i, a, cost = 0, depth = 0;
+	char *inLoop = (char *) calloc(n + 1, 1);
+
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP))
+			for(a = i; a < n && a <= in->endTarget; a++)
+				inLoop[a] = 1;
+	}
+	for(a = 0; a < n; a = i) {
+		if(G.fucode[a].flow) {
+			cost += inLoop[a] ? 8 : 1;
+			i = a + 1;
+			continue;
+		}
+		for(i = a; i < n && !G.fucode[i].flow; i++)
+			;
+		cost += RsxFpCountPasses(G.fucode + a, i - a) * (inLoop[a] ? 8 : 1);
+	}
+	(void) depth;
+	free(inLoop);
+	return cost;
+}
+
+/*
+ * Fragment programs: registers, then the order of each stretch for the hardware's passes. The
+ * registers come from one of the instruction orders ReallocateTemps tries; it keeps the one
+ * needing fewest registers, which is not always the one the pass scheduler can do most with:
+ * each order goes through to the scheduled code, and the one the pass model gives fewest
+ * passes is kept (the fewest registers' on a tie). Registers cost too, which the pass model does
+ * not see (more of them hide less of a lookup's latency; very many slow any program): an order
+ * may take at most two more than the fewest, and more than eight only where that one does.
+ */
+static void AllocateAndScheduleFp(void)
+{
+	FpState start, best;
+	int order, cost, bestCost = -1, regs, minRegs = 0, kept = -1, last = 4, ntried = 0, t;
+	RsxFpInsn *tried[6];
+	int ntriedCode[6], candRegs[5];
+
+	FpSaveState(&start);
+	for(order = -1; order <= last && !G.failed; order++) {
+		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
+						  (candRegs[order] > 8 && candRegs[order] > minRegs)))
+			continue;		/* the one the first round kept, or one not coloured or taking too many */
+		if(order >= 0)
+			FpLoadState(&start);
+		FpOrderOnly = order;
+		FpOrderKept = -1;
+		ReallocateTemps();
+		FpOrderOnly = -1;
+		if(G.failed)
+			break;
+		regs = FpOrderRegs;		/* (renaming in the pass scheduler adds none) */
+		if(order < 0) {
+			minRegs = regs;
+			kept = FpOrderKept;
+			memcpy(candRegs, FpOrderCandRegs, sizeof(candRegs));
+			if(kept < 0)
+				last = -1;		/* it chose no order (none fitted, or none to choose): just this */
+		} else if(FpOrderKept != order || regs > minRegs + 2 || (regs > 8 && regs > minRegs))
+			continue;
+		/* registers as an order tried already gave: the same from here on */
+		for(t = 0; t < ntried; t++)
+			if(ntriedCode[t] == G.nfucode && !memcmp(tried[t], G.fucode, G.nfucode * sizeof(RsxFpInsn)))
+				break;
+		if(t < ntried)
+			continue;
+		tried[ntried] = (RsxFpInsn *) malloc((G.nfucode + 1) * sizeof(RsxFpInsn));
+		memcpy(tried[ntried], G.fucode, G.nfucode * sizeof(RsxFpInsn));
+		ntriedCode[ntried++] = G.nfucode;
+		RemoveSelfMoves();
+		ForwardMovesFp(1);		/* copies in place the registers made ("MOVH H0, |H0|") */
+		PackScalarsFp();
+		SpreadCCFp();
+		SchedulePassesFp();
+		cost = FpCodeCost();
+		if(bestCost < 0 || cost < bestCost) {
+			if(bestCost >= 0)
+				FpFreeState(&best);
+			FpSaveState(&best);
+			bestCost = cost;
+		}
+	}
+	if(bestCost >= 0 && !G.failed)
+		FpLoadState(&best);
+	if(bestCost >= 0)
+		FpFreeState(&best);
+	FpFreeState(&start);
+	for(t = 0; t < ntried; t++)
+		free(tried[t]);
+}
+
 /*
  * Fragment programs: a FENCB before the last instruction when it writes an output and would
  * otherwise issue on SCT of the last pass, where it costs the hardware a pass to hand the output
@@ -13624,12 +13790,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		LookupsIntoHalvesFp();
 		HalfReadLookupsFp();
 		CombineScalarsFp();
-		ReallocateTemps();
-		RemoveSelfMoves();
-		ForwardMovesFp(1);		/* copies in place the registers made ("MOVH H0, |H0|") */
-		PackScalarsFp();
-		SpreadCCFp();
-		SchedulePassesFp();
+		AllocateAndScheduleFp();
 		FenceOutputFp();
 	}
 	if(!G.failed && !fp)
