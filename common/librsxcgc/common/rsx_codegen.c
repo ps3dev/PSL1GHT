@@ -62,6 +62,7 @@
 #include "rsx_vp_ucode.h"
 #include "rsx_fp_ucode.h"
 #include "rsx_fp_sched.h"
+#include "rsx_arena.h"
 #include "rsx_cgbin.h"
 #include "rsx_shader_program.h"
 
@@ -9068,6 +9069,7 @@ static void FreeState(void)
 	free(G.paramReg);
 	memset(&G, 0, sizeof(G));
 	RsxFpRenameForget();
+	RsxArenaReset();
 }
 
 /************************************** Binary output *****************************************/
@@ -14857,7 +14859,8 @@ static void SchedulePassesFp(void)
 	free(boundary);
 }
 
-/* The fragment program's code and listing, for AllocateAndScheduleFp to go back to. */
+/* The fragment program's code and listing, for AllocateAndScheduleFp to go back to (kept in the
+   arena: it saves and drops them by the hundred). */
 typedef struct FpState {
 	RsxFpInsn *code;
 	int *fline;
@@ -14873,13 +14876,13 @@ static void FpSaveState(FpState *st)
 	st->nlines = G.nlines;
 	st->ninsns = G.ninsns;
 	st->maxTemp = G.maxTemp;
-	st->code = (RsxFpInsn *) malloc((st->ncode + 1) * sizeof(RsxFpInsn));
-	st->fline = (int *) malloc((st->ncode + 1) * sizeof(int));
-	st->lines = (char **) malloc((st->nlines + 1) * sizeof(char *));
+	st->code = (RsxFpInsn *) RsxArenaAlloc((st->ncode + 1) * sizeof(RsxFpInsn));
+	st->fline = (int *) RsxArenaAlloc((st->ncode + 1) * sizeof(int));
+	st->lines = (char **) RsxArenaAlloc((st->nlines + 1) * sizeof(char *));
 	memcpy(st->code, G.fucode, st->ncode * sizeof(RsxFpInsn));
 	memcpy(st->fline, G.fline, st->ncode * sizeof(int));
 	for(i = 0; i < st->nlines; i++)
-		st->lines[i] = G.lines[i] ? strdup(G.lines[i]) : NULL;
+		st->lines[i] = G.lines[i] ? RsxArenaStrdup(G.lines[i]) : NULL;
 }
 
 /* Back to st (which stays as it is). */
@@ -14906,10 +14909,10 @@ static void FpFreeState(FpState *st)
 	int i;
 
 	for(i = 0; i < st->nlines; i++)
-		free(st->lines[i]);
-	free(st->code);
-	free(st->fline);
-	free(st->lines);
+		RsxArenaFree(st->lines[i]);
+	RsxArenaFree(st->code);
+	RsxArenaFree(st->fline);
+	RsxArenaFree(st->lines);
 }
 
 /* What the pass model gives the code: the cycles of each straight stretch (its passes, and what

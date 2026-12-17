@@ -28,6 +28,13 @@
 #include <string.h>
 
 #include "rsx_fp_sched.h"
+#include "rsx_arena.h"
+
+/* what the scheduler allocates is its own, and comes and goes by the thousand */
+#define malloc(n)		RsxArenaAlloc(n)
+#define calloc(c, n)	RsxArenaCalloc(c, n)
+#define realloc(p, n)	RsxArenaRealloc(p, n)
+#define free(p)			RsxArenaFree(p)
 
 enum { SCT, TEX, SCB, SRB, NUNITS };
 static const int Stage[NUNITS] = { 0, 1, 2, 1 };
