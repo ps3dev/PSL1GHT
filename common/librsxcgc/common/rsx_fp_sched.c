@@ -1342,6 +1342,7 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 							int nseg, const int *segOf, int *perm, int *color)
 {
 	Info *fo = (Info *) malloc(n * sizeof(Info)), cand;
+	struct { int i, opening, c; Place pl; } *cands = malloc(n * sizeof(*cands));
 	unsigned char *dep = (unsigned char *) calloc((size_t) n * n, 1);
 	int *height = (int *) calloc(n, sizeof(int)), i, j, k, step, ok = 1;
 	unsigned char map[NREGS];
@@ -1410,9 +1411,13 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 	}
 	SchedInit(&s);
 	for(step = 0; step < n && ok; step++) {
-		int bestI = -1, bestPass = 0, bestLast = 0, bestSeg = -1, bestC = -1;
+		int bestI = -1, bestSeg = -1, bestC = -1, nc = 0, ci;
 		Place bestPl;
 
+		/* the instructions that can go, then the best of them that leaves the rest able to go:
+		   the earliest pass, a lookup first (lookupsFirst), the earliest stage, the longest
+		   chain after it, the first of equals (whether the rest can go does not depend on which
+		   is best: those that can't are passed over best first) */
 		for(i = 0; i < n; i++) {
 			int r, opening, c;
 			RsxFpInsn ren;
@@ -1432,23 +1437,38 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 				pl.last = 0;
 				pl.n = 0;
 			}
-			if(bestI < 0 || pl.pass < bestPass ||
-			   (pl.pass == bestPass && lookupsFirst && IsLookup(code[i].op) && !IsLookup(code[bestI].op)) ||
-			   (pl.pass == bestPass && (!lookupsFirst || IsLookup(code[i].op) == IsLookup(code[bestI].op)) &&
-				(pl.last < bestLast || (pl.last == bestLast && height[i] > height[bestI])))) {
-				if(opening >= 0) {
-					RenCopy(&x, &tmp, &st);
-					RenApply(&x, &tmp, i, opening, c, step);
-					if(!RenCompletes(&x, &tmp, step + 1))
-						continue;
-				}
-				bestI = i;
-				bestPass = pl.pass;
-				bestLast = pl.last;
-				bestPl = pl;
-				bestSeg = opening;
-				bestC = c;
+			cands[nc].i = i;
+			cands[nc].opening = opening;
+			cands[nc].c = c;
+			cands[nc].pl = pl;
+			nc++;
+		}
+		while(nc > 0 && bestI < 0) {
+			int b = 0;
+
+			for(ci = 1; ci < nc; ci++) {
+				const Place *p = &cands[ci].pl, *q = &cands[b].pl;
+				int li = IsLookup(code[cands[ci].i].op), lb = IsLookup(code[cands[b].i].op);
+
+				if(p->pass < q->pass || (p->pass == q->pass && lookupsFirst && li && !lb) ||
+				   (p->pass == q->pass && (!lookupsFirst || li == lb) &&
+					(p->last < q->last || (p->last == q->last && height[cands[ci].i] > height[cands[b].i]))))
+					b = ci;
 			}
+			if(cands[b].opening >= 0) {
+				RenCopy(&x, &tmp, &st);
+				RenApply(&x, &tmp, cands[b].i, cands[b].opening, cands[b].c, step);
+				if(!RenCompletes(&x, &tmp, step + 1)) {
+					/* (in order: the first of equals wins) */
+					memmove(&cands[b], &cands[b + 1], (nc - b - 1) * sizeof(*cands));
+					nc--;
+					continue;
+				}
+			}
+			bestI = cands[b].i;
+			bestPl = cands[b].pl;
+			bestSeg = cands[b].opening;
+			bestC = cands[b].c;
 		}
 		if(bestI < 0) {
 			ok = 0;
@@ -1471,6 +1491,7 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 	}
 	memcpy(color, st.color, nseg * sizeof(int));
 	free(s.pass);
+	free(cands);
 	free(fo);
 	free(dep);
 	free(height);
@@ -1551,6 +1572,8 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 				w.lastI = lastAt[p];
 				for(k = p; k <= q; k++)
 					RunPlace(&w, &f[try_[k]], k);
+				if(PassCount(&w.s) >= best)
+					continue;		/* (passes only grow as more are placed) */
 				if(SchedSame(&w.s, &snap[q + 1])) {
 					memcpy(w.at + q + 1, baseAt + q + 1, (n - q - 1) * sizeof(Place));
 					if(lastAt[n] > q) {
@@ -1561,8 +1584,10 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 						w.beforeOf = baseBefore ? &snap[n - 1] : NULL;
 					SchedCopy(&w.s, &snap[n]);
 				} else {
-					for(k = q + 1; k < n; k++)
+					for(k = q + 1; k < n && PassCount(&w.s) < best; k++)
 						RunPlace(&w, &f[try_[k]], k);
+					if(k < n)
+						continue;
 				}
 				c = RunCost(&w, f, try_, n, tail, outputs);
 				if(c < best) {
@@ -1783,9 +1808,13 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 		for(i = 0; i < m; i++)
 			Analyse(&code[i], &f[i]);
 		for(start = 0; start < (result == 2 ? 1 : 3); start++) {
-			int c;
+			int c, s2;
 
 			memcpy(perm2, start ? lsPerm + (start - 1) * m : perm, m * sizeof(int));
+			for(s2 = 0; s2 < start && memcmp(perm2, s2 ? lsPerm + (s2 - 1) * m : perm, m * sizeof(int)); s2++)
+				;
+			if(s2 < start)
+				continue;		/* (an order tried already: MoveUp gives the same) */
 			c = MoveUp(code, f, m, perm2, start ? Cost(f, perm2, m, tail, fixed) : base, tail, fixed);
 			if(c < base) {
 				base = c;
