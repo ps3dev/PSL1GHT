@@ -11,9 +11,10 @@
  * "N = 3;"). The body must not assign the counter. The loop becomes its init statements, one copy
  * of the body per iteration with the counter replaced by its value, and a final assignment of the
  * counter's exit value. Other loops are left alone. A loop with
- * break is unrolled only on request (CAPS_UNROLL_BREAK_LOOPS): the copies go into
- * "do { ... } while (false)", which the break leaves, and each copy first sets the counter, so
- * that it holds the value of the iteration that broke out.
+ * break is unrolled only on request (CAPS_UNROLL_BREAK_LOOPS): each copy first sets the counter, so
+ * that it holds the value of the iteration that broke out, and a break becomes an if around what
+ * follows it, as a continue does (below; WithoutBreak), or where that would copy much, the copies
+ * go into "do { ... } while (false)", which the break leaves.
  *
  * A while or do loop is unrolled the same way where its condition is "i REL B", a constant set i
  * just ahead of it, and its body steps i once, in a statement of its own that no break or
@@ -322,11 +323,11 @@ static stmt *Append(stmt *a, stmt *b)
 }
 
 /*
- * The statements st of a loop body without the loop's continue statements: the statements after
- * an if holding one go into both its branches (a copy into the second), where they stop at the
- * continue; a block's statements are run as the list's.
+ * The statements st without their jumps of kind (CONTINUE_STMT, BREAK_STMT) to the end of the
+ * list: the statements after an if holding one go into both its branches (a copy into the
+ * second), where they stop at the jump; a block's statements are run as the list's.
  */
-static stmt *RemoveContinue(stmt *st)
+static stmt *RemoveJump(stmt *st, int kind)
 {
 	stmt *rest;
 
@@ -334,25 +335,83 @@ static stmt *RemoveContinue(stmt *st)
 		return NULL;
 	rest = st->commonst.next;
 	switch(st->commonst.kind) {
+	case BREAK_STMT:
 	case CONTINUE_STMT:
-		return NULL;		/* the rest is never reached */
+		if(st->commonst.kind == kind)
+			return NULL;		/* the rest is never reached */
+		break;
 	case BLOCK_STMT:
-		if(HasJump(st->blockst.body, CONTINUE_STMT))
-			return RemoveContinue(Append(st->blockst.body, rest));
+		if(HasJump(st->blockst.body, kind))
+			return RemoveJump(Append(st->blockst.body, rest), kind);
 		break;
 	case IF_STMT:
-		if(HasJump(st->ifst.thenstmt, CONTINUE_STMT) || HasJump(st->ifst.elsestmt, CONTINUE_STMT)) {
+		if(HasJump(st->ifst.thenstmt, kind) || HasJump(st->ifst.elsestmt, kind)) {
 			st->commonst.next = NULL;
-			st->ifst.elsestmt = RemoveContinue(Append(st->ifst.elsestmt, CopyStatements(rest)));
-			st->ifst.thenstmt = RemoveContinue(Append(st->ifst.thenstmt, rest));
+			st->ifst.elsestmt = RemoveJump(Append(st->ifst.elsestmt, CopyStatements(rest)), kind);
+			st->ifst.thenstmt = RemoveJump(Append(st->ifst.thenstmt, rest), kind);
 			return st;
 		}
 		break;
 	default:
 		break;
 	}
-	st->commonst.next = RemoveContinue(rest);
+	st->commonst.next = RemoveJump(rest, kind);
 	return st;
+}
+
+/* The statements of a loop body without the loop's continue statements. */
+static stmt *RemoveContinue(stmt *st)
+{
+	return RemoveJump(st, CONTINUE_STMT);
+}
+
+/* The statements in st, those inside others counted too. */
+static int CountStatements(stmt *st)
+{
+	int n = 0;
+
+	for(; st; st = st->commonst.next) {
+		n++;
+		switch(st->commonst.kind) {
+		case IF_STMT:
+			n += CountStatements(st->ifst.thenstmt) + CountStatements(st->ifst.elsestmt);
+			break;
+		case WHILE_STMT:
+		case DO_STMT:
+			n += CountStatements(st->whilest.body);
+			break;
+		case FOR_STMT:
+			n += CountStatements(st->forst.init) + CountStatements(st->forst.step) + CountStatements(st->forst.body);
+			break;
+		case BLOCK_STMT:
+			n += CountStatements(st->blockst.body);
+			break;
+		default:
+			break;
+		}
+	}
+	return n;
+}
+
+/*
+ * The n copies of a loop with break: their statements with the break statements gone, what
+ * follows one going into an else (as RemoveContinue has it), for a short loop (as the reference
+ * compiler has it: what the hardware skips leaving a long one early it runs all of), where that
+ * does not make many more statements (each break in an if whose other branch goes on copies what
+ * follows); otherwise "do { copies } while (false)", which the break leaves.
+ */
+#define MAX_BREAK_COPIES 8
+
+static stmt *WithoutBreak(SourceLoc *loc, stmt *copies, int n)
+{
+	stmt *flat;
+
+	if(n <= MAX_BREAK_COPIES) {
+		flat = RemoveJump(CopyStatements(copies), BREAK_STMT);
+		if(CountStatements(flat) <= 2 * CountStatements(copies) + 8)
+			return flat;
+	}
+	return (stmt *) NewWhileStmt(loc, DO_STMT, GenBoolConst(0), copies);
 }
 
 /* Replaces reads of the counter (arg1) with its value (the constant node arg2 points to). */
@@ -644,7 +703,7 @@ static stmt *UnrollFor(stmt *st)
 	else
 		copies = s2;
 	if(hasBreak)
-		copies = (stmt *) NewWhileStmt(&st->commonst.loc, DO_STMT, GenBoolConst(0), copies);
+		copies = WithoutBreak(&st->commonst.loc, copies, n);
 	if(head)
 		last->commonst.next = copies;
 	else
@@ -734,7 +793,7 @@ static stmt *UnrollWhile(stmt *st, stmt *before)
 	}
 	copies = Append(copies, NewSimpleAssignmentStmt(&st->commonst.loc, DupExpr(ctr), ValueNode(type, v), 0));
 	if(hasBreak)
-		copies = (stmt *) NewWhileStmt(&st->commonst.loc, DO_STMT, GenBoolConst(0), copies);
+		copies = WithoutBreak(&st->commonst.loc, copies, n);
 	return copies;
 }
 
