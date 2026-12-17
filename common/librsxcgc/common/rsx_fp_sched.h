@@ -18,6 +18,9 @@ int RsxFpCountPasses(const RsxFpInsn *code, int n);
    mask; all four where it is not sure). */
 int RsxFpReadPositions(int op, int k, int mask);
 
+/* The halves of an ALU instruction in takes writing mask: bit 0 half 0 (xyz), bit 1 half 1 (w). */
+int RsxFpHalves(const RsxFpInsn *in, int mask);
+
 /*
  * Orders instructions a..b-1 of a program of n (a straight-line stretch) for fewer cycles: fewer
  * passes, and where the stretch ends the program, no extra cycle for the last pass. An

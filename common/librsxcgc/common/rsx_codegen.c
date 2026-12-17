@@ -12724,6 +12724,208 @@ static void PackScalarsFp(void)
 	free(use);
 }
 
+/* The condition register elements instruction i tests (0: none). */
+static int FpTestedCC(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, m = 0;
+
+	if(in->cond == RSX_FP_COND_TR)
+		return 0;
+	for(k = 0; k < 4; k++)
+		if(in->flow || in->op == RSX_FP_KIL || (in->mask >> k) & 1)
+			m |= 1 << in->ccSwz[k];
+	return m;
+}
+
+/* The condition register elements instruction i sets. */
+static int FpSetCC(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+
+	return !in->flow && in->ccUpdate ? in->mask : 0;
+}
+
+/*
+ * Fragment programs: the elements of the condition register, spread. Code generation and
+ * FoldZeroComparesFp set a condition in the element their result is written to; where each of
+ * several unrolled "if(d > 0)" does that in one element ("DP3HC H1.w" four times), each waits for
+ * the tests of the one before, and the scheduler cannot overlap them (the reference compiler
+ * uses RC.x, RC.y, RC.z and RC.w). An instruction setting one element whose tests, in the same
+ * straight run, test that element alone moves to the element used longest ago, where that is
+ * free from it to its last test. Its register result moves to that element of an R register
+ * free all along the value's life (a register within the program's count; an H-precision reader
+ * reading the R register reads the same value).
+ */
+static void SpreadCCFp(void)
+{
+	int n = G.nfucode, i, t, k, p, c, e, last[4] = { -1, -1, -1, -1 };
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *rd = (int *) malloc((size_t) (n + 1) * 2 * sizeof(int)), *rk = rd + n + 1;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *w = &G.fucode[i];
+		int ok = 1, lastTest = -1, nrd = 0, lastVal = i, r = -1, rbit = -1, best = -1, rr = -1, order[4];
+
+		if(w->flow || !w->ccUpdate || w->cond != RSX_FP_COND_TR || !w->mask || (w->mask & (w->mask - 1)) ||
+		   G.fline[i] < 0)
+			goto next;
+		for(c = 0; !((w->mask >> c) & 1); c++)
+			;
+		/* its tests */
+		for(t = i + 1; t < n && ok; t++) {
+			int tm = FpTestedCC(t);
+
+			if(tm & (1 << c)) {
+				if(tm != 1 << c || (G.fucode[t].flow && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, FP_LIVE_CC + c)))
+					ok = 0;
+				lastTest = t;
+			} else if(G.fucode[t].flow) {
+				ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, FP_LIVE_CC + c);
+				break;
+			}
+			if(G.fucode[t].flow || (FpSetCC(t) & (1 << c)) || !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, FP_LIVE_CC + c))
+				break;
+		}
+		if(!ok || lastTest < 0)
+			goto next;
+		/* its register result's readers, reading that element alone */
+		if(w->dst != RSX_FP_NO_DST) {
+			r = FpRegOf(w->dst, w->dstHalf);
+			if(r >= FP_LIVE_REGS || w->cond != RSX_FP_COND_TR)
+				goto next;
+			rbit = w->dstHalf ? (w->dst & 1) * 2 + (c >> 1) : c;
+			for(t = i + 1; t < n && ok; t++) {
+				const RsxFpInsn *q = &G.fucode[t];
+
+				if(q->flow) {
+					ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + rbit);
+					break;
+				}
+				for(k = 0; k < q->nsrc; k++) {
+					const RsxFpSrc *sk = &q->src[k];
+					int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask), hit = 0, other = 0;
+
+					if(sk->type != RSX_FP_SRC_TEMP || sk->half != w->dstHalf || sk->index != w->dst)
+						continue;
+					for(p = 0; p < 4; p++)
+						if((pos >> p) & 1) {
+							if(sk->swz[p] == c)
+								hit = 1;
+							else
+								other = 1;
+						}
+					if(!hit)
+						continue;
+					if(other || G.fline[t] < 0)
+						ok = 0;
+					rd[nrd] = t;
+					rk[nrd++] = k;
+					lastVal = t;
+				}
+				if(FpWritesReg(t, r, rbit) && (w->dstHalf ? (q->dstHalf && q->dst == w->dst && ((q->mask >> c) & 1)) : 1)) {
+					if(q->cond != RSX_FP_COND_TR)
+						ok = 0;
+					break;
+				}
+				if(!w->dstHalf && !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + rbit))
+					break;		/* (an H element shares its R element with another: no end there) */
+			}
+			if(!ok || (t == n && ((G.reserved >> r) & 1)))
+				goto next;		/* (in the output register: written again before the end) */
+		}
+		/* the element used longest ago, free from the write to the last test */
+		for(e = 0; e < 4; e++)
+			order[e] = e;
+		for(e = 1; e < 4; e++)
+			for(k = e; k > 0 && last[order[k]] < last[order[k - 1]]; k--) {
+				p = order[k];
+				order[k] = order[k - 1];
+				order[k - 1] = p;
+			}
+		for(p = 0; p < 4 && best < 0; p++) {
+			int ce = order[p], free_ = 1;
+
+			if(ce == c || last[ce] >= last[c])
+				break;
+			if(!FpMovesElement(w, c, ce) || RsxFpHalves(w, 1 << ce) != RsxFpHalves(w, 1 << c))
+				continue;		/* (on other ALU halves it would take other places) */
+			for(t = i; t <= lastTest && free_; t++) {
+				if(t > i && (FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, FP_LIVE_CC + ce) || (FpSetCC(t) & (1 << ce))))
+					free_ = 0;
+				if(t < lastTest && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, FP_LIVE_CC + ce))
+					free_ = 0;
+			}
+			if(!free_)
+				continue;
+			if(w->dst == RSX_FP_NO_DST) {
+				best = ce;
+				break;
+			}
+			/* an R register whose element ce is free all along the value */
+			for(rr = 0; rr < G.maxTemp && rr < FP_LIVE_REGS && best < 0; rr++) {
+				int fr = !((G.reserved >> rr) & 1);
+
+				for(t = i; t <= lastVal && fr; t++) {
+					if(t > i && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, rr * 4 + ce))
+						fr = 0;
+					if(t > i && t < lastVal && FpWritesReg(t, rr, ce))
+						fr = 0;
+					if(t < lastVal && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, rr * 4 + ce))
+						fr = 0;
+				}
+				if(fr)
+					best = ce;
+			}
+			rr--;
+		}
+		if(best < 0)
+			goto next;
+		/* move: the write (its sources follow, as PackScalarsFp), the tests, the readers */
+		for(k = 0; k < w->nsrc; k++)
+			if(RsxFpReadPositions(w->op, k, 1 << c) == 1 << c) {
+				w->src[k].swz[best] = w->src[k].swz[c];
+				if(w->src[k].type == RSX_FP_SRC_TEMP || w->src[k].type == RSX_FP_SRC_INPUT ||
+				   w->src[k].type == RSX_FP_SRC_CONST)
+					FpSetLineAnySrc(i, k);
+			}
+		w->mask = 1 << best;
+		if(w->dst == RSX_FP_NO_DST)
+			FpSetLineCCMask(G.fline[i], w->mask);
+		else {
+			w->dst = rr;
+			w->dstHalf = 0;
+			FpSetLineDst(i);
+			for(k = 0; k < nrd; k++) {
+				RsxFpSrc *sk = &G.fucode[rd[k]].src[rk[k]];
+
+				sk->index = rr;
+				sk->half = 0;
+				for(p = 0; p < 4; p++)
+					sk->swz[p] = (unsigned char) best;
+				FpSetLineSrc(rd[k], rk[k]);
+			}
+		}
+		for(t = i + 1; t <= lastTest; t++)
+			if(FpTestedCC(t) == 1 << c) {
+				for(k = 0; k < 4; k++)
+					G.fucode[t].ccSwz[k] = (unsigned char) best;
+				if(G.fline[t] >= 0)
+					FpSetLineCond(t, G.fucode[t].cond, best, 0);
+			}
+		FpLiveness(lv, lo);
+next:
+		for(e = 0; e < 4; e++)
+			if(((FpTestedCC(i) | FpSetCC(i)) >> e) & 1)
+				last[e] = i;
+	}
+	free(lv);
+	free(lo);
+	free(rd);
+}
+
 /* Fragment programs: removes the instructions gone marks, with their listing lines. */
 static void RemoveFpInsns(const char *gone)
 {
@@ -13016,6 +13218,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		ReallocateTemps();
 		RemoveSelfMoves();
 		PackScalarsFp();
+		SpreadCCFp();
 		SchedulePassesFp();
 		FenceOutputFp();
 	}
