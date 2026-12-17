@@ -86,7 +86,7 @@ static __inline__ heap_block* __heap_block_at(const heap_block *block, uintptr_t
 
 static __inline__ heap_block* __heap_block_prev(const heap_block *block)
 {
-	return (heap_block*)((uintptr_t)block + block->prev_size);
+	return (heap_block*)((uintptr_t)block - block->prev_size);
 }
 
 static __inline__ uintptr_t __heap_alloc_area_of_block(const heap_block *block)

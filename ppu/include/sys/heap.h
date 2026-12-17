@@ -26,7 +26,7 @@ struct _heap_block_t
 	uintptr_t size;
 	heap_block *next;
 	heap_block *prev;
-} __attribute__((packed));
+};
 
 struct _heap_cntrl_t
 {

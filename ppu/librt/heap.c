@@ -284,7 +284,8 @@ bool heapFree(heap_cntrl *theheap, void *ptr)
 
 	alloc_begin = (uintptr_t)ptr;
 	block = __heap_block_of_alloc_area(alloc_begin, theheap->page_size);
-	if (!__heap_block_in(theheap, block)) {
+	/* last_block is the sentinel, never an allocated block */
+	if (!__heap_block_in(theheap, block) || block == theheap->last_block) {
 		sysSpinlockUnlock(&theheap->lock);
 		return false;
 	}
