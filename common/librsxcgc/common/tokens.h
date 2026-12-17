@@ -70,6 +70,29 @@ struct TokenBlock_Rec {
 
 extern TokenStream stdlib_cg_stream;
 
+/*
+ * The library's chunks, as TokenizeInput splits it (stdlib.c): each a declaration or a
+ * preprocessor line, bytes start..start+size of the token data, with lines newlines. always: 0
+ * fed where a name it is filed under (stdlib_cg_names) is needed, 1 fed always, 2 fed always but
+ * what it reads needed only where a name it is filed under is. It reads the names
+ * stdlib_cg_refs[firstRef..firstRef+numRefs) (indices of stdlib_cg_names).
+ */
+typedef struct StdlibChunk {
+    int start, size, lines, always, firstRef, numRefs;
+} StdlibChunk;
+
+/* A name chunks of the library are filed under (a function, type, macro), its chunks
+   stdlib_cg_namechunks[first..first+num); sorted by name. */
+typedef struct StdlibName {
+    const char *name;
+    int first, num;
+} StdlibName;
+
+extern const unsigned short stdlib_cg_refs[], stdlib_cg_namechunks[];
+extern const StdlibChunk stdlib_cg_chunks[];
+extern const StdlibName stdlib_cg_names[];
+extern const int stdlib_cg_numchunks, stdlib_cg_numnames;
+
 int InitTokenStreams(CgStruct *Cg);
 
 TokenStream *NewTokenStream(const char *name);

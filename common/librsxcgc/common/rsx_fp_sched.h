@@ -18,6 +18,10 @@ int RsxFpCountPasses(const RsxFpInsn *code, int n);
    a flow instruction just before them. */
 int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b);
 
+/* The same, in cycles: with what the end of the program or a branch after it costs (the pass
+   model's last-pass rules); outputs: the R registers holding outputs. */
+int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs);
+
 /* The positions of source k's swizzle an instruction with op and write mask mask reads (a bit
    mask; all four where it is not sure). */
 int RsxFpReadPositions(int op, int k, int mask);
@@ -42,6 +46,10 @@ int RsxFpHalves(const RsxFpInsn *in, int mask);
 									   at most 64, the scheduler's register masks being 64 bits */
 int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 					  unsigned char *map);
+
+/* Forgets the results RsxFpRenamePasses keeps for stretches it sees again (at the end of a
+   compilation). */
+void RsxFpRenameForget(void);
 
 /*
  * Should a FENCB go before the last of n straight-line instructions? Where the last writes an

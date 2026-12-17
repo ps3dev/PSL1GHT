@@ -24,6 +24,7 @@
  */
 
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "rsx_fp_sched.h"
@@ -42,6 +43,23 @@ typedef struct { unsigned w[KEY_WORDS]; } KeySet;
 
 static void KeyAdd(KeySet *s, int k) { s->w[k >> 5] |= 1u << (k & 31); }
 static int KeyHas(const KeySet *s, int k) { return (s->w[k >> 5] >> (k & 31)) & 1; }
+
+/* The first key of s from k on, -1 if none: loops over the few keys an instruction touches. */
+static int NextKey(const KeySet *s, int k)
+{
+	int w = k >> 5;
+	unsigned b;
+
+	if(k >= NKEYS)
+		return -1;
+	b = s->w[w] & (~0u << (k & 31));
+	while(!b) {
+		if(++w >= KEY_WORDS)
+			return -1;
+		b = s->w[w];
+	}
+	return w * 32 + __builtin_ctz(b);
+}
 
 static int KeysMeet(const KeySet *a, const KeySet *b)
 {
@@ -74,9 +92,10 @@ typedef struct Info {
 	KeySet reads, writes;
 	unsigned long long regs;	/* R registers read (an H register counts as its R register) */
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
-	int lane;				/* LANE_Z, LANE_W: what costs a cycle on SCT of the last pass (Cost) */
+	int lane;				/* LANE_Z, LANE_W, LANE_WADD: what costs a cycle on SCT of the last pass (Cost) */
 	int cc;					/* sets the condition register */
 	int sctKind;			/* on SCT: SCT_ALU, SCT_COLOR or SCT_LOOKUP */
+	int sctMix;				/* on SCT: SCT_HALF_ALU, SCT_FULL_LOOKUP or 0 */
 	int nalts;
 	Alt alt[4];
 } Info;
@@ -89,8 +108,16 @@ typedef struct Info {
 #define SCT_COLOR 1		/* reads a colour input */
 #define SCT_LOOKUP 2	/* a lookup on interpolated coordinates */
 
+/*
+ * A lookup into a full-precision register and a half-precision ALU operation on SCT do not share
+ * it either: the hardware's schedules have the lookup wait a pass then.
+ */
+#define SCT_HALF_ALU 3
+#define SCT_FULL_LOOKUP 4
+
 #define LANE_Z 1		/* computes a full-precision z */
 #define LANE_W 2		/* reads the w of an interpolated input */
+#define LANE_WADD 4		/* computes a w on the adder (ADD, MAD, MIN, MAX, the comparisons) */
 
 #define TAIL_BRANCH 2	/* Cost's tail: the code ends before a branch on the condition register */
 
@@ -304,10 +331,19 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 			if(in->op == RSX_FP_KIL || (mask >> c) & 1)
 				KeyAdd(&f->reads, CC_KEY + in->ccSwz[c]);
 	f->sctKind = input == 'c' ? SCT_COLOR : input && IsLookup(in->op) ? SCT_LOOKUP : SCT_ALU;
+	if(IsLookup(in->op))
+		f->sctMix = in->dst != RSX_FP_NO_DST && !in->dstHalf ? SCT_FULL_LOOKUP : 0;
+	else if(f->sctKind == SCT_ALU && in->prec == 1)
+		f->sctMix = SCT_HALF_ALU;
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
 	if(in->op == RSX_FP_NRM || ((IsPerComponent(in->op) || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) &&
 								(mask & 4) && f->dreg >= 0 && !in->dstHalf && input != 'c'))
 		f->lane |= LANE_Z;
+	if((mask & 8) && f->dreg >= 0 && input != 'c' &&
+	   (in->op == RSX_FP_ADD || in->op == RSX_FP_MAD || in->op == RSX_FP_MIN || in->op == RSX_FP_MAX ||
+		in->op == RSX_FP_SLT || in->op == RSX_FP_SGE || in->op == RSX_FP_SLE || in->op == RSX_FP_SGT ||
+		in->op == RSX_FP_SNE || in->op == RSX_FP_SEQ))
+		f->lane |= LANE_WADD;
 	if(input == 'f' || input == 'g') {
 		for(k = 0; k < in->nsrc; k++) {
 			const RsxFpSrc *s = &in->src[k];
@@ -346,6 +382,7 @@ typedef struct Pass {
 	int sctKinds;					/* 1 << sctKind of the instructions on SCT */
 	unsigned long long scbFile;		/* registers SCB ops read from the register file */
 	KeySet fwd;						/* parts SCT, TEX and SRB wrote (SCB reads them without the file) */
+	unsigned long long written;		/* registers written (an H register as its R register): at most two */
 } Pass;
 
 typedef struct Sched {
@@ -415,8 +452,8 @@ static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 	const KeySet *fwd = p < s->cap ? &s->pass[p].fwd : NULL;
 	int k;
 
-	for(k = 0; k < CC_KEY; k++)
-		if(KeyHas(&f->reads, k) && !(fwd && KeyHas(fwd, k)))
+	for(k = NextKey(&f->reads, 0); k >= 0 && k < CC_KEY; k = NextKey(&f->reads, k + 1))
+		if(!(fwd && KeyHas(fwd, k)))
 			r |= 1ull << (k >> 3);
 	return r;
 }
@@ -450,16 +487,20 @@ static int Find(Sched *s, const Info *f, Place *best)
 				ok = !(u->used[alt->unit[i]] & alt->halves[i]);
 				if(ok && alt->unit[i] == SCT && f->sctKind != SCT_LOOKUP)
 					ok = !(u->sctKinds & 1 << (f->sctKind == SCT_COLOR ? SCT_ALU : SCT_COLOR));
+				if(ok && alt->unit[i] == SCT && f->sctMix)
+					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
 			}
-			for(k = 0; k < NKEYS && ok; k++) {
+			for(k = NextKey(&f->reads, 0); k >= 0 && ok; k = NextKey(&f->reads, k + 1)) {
 				int wp, wu;
 
-				if(!KeyHas(&f->reads, k) || (s->readyPass[k] < 0 && !alt->fwd))
+				if(s->readyPass[k] < 0 && !alt->fwd)
 					continue;		/* (forwarding needs every part read from SCT of the pass) */
 				wp = s->readyPass[k];
 				wu = s->readyStage[k];
 				ok = alt->fwd ? wp == p && wu == 0 : wp < p || (wp == p && wu < rs);
 			}
+			if(ok && f->dreg >= 0 && f->dreg < 64)		/* (the hardware's passes write two registers at most) */
+				ok = BitCount(GetPass(s, p)->written | 1ull << f->dreg) <= 2;
 			if(ok && sctReads)
 				ok = BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | f->regs) <= 2;
 			else if(ok && alt->out == SCB && SctReadOf(s, p + 1))
@@ -469,8 +510,8 @@ static int Find(Sched *s, const Info *f, Place *best)
 			if(ok && alt->fwd) {
 				int any = 0;
 
-				for(k = 0; k < NKEYS && !any; k++)
-					any = KeyHas(&f->reads, k) && s->readyPass[k] == p && s->readyStage[k] == 0;
+				for(k = NextKey(&f->reads, 0); k >= 0 && !any; k = NextKey(&f->reads, k + 1))
+					any = s->readyPass[k] == p && s->readyStage[k] == 0;
 				ok = any;
 			}
 			rp = p;
@@ -534,23 +575,22 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	for(i = 0; i < pl->n; i++) {
 		GetPass(s, p + pl->dp[i])->used[pl->unit[i]] |= pl->halves[i];
 		if(pl->unit[i] == SCT)
-			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind;
+			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind | (f->sctMix ? 1 << f->sctMix : 0);
 	}
-	for(k = 0; k < NKEYS; k++) {
-		if(KeyHas(&f->writes, k)) {
-			s->readyPass[k] = p;
-			s->readyStage[k] = Stage[pl->out];
-		}
+	for(k = NextKey(&f->writes, 0); k >= 0; k = NextKey(&f->writes, k + 1)) {
+		s->readyPass[k] = p;
+		s->readyStage[k] = Stage[pl->out];
 	}
 	u = GetPass(s, p);
+	if(f->dreg >= 0 && f->dreg < 64)
+		u->written |= 1ull << f->dreg;
 	if(pl->sctReads)
 		u->sctRead |= f->regs;
 	else if(pl->out == SCB)
 		u->scbFile |= FileRegs(s, f, p);
 	if(pl->out == SCT || pl->out == TEX || pl->out == SRB) {
-		for(k = 0; k < CC_KEY; k++)
-			if(KeyHas(&f->writes, k))
-				KeyAdd(&u->fwd, k);
+		for(k = NextKey(&f->writes, 0); k >= 0 && k < CC_KEY; k = NextKey(&f->writes, k + 1))
+			KeyAdd(&u->fwd, k);
 	}
 	s->curPass = p;
 	s->curStage = Stage[pl->out];
@@ -590,9 +630,102 @@ static int CountInfo(const Info *f, const int *order, int n)
 	return passes;
 }
 
+/* Cost's placing, an instruction at a time: the state, each one's place (pass -1: none), the pass
+   before the last placed (prevPass) and its index (lastI). Where the last instruction of a tail
+   may go behind a FENCB (RunCost), the state before it: before, which beforeOf then points to
+   (or to the same state kept elsewhere). */
+typedef struct Run {
+	Sched s, before;
+	const Sched *beforeOf;
+	Place *at;
+	int prevPass, lastI, n, tail;
+	unsigned long long outputs;
+} Run;
+
+static void SchedCopy(Sched *to, const Sched *from);
+
+static void RunInit(Run *r, int n, int tail, unsigned long long outputs)
+{
+	SchedInit(&r->s);
+	memset(&r->before, 0, sizeof(r->before));
+	r->beforeOf = NULL;
+	r->at = (Place *) malloc((n ? n : 1) * sizeof(Place));
+	r->prevPass = 0;
+	r->lastI = -1;
+	r->n = n;
+	r->tail = tail;
+	r->outputs = outputs;
+}
+
+static void RunPlace(Run *r, const Info *g, int i)
+{
+	Place pl;
+
+	r->at[i].n = 0;
+	r->at[i].pass = -1;
+	if(i == r->n - 1)
+		r->beforeOf = NULL;
+	if(g->skip || !Find(&r->s, g, &pl))
+		return;
+	if(i == r->n - 1 && r->tail && r->tail != TAIL_BRANCH && pl.out == SCT && pl.pass > r->s.curPass &&
+	   g->dreg >= 0 && ((r->outputs >> g->dreg) & 1)) {
+		SchedCopy(&r->before, &r->s);
+		r->beforeOf = &r->before;
+	}
+	r->prevPass = r->s.curPass;
+	r->lastI = i;
+	r->at[i] = pl;
+	Commit(&r->s, g, &pl);
+}
+
+static void RunFree(Run *r)
+{
+	free(r->s.pass);
+	free(r->before.pass);
+	free(r->at);
+}
+
+/* to becomes a copy of from (its passes its own) */
+static void SchedCopy(Sched *to, const Sched *from)
+{
+	Pass *pass = to->pass;
+	int cap = to->cap;
+
+	if(cap < from->cap) {
+		pass = (Pass *) realloc(pass, from->cap * sizeof(Pass));
+		cap = from->cap;
+	}
+	memcpy(pass, from->pass, from->cap * sizeof(Pass));
+	memset(pass + from->cap, 0, (cap - from->cap) * sizeof(Pass));
+	*to = *from;
+	to->pass = pass;
+	to->cap = cap;
+}
+
+/* Do a and b place whatever comes next the same? (Find reads the passes' contents, not how many
+   there are; passes past npass are empty.) */
+static int SchedSame(const Sched *a, const Sched *b)
+{
+	static const Pass none;
+	int p, n = a->npass > b->npass ? a->npass : b->npass;
+
+	if(a->curPass != b->curPass || a->curStage != b->curStage ||
+	   memcmp(a->readyPass, b->readyPass, sizeof(a->readyPass)) ||
+	   memcmp(a->readyStage, b->readyStage, sizeof(a->readyStage)))
+		return 0;
+	for(p = 0; p < n; p++)
+		if(memcmp(p < a->npass ? &a->pass[p] : &none, p < b->npass ? &b->pass[p] : &none, sizeof(Pass)))
+			return 0;
+	return 1;
+}
+
+static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, unsigned long long outputs);
+
 /*
  * The cycles code takes: its passes, and where it ends the program, one more where the last pass
- * computes a full-precision z on SCT, reads the w of an interpolated input on SCT, or has SCB read
+ * computes a full-precision z on SCT, a w on SCT's adder (ADD, MAD, MIN, MAX or a comparison, of
+ * either precision: "ADDR R1.xyw" costs it, "MULR R1.xyw" not), reads the w of an interpolated
+ * input on SCT, or has SCB read
  * more than two registers counting R0 (the output). Which register the z goes to does not matter.
  * A last instruction that RsxFpFinalFence puts behind a FENCB counts on SCB.
  *
@@ -601,23 +734,24 @@ static int CountInfo(const Info *f, const int *order, int n)
  */
 static int Cost(const Info *f, const int *order, int n, int tail, unsigned long long outputs)
 {
-	Sched s;
-	Place pl, pb, *at = (Place *) malloc((n ? n : 1) * sizeof(Place));
-	int i, j, passes, extra = 0, prevPass = 0, lastI = -1;
+	Run r;
+	int i, c;
 
-	SchedInit(&s);
-	for(i = 0; i < n; i++) {
-		const Info *g = &f[order ? order[i] : i];
+	RunInit(&r, n, tail, outputs);
+	for(i = 0; i < n; i++)
+		RunPlace(&r, &f[order ? order[i] : i], i);
+	c = RunCost(&r, f, order, n, tail, outputs);
+	RunFree(&r);
+	return c;
+}
 
-		at[i].n = 0;
-		at[i].pass = -1;
-		if(g->skip || !Find(&s, g, &pl))
-			continue;
-		prevPass = s.curPass;
-		lastI = i;
-		at[i] = pl;
-		Commit(&s, g, &pl);
-	}
+/* Cost of the instructions r placed: its passes and the extra cycle. */
+static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, unsigned long long outputs)
+{
+	Sched s = r->s;		/* (its passes r's: rebuilt below, r->s then follows) */
+	Place pb, *at = r->at;
+	int i, j, passes, extra = 0, prevPass = r->prevPass, lastI = r->lastI;
+
 	passes = PassCount(&s);
 	if(tail == TAIL_BRANCH) {
 		for(i = n - 1; i >= 0 && !extra; i--) {
@@ -641,11 +775,15 @@ static int Cost(const Info *f, const int *order, int n, int tail, unsigned long 
 			for(a = 0; a < g->nalts; a++)
 				if(g->alt[a].out == SCB)
 					onScb.alt[onScb.nalts++] = g->alt[a];
-			free(s.pass);
-			SchedInit(&s);
-			for(i = 0; i < n - 1; i++)
-				if(at[i].pass >= 0)
-					Commit(&s, &f[order ? order[i] : i], &at[i]);
+			if(r->beforeOf)
+				SchedCopy(&s, r->beforeOf);		/* (what the commits below give) */
+			else {
+				free(s.pass);
+				SchedInit(&s);
+				for(i = 0; i < n - 1; i++)
+					if(at[i].pass >= 0)
+						Commit(&s, &f[order ? order[i] : i], &at[i]);
+			}
 			if(onScb.nalts && Find(&s, &onScb, &pb) && pb.pass == at[n - 1].pass)
 				at[n - 1] = pb;
 			Commit(&s, g, &at[n - 1]);
@@ -658,14 +796,13 @@ static int Cost(const Info *f, const int *order, int n, int tail, unsigned long 
 				continue;
 			for(j = 0; j < at[i].n; j++)
 				sct |= at[i].unit[j] == SCT && !at[i].dp[j];
-			extra = sct && (((h->lane & LANE_Z) && (at[i].out == SCT || at[i].out == SRB)) ||
+			extra = sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
 							(h->lane & LANE_W));
 		}
 		if(!extra)
 			extra = BitCount(ScbFileOf(&s, p) | 1) > 2;
 	}
-	free(s.pass);
-	free(at);
+	r->s = s;
 	return passes + extra;
 }
 
@@ -676,7 +813,8 @@ static int Cost(const Info *f, const int *order, int n, int tail, unsigned long 
  * of the same pass can take it. Where SCB is full, the instruction would wait for SCB of the next
  * pass, which costs as much. Only for a last instruction that begins the last pass: where it
  * would share SCT with the one before, the hardware often puts both on SCB already (where the
- * model is out of step with it), and a FENCB before an instruction on SCB costs a cycle.
+ * model is out of step with it), and a FENCB before an instruction on SCB costs a cycle. Also the
+ * only instruction of a program ("FENCB; MOVR R0, c[0]", as the reference compiler has it).
  */
 int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
 {
@@ -684,7 +822,7 @@ int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
 	Info *f, onScb;
 	Sched s;
 	Place pl, pb;
-	int i, a, fence = 0;
+	int i, a, fence = 0, placed = 0;
 
 	if(n < 1 || last->flow || last->op == RSX_FP_KIL || last->dst == RSX_FP_NO_DST ||
 	   !((outputs >> (last->dstHalf ? last->dst >> 1 : last->dst)) & 1))
@@ -697,9 +835,11 @@ int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
 		Analyse(&code[i], &f[i]);
 	SchedInit(&s);
 	for(i = 0; i < n - 1; i++)
-		if(!f[i].skip && Find(&s, &f[i], &pl))
+		if(!f[i].skip && Find(&s, &f[i], &pl)) {
 			Commit(&s, &f[i], &pl);
-	if(!f[n - 1].skip && Find(&s, &f[n - 1], &pl) && pl.out == SCT && pl.pass > s.curPass) {
+			placed = 1;
+		}
+	if(!f[n - 1].skip && Find(&s, &f[n - 1], &pl) && pl.out == SCT && (pl.pass > s.curPass || !placed)) {
 		onScb = f[n - 1];
 		onScb.nalts = 0;
 		for(a = 0; a < f[n - 1].nalts; a++)
@@ -734,9 +874,31 @@ int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b)
 	return passes;
 }
 
+int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs)
+{
+	Info *f = (Info *) malloc((b > a ? b - a : 1) * sizeof(Info));
+	int i, tail = b == n, cycles;
+
+	if(b < n && prog[b].flow && prog[b].cond != RSX_FP_COND_TR &&
+	   (prog[b].op == RSX_FP_BRK || prog[b].op == RSX_FP_IFE || prog[b].op == RSX_FP_RET || prog[b].op == RSX_FP_CAL))
+		tail = TAIL_BRANCH;
+	afterFlow = a > 0 && prog[a - 1].flow;
+	for(i = a; i < b; i++)
+		Analyse(&prog[i], &f[i - a]);
+	cycles = Cost(f, NULL, b - a, tail, outputs);
+	afterFlow = 0;
+	free(f);
+	return cycles;
+}
+
+/* ListSchedule, ScheduleRenaming: of the instructions placed in the same pass, a lookup first (it
+   takes SCT, where what it then pushes aside can often go on SCB of the same pass). */
+static int lookupsFirst;
+
 /* Orders n analysed instructions into perm: each time, of the instructions whose predecessors
-   have gone, the one the model places earliest (in the earliest stage), then the one with the
-   longest chain of waiting instructions after it, then the first. An instruction waits for the
+   have gone, the one the model places earliest (in the earliest stage; with lookupsFirst, a
+   lookup first), then the one with the longest chain of waiting instructions after it, then the
+   first. An instruction waits for the
    earlier ones touching a register part or the condition register it touches (one of the two
    writing it), and a kill for the kills before it. */
 static void ListSchedule(const RsxFpInsn *code, const Info *f, int n, int *perm)
@@ -779,8 +941,10 @@ static void ListSchedule(const RsxFpInsn *code, const Info *f, int n, int *perm)
 				pl.last = 0;
 				pl.n = 0;
 			}
-			if(bestI < 0 || pl.pass < bestPass || (pl.pass == bestPass && (pl.last < bestLast ||
-				(pl.last == bestLast && height[i] > height[bestI])))) {
+			if(bestI < 0 || pl.pass < bestPass ||
+			   (pl.pass == bestPass && lookupsFirst && IsLookup(code[i].op) && !IsLookup(code[bestI].op)) ||
+			   (pl.pass == bestPass && (!lookupsFirst || IsLookup(code[i].op) == IsLookup(code[bestI].op)) &&
+				(pl.last < bestLast || (pl.last == bestLast && height[i] > height[bestI])))) {
 				bestI = i;
 				bestPass = pl.pass;
 				bestLast = pl.last;
@@ -1199,14 +1363,16 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 		Analyse(&code[i], &fo[i]);
 	for(j = 0; j < n; j++) {
 		for(i = 0; i < j; i++) {
-			int d = (code[i].op == RSX_FP_KIL && code[j].op == RSX_FP_KIL) || fo[i].skip || fo[j].skip;
+			int d = (code[i].op == RSX_FP_KIL && code[j].op == RSX_FP_KIL) || fo[i].skip || fo[j].skip, w;
+			KeySet meet;
 
-			for(k = 0; k < NKEYS && !d; k++) {
+			/* the keys one writes and the other touches */
+			for(w = 0; w < KEY_WORDS; w++)
+				meet.w[w] = (fo[i].writes.w[w] & (fo[j].reads.w[w] | fo[j].writes.w[w])) |
+							(fo[i].reads.w[w] & fo[j].writes.w[w]);
+			for(k = NextKey(&meet, 0); k >= 0 && !d; k = NextKey(&meet, k + 1)) {
 				int r = k >> 3, si, sj;
 
-				if(!((KeyHas(&fo[i].writes, k) && (KeyHas(&fo[j].reads, k) || KeyHas(&fo[j].writes, k))) ||
-					 (KeyHas(&fo[i].reads, k) && KeyHas(&fo[j].writes, k))))
-					continue;
 				if(k >= CC_KEY) {
 					d = 1;
 					continue;
@@ -1266,8 +1432,10 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 				pl.last = 0;
 				pl.n = 0;
 			}
-			if(bestI < 0 || pl.pass < bestPass || (pl.pass == bestPass && (pl.last < bestLast ||
-				(pl.last == bestLast && height[i] > height[bestI])))) {
+			if(bestI < 0 || pl.pass < bestPass ||
+			   (pl.pass == bestPass && lookupsFirst && IsLookup(code[i].op) && !IsLookup(code[bestI].op)) ||
+			   (pl.pass == bestPass && (!lookupsFirst || IsLookup(code[i].op) == IsLookup(code[bestI].op)) &&
+				(pl.last < bestLast || (pl.last == bestLast && height[i] > height[bestI])))) {
 				if(opening >= 0) {
 					RenCopy(&x, &tmp, &st);
 					RenApply(&x, &tmp, i, opening, c, step);
@@ -1336,16 +1504,39 @@ static int Ordered(const RsxFpInsn *code, const Info *f, int i, int j)
 }
 
 /* Lowers the cost of the order perm by moving single instructions up (MOVE_UP places at most),
-   the best move each time. Returns the cost. */
+   the best move each time. Returns the cost.
+   A move of perm[q] to p changes nothing before p: each order tried goes on from the state perm
+   left there (snap[p]), and where, with perm[p..q] placed, the state is perm's again, the rest
+   goes as in perm (Find depends on the state alone). */
 static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int cost, int tail,
 				  unsigned long long outputs)
 {
-	int *try_, round, q, p, k;
+	int *try_, round, q, p, k, *prevAt, *lastAt;
+	Sched *snap = (Sched *) calloc(n + 1, sizeof(Sched));
+	int baseBefore = 0;
+	Place *baseAt = (Place *) malloc(n * sizeof(Place));
+	Run base, w;
 
 	try_ = (int *) malloc(n * sizeof(int));
+	prevAt = (int *) malloc((n + 1) * sizeof(int));
+	lastAt = (int *) malloc((n + 1) * sizeof(int));
+	RunInit(&w, n, tail, outputs);
 	for(round = 0; round < 16; round++) {
 		int bestQ = -1, bestP = -1, best = cost;
 
+		RunInit(&base, n, tail, outputs);
+		SchedCopy(&snap[0], &base.s);
+		prevAt[0] = base.prevPass;
+		lastAt[0] = base.lastI;
+		for(k = 0; k < n; k++) {
+			RunPlace(&base, &f[perm[k]], k);
+			SchedCopy(&snap[k + 1], &base.s);
+			prevAt[k + 1] = base.prevPass;
+			lastAt[k + 1] = base.lastI;
+		}
+		memcpy(baseAt, base.at, n * sizeof(Place));
+		baseBefore = base.beforeOf != NULL;
+		RunFree(&base);
 		for(q = 1; q < n; q++) {
 			for(p = q - 1; p >= 0 && p >= q - MOVE_UP; p--) {
 				int c;
@@ -1354,7 +1545,26 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 					break;
 				for(k = 0; k < n; k++)
 					try_[k] = k < p || k > q ? perm[k] : k == p ? perm[q] : perm[k - 1];
-				c = Cost(f, try_, n, tail, outputs);
+				SchedCopy(&w.s, &snap[p]);
+				memcpy(w.at, baseAt, p * sizeof(Place));
+				w.prevPass = prevAt[p];
+				w.lastI = lastAt[p];
+				for(k = p; k <= q; k++)
+					RunPlace(&w, &f[try_[k]], k);
+				if(SchedSame(&w.s, &snap[q + 1])) {
+					memcpy(w.at + q + 1, baseAt + q + 1, (n - q - 1) * sizeof(Place));
+					if(lastAt[n] > q) {
+						w.prevPass = prevAt[n];
+						w.lastI = lastAt[n];
+					}
+					if(q < n - 1)		/* (the last placed as in perm) */
+						w.beforeOf = baseBefore ? &snap[n - 1] : NULL;
+					SchedCopy(&w.s, &snap[n]);
+				} else {
+					for(k = q + 1; k < n; k++)
+						RunPlace(&w, &f[try_[k]], k);
+				}
+				c = RunCost(&w, f, try_, n, tail, outputs);
 				if(c < best) {
 					best = c;
 					bestQ = q;
@@ -1369,23 +1579,101 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 		perm[bestP] = k;
 		cost = best;
 	}
+	RunFree(&w);
+	for(k = 0; k <= n; k++)
+		free(snap[k].pass);
+	free(snap);
+	free(baseAt);
+	free(prevAt);
+	free(lastAt);
 	free(try_);
 	return cost;
 }
 
+/*
+ * The code generator schedules the same stretch many times over (each register order, each
+ * choice it tries, again in later rounds): RsxFpRenamePasses keeps its results. A result depends
+ * on the stretch's instructions, how it ends (tail), whether a flow instruction goes before it
+ * (afterFlow), what is live after it, nregs and fixed, and on nothing else of the program.
+ */
+typedef struct RenMemo {
+	unsigned hash;
+	int m, tail, afterFlow, nregs, result;
+	unsigned long long fixed;
+	KeySet liveOut;
+	RsxFpInsn *code;		/* the stretch as it came (tag not compared) */
+	int *perm;
+	unsigned char *map;
+} RenMemo;
+
+#define REN_MEMOS 4096		/* the most kept */
+
+static RenMemo *renMemo;
+static int nRenMemo;
+
+static unsigned MemoHash(const RsxFpInsn *code, int m, int tail, int nregs, unsigned long long fixed,
+						 const KeySet *liveOut)
+{
+	unsigned h = 2166136261u;
+	const unsigned char *b;
+	size_t i, k;
+
+	for(i = 0; i < (size_t) m; i++)
+		for(b = (const unsigned char *) &code[i], k = 0; k < offsetof(RsxFpInsn, tag); k++)
+			h = (h ^ b[k]) * 16777619u;
+	for(b = (const unsigned char *) liveOut, k = 0; k < sizeof(*liveOut); k++)
+		h = (h ^ b[k]) * 16777619u;
+	return h ^ (unsigned) (m * 31 + tail * 7 + afterFlow * 3 + nregs) ^ (unsigned) (fixed * 2654435761u);
+}
+
+static RenMemo *MemoFind(unsigned h, const RsxFpInsn *code, int m, int tail, int nregs,
+						 unsigned long long fixed, const KeySet *liveOut)
+{
+	int i, k;
+
+	for(i = 0; i < nRenMemo; i++) {
+		RenMemo *e = &renMemo[i];
+
+		if(e->hash != h || e->m != m || e->tail != tail || e->afterFlow != afterFlow || e->nregs != nregs ||
+		   e->fixed != fixed || memcmp(&e->liveOut, liveOut, sizeof(*liveOut)))
+			continue;
+		for(k = 0; k < m && !memcmp(&e->code[k], &code[k], offsetof(RsxFpInsn, tag)); k++)
+			;
+		if(k == m)
+			return e;
+	}
+	return NULL;
+}
+
+void RsxFpRenameForget(void)
+{
+	int i;
+
+	for(i = 0; i < nRenMemo; i++) {
+		free(renMemo[i].code);
+		free(renMemo[i].perm);
+		free(renMemo[i].map);
+	}
+	free(renMemo);
+	renMemo = NULL;
+	nRenMemo = 0;
+}
+
+static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
+						unsigned char *map, const KeySet *liveOut, int tail);
+
 int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 					  unsigned char *map)
 {
-	RsxFpInsn *code = prog + a, *renamed;
-	Info *f;
+	RsxFpInsn *code = prog + a;
 	KeySet liveOut;
-	Segment *seg;
-	int m = b - a, i, base, result = 0, *perm2, *segOf, *color, nseg, tail = b == n;
+	RenMemo *e;
+	unsigned h;
+	int m = b - a, i, tail = b == n, result;
 
 	if(b < n && prog[b].flow && prog[b].cond != RSX_FP_COND_TR &&
 	   (prog[b].op == RSX_FP_BRK || prog[b].op == RSX_FP_IFE || prog[b].op == RSX_FP_RET || prog[b].op == RSX_FP_CAL))
 		tail = TAIL_BRANCH;
-
 	if(m < 3 || nregs > NREGS)
 		return 0;
 	for(i = 0; i < m; i++) {
@@ -1395,6 +1683,58 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 			return 0;
 	}
 	afterFlow = a > 0 && prog[a - 1].flow;
+	LiveOut(prog, n, a, b, fixed, &liveOut);
+	h = MemoHash(code, m, tail, nregs, fixed, &liveOut);
+	if((e = MemoFind(h, code, m, tail, nregs, fixed, &liveOut)) != NULL) {
+		memcpy(perm, e->perm, m * sizeof(int));
+		memcpy(map, e->map, (size_t) m * NREGS);
+		if(e->result == 2)
+			for(i = 0; i < m; i++)
+				RenameInsn(&code[i], map + (size_t) i * NREGS);
+		afterFlow = 0;
+		return e->result;
+	}
+	if(!renMemo)
+		renMemo = (RenMemo *) malloc(REN_MEMOS * sizeof(RenMemo));
+	e = renMemo && nRenMemo < REN_MEMOS ? &renMemo[nRenMemo] : NULL;
+	if(e) {
+		e->code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
+		e->perm = (int *) malloc(m * sizeof(int));
+		e->map = (unsigned char *) malloc((size_t) m * NREGS);
+		if(!e->code || !e->perm || !e->map) {
+			free(e->code);
+			free(e->perm);
+			free(e->map);
+			e = NULL;
+		} else
+			memcpy(e->code, code, m * sizeof(RsxFpInsn));
+	}
+	result = RenamePasses(prog, n, a, b, nregs, fixed, perm, map, &liveOut, tail);
+	if(e) {
+		e->hash = h;
+		e->m = m;
+		e->tail = tail;
+		e->afterFlow = a > 0 && prog[a - 1].flow;
+		e->nregs = nregs;
+		e->fixed = fixed;
+		e->liveOut = liveOut;
+		e->result = result;
+		memcpy(e->perm, perm, m * sizeof(int));
+		memcpy(e->map, map, (size_t) m * NREGS);
+		nRenMemo++;
+	}
+	return result;
+}
+
+static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
+						unsigned char *map, const KeySet *liveOutIn, int tail)
+{
+	RsxFpInsn *code = prog + a, *renamed;
+	Info *f;
+	KeySet liveOut = *liveOutIn;
+	Segment *seg;
+	int m = b - a, i, base, result = 0, *perm2, *segOf, *color, nseg, *lsPerm, start;
+
 	for(i = 0; i < m; i++)
 		perm[i] = i;
 	f = (Info *) malloc(m * sizeof(Info));
@@ -1402,40 +1742,60 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 		Analyse(&code[i], &f[i]);
 	base = Cost(f, NULL, m, tail, fixed);
 	perm2 = (int *) malloc(m * sizeof(int));
-	ListSchedule(code, f, m, perm2);
-	if(Cost(f, perm2, m, tail, fixed) < base) {
-		base = Cost(f, perm2, m, tail, fixed);
-		memcpy(perm, perm2, m * sizeof(int));
-		result = 1;
+	lsPerm = (int *) malloc(2 * m * sizeof(int));
+	for(lookupsFirst = 0; lookupsFirst < 2; lookupsFirst++) {
+		ListSchedule(code, f, m, perm2);
+		memcpy(lsPerm + lookupsFirst * m, perm2, m * sizeof(int));
+		if(Cost(f, perm2, m, tail, fixed) < base) {
+			base = Cost(f, perm2, m, tail, fixed);
+			memcpy(perm, perm2, m * sizeof(int));
+			result = 1;
+		}
 	}
+	lookupsFirst = 0;
 	/* segments begin at a write, or are live where the stretch begins (or all along it) */
-	LiveOut(prog, n, a, b, fixed, &liveOut);
 	seg = (Segment *) malloc((m + 2 * NREGS) * sizeof(Segment));
 	segOf = (int *) malloc((size_t) m * NREGS * sizeof(int));
 	color = (int *) malloc((m + 2 * NREGS) * sizeof(int));
 	renamed = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 	nseg = FindSegments(code, m, nregs, fixed, &liveOut, seg, segOf);
-	if(ScheduleRenaming(code, m, nregs, fixed, seg, nseg, segOf, perm2, color)) {
-		SegmentMap(m, segOf, color, map);
-		if(CountRenamed(code, m, map, perm2, renamed, f, tail, fixed) < base) {
-			base = Cost(f, perm2, m, tail, fixed);
-			memcpy(code, renamed, m * sizeof(RsxFpInsn));
-			memcpy(perm, perm2, m * sizeof(int));
-			result = 2;
+	for(lookupsFirst = 0; lookupsFirst < 2; lookupsFirst++) {
+		RsxFpInsn *orig = lookupsFirst && result == 2 ? NULL : code;
+
+		if(!orig)
+			break;		/* (renamed already: the segments were found on the code before) */
+		if(ScheduleRenaming(code, m, nregs, fixed, seg, nseg, segOf, perm2, color)) {
+			SegmentMap(m, segOf, color, map);
+			if(CountRenamed(code, m, map, perm2, renamed, f, tail, fixed) < base) {
+				base = Cost(f, perm2, m, tail, fixed);
+				memcpy(code, renamed, m * sizeof(RsxFpInsn));
+				memcpy(perm, perm2, m * sizeof(int));
+				result = 2;
+			}
 		}
 	}
+	lookupsFirst = 0;
 	/* where the stretch ends the program, single moves: for the last pass's extra cycle, and for
-	   passes the order leaves (elsewhere they cost about as much as they save) */
+	   passes the order leaves (elsewhere they cost about as much as they save); from the order
+	   kept, and where nothing was renamed, also from the list schedules' (one that costs as much
+	   as the code's own order can be a move away from one that costs less) */
 	if(tail) {
 		for(i = 0; i < m; i++)
 			Analyse(&code[i], &f[i]);
-		memcpy(perm2, perm, m * sizeof(int));
-		if(MoveUp(code, f, m, perm2, base, tail, fixed) < base) {
-			memcpy(perm, perm2, m * sizeof(int));
-			if(!result)
-				result = 1;
+		for(start = 0; start < (result == 2 ? 1 : 3); start++) {
+			int c;
+
+			memcpy(perm2, start ? lsPerm + (start - 1) * m : perm, m * sizeof(int));
+			c = MoveUp(code, f, m, perm2, start ? Cost(f, perm2, m, tail, fixed) : base, tail, fixed);
+			if(c < base) {
+				base = c;
+				memcpy(perm, perm2, m * sizeof(int));
+				if(!result)
+					result = 1;
+			}
 		}
 	}
+	free(lsPerm);
 	afterFlow = 0;
 	free(seg);
 	free(segOf);
