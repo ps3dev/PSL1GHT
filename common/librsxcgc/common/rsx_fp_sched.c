@@ -262,6 +262,10 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 		ALT(f, SRB, 0, SCT, 3, SRB, 1, TEX, 1);
 		return;
 	}
+	if(op == RSX_FP_LIF) {
+		ALT(f, SCB, 0, SCB, 3);		/* all of SCB, whatever it writes */
+		return;
+	}
 	if(op == RSX_FP_DDX || op == RSX_FP_DDY || op == RSX_FP_UP4 || op == RSX_FP_UP2 || op == RSX_FP_UPB ||
 	   op == RSX_FP_UP16) {
 		ALT(f, TEX, 0, SCT, 1, TEX, 1);		/* like a lookup */
