@@ -40,6 +40,8 @@ static int params_get(struct mars_context *mars, const struct mars_jq_params *pa
 
 	if (!out->jobs_per_take)
 		out->jobs_per_take = MARS_JQ_JOBS_PER_TAKE_DEFAULT;
+	if (out->jobs_per_take > MARS_JQ_JOBS_PER_TAKE_MAX)
+		return MARS_ERROR_PARAMS;
 
 	if (out->flags & ~(MARS_JQ_FLAG_BUSY_WAIT | MARS_JQ_FLAG_NO_PREFETCH))
 		return MARS_ERROR_PARAMS;

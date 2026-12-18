@@ -11,6 +11,8 @@
 #define MARS_JQ_DEPTH_MAX				16384
 #define MARS_JQ_DEPTH_DEFAULT			256
 
+#define MARS_JQ_JOBS_PER_TAKE_MAX		4		/* mars_jq_params.jobs_per_take, at most */
+
 /*
  * Jobs belong to one of 16 groups. A barrier names groups by a mask: jobs of those groups
  * submitted after it start only once the jobs of those groups submitted before it finished.
@@ -46,7 +48,8 @@ struct mars_jq_params {
 	uint8_t num_spus;			/* modules running jobs: 0 for every MPU of the context */
 	uint8_t priority;			/* workload priority of the modules */
 	uint8_t jobs_per_take;		/* jobs a module takes from the queue at once, and ahead
-					   while one runs: 0 for the default */
+					   while one runs: up to MARS_JQ_JOBS_PER_TAKE_MAX, 0 for
+					   the default */
 	uint8_t flags;				/* MARS_JQ_FLAG_* */
 	uint32_t program_area;		/* LS bytes from the start of a job's LS kept for programs, a
 					   multiple of 128: every job's buffers start after them, and

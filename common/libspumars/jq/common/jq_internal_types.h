@@ -14,7 +14,7 @@
 
 #define MARS_JQ_LINE_SIZE					128
 #define MARS_JQ_ALIGN						128
-#define MARS_JQ_BATCH_MAX					4	/* jobs a module takes at once, at most */
+#define MARS_JQ_BATCH_MAX					MARS_JQ_JOBS_PER_TAKE_MAX	/* jobs a module takes at once */
 #define MARS_JQ_JOBS_PER_TAKE_DEFAULT		2
 
 /*

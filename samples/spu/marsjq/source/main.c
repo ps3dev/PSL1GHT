@@ -529,11 +529,19 @@ static void test_spread(struct jqtest_ro *ro)
 	free(in);
 }
 
-/* what submit refuses */
+/* what create and submit refuse */
 static void test_refused(const struct mars_jq_id *jq, struct jqtest_ro *ro)
 {
+	struct mars_jq_params params = { 0, 1, 0, MARS_JQ_JOBS_PER_TAKE_MAX + 1, MARS_JQ_FLAG_NONE };
+	struct mars_jq_id other;
 	uint32_t *words = words_alloc(1);
 	struct jqtest_job *job = jobs_alloc(1);
+	int ret;
+
+	ret = mars_jq_create(mars, &other, "refused", &params);
+	expect("refuses a queue taking more jobs at once than it can", ret, MARS_ERROR_PARAMS);
+	if (ret == MARS_SUCCESS)
+		mars_jq_destroy(&other);
 
 	job_init(job, words, words, ro, 0);
 	job->header.scratch_size = 0x3c000;
