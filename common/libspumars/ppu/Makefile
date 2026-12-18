@@ -99,30 +99,16 @@ $(LIBRARYBASE).a: $(OBJSBASE)
 $(LIBRARYTASK).a: $(OBJSTASK)
 $(LIBRARYJQ).a: $(OBJSJQ)
 
+# the SPU programs, as C: bin2s is built only after common/
 mars_kernel.c: $(KERNELMODULE)
-	@echo generating ... $(notdir $@)
-	@echo '__attribute__((aligned(128))) const unsigned char mars_kernel_entry[] = {' > $@.tmp
-	@od -v -A n -t x1 $(KERNELMODULE) | \
-		sed -e '/^$$/d' -e 's/  */,0x/g' -e 's/^,//' -e 's/ *$$/,/' -e 's/,0x,$$//' >> $@.tmp
-	@echo '};' >> $@.tmp
-	@mv -f $@.tmp $@
-	
+	$(call bin2c,mars_kernel_entry)
+
 mars_task_module.c: $(TASKMODULE)
-	@echo generating ... $(notdir $@)
-	@echo '__attribute__((aligned(128))) const unsigned char mars_task_module_entry[] = {' > $@.tmp
-	@od -v -A n -t x1 $(TASKMODULE) | \
-		sed -e '/^$$/d' -e 's/  */,0x/g' -e 's/^,//' -e 's/ *$$/,/' -e 's/,0x,$$//' >> $@.tmp
-	@echo '};' >> $@.tmp
-	@mv -f $@.tmp $@
-	
+	$(call bin2c,mars_task_module_entry)
+
 mars_jq_module.c: $(JQMODULE)
-	@echo generating ... $(notdir $@)
-	@echo '__attribute__((aligned(128))) const unsigned char mars_jq_module_entry[] = {' > $@.tmp
-	@od -v -A n -t x1 $(JQMODULE) | \
-		sed -e '/^$$/d' -e 's/  */,0x/g' -e 's/^,//' -e 's/ *$$/,/' -e 's/,0x,$$//' >> $@.tmp
-	@echo '};' >> $@.tmp
-	@mv -f $@.tmp $@
-	
+	$(call bin2c,mars_jq_module_entry)
+
 #---------------------------------------------------------------------------------
 
 .PHONY: lib ppu install
