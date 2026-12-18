@@ -495,7 +495,11 @@ static int layout(const struct mars_job_header *header, const struct mars_job_dm
 {
 	uint32_t ls, need = mars_jq_ls_job_need(&program, config.program_area, header, ro);
 
-	/* submit refused jobs that do not fit: one that still does not is not run */
+	/*
+	 * submit refused jobs that do not fit: one that still does not, which only a descriptor or
+	 * program changed after submit makes, is not run, but still counted as finished, with no
+	 * error, so that its fence and group are not held up for good
+	 */
 	if (need > MARS_JQ_LS_JOB_MAX)
 		return 0;
 
