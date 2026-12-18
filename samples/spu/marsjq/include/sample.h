@@ -55,7 +55,7 @@ void expect(const char *what, int ret, int want);
 
 /* the tests of paths.c: options the tests of main.c leave out */
 void test_paths(void);
-void test_queue_options(void);
+void test_queue_options(struct jqtest_ro *ro);
 
 /* the tests of threads.c: several threads on a queue or fence, and destroy with work left */
 void test_threads(void);

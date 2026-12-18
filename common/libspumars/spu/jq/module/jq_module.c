@@ -66,17 +66,24 @@ struct jq_taken {
 	uint8_t buf;				/* its in and out slot, of buf_count */
 	uint8_t in_tag;				/* tag its prefetched inputs come on */
 	uint8_t exclusive;			/* it runs alone: nothing loads or goes out meanwhile */
-	uint8_t pad;
+	uint8_t copy;				/* job_ea is a copy of the queue's, freed once it finished */
 };
 
 static struct mars_jq_config config __attribute__((aligned(128)));
 static struct mars_jq_head head __attribute__((aligned(128)));
-static struct mars_jq_command ring_line[MARS_JQ_COMMANDS_PER_LINE] __attribute__((aligned(128)));
+/*
+ * A line of main memory as read by a lock-line update: each use reads it anew, and none keeps
+ * what it read across a call to another.
+ */
 static union {
 	struct mars_jq_group group;
 	struct mars_jq_fence fence;
 	struct mars_jq_tail tail;
+	struct mars_jq_command ring[MARS_JQ_COMMANDS_PER_LINE];
+	struct mars_job_header copy;
 } line __attribute__((aligned(128)));
+
+#define ring_line				line.ring
 static struct mars_job_program program __attribute__((aligned(128)));
 static uint64_t program_ea;		/* whose header program holds, or gets on JQ_DMA_TAG: 0 for none */
 
@@ -259,6 +266,7 @@ static int take(uint32_t max_jobs, int ahead)
 				batch[batch_count].buf = 0;
 				batch[batch_count].exclusive =
 					!!(command->flags & MARS_JQ_COMMAND_FLAG_EXCLUSIVE);
+				batch[batch_count].copy = command->flags & MARS_JQ_COMMAND_FLAG_COPY;
 				batch[batch_count].loading = 0;
 				batch[batch_count].prefetched = 0;
 				slot ^= 1;
@@ -443,6 +451,14 @@ static void held_restore(void)
 static void count_done(const struct jq_taken *taken)
 {
 	uint32_t g = taken->group, wake, i;
+
+	/* the copy is free before the job counts: whoever waited for it may take it then */
+	if (taken->copy) {
+		do {
+			getllar(&line, taken->job_ea);
+			line.copy.reserved[0] = 0;	/* MARS_JQ_COPY_MARK */
+		} while (!putllc(&line, taken->job_ea));
+	}
 
 	/* done as stored: the modules waiting off their SPUs for it are signalled */
 	do {

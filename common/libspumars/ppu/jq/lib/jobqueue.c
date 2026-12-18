@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <string.h>
 
 #include <mars/base.h>
@@ -47,6 +48,10 @@ static int params_get(struct mars_context *mars, const struct mars_jq_params *pa
 		return MARS_ERROR_PARAMS;
 
 	if ((out->program_area & (MARS_JQ_LS_ALIGN - 1)) || out->program_area > MARS_JOB_LS_MAX)
+		return MARS_ERROR_PARAMS;
+
+	if ((out->copy_size & MARS_JOB_ALIGN_MASK) || out->copy_size > MARS_JOB_SIZE_MAX ||
+	    (out->copy_size && out->copy_size < MARS_JOB_SIZE_MIN))
 		return MARS_ERROR_PARAMS;
 
 	return MARS_SUCCESS;
@@ -146,7 +151,7 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 		   const char *name, const struct mars_jq_params *params)
 {
 	int ret = MARS_SUCCESS, i, num_added, num_scheduled;
-	uint32_t size;
+	uint32_t size, ring_size, copy_count = 0, copy_stride = 0;
 	uint64_t jq_ea;
 	struct mars_jq *jq;
 	struct mars_jq_command *ring;
@@ -166,7 +171,14 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 	id_ret->mars_context_ea = 0;
 	id_ret->jq_ea = 0;
 
-	size = sizeof(struct mars_jq) + p.depth * sizeof(struct mars_jq_command);
+	/* the copies follow the ring, which ends on a line: depth is a power of 2 of 16 or more */
+	ring_size = p.depth * sizeof(struct mars_jq_command);
+	size = sizeof(struct mars_jq) + ring_size;
+	if (p.copy_size) {
+		copy_count = MARS_JQ_COPY_COUNT(p.depth, p.num_spus);
+		copy_stride = (p.copy_size + MARS_JQ_LINE_SIZE - 1) & ~(MARS_JQ_LINE_SIZE - 1);
+		size += copy_count * copy_stride;
+	}
 	jq_ea = mars_ea_memalign(MARS_JQ_ALIGN, size);
 	if (!jq_ea)
 		return MARS_ERROR_MEMORY;
@@ -188,6 +200,13 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 	jq->config.num_spus = p.num_spus;
 	jq->config.jobs_per_take = p.jobs_per_take;
 	jq->config.flags = p.flags;
+	if (copy_count) {
+		jq->config.copies_ea = jq->config.ring_ea + ring_size;
+		jq->config.copy_count = copy_count;
+		jq->config.copy_stride = copy_stride;
+		jq->config.copy_size = p.copy_size;
+		memset(mars_ea_to_ptr(jq->config.copies_ea), 0, copy_count * copy_stride);
+	}
 	if (name)
 		strcpy((char *)jq->config.name, name);
 
@@ -309,6 +328,38 @@ static void wake_idle(struct mars_jq *jq)
 	}
 }
 
+/*
+ * Takes a free copy and copies job to it, all but the word that marks it in use. The caller has
+ * claimed its position in the ring, so one is free (see MARS_JQ_COPY_COUNT) or about to be: a
+ * module frees a copy as its job finishes.
+ */
+static uint64_t copy_take(struct mars_jq *jq, const struct mars_job *job)
+{
+	uint32_t i = __atomic_fetch_add(&jq->tail.copy_next, 1, __ATOMIC_RELAXED);
+	uint32_t n, count = jq->config.copy_count, size = job->header.size;
+	int spins = 0;
+
+	for (;;) {
+		for (n = 0; n < count; n++, i++) {
+			uint64_t ea = jq->config.copies_ea + (uint64_t)(i % count) * jq->config.copy_stride;
+			struct mars_job *copy = mars_ea_to_ptr(ea);
+			uint32_t *mark = &MARS_JQ_COPY_MARK(copy), unused = 0;
+
+			if (__atomic_load_n(mark, __ATOMIC_RELAXED) ||
+			    !__atomic_compare_exchange_n(mark, &unused, 1, 0, __ATOMIC_ACQUIRE,
+							 __ATOMIC_RELAXED))
+				continue;
+
+			memcpy(copy, job, offsetof(struct mars_job_header, reserved));
+			copy->header.reserved[1] = job->header.reserved[1];
+			memcpy(copy->data, job->data, size - MARS_JOB_HEADER_SIZE);
+
+			return ea;
+		}
+		mars_spin_wait(&spins);
+	}
+}
+
 static int push_command(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
 			uint64_t job_ea, uint32_t job_size, uint64_t fence_ea, uint32_t flags)
 {
@@ -346,6 +397,10 @@ static int push_command(struct mars_jq *jq, uint8_t type, uint8_t command_flags,
 			pos = __atomic_load_n(&jq->tail.tail, __ATOMIC_RELAXED);
 		}
 	}
+
+	/* the copy is written before the command is stored, which makes it the modules' */
+	if (command_flags & MARS_JQ_COMMAND_FLAG_COPY)
+		job_ea = copy_take(jq, mars_ea_to_ptr(job_ea));
 
 	command->type = type;
 	command->flags = command_flags;
@@ -459,7 +514,7 @@ int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 		return MARS_ERROR_PARAMS;
 	if (group >= MARS_JQ_GROUPS)
 		return MARS_ERROR_PARAMS;
-	if (flags & ~(MARS_JQ_SUBMIT_TRY | MARS_JQ_SUBMIT_EXCLUSIVE))
+	if (flags & ~(MARS_JQ_SUBMIT_TRY | MARS_JQ_SUBMIT_EXCLUSIVE | MARS_JQ_SUBMIT_COPY))
 		return MARS_ERROR_PARAMS;
 	if ((uintptr_t)job & MARS_JOB_ALIGN_MASK)
 		return MARS_ERROR_ALIGN;
@@ -470,8 +525,16 @@ int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 	if (ret != MARS_SUCCESS)
 		return ret;
 
+	if (flags & MARS_JQ_SUBMIT_COPY) {
+		if (!jq_get(id)->config.copy_size)
+			return MARS_ERROR_PARAMS;
+		if (job->header.size > jq_get(id)->config.copy_size)
+			return MARS_ERROR_LIMIT;
+	}
+
 	return push(jq_get(id), MARS_JQ_COMMAND_JOB,
-		    (flags & MARS_JQ_SUBMIT_EXCLUSIVE) ? MARS_JQ_COMMAND_FLAG_EXCLUSIVE : 0,
+		    ((flags & MARS_JQ_SUBMIT_EXCLUSIVE) ? MARS_JQ_COMMAND_FLAG_EXCLUSIVE : 0) |
+		    ((flags & MARS_JQ_SUBMIT_COPY) ? MARS_JQ_COMMAND_FLAG_COPY : 0),
 		    group, mars_ptr_to_ea(job), job->header.size, fence_ea, flags);
 }
 

@@ -33,6 +33,9 @@
 #define MARS_JQ_SUBMIT_TRY				0x01	/* MARS_ERROR_BUSY at once when the queue is full */
 #define MARS_JQ_SUBMIT_EXCLUSIVE		0x02	/* the job runs alone on its SPU, with the LS and DMA
 						   tags of the others (see mars_job_env) */
+#define MARS_JQ_SUBMIT_COPY				0x04	/* the job runs from a copy of its descriptor, made
+						   by mars_jq_submit(): only for a queue with
+						   copy_size, mars_jq_submit() only */
 
 #ifdef __cplusplus
 extern "C" {
@@ -56,6 +59,10 @@ struct mars_jq_params {
 					   multiple of 128: every job's buffers start after them, and
 					   only programs that lie within them run. 0 to start each
 					   job's buffers after its own program */
+	uint32_t copy_size;			/* bytes of the largest descriptor MARS_JQ_SUBMIT_COPY copies, a
+					   multiple of 16 up to MARS_JOB_SIZE_MAX: the queue keeps
+					   room for as many copies as it can have jobs. 0 for no
+					   copies */
 };
 
 #ifdef __cplusplus

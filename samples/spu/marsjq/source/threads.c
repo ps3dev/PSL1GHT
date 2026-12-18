@@ -484,12 +484,16 @@ static void test_fence_timeout(void)
  * group 0, then a full ring line of jobs from 4 on and more behind them. Once B is released its
  * module takes the barrier and X, the end of a line, then the line after it ahead; X waits for A
  * and the module leaves its SPU with X and the 4 after it. Releasing A brings it back.
+ * With copy the jobs run from copies of one descriptor, which stay theirs while held.
  */
 #define HELD_JOBS			12
 
-static void test_held_full(void)
+static void test_held_full(int copy)
 {
-	struct mars_jq_params params = { .num_spus = 2, .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX };
+	struct mars_jq_params params = { .num_spus = 2, .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
+					 .copy_size = copy ? sizeof(struct jqtest_job) : 0 };
+	const char *what = copy ? "a module holding a full take of copies at a barrier" :
+		"a module holding a full take at a barrier";
 	struct mars_jq_id jq;
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
 	uint32_t j, *in = words_alloc(HELD_JOBS + 1), *out = words_alloc(HELD_JOBS + 1);
@@ -509,22 +513,27 @@ static void test_held_full(void)
 	hold_init(&holds[0], in, lines, ro);
 	CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[0], 0, fence, 0));
 	if (!hold_wait_started(lines)) {
-		printf("  FAIL a module holding a full take at a barrier: hold A did not start\n");
+		printf("  FAIL %s: hold A did not start\n", what);
 		failures++;
 		return;
 	}
 	hold_init(&holds[1], in, lines + LINE_WORDS, ro);
 	CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[1], 1, fence, 0));
 	if (!hold_wait_started(lines + LINE_WORDS)) {
-		printf("  FAIL a module holding a full take at a barrier: hold B did not start\n");
+		printf("  FAIL %s: hold B did not start\n", what);
 		failures++;
 		return;
 	}
 
 	CHECK(mars_jq_barrier(&jq, 1 << 0, 0));
 	for (j = 0; j < HELD_JOBS; j++) {
-		job_init(&jobs[j], in + (j + 1) * JQTEST_WORDS, out + (j + 1) * JQTEST_WORDS, ro, j);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		struct jqtest_job *job = copy ? &jobs[0] : &jobs[j];
+
+		job_init(job, in + (j + 1) * JQTEST_WORDS, out + (j + 1) * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, 0, fence,
+				     copy ? MARS_JQ_SUBMIT_COPY : 0));
+		if (copy)
+			memset(job, 0x5a, sizeof(*job));
 	}
 
 	hold_release(lines + LINE_WORDS);
@@ -535,13 +544,12 @@ static void test_held_full(void)
 	ret = mars_jq_fence_wait_timeout(fence, 2000000);
 	if (ret != MARS_SUCCESS) {
 		/* the modules are past help: leave the queue, a destroy would wait for them */
-		printf("  FAIL a module holding a full take at a barrier: its jobs did not finish "
-		       "in 2 s (%d)\n", ret);
+		printf("  FAIL %s: its jobs did not finish in 2 s (%d)\n", what, ret);
 		failures++;
 		return;
 	}
 	CHECK(mars_jq_destroy(&jq));
-	verify_words("a module holding a full take at a barrier", in + JQTEST_WORDS,
+	verify_words(what, in + JQTEST_WORDS,
 		     out + JQTEST_WORDS, HELD_JOBS, 101, 0, JQTEST_WORDS);
 
 	mars_jq_fence_destroy(fence);
@@ -553,11 +561,97 @@ static void test_held_full(void)
 	free(ro);
 }
 
+/*
+ * Copies of jobs a module holds off its SPU stay theirs while other jobs go through every other
+ * copy. Holds A, B and C (groups 0, 1, 2) pin the three modules; behind them a barrier on group
+ * 0 and HELD_COPIES jobs of group 0, from copies. Released, B takes them, finds them waiting for
+ * A and leaves its SPU holding them. Released, C runs FILL_COPIES jobs of group 2, more than the
+ * queue has copies, each from a copy. Then A is released, and B runs what it held.
+ */
+#define HELD_COPIES			4
+#define FILL_COPIES			96
+
+static void test_copies_held(void)
+{
+	struct mars_jq_params params = { .depth = MARS_JQ_DEPTH_MIN, .num_spus = 3,
+					 .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
+					 .copy_size = sizeof(struct jqtest_job) };
+	struct mars_jq_id jq;
+	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
+	uint32_t j, *in = words_alloc(FILL_COPIES), *out = words_alloc(HELD_COPIES);
+	uint32_t *fill_out = words_alloc(FILL_COPIES);
+	uint32_t *lines = memalign(128, 3 * LINE_WORDS * sizeof(uint32_t));
+	struct jqtest_job *holds = jobs_alloc(3), *job = jobs_alloc(1);
+	uint64_t fence;
+	int ret;
+
+	fill(in, FILL_COPIES, 109);
+	ro->scale = 113;
+	memset(out, 0, HELD_COPIES * JQTEST_WORDS * sizeof(uint32_t));
+	memset(fill_out, 0, FILL_COPIES * JQTEST_WORDS * sizeof(uint32_t));
+	memset(lines, 0, 3 * LINE_WORDS * sizeof(uint32_t));
+
+	CHECK(mars_jq_create(mars, &jq, "copies held", &params));
+	CHECK(mars_jq_fence_create(&fence));
+
+	for (j = 0; j < 3; j++) {
+		hold_init(&holds[j], in, lines + j * LINE_WORDS, ro);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[j], j, fence, 0));
+		if (!hold_wait_started(lines + j * LINE_WORDS)) {
+			printf("  FAIL copies held off an SPU: hold %u did not start\n", j);
+			failures++;
+			return;
+		}
+	}
+
+	CHECK(mars_jq_barrier(&jq, 1 << 0, 0));
+	for (j = 0; j < HELD_COPIES; j++) {
+		job_init(job, in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, 0, fence, MARS_JQ_SUBMIT_COPY));
+		memset(job, 0x5a, sizeof(*job));
+	}
+
+	/* B takes them and leaves its SPU, long past the 20 us it watches the gate */
+	hold_release(lines + LINE_WORDS);
+	wait_us(20000);
+
+	/* C runs jobs through every copy not in use, a submit waiting for room at a time */
+	hold_release(lines + 2 * LINE_WORDS);
+	for (j = 0; j < FILL_COPIES; j++) {
+		job_init(job, in + j * JQTEST_WORDS, fill_out + j * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, 2, fence, MARS_JQ_SUBMIT_COPY));
+		memset(job, 0x5a, sizeof(*job));
+	}
+	wait_us(20000);
+
+	hold_release(lines);
+	ret = mars_jq_fence_wait_timeout(fence, 2000000);
+	if (ret != MARS_SUCCESS) {
+		printf("  FAIL copies held off an SPU: jobs did not finish in 2 s (%d)\n", ret);
+		failures++;
+		return;
+	}
+	CHECK(mars_jq_destroy(&jq));
+	verify("jobs through every other copy meanwhile", in, fill_out, FILL_COPIES, 113, 0);
+	verify("jobs from copies held off an SPU", in, out, HELD_COPIES, 113, 0);
+
+	mars_jq_fence_destroy(fence);
+	free(job);
+	free(holds);
+	free(lines);
+	free(fill_out);
+	free(out);
+	free(in);
+	free(ro);
+}
+
 void test_threads(void)
 {
 	test_submitters();
 	test_sleepers();
 	test_fence_timeout();
-	test_held_full();
+	test_held_full(0);
+	test_held_full(1);
+	test_copies_held();
 	test_destroy_pending();
 }

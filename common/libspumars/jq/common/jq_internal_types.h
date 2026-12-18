@@ -67,6 +67,7 @@
 
 /* mars_jq_command.flags */
 #define MARS_JQ_COMMAND_FLAG_EXCLUSIVE		0x1
+#define MARS_JQ_COMMAND_FLAG_COPY			0x2		/* job_ea is a copy of the queue's */
 
 #define MARS_JQ_COMMAND_SIZE				32
 #define MARS_JQ_COMMANDS_PER_LINE			(MARS_JQ_LINE_SIZE / MARS_JQ_COMMAND_SIZE)
@@ -97,12 +98,18 @@ struct mars_jq_config {
 	uint8_t pad;
 	uint16_t workload_id[MARS_JQ_SPUS_MAX];
 	uint8_t name[MARS_JQ_NAME_LEN_MAX + 1];
+	uint8_t pad2[2];
+	uint64_t copies_ea;		/* the descriptor copies, or 0 for none */
+	uint32_t copy_count;
+	uint32_t copy_stride;	/* bytes from one copy to the next, a multiple of 128 */
+	uint32_t copy_size;		/* mars_jq_params.copy_size */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq_tail {
 	uint32_t tail;			/* next position a submitter claims */
 	uint32_t closing;		/* set by destroy: submits are refused */
 	uint32_t submitting;	/* submits between their look at closing and their command stored */
+	uint32_t copy_next;		/* the copy a submit looks at first: each takes the next */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq_head {
@@ -157,6 +164,19 @@ struct mars_jq_fence {
 	uint64_t sleep;			/* MARS_JQ_FENCE_SLEEP(): host threads asleep on done, and for what */
 	uint32_t pad[28];
 } __attribute__((aligned(MARS_JQ_FENCE_ALIGN)));
+
+/*
+ * Descriptor copies: a submit with MARS_JQ_SUBMIT_COPY takes a free copy once it has claimed its
+ * position in the ring, and the module that runs the job frees it once the job finished, before it
+ * counts the job on the fence: a host thread that waited for the fence finds its copies free. A
+ * copy is in use while the first word of its header's reserved is not 0; that word is not copied.
+ *
+ * A copy is in use from its submit until its job finished: while the command waits in the ring,
+ * depth at most, and while a module holds the job, as many as its batch holds and the job whose
+ * output is on its way. With that many copies a submit that claimed a position finds one free.
+ */
+#define MARS_JQ_COPY_MARK(job)				((job)->header.reserved[0])
+#define MARS_JQ_COPY_COUNT(depth, num_spus)	((depth) + (num_spus) * (MARS_JQ_BATCH_MAX + 2))
 
 /* the per-module workload context */
 struct mars_jq_context {

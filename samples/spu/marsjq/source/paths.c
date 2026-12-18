@@ -779,11 +779,87 @@ static void test_many_jobs(void)
 	free(in);
 }
 
-void test_queue_options(void)
+/*
+ * Jobs that run from copies of their descriptors: one descriptor, written anew for each job and
+ * scribbled over once submitted, for many more jobs than the queue has copies, so each copy is
+ * taken again and again. Two SPUs and barriers between groups, so modules hold jobs at gates.
+ */
+#define COPY_JOBS			400
+#define COPY_DEPTH			16
+
+static void test_copies(struct jqtest_ro *ro)
+{
+	struct mars_jq_params params = { .depth = COPY_DEPTH, .num_spus = 2,
+					 .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
+					 .copy_size = sizeof(struct jqtest_job) };
+	struct mars_jq_params bad = { .num_spus = 1 };
+	struct mars_jq_id jq;
+	struct jqtest_job *job = jobs_alloc(1);
+	uint32_t j, *in = words_alloc(COPY_JOBS), *out = words_alloc(COPY_JOBS);
+	uint64_t fence;
+	int ret;
+
+	bad.copy_size = 72;
+	expect("refuses a copy size not a multiple of 16", mars_jq_create(mars, &jq, "copies", &bad),
+	       MARS_ERROR_PARAMS);
+	bad.copy_size = 32;
+	expect("refuses a copy size below MARS_JOB_SIZE_MIN",
+	       mars_jq_create(mars, &jq, "copies", &bad), MARS_ERROR_PARAMS);
+	bad.copy_size = MARS_JOB_SIZE_MAX + 16;
+	expect("refuses a copy size over MARS_JOB_SIZE_MAX",
+	       mars_jq_create(mars, &jq, "copies", &bad), MARS_ERROR_PARAMS);
+
+	fill(in, COPY_JOBS, 103);
+	ro->scale = 107;
+	memset(out, 0, COPY_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	job_init(job, in, out, ro, 0);
+
+	/* refused: a queue without copies, a descriptor larger than its copies */
+	bad.copy_size = 0;
+	CHECK(mars_jq_create(mars, &jq, "no copies", &bad));
+	expect("refuses a copy on a queue without copies",
+	       mars_jq_submit(&jq, (struct mars_job *)job, 0, 0, MARS_JQ_SUBMIT_COPY),
+	       MARS_ERROR_PARAMS);
+	CHECK(mars_jq_destroy(&jq));
+	bad.copy_size = sizeof(*job) - 64;
+	CHECK(mars_jq_create(mars, &jq, "small copies", &bad));
+	expect("refuses a descriptor larger than the queue's copies",
+	       mars_jq_submit(&jq, (struct mars_job *)job, 0, 0, MARS_JQ_SUBMIT_COPY),
+	       MARS_ERROR_LIMIT);
+	CHECK(mars_jq_destroy(&jq));
+
+	CHECK(mars_jq_create(mars, &jq, "copies", &params));
+	CHECK(mars_jq_fence_create(&fence));
+	for (j = 0; j < COPY_JOBS; j++) {
+		if (j && !(j % 16))
+			CHECK(mars_jq_barrier(&jq, 1 << ((j / 16) & 1), 0));
+		job_init(job, in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, (j / 16) & 1, fence,
+				     MARS_JQ_SUBMIT_COPY));
+		memset(job, 0x5a, sizeof(*job));
+	}
+	ret = mars_jq_fence_wait_timeout(fence, 5000000);
+	if (ret != MARS_SUCCESS) {
+		printf("  FAIL jobs from copies of one descriptor: not finished in 5 s (%d)\n", ret);
+		failures++;
+		return;
+	}
+	CHECK(mars_jq_destroy(&jq));
+	verify("jobs from copies of one descriptor, scribbled over after each submit", in, out,
+	       COPY_JOBS, 107, 0);
+
+	mars_jq_fence_destroy(fence);
+	free(out);
+	free(in);
+	free(job);
+}
+
+void test_queue_options(struct jqtest_ro *ro)
 {
 	test_spus();
 	test_busy_wait();
 	test_many_jobs();
+	test_copies(ro);
 }
 
 void test_paths(void)

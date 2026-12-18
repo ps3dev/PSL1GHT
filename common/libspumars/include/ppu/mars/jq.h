@@ -27,6 +27,9 @@ extern "C" {
  * program, and only programs made to lie within it run: programs made at offsets side by side
  * in it (mars_job_program_create_at()) share it.
  *
+ * With params->copy_size the queue keeps descriptor copies for MARS_JQ_SUBMIT_COPY: as many as it
+ * can have jobs, about depth + 6 per module, each copy_size rounded up to 128 bytes.
+ *
  * \param[in] mars		- context to run the jobs in
  * \param[out] id_ret		- the job queue's id
  * \param[in] name		- name of up to MARS_JQ_NAME_LEN_MAX characters, or NULL
@@ -54,7 +57,10 @@ int mars_jq_destroy(struct mars_jq_id *id);
 /**
  * \brief <b>[host]</b> Submits a job.
  *
- * The descriptor and everything it names must stay unchanged until the job finished.
+ * The descriptor and everything it names must stay unchanged until the job finished. With
+ * MARS_JQ_SUBMIT_COPY the job runs from a copy of the descriptor: the descriptor may change or be
+ * freed once mars_jq_submit() returned, but what it names (program, inputs, read-only data and
+ * where the output goes) must still stay. The job sees the copy's address in mars_job_env.
  *
  * \param[in] id		- the job queue
  * \param[in] job		- job descriptor in main memory, MARS_JOB_ALIGN aligned
@@ -66,8 +72,11 @@ int mars_jq_destroy(struct mars_jq_id *id);
  * \n	MARS_ERROR_BUSY		- the queue is full and MARS_JQ_SUBMIT_TRY was given
  * \n	MARS_ERROR_ALIGN	- the descriptor, its program or the fence is not aligned
  * \n	MARS_ERROR_FORMAT	- the descriptor's header or DMA entries are not valid
- * \n	MARS_ERROR_LIMIT	- the program and buffers do not fit in an SPU's LS, or the queue has
- *				  a program area the program does not lie within
+ * \n	MARS_ERROR_LIMIT	- the program and buffers do not fit in an SPU's LS, the queue has
+ *				  a program area the program does not lie within, or the descriptor
+ *				  is larger than the queue's copy_size with MARS_JQ_SUBMIT_COPY
+ * \n	MARS_ERROR_PARAMS	- a flag unknown, group out of range, or MARS_JQ_SUBMIT_COPY to a
+ *				  queue without copy_size
  * \n	MARS_ERROR_STATE	- the queue is being destroyed
  */
 int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
