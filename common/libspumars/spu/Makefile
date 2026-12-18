@@ -138,11 +138,10 @@ $(TASKMODULE).elf: $(OBJS_TASK)
 			   -Wl,-s \
 			   $(LIBPATHS) $(LIBS) -L$(LIBDIR) -lspumars -o $@
 
-$(JQMODULE).elf: CFLAGS += -mfixed-range=80-127 -funroll-loops -fschedule-insns
+$(JQMODULE).elf: CFLAGS += -mfixed-range=80-127 -fschedule-insns
 $(JQMODULE).elf: $(OBJS_JQ)
 	@echo linking ... $(notdir $@)
 	$(VERB) $(LD)  $^ -nostdlib \
-			   -Wl,--defsym=__stack=0x39e0 \
 			   -Wl,-Ttext-segment=0x2a00 \
 			   -Wl,--entry,mars_module_entry -Wl,-u,mars_module_entry \
 			   -Wl,-Map -Wl,$(CURDIR)/$(notdir $@).map \
@@ -152,6 +151,15 @@ $(JQMODULE).elf: $(OBJS_JQ)
 			   -Wl,--cref \
 			   -Wl,-s \
 			   $(LIBPATHS) $(LIBS) -L$(LIBDIR) -lspumars -o $@
+	@end=$$(spu-readelf -lW $@ | awk '$$1 == "LOAD" { print $$3 " " $$6 }' | \
+		while read vaddr memsz; do echo $$(($$vaddr + $$memsz)); done | sort -n | tail -1); \
+	meta=$$(($$(echo MARS_JQ_LS_META | $(CC) $(INCLUDES) -x c -E -P \
+		-include jq_internal_types.h - | tail -1))); \
+	if [ $$end -gt $$meta ]; then \
+		echo "$(notdir $@) ends at $$(printf 0x%x $$end), past MARS_JQ_LS_META ($$(printf 0x%x $$meta))"; \
+		rm -f $@; exit 1; \
+	fi; \
+	echo "$(notdir $@) ends at $$(printf 0x%x $$end): $$(printf 0x%x $$(($$meta - $$end))) left below MARS_JQ_LS_META"
 
 #---------------------------------------------------------------------------------
 
