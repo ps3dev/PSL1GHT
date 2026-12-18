@@ -4926,7 +4926,16 @@ static int ConstEval(expr *e, float *val)
 		return 0;
 	if((v = PlainRef(e)) != NULL) {
 		v = Resolve(v);
-		return v->subst ? (ConstEval(v->subst, val) == n ? n : 0) : 0;
+		if(v->subst)
+			return ConstEval(v->subst, val) == n ? n : 0;
+		/* a vector all of whose components a constant was written to (see NoteConstComps), as
+		   a copy an inlined inout parameter starts with ("b = 0" before "f(b)") */
+		if(TypeLen(v->type) == n && n > 1 && (v->kmask & ((1 << n) - 1)) == (1 << n) - 1) {
+			for(i = 0; i < n; i++)
+				val[i] = v->kval[i];
+			return n;
+		}
+		return 0;
 	}
 	switch(e->common.kind) {
 	case CONST_N:
