@@ -65,7 +65,7 @@ OBJSBASE	:= alloc.o ea_cell.o workload_queue.o context.o \
 OBJSTASK	:= task.o task_signal.o task_semaphore.o task_queue.o \
 			   task_event_flag.o task_barrier.o mars_task_module.o
 
-OBJSJQ		:= jobqueue.o mars_jq_module.o
+OBJSJQ		:= jobqueue.o fence.o job_program.o mars_jq_module.o
 
 all: ppu
 
