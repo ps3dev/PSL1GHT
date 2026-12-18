@@ -80,7 +80,11 @@ static union {
 static struct mars_job_program program __attribute__((aligned(128)));
 static uint64_t program_ea;		/* whose header program holds, or gets on JQ_DMA_TAG: 0 for none */
 
-static struct jq_taken batch[MARS_JQ_BATCH_MAX];
+/*
+ * The jobs taken and not yet run. A module that leaves its SPU at a gate keeps the waiting job
+ * as well as those it took ahead, and takes them all back here: one more than a take brings.
+ */
+static struct jq_taken batch[MARS_JQ_BATCH_MAX + 1];
 static uint32_t batch_pos, batch_count, slot_next;
 
 /*

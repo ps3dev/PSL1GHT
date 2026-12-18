@@ -43,6 +43,23 @@ static void hold_release(uint32_t *line)
 	__atomic_store_n(&line[0], 1, __ATOMIC_SEQ_CST);
 }
 
+static int hold_started(const uint32_t *line)
+{
+	return __atomic_load_n(&line[4], __ATOMIC_SEQ_CST) != 0;
+}
+
+/* waits up to a second for the hold job of line to start */
+static int hold_wait_started(const uint32_t *line)
+{
+	s64 start = sysGetSystemTime();
+
+	while (!hold_started(line)) {
+		if (sysGetSystemTime() - start > 1000000)
+			return 0;
+	}
+	return 1;
+}
+
 static int thread_start(sys_ppu_thread_t *id, void (*entry)(void *), void *arg, char *name)
 {
 	return sysThreadCreate(id, entry, arg, THREAD_PRIORITY, THREAD_STACK, THREAD_JOINABLE,
@@ -459,10 +476,88 @@ static void test_fence_timeout(void)
 	free(ro);
 }
 
+/*
+ * A module that leaves its SPU at a barrier keeps the job that waits and every job it took
+ * ahead, MARS_JQ_JOBS_PER_TAKE_MAX of them at most, and takes them all back when it returns.
+ * Commands are placed so that it holds that many: hold A (group 0) keeps one module, hold B
+ * (group 1) the other while the ring fills; at position 2 a barrier on group 0, at 3 job X of
+ * group 0, then a full ring line of jobs from 4 on and more behind them. Once B is released its
+ * module takes the barrier and X, the end of a line, then the line after it ahead; X waits for A
+ * and the module leaves its SPU with X and the 4 after it. Releasing A brings it back.
+ */
+#define HELD_JOBS			12
+
+static void test_held_full(void)
+{
+	struct mars_jq_params params = { .num_spus = 2, .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX };
+	struct mars_jq_id jq;
+	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
+	uint32_t j, *in = words_alloc(HELD_JOBS + 1), *out = words_alloc(HELD_JOBS + 1);
+	uint32_t *lines = memalign(128, 2 * LINE_WORDS * sizeof(uint32_t));
+	struct jqtest_job *holds = jobs_alloc(2), *jobs = jobs_alloc(HELD_JOBS);
+	uint64_t fence;
+	int ret;
+
+	fill(in, HELD_JOBS + 1, 97);
+	ro->scale = 101;
+	memset(out, 0, (HELD_JOBS + 1) * JQTEST_WORDS * sizeof(uint32_t));
+	memset(lines, 0, 2 * LINE_WORDS * sizeof(uint32_t));
+
+	CHECK(mars_jq_create(mars, &jq, "held full", &params));
+	CHECK(mars_jq_fence_create(&fence));
+
+	hold_init(&holds[0], in, lines, ro);
+	CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[0], 0, fence, 0));
+	if (!hold_wait_started(lines)) {
+		printf("  FAIL a module holding a full take at a barrier: hold A did not start\n");
+		failures++;
+		return;
+	}
+	hold_init(&holds[1], in, lines + LINE_WORDS, ro);
+	CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[1], 1, fence, 0));
+	if (!hold_wait_started(lines + LINE_WORDS)) {
+		printf("  FAIL a module holding a full take at a barrier: hold B did not start\n");
+		failures++;
+		return;
+	}
+
+	CHECK(mars_jq_barrier(&jq, 1 << 0, 0));
+	for (j = 0; j < HELD_JOBS; j++) {
+		job_init(&jobs[j], in + (j + 1) * JQTEST_WORDS, out + (j + 1) * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+	}
+
+	hold_release(lines + LINE_WORDS);
+	/* long past the 20 us the module watches the gate for before it leaves */
+	wait_us(20000);
+	hold_release(lines);
+
+	ret = mars_jq_fence_wait_timeout(fence, 2000000);
+	if (ret != MARS_SUCCESS) {
+		/* the modules are past help: leave the queue, a destroy would wait for them */
+		printf("  FAIL a module holding a full take at a barrier: its jobs did not finish "
+		       "in 2 s (%d)\n", ret);
+		failures++;
+		return;
+	}
+	CHECK(mars_jq_destroy(&jq));
+	verify_words("a module holding a full take at a barrier", in + JQTEST_WORDS,
+		     out + JQTEST_WORDS, HELD_JOBS, 101, 0, JQTEST_WORDS);
+
+	mars_jq_fence_destroy(fence);
+	free(jobs);
+	free(holds);
+	free(lines);
+	free(out);
+	free(in);
+	free(ro);
+}
+
 void test_threads(void)
 {
 	test_submitters();
 	test_sleepers();
 	test_fence_timeout();
+	test_held_full();
 	test_destroy_pending();
 }
