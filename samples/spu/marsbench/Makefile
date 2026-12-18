@@ -1,7 +1,7 @@
 #---------------------------------------------------------------------------------
 # MARS benchmarks: each folder is a sample of its own, see README.md
 #---------------------------------------------------------------------------------
-TARGETS := schedule yield event_flag host_queue semaphore
+TARGETS := schedule yield event_flag host_queue semaphore host_wait
 
 .PHONY: all clean $(TARGETS)
 
