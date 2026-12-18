@@ -30,6 +30,10 @@ endif
 
 include	$(PSL1GHT)/ppu_rules
 
+ifndef bin2c
+$(error "bin2c is not defined: the installed base_rules is older than this tree, run make install-ctrl first")
+endif
+
 LD					:= $(CC)
 LIBRARYBASE			:= $(LIBDIR)/libspumars
 LIBRARYTASK			:= $(LIBDIR)/libspumarstask

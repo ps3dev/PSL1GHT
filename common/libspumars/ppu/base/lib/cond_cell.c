@@ -128,9 +128,12 @@ int mars_ea_cond_sleep(uint64_t watch_point_ea,
 	return ret;
 }
 
-/* usec in timebase ticks, and back rounded up, split so that neither product overflows */
+/* usec in timebase ticks, and back rounded up, split so that neither product overflows; a usec
+ * with more ticks than fit, such as UINT64_MAX, is UINT64_MAX ticks: a wait without end */
 static inline uint64_t usec_to_ticks(uint64_t usec)
 {
+	if (usec / 1000000 >= UINT64_MAX / eaCondTicksPerSec)
+		return UINT64_MAX;
 	return usec / 1000000 * eaCondTicksPerSec + usec % 1000000 * eaCondTicksPerSec / 1000000;
 }
 

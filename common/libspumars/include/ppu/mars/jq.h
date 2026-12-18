@@ -145,7 +145,8 @@ int mars_jq_fence_try_wait(uint64_t fence_ea);
  * \brief <b>[host]</b> Like mars_jq_fence_wait(), but gives up after usec microseconds.
  *
  * It watches the fence for about 20 microseconds before it sleeps, so it may return that much
- * later than usec. With usec 0 it is mars_jq_fence_try_wait().
+ * later than usec. With usec 0 it is mars_jq_fence_try_wait(); a usec too large to count, such as
+ * UINT64_MAX, waits as long as mars_jq_fence_wait().
  *
  * \return
  *	MARS_SUCCESS		- every job submitted with the fence so far finished

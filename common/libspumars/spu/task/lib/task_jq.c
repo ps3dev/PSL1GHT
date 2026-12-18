@@ -231,12 +231,13 @@ int mars_task_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 		command->seq = pos + 1;
 	} while (!putllc(&line, line_ea));
 
+	/* woken before submitting drops: once it is 0 a destroy can free the queue and its modules */
+	wake_idle(jq_ea + offsetof(struct mars_jq, head));
+
 	do {
 		getllar(&line, tail_ea);
 		line.tail.submitting--;
 	} while (!putllc(&line, tail_ea));
-
-	wake_idle(jq_ea + offsetof(struct mars_jq, head));
 
 	return MARS_SUCCESS;
 }
