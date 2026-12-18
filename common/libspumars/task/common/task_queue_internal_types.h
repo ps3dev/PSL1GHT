@@ -20,7 +20,9 @@ struct mars_task_queue {
 	uint64_t buffer_ea;
 	uint64_t push_ea;
 	uint64_t pop_ea;
-	/* host threads asleep on the count: a task signals the host only while there are */
+	/* host threads asleep on the count: a task signals the host only while there are.
+	 * It takes the queue's one spare byte, so it wraps at 256 threads asleep on one queue,
+	 * which would then miss their signal: far more than a PPU program runs */
 	uint8_t host_wait_count;
 	uint8_t direction;
 	uint8_t push_wait_head;
