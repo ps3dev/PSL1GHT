@@ -3812,6 +3812,7 @@ static const struct { const char *name; int op; } fpOps[] = {
 	{ "LRP", RSX_FP_LRP }, { "STR", RSX_FP_STR }, { "SFL", RSX_FP_SFL }, { "COS", RSX_FP_COS },
 	{ "SIN", RSX_FP_SIN }, { "POW", RSX_FP_POW }, { "TXL", RSX_FP_TXL }, { "TXB", RSX_FP_TXB },
 	{ "DP2", RSX_FP_DP2 }, { "DIV", RSX_FP_DIV }, { "DIVSQ", RSX_FP_DIVSQ }, { "NRM", RSX_FP_NRM },
+	{ "LIF", RSX_FP_LIF },
 	{ "PK2", RSX_FP_PK2 }, { "PK16", RSX_FP_PK16 }, { "PK4", RSX_FP_PK4 }, { "PKB", RSX_FP_PKB },
 	{ "UP2", RSX_FP_UP2 }, { "UP16", RSX_FP_UP16 }, { "UP4", RSX_FP_UP4 }, { "UPB", RSX_FP_UPB },
 };
@@ -6204,6 +6205,7 @@ static int SatFoldable(expr *e)
 }
 
 static Operand GenSparseOperand(expr *e, int skip);
+static expr *LastScalarElement(expr *e);
 
 /* A scalar "[saturate](a * b + c)", "a * b" or "a + c" with plain operands: its form (1 MAD, 2
    MUL, 3 ADD; +4 saturated) and operands; 0 otherwise. */
@@ -6742,6 +6744,39 @@ static void GenBuiltin(expr *e, Dest *d)
 		Release(&a);
 		return;
 	case RSX_BI_LIT:
+		if(G.fp) {
+			/* the fragment LIT gave wrong results on the hardware, and the reference compiler never
+			   uses it: MAX, LG2 and MUL make (x, x, p, p), x = max(n.l, 0) and p = m * log2(max(n.h, 0)),
+			   and LIF writes (1, x, x > 0 ? 2^p : 0, 1) from it (taking x from x, 2^p from w) */
+			static const float zero = 0.0f;
+			expr *w = LastScalarElement(args[0]);
+			Operand m;
+
+			/* the exponent read where it is, not copied next to x and y */
+			a = GenSparseOperand(args[0], w ? 3 << 2 : 1 << 2);
+			m = w ? Gen(w) : a;
+			t = NewTemp();
+			td = DestTemp(t, 2);
+			b = a;
+			b.len = 2;
+			b.owned = 0;
+			Emit2("MAX", &td, b, OpConst(&zero, 1), SL_DEST);
+			t1 = OpTemp(t, 1);
+			t1.swz[0] = 1;
+			td = DestTemp(t, 1);
+			td.comp[0] = 1;
+			Emit1("LG2", &td, t1, SL_SCALAR);
+			Emit2("MUL", &td, t1, Elem1(m, w ? 0 : 3), SL_DEST);
+			if(w)
+				Release(&m);
+			Release(&a);
+			t1 = OpTemp(t, 4);
+			t1.swz[1] = 0;
+			t1.swz[2] = t1.swz[3] = 1;
+			Emit1("LIF", d, t1, SL_NATURAL);
+			Release(&t1);
+			return;
+		}
 		a = GenSparseOperand(args[0], 1 << 2);	/* LIT does not read z */
 		Emit1("LIT", d, a, SL_NATURAL);
 		Release(&a);
@@ -7033,6 +7068,18 @@ static Operand SparseInPlace(expr **el, const int *at, int n, int skip)
 			r.swz[c] = r.swz[0];
 	}
 	return r;
+}
+
+/* The scalar last element of a four-element constructor ("float4(x, y, 0, w)"), or NULL. */
+static expr *LastScalarElement(expr *e)
+{
+	expr *x = Unsubst(e), *l;
+
+	if(x->common.kind != UNARY_N || x->un.op != VECTOR_V_OP || TypeLen(x->common.type) != 4)
+		return NULL;
+	for(l = x->un.arg; l && l->bin.right; l = l->bin.right)
+		;
+	return l && TypeLen(l->bin.left->common.type) == 1 ? l->bin.left : NULL;
 }
 
 static Operand GenSparseOperand(expr *e, int skip)
