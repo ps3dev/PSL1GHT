@@ -136,11 +136,11 @@ static void test_refused_programs(void)
 		struct elf_phdr *phdr = (struct elf_phdr *)(elf + ehdr->phoff + i * ehdr->phentsize);
 
 		if (phdr->type == ELF_PT_LOAD) {
-			phdr->vaddr += 0x5a00;
-			phdr->paddr += 0x5a00;
+			phdr->vaddr += 0x40000 - MARS_JOB_LS_MAX;
+			phdr->paddr += 0x40000 - MARS_JOB_LS_MAX;
 		}
 	}
-	ehdr->entry += 0x5a00;
+	ehdr->entry += 0x40000 - MARS_JOB_LS_MAX;
 	expect_program("refuses a program not linked from 0", elf, MARS_ERROR_FORMAT);
 	free(elf);
 
@@ -514,6 +514,7 @@ static void marks_run(const char *what, const struct mars_jq_id *jq, const struc
 		      enum marks_count counting, struct jqtest_job *hold, uint32_t *release)
 {
 	struct jqtest_job *jobs = jobs_alloc(HELD_JOBS);
+	const struct mars_job *list[HELD_JOBS];
 	uint32_t *in = words_alloc(HELD_JOBS), *out = words_alloc(HELD_JOBS), j, bad = 0;
 	uint64_t fence;
 
@@ -529,8 +530,14 @@ static void marks_run(const char *what, const struct mars_jq_id *jq, const struc
 		params = MARS_JOB_USER_DATA(&jobs[j]);
 		params->copy = JQTEST_RELOC;
 		params->arg = j + 10;
-		CHECK(mars_jq_submit(jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		list[j] = (const struct mars_job *)&jobs[j];
 	}
+	/*
+	 * All at once: submitted one by one, a job the module finished before the next came would
+	 * leave it idle, and a busy-waiting module yields its SPU then, which it may come back to
+	 * on another, holding nothing
+	 */
+	CHECK(mars_jq_submit_list(jq, list, HELD_JOBS, 0, fence, 0));
 	/* queued before the jobs finish, so the module does not leave its SPU after them */
 	if (hold)
 		CHECK(mars_jq_submit(jq, (struct mars_job *)hold, 0, 0, 0));

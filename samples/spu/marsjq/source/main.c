@@ -621,7 +621,7 @@ int main(int argc, char *argv[])
 	 * Modules keep read-only data loaded by address until mars_jq_invalidate(), so each test
 	 * has entries of its own, and only test_invalidate changes one it used before.
 	 */
-	struct jqtest_ro *ro = memalign(128, 13 * sizeof(struct jqtest_ro));
+	struct jqtest_ro *ro = memalign(128, 14 * sizeof(struct jqtest_ro));
 	sys_ppu_thread_t watchdog_id;
 	int ret;
 
@@ -673,8 +673,10 @@ int main(int argc, char *argv[])
 	test_speed(&ro[8]);
 	test_spread(&ro[11]);
 	test_paths();
-	test_queue_options();
+	test_queue_options(&ro[13]);
 	test_threads();
+	test_tasks();
+	test_failed();
 	test_reloc(&ro[12]);
 
 	mars_job_program_destroy(program2);

@@ -55,10 +55,23 @@ void expect(const char *what, int ret, int want);
 
 /* the tests of paths.c: options the tests of main.c leave out */
 void test_paths(void);
-void test_queue_options(void);
+void test_queue_options(struct jqtest_ro *ro);
 
 /* the tests of threads.c: several threads on a queue or fence, and destroy with work left */
 void test_threads(void);
+
+/* the tests of tasks.c: jobs submitted from MARS tasks */
+void test_tasks(void);
+
+/* a JQTEST_HOLD job on line, a 128-byte line of its own; let go; wait a second for it to start */
+void hold_init(struct jqtest_job *job, const uint32_t *in, uint32_t *line,
+	       const struct jqtest_ro *ro);
+void hold_release(uint32_t *line);
+int hold_started(const uint32_t *line);
+int hold_wait_started(const uint32_t *line);
+
+/* the tests of failed.c: jobs that fail, and what their fences say */
+void test_failed(void);
 
 /* the tests of reloc.c: programs relocated to where they run, and ones that cannot be */
 void test_reloc(struct jqtest_ro *ro);

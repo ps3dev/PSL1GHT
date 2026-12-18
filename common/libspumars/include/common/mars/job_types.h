@@ -26,8 +26,9 @@
 #define MARS_JOB_DMA_SIZE_MAX		16384	/* bytes per input entry */
 
 /* LS a job runs in, at the top of LS: its program and bss, its buffers, scratch, stack and
- * read-only data together */
-#define MARS_JOB_LS_MAX				0x3a600
+ * read-only data together. Below it lie the kernel, the job queue module and the descriptors
+ * of the job running and the next. */
+#define MARS_JOB_LS_MAX				0x3a200
 #define MARS_JOB_STACK_SIZE_DEFAULT	0x2000
 
 /* first of the two tags of jobs' output DMA (mars_job_env.dma_tag), which the module waits for

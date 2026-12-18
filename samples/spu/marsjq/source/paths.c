@@ -526,23 +526,6 @@ static void test_stack(void)
 /* lines of 128 bytes a JQTEST_HOLD job watches and says it started in: one per job */
 #define HOLD_LINE_WORDS	32
 
-static void hold_init(struct jqtest_job *job, const uint32_t *in, uint32_t *line,
-		      const struct jqtest_ro *ro)
-{
-	job_init(job, in, line, ro, 0);
-	params_of(job)->copy = JQTEST_HOLD;
-}
-
-static int hold_started(const uint32_t *line)
-{
-	return __atomic_load_n(&line[4], __ATOMIC_SEQ_CST) != 0;
-}
-
-static void hold_release(uint32_t *line)
-{
-	__atomic_store_n(&line[0], 1, __ATOMIC_SEQ_CST);
-}
-
 static void wait_us(s64 us)
 {
 	s64 start = sysGetSystemTime();
@@ -779,11 +762,248 @@ static void test_many_jobs(void)
 	free(in);
 }
 
-void test_queue_options(void)
+/*
+ * Jobs that run from copies of their descriptors: one descriptor, written anew for each job and
+ * scribbled over once submitted, for many more jobs than the queue has copies, so each copy is
+ * taken again and again. Two SPUs and barriers between groups, so modules hold jobs at gates.
+ */
+#define COPY_JOBS			400
+#define COPY_DEPTH			16
+
+static void test_copies(struct jqtest_ro *ro)
+{
+	struct mars_jq_params params = { .depth = COPY_DEPTH, .num_spus = 2,
+					 .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
+					 .copy_size = sizeof(struct jqtest_job) };
+	struct mars_jq_params bad = { .num_spus = 1 };
+	struct mars_jq_id jq;
+	struct jqtest_job *job = jobs_alloc(1);
+	uint32_t j, *in = words_alloc(COPY_JOBS), *out = words_alloc(COPY_JOBS);
+	uint64_t fence;
+	int ret;
+
+	bad.copy_size = 72;
+	expect("refuses a copy size not a multiple of 16", mars_jq_create(mars, &jq, "copies", &bad),
+	       MARS_ERROR_PARAMS);
+	bad.copy_size = 32;
+	expect("refuses a copy size below MARS_JOB_SIZE_MIN",
+	       mars_jq_create(mars, &jq, "copies", &bad), MARS_ERROR_PARAMS);
+	bad.copy_size = MARS_JOB_SIZE_MAX + 16;
+	expect("refuses a copy size over MARS_JOB_SIZE_MAX",
+	       mars_jq_create(mars, &jq, "copies", &bad), MARS_ERROR_PARAMS);
+
+	fill(in, COPY_JOBS, 103);
+	ro->scale = 107;
+	memset(out, 0, COPY_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	job_init(job, in, out, ro, 0);
+
+	/* refused: a queue without copies, a descriptor larger than its copies */
+	bad.copy_size = 0;
+	CHECK(mars_jq_create(mars, &jq, "no copies", &bad));
+	expect("refuses a copy on a queue without copies",
+	       mars_jq_submit(&jq, (struct mars_job *)job, 0, 0, MARS_JQ_SUBMIT_COPY),
+	       MARS_ERROR_PARAMS);
+	CHECK(mars_jq_destroy(&jq));
+	bad.copy_size = sizeof(*job) - 64;
+	CHECK(mars_jq_create(mars, &jq, "small copies", &bad));
+	expect("refuses a descriptor larger than the queue's copies",
+	       mars_jq_submit(&jq, (struct mars_job *)job, 0, 0, MARS_JQ_SUBMIT_COPY),
+	       MARS_ERROR_LIMIT);
+	CHECK(mars_jq_destroy(&jq));
+
+	CHECK(mars_jq_create(mars, &jq, "copies", &params));
+	CHECK(mars_jq_fence_create(&fence));
+	for (j = 0; j < COPY_JOBS; j++) {
+		if (j && !(j % 16))
+			CHECK(mars_jq_barrier(&jq, 1 << ((j / 16) & 1), 0));
+		job_init(job, in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, (j / 16) & 1, fence,
+				     MARS_JQ_SUBMIT_COPY));
+		memset(job, 0x5a, sizeof(*job));
+	}
+	ret = mars_jq_fence_wait_timeout(fence, 5000000);
+	if (ret != MARS_SUCCESS) {
+		printf("  FAIL jobs from copies of one descriptor: not finished in 5 s (%d)\n", ret);
+		failures++;
+		return;
+	}
+	CHECK(mars_jq_destroy(&jq));
+	verify("jobs from copies of one descriptor, scribbled over after each submit", in, out,
+	       COPY_JOBS, 107, 0);
+
+	mars_jq_fence_destroy(fence);
+	free(out);
+	free(in);
+	free(job);
+}
+
+/*
+ * Lists of jobs: what a list with one bad descriptor leaves (nothing), lists longer than the
+ * queue, lists from copies, lists that must fit at once (MARS_JQ_SUBMIT_TRY) behind a job that
+ * holds the only SPU, and what submitting costs the host one job at a time and in a list: the
+ * list goes in at once, so a fence that counted it as fewer jobs ends its wait early.
+ */
+#define LIST_JOBS			1000
+#define LIST_DEPTH			16
+#define LIST_SPEED_JOBS		1024
+
+static void lists_point(const struct mars_job **list, struct jqtest_job *jobs, uint32_t n)
+{
+	uint32_t j;
+
+	for (j = 0; j < n; j++)
+		list[j] = (const struct mars_job *)&jobs[j];
+}
+
+static void test_lists(struct jqtest_ro *ro)
+{
+	struct mars_jq_params params = { .depth = LIST_DEPTH, .num_spus = 2,
+					 .copy_size = sizeof(struct jqtest_job) };
+	struct mars_jq_params speed = { .depth = 2 * LIST_SPEED_JOBS, .num_spus = 1 };
+	struct mars_jq_id jq;
+	struct jqtest_job *jobs = jobs_alloc(LIST_SPEED_JOBS), *hold = jobs_alloc(1);
+	const struct mars_job **list = malloc(LIST_SPEED_JOBS * sizeof(*list));
+	uint32_t j, last, *in = words_alloc(LIST_SPEED_JOBS), *out = words_alloc(LIST_SPEED_JOBS);
+	uint32_t *line = memalign(128, HOLD_LINE_WORDS * sizeof(uint32_t));
+	uint64_t fence;
+	s64 start, one = 0, listed = 0;
+	int ret;
+
+	fill(in, LIST_SPEED_JOBS, 127);
+	ro->scale = 131;
+	CHECK(mars_jq_fence_create(&fence));
+	CHECK(mars_jq_create(mars, &jq, "lists", &params));
+
+	/* refused: nothing of the list is submitted */
+	memset(out, 0, 8 * JQTEST_WORDS * sizeof(uint32_t));
+	for (j = 0; j < 8; j++)
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+	lists_point(list, jobs, 8);
+	jobs[5].header.size = 0;
+	expect("refuses a list with a bad descriptor in it",
+	       mars_jq_submit_list(&jq, list, 8, 0, fence, 0), MARS_ERROR_FORMAT);
+	list[5] = NULL;
+	expect("refuses a list with a NULL in it", mars_jq_submit_list(&jq, list, 8, 0, fence, 0),
+	       MARS_ERROR_NULL);
+	expect("refuses a list longer than the queue with MARS_JQ_SUBMIT_TRY",
+	       mars_jq_submit_list(&jq, list, LIST_DEPTH + 1, 0, fence, MARS_JQ_SUBMIT_TRY),
+	       MARS_ERROR_PARAMS);
+	expect("submits a list of no jobs", mars_jq_submit_list(&jq, list, 0, 0, fence, 0),
+	       MARS_SUCCESS);
+	wait_us(10000);
+	expect("nothing of the refused lists ran", mars_jq_fence_try_wait(fence), MARS_SUCCESS);
+	for (j = 0; j < 8 * JQTEST_WORDS && !out[j]; j++)
+		;
+	pass_or_fail("nothing of the refused lists was written", j < 8 * JQTEST_WORDS);
+
+	/* longer than the queue: in runs, as it has room */
+	memset(out, 0, LIST_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	for (j = 0; j < LIST_JOBS; j++)
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+	lists_point(list, jobs, LIST_JOBS);
+	CHECK(mars_jq_submit_list(&jq, list, LIST_JOBS, 0, fence, 0));
+	CHECK(mars_jq_fence_wait(fence));
+	verify("a list of 1000 jobs on a queue of 16", in, out, LIST_JOBS, 131, 0);
+
+	/* from copies: every descriptor scribbled over once the list is in */
+	memset(out, 0, LIST_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+	for (j = 0; j < LIST_JOBS; j++)
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+	CHECK(mars_jq_submit_list(&jq, list, LIST_JOBS, 0, fence, MARS_JQ_SUBMIT_COPY));
+	memset(jobs, 0x5a, LIST_JOBS * sizeof(*jobs));
+	CHECK(mars_jq_fence_wait(fence));
+	verify("a list of 1000 jobs from copies", in, out, LIST_JOBS, 131, 0);
+	CHECK(mars_jq_destroy(&jq));
+
+	/* all or none: a hold keeps the only SPU, the queue fills behind it */
+	params.num_spus = 1;
+	CHECK(mars_jq_create(mars, &jq, "lists try", &params));
+	memset(line, 0, HOLD_LINE_WORDS * sizeof(uint32_t));
+	memset(out, 0, LIST_DEPTH * JQTEST_WORDS * sizeof(uint32_t));
+	hold_init(hold, in, line, ro);
+	CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 1, 0, 0));
+	for (j = 0; j < 1000 && !hold_started(line); j++)
+		wait_us(1000);
+	/* one job more than fits: the list refused takes it */
+	for (j = 0; j < LIST_DEPTH + 1; j++)
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+	lists_point(list, jobs, LIST_DEPTH + 1);
+	CHECK(mars_jq_submit_list(&jq, list, 10, 0, fence, MARS_JQ_SUBMIT_TRY));
+	expect("refuses a list the queue has no room for with MARS_JQ_SUBMIT_TRY",
+	       mars_jq_submit_list(&jq, list + 10, 7, 0, fence, MARS_JQ_SUBMIT_TRY),
+	       MARS_ERROR_BUSY);
+	expect("submits a list that just fits with MARS_JQ_SUBMIT_TRY",
+	       mars_jq_submit_list(&jq, list + 10, 6, 0, fence, MARS_JQ_SUBMIT_TRY),
+	       MARS_SUCCESS);
+	hold_release(line);
+	ret = mars_jq_fence_wait_timeout(fence, 2000000);
+	if (ret != MARS_SUCCESS) {
+		printf("  FAIL lists that had to fit at once: not finished in 2 s (%d)\n", ret);
+		failures++;
+		return;
+	}
+	CHECK(mars_jq_destroy(&jq));
+	verify("lists that had to fit at once", in, out, LIST_DEPTH, 131, 0);
+
+	/* the host's cost: jobs behind a hold, so that no module takes one meanwhile */
+	CHECK(mars_jq_create(mars, &jq, "lists speed", &speed));
+	for (j = 0; j < LIST_SPEED_JOBS; j++)
+		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
+	lists_point(list, jobs, LIST_SPEED_JOBS);
+	for (j = 0; j < 2; j++) {
+		memset(out, 0, LIST_SPEED_JOBS * JQTEST_WORDS * sizeof(uint32_t));
+		memset(line, 0, HOLD_LINE_WORDS * sizeof(uint32_t));
+		CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 1, 0, 0));
+		while (!hold_started(line))
+			;
+		start = sysGetSystemTime();
+		if (j) {
+			CHECK(mars_jq_submit_list(&jq, list, LIST_SPEED_JOBS, 0, fence, 0));
+			listed = sysGetSystemTime() - start;
+		} else {
+			uint32_t k;
+
+			for (k = 0; k < LIST_SPEED_JOBS; k++)
+				CHECK(mars_jq_submit(&jq, list[k], 0, fence, 0));
+			one = sysGetSystemTime() - start;
+		}
+		hold_release(line);
+		CHECK(mars_jq_fence_wait(fence));
+
+		/*
+		 * At once, the last job first, which finishes milliseconds after the hold: the
+		 * fence counted every job of the list, not one for the list.
+		 */
+		last = out[(LIST_SPEED_JOBS - 1) * JQTEST_WORDS];
+		verify(j ? "every job of a list done once its fence says so" :
+		       "every job submitted one at a time done once its fence says so",
+		       in, out, LIST_SPEED_JOBS, 131, 0);
+		if (!last) {
+			printf("  FAIL %s: the fence ended its wait before the last job\n",
+			       j ? "a list" : "jobs one at a time");
+			failures++;
+		}
+	}
+	CHECK(mars_jq_destroy(&jq));
+	printf("  ..   submitting %u jobs: one at a time %lld us, in a list %lld us\n",
+	       LIST_SPEED_JOBS, (long long)one, (long long)listed);
+
+	mars_jq_fence_destroy(fence);
+	free(line);
+	free(out);
+	free(in);
+	free(list);
+	free(hold);
+	free(jobs);
+}
+
+void test_queue_options(struct jqtest_ro *ro)
 {
 	test_spus();
 	test_busy_wait();
 	test_many_jobs();
+	test_copies(ro);
+	test_lists(ro);
 }
 
 void test_paths(void)

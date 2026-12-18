@@ -93,9 +93,9 @@ static void sleep_leave(struct mars_jq_fence *fence)
  * reached what one waits for, as that signal waits for lv2: so watch done for a while first, and
  * say what this thread waits for only when it has to sleep. The module reads sleep in the same
  * lock-line update that adds to done, so either it sees this thread counted, or this thread sees
- * done changed before it sleeps.
+ * done changed before it sleeps. A thread that gives up leaves as one that woke does.
  */
-int mars_jq_fence_wait(uint64_t fence_ea)
+static int fence_wait(uint64_t fence_ea, int timed, uint64_t usec)
 {
 	int ret;
 	uint32_t target;
@@ -112,11 +112,51 @@ int mars_jq_fence_wait(uint64_t fence_ea)
 	ret = mars_ea_cond_spin(done_ea, test_done, &target);
 	if (ret < 0) {
 		sleep_enter(fence, target);
-		ret = mars_ea_cond_sleep(done_ea, test_done, &target);
+		if (timed)
+			ret = mars_ea_cond_sleep_timeout(done_ea, test_done, &target, usec);
+		else
+			ret = mars_ea_cond_sleep(done_ea, test_done, &target);
 		sleep_leave(fence);
+		if (ret < 0)
+			return MARS_ERROR_BUSY;
 	}
 
-	return ret < 0 ? MARS_SUCCESS : ret;
+	return ret;
+}
+
+int mars_jq_fence_wait(uint64_t fence_ea)
+{
+	return fence_wait(fence_ea, 0, 0);
+}
+
+int mars_jq_fence_wait_timeout(uint64_t fence_ea, uint64_t usec)
+{
+	if (!usec)
+		return mars_jq_fence_try_wait(fence_ea);
+
+	return fence_wait(fence_ea, 1, usec);
+}
+
+int mars_jq_fence_failed(uint64_t fence_ea, uint32_t *count, int32_t *error)
+{
+	int ret;
+	uint64_t both;
+	struct mars_jq_fence *fence;
+
+	if (!count)
+		return MARS_ERROR_NULL;
+
+	ret = fence_get(fence_ea, &fence);
+	if (ret != MARS_SUCCESS)
+		return ret;
+
+	/* one load: a module stores both in the update that counts the job done */
+	both = __atomic_load_n((uint64_t *)&fence->failed, __ATOMIC_ACQUIRE);
+	*count = (uint32_t)(both >> 32);
+	if (error)
+		*error = (int32_t)(uint32_t)both;
+
+	return MARS_SUCCESS;
 }
 
 int mars_jq_fence_try_wait(uint64_t fence_ea)

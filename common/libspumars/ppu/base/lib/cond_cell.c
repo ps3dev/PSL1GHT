@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 
 #include <sys/thread.h>
 
@@ -30,6 +31,7 @@
 static sys_cond_t eaCond[MARS_EA_COND_BUCKETS];
 static sys_mutex_t eaCondMutex;
 static uint64_t eaCondSpinTicks;	/* MARS_EA_COND_SPIN_USEC in timebase ticks */
+static uint64_t eaCondTicksPerSec;	/* timebase frequency */
 
 /* Watch points are workload queue bits 8 bytes apart in blocks of 128, and other 128-byte aligned
  * structures: mix the bits above the first 3 */
@@ -55,7 +57,8 @@ static void __mars_ea_cond_init()
 	for (i = 0; i < MARS_EA_COND_BUCKETS; i++)
 		sysCondCreate(&eaCond[i], eaCondMutex, &cattr);
 
-	eaCondSpinTicks = sysGetTimebaseFrequency() * MARS_EA_COND_SPIN_USEC / 1000000;
+	eaCondTicksPerSec = sysGetTimebaseFrequency();
+	eaCondSpinTicks = eaCondTicksPerSec * MARS_EA_COND_SPIN_USEC / 1000000;
 }
 
 /* the timebase, read again when its low word reads 0, as __gettime in ppu-asm.h does on the Cell */
@@ -120,6 +123,52 @@ int mars_ea_cond_sleep(uint64_t watch_point_ea,
 
 		sysCondWait(cond, 0);
 	} while(ret < 0);
+	sysMutexUnlock(eaCondMutex);
+
+	return ret;
+}
+
+/* usec in timebase ticks, and back rounded up, split so that neither product overflows; a usec
+ * with more ticks than fit, such as UINT64_MAX, is UINT64_MAX ticks: a wait without end */
+static inline uint64_t usec_to_ticks(uint64_t usec)
+{
+	if (usec / 1000000 >= UINT64_MAX / eaCondTicksPerSec)
+		return UINT64_MAX;
+	return usec / 1000000 * eaCondTicksPerSec + usec % 1000000 * eaCondTicksPerSec / 1000000;
+}
+
+static inline uint64_t ticks_to_usec(uint64_t ticks)
+{
+	return ticks / eaCondTicksPerSec * 1000000 +
+		(ticks % eaCondTicksPerSec * 1000000 + eaCondTicksPerSec - 1) / eaCondTicksPerSec;
+}
+
+/* sysCondWait's timeout counts from each wait, and a wakeup for another address in the bucket
+ * starts another: so the end is kept in timebase ticks, and each wait gets what is left of it */
+int mars_ea_cond_sleep_timeout(uint64_t watch_point_ea,
+			       int (*test_cond)(uint32_t , void *),
+			       void *test_cond_param, uint64_t usec)
+{
+	volatile int ret;
+	sys_cond_t cond = ea_cond(watch_point_ea);
+	uint64_t now = timebase(), ticks = usec_to_ticks(usec);
+	uint64_t end = ticks > UINT64_MAX - now ? UINT64_MAX : now + ticks;
+
+	sysMutexLock(eaCondMutex, 0);
+	for (;;) {
+		volatile uint32_t val = (volatile uint32_t)mars_ea_get_uint32(watch_point_ea);
+
+		ret = (volatile int)(*test_cond)(val, test_cond_param);
+		if (ret >= 0)
+			break;
+
+		now = timebase();
+		if (now >= end)
+			break;
+
+		usec = ticks_to_usec(end - now);
+		sysCondWait(cond, usec ? usec : 1);	/* a timeout of 0 waits without one */
+	}
 	sysMutexUnlock(eaCondMutex);
 
 	return ret;

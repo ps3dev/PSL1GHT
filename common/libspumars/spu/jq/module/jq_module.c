@@ -56,7 +56,10 @@ typedef char jq_meta_fits[sizeof(struct jq_meta) <= MARS_JQ_LS_META_SIZE ? 1 : -
 struct jq_taken {
 	uint64_t job_ea;
 	uint64_t fence_ea;
-	uint32_t generation;
+	union {
+		uint32_t generation;	/* until it ran */
+		int32_t error;			/* once it ran: what it failed with, 0 if it did not */
+	};
 	uint16_t job_size;			/* at most MARS_JOB_SIZE_MAX */
 	uint16_t gate;
 	uint8_t group;
@@ -66,21 +69,32 @@ struct jq_taken {
 	uint8_t buf;				/* its in and out slot, of buf_count */
 	uint8_t in_tag;				/* tag its prefetched inputs come on */
 	uint8_t exclusive;			/* it runs alone: nothing loads or goes out meanwhile */
-	uint8_t pad;
+	uint8_t copy;				/* job_ea is a copy of the queue's, freed once it finished */
 };
 
 static struct mars_jq_config config __attribute__((aligned(128)));
 static struct mars_jq_head head __attribute__((aligned(128)));
-static struct mars_jq_command ring_line[MARS_JQ_COMMANDS_PER_LINE] __attribute__((aligned(128)));
+/*
+ * A line of main memory as read by a lock-line update: each use reads it anew, and none keeps
+ * what it read across a call to another.
+ */
 static union {
 	struct mars_jq_group group;
 	struct mars_jq_fence fence;
 	struct mars_jq_tail tail;
+	struct mars_jq_command ring[MARS_JQ_COMMANDS_PER_LINE];
+	struct mars_job_header copy;
 } line __attribute__((aligned(128)));
+
+#define ring_line				line.ring
 static struct mars_job_program program __attribute__((aligned(128)));
 static uint64_t program_ea;		/* whose header program holds, or gets on JQ_DMA_TAG: 0 for none */
 
-static struct jq_taken batch[MARS_JQ_BATCH_MAX];
+/*
+ * The jobs taken and not yet run. A module that leaves its SPU at a gate keeps the waiting job
+ * as well as those it took ahead, and takes them all back here: one more than a take brings.
+ */
+static struct jq_taken batch[MARS_JQ_BATCH_MAX + 1];
 static uint32_t batch_pos, batch_count, slot_next;
 
 /*
@@ -255,6 +269,7 @@ static int take(uint32_t max_jobs, int ahead)
 				batch[batch_count].buf = 0;
 				batch[batch_count].exclusive =
 					!!(command->flags & MARS_JQ_COMMAND_FLAG_EXCLUSIVE);
+				batch[batch_count].copy = command->flags & MARS_JQ_COMMAND_FLAG_COPY;
 				batch[batch_count].loading = 0;
 				batch[batch_count].prefetched = 0;
 				slot ^= 1;
@@ -440,6 +455,14 @@ static void count_done(const struct jq_taken *taken)
 {
 	uint32_t g = taken->group, wake, i;
 
+	/* the copy is free before the job counts: whoever waited for it may take it then */
+	if (taken->copy) {
+		do {
+			getllar(&line, taken->job_ea);
+			line.copy.reserved[0] = 0;	/* MARS_JQ_COPY_MARK */
+		} while (!putllc(&line, taken->job_ea));
+	}
+
 	/* done as stored: the modules waiting off their SPUs for it are signalled */
 	do {
 		getllar(&line, group_ea);
@@ -462,6 +485,8 @@ static void count_done(const struct jq_taken *taken)
 	do {
 		getllar(&line, taken->fence_ea);
 		line.fence.done++;
+		if (taken->error && !line.fence.failed++)
+			line.fence.error = taken->error;
 	} while (!putllc(&line, taken->fence_ea));
 
 	/* sleep as read with the update: a host thread asleep for this count learns of it */
@@ -825,6 +850,8 @@ void __module_main(void)
 				pending_finish();
 		}
 
+		/* a job that does not fit its LS fails unrun */
+		env.error = run ? 0 : MARS_ERROR_LIMIT;
 		if (run)
 			jq_job_call(entry, &env, job_desc(cur.slot), (void *)stack_top);
 
@@ -833,6 +860,7 @@ void __module_main(void)
 
 		/* this job's goes out while the next runs: it counts once it is in main memory */
 		pending = cur;
+		pending.error = env.error;
 		pending_set = 1;
 
 		/* but not that of a job that runs alone */

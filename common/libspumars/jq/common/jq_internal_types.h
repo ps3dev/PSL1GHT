@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+#include "mars/error.h"
 #include "mars/workload_types.h"
 #include "mars/jq_types.h"
 #include "mars/job_types.h"
@@ -67,6 +68,7 @@
 
 /* mars_jq_command.flags */
 #define MARS_JQ_COMMAND_FLAG_EXCLUSIVE		0x1
+#define MARS_JQ_COMMAND_FLAG_COPY			0x2		/* job_ea is a copy of the queue's */
 
 #define MARS_JQ_COMMAND_SIZE				32
 #define MARS_JQ_COMMANDS_PER_LINE			(MARS_JQ_LINE_SIZE / MARS_JQ_COMMAND_SIZE)
@@ -97,12 +99,18 @@ struct mars_jq_config {
 	uint8_t pad;
 	uint16_t workload_id[MARS_JQ_SPUS_MAX];
 	uint8_t name[MARS_JQ_NAME_LEN_MAX + 1];
+	uint8_t pad2[2];
+	uint64_t copies_ea;		/* the descriptor copies, or 0 for none */
+	uint32_t copy_count;
+	uint32_t copy_stride;	/* bytes from one copy to the next, a multiple of 128 */
+	uint32_t copy_size;		/* mars_jq_params.copy_size */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq_tail {
 	uint32_t tail;			/* next position a submitter claims */
 	uint32_t closing;		/* set by destroy: submits are refused */
 	uint32_t submitting;	/* submits between their look at closing and their command stored */
+	uint32_t copy_next;		/* the copy a submit looks at first: each takes the next */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq_head {
@@ -155,8 +163,23 @@ struct mars_jq_fence {
 	uint32_t done;			/* jobs finished: the watch point of waiting host threads */
 	uint32_t submitted;		/* jobs submitted with the fence */
 	uint64_t sleep;			/* MARS_JQ_FENCE_SLEEP(): host threads asleep on done, and for what */
-	uint32_t pad[28];
+	uint32_t failed;		/* of done, jobs that failed: mars_job_fail(), or not run */
+	int32_t error;			/* what the first of them failed with: read with failed, at once */
+	uint32_t pad[26];
 } __attribute__((aligned(MARS_JQ_FENCE_ALIGN)));
+
+/*
+ * Descriptor copies: a submit with MARS_JQ_SUBMIT_COPY takes a free copy once it has claimed its
+ * position in the ring, and the module that runs the job frees it once the job finished, before it
+ * counts the job on the fence: a host thread that waited for the fence finds its copies free. A
+ * copy is in use while the first word of its header's reserved is not 0; that word is not copied.
+ *
+ * A copy is in use from its submit until its job finished: while the command waits in the ring,
+ * depth at most, and while a module holds the job, as many as its batch holds and the job whose
+ * output is on its way. With that many copies a submit that claimed a position finds one free.
+ */
+#define MARS_JQ_COPY_MARK(job)				((job)->header.reserved[0])
+#define MARS_JQ_COPY_COUNT(depth, num_spus)	((depth) + (num_spus) * (MARS_JQ_BATCH_MAX + 2))
 
 /* the per-module workload context */
 struct mars_jq_context {
@@ -250,5 +273,63 @@ static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *progra
 }
 
 #define MARS_JQ_LS_JOB_MAX					MARS_JOB_LS_MAX
+
+/*
+ * What submit checks of a descriptor before it looks at the program: MARS_SUCCESS, or what it
+ * refuses the job with. The caller then checks with mars_jq_ls_job_need() that the job fits
+ * with its program, whose header it has where it can read it: on the host in place, on an SPU
+ * a copy in LS.
+ */
+static inline int mars_jq_job_check(const struct mars_job *job)
+{
+	const struct mars_job_header *header = &job->header;
+	const struct mars_job_dma *dma = MARS_JOB_DMA(job);
+	uint32_t i, in_size = 0;
+
+	if (header->size < MARS_JOB_SIZE_MIN || header->size > MARS_JOB_SIZE_MAX ||
+	    (header->size & MARS_JOB_ALIGN_MASK))
+		return MARS_ERROR_FORMAT;
+	if (!header->program_ea)
+		return MARS_ERROR_FORMAT;
+	if (header->flags & ~MARS_JOB_FLAG_INOUT)
+		return MARS_ERROR_FORMAT;
+	if ((header->flags & MARS_JOB_FLAG_INOUT) && header->out_size)
+		return MARS_ERROR_FORMAT;
+	if (header->num_ro > MARS_JOB_RO_MAX)
+		return MARS_ERROR_FORMAT;
+	if (MARS_JOB_HEADER_SIZE + sizeof(struct mars_job_dma) *
+	    (header->num_in + header->num_ro) > header->size)
+		return MARS_ERROR_FORMAT;
+	if ((header->in_size | header->out_size | header->scratch_size | header->stack_size) & 0xf)
+		return MARS_ERROR_FORMAT;
+
+	/* inputs land back to back by one list DMA: each a multiple of 16 bytes, at most 16 KB */
+	for (i = 0; i < header->num_in; i++) {
+		if (!dma[i].size || dma[i].size > MARS_JOB_DMA_SIZE_MAX ||
+		    ((dma[i].size | dma[i].eal) & 0xf))
+			return MARS_ERROR_FORMAT;
+		in_size += dma[i].size;
+	}
+	if (in_size > header->in_size)
+		return MARS_ERROR_FORMAT;
+
+	/* read-only data is moved in 16-byte blocks of any number */
+	for (; i < header->num_in + header->num_ro; i++) {
+		if (!dma[i].size || ((dma[i].size | dma[i].eal) & 0xf))
+			return MARS_ERROR_FORMAT;
+		if (dma[i].size > MARS_JQ_LS_JOB_MAX)
+			return MARS_ERROR_LIMIT;
+	}
+
+	/* each size on its own first: a sum of sizes past LS could wrap around to a small one */
+	if (header->in_size > MARS_JQ_LS_JOB_MAX || header->out_size > MARS_JQ_LS_JOB_MAX ||
+	    header->scratch_size > MARS_JQ_LS_JOB_MAX || header->stack_size > MARS_JQ_LS_JOB_MAX)
+		return MARS_ERROR_LIMIT;
+
+	if (header->program_ea & (MARS_JOB_PROGRAM_ALIGN - 1))
+		return MARS_ERROR_ALIGN;
+
+	return MARS_SUCCESS;
+}
 
 #endif /* __MARS_JQ_INTERNAL_TYPES_H__ */

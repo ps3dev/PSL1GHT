@@ -213,6 +213,11 @@ int mars_ea_cond_sleep(uint64_t watch_point_ea,
 		       int (*test_cond)(uint32_t , void *),
 		       void *test_cond_param);
 
+/* mars_ea_cond_sleep that gives up after usec microseconds: then it returns <0 */
+int mars_ea_cond_sleep_timeout(uint64_t watch_point_ea,
+			       int (*test_cond)(uint32_t , void *),
+			       void *test_cond_param, uint64_t usec);
+
 int mars_ea_cond_signal(uint64_t watch_point_ea, int broadcast);
 
 #ifdef MARS_ENABLE_DISCRETE_SHARED_MEMORY

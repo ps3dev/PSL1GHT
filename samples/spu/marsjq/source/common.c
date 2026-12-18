@@ -3,6 +3,8 @@
 #include <string.h>
 #include <malloc.h>
 
+#include <lv2/systime.h>
+
 #include <mars/context.h>
 #include <mars/jq.h>
 
@@ -95,6 +97,34 @@ void verify(const char *what, const uint32_t *in, const uint32_t *out, uint32_t 
 	    uint32_t scale, uint32_t add)
 {
 	verify_words(what, in, out, jobs, scale, add, JQTEST_WORDS);
+}
+
+void hold_init(struct jqtest_job *job, const uint32_t *in, uint32_t *line,
+	       const struct jqtest_ro *ro)
+{
+	job_init(job, in, line, ro, 0);
+	((struct jqtest_params *)MARS_JOB_USER_DATA(job))->copy = JQTEST_HOLD;
+}
+
+void hold_release(uint32_t *line)
+{
+	__atomic_store_n(&line[0], 1, __ATOMIC_SEQ_CST);
+}
+
+int hold_started(const uint32_t *line)
+{
+	return __atomic_load_n(&line[4], __ATOMIC_SEQ_CST) != 0;
+}
+
+int hold_wait_started(const uint32_t *line)
+{
+	s64 start = sysGetSystemTime();
+
+	while (!hold_started(line)) {
+		if (sysGetSystemTime() - start > 1000000)
+			return 0;
+	}
+	return 1;
 }
 
 void fill(uint32_t *words, uint32_t jobs, uint32_t base)

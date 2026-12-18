@@ -93,4 +93,22 @@ define bin2o
 	$(VERB) echo "extern const u32" `(echo $(<F) | sed -e 's/^\([0-9]\)/_\1/' | tr . _)`_size";" >> `(echo $(<F) | tr . _)`.h
 endef
 
+#---------------------------------------------------------------------------------
+# canned command sequence for binary data as C source, for what is built before bin2s,
+# as the libraries in common/ are: $(call bin2c,name) in the recipe of a .c made from one
+# file, such as an SPU program a PPU library embeds, makes
+#   const unsigned char name[];		the file, 128-byte aligned for DMA
+#   const unsigned int name_size;		its size in bytes
+# Declare them where they are used, as extern.
+#---------------------------------------------------------------------------------
+define bin2c
+	$(VERB) echo generating ... $(notdir $@)
+	$(VERB) echo '__attribute__((aligned(128))) const unsigned char $(1)[] = {' > $@.tmp
+	$(VERB) od -v -A n -t x1 $< | \
+		sed -e '/^$$/d' -e 's/  */,0x/g' -e 's/^,//' -e 's/ *$$/,/' -e 's/,0x,$$//' >> $@.tmp
+	$(VERB) echo '};' >> $@.tmp
+	$(VERB) echo 'const unsigned int $(1)_size = sizeof($(1));' >> $@.tmp
+	$(VERB) mv -f $@.tmp $@
+endef
+
 

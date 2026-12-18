@@ -48,7 +48,25 @@ struct mars_job_env {
 	void *free;				/* exclusive jobs: LS of their own beyond their buffers */
 	uint32_t free_size;		/* multiple of 128 */
 	uint64_t job_ea;		/* the descriptor in main memory */
+	int32_t error;			/* 0 when the job starts: mars_job_fail() sets it */
+	uint32_t pad;
 };
+
+/**
+ * \brief <b>[job]</b> Marks the job as failed, with error.
+ *
+ * The job still returns as it would, and counts as finished. Its fence counts it as failed too,
+ * and keeps the error of the first job that failed, which the host reads with
+ * mars_jq_fence_failed(). A job without a fence fails unseen. The last error a job sets counts.
+ *
+ * \param[in] env		- the job's env, as mars_job_main() got it
+ * \param[in] error		- what the job failed with: any value but 0, which unsets it
+ */
+static inline void mars_job_fail(const struct mars_job_env *env, int32_t error)
+{
+	/* env is the module's, in the job's LS: only the job's view of it is const */
+	((struct mars_job_env *)env)->error = error;
+}
 
 /**
  * \brief <b>[job]</b> Entry of a job program.
