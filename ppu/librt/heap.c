@@ -21,12 +21,19 @@ static bool __heap_get_first_last_block(uintptr_t heap_begin, uintptr_t heap_siz
 	uintptr_t const alloc_begin = __heap_align_up(heap_begin + HEAP_BLOCK_HEADER_SIZE, page_size);
 	uintptr_t const first_block_begin = alloc_begin - HEAP_BLOCK_HEADER_SIZE;
 	uintptr_t const overhead = HEAP_BLOCK_HEADER_SIZE + (first_block_begin - heap_begin);
-	uintptr_t const first_block_size = __heap_align_down(heap_size - overhead, page_size);
-	heap_block *start_block = (heap_block*)first_block_begin;
-	heap_block *end_block = __heap_block_at(start_block, first_block_size);
+	uintptr_t first_block_size;
+	heap_block *start_block;
+	heap_block *end_block;
 
-	if (heap_end < heap_begin || heap_size <= overhead || first_block_size < min_block_size)
+	if (heap_end < heap_begin || heap_size <= overhead)
 		return false;
+
+	first_block_size = __heap_align_down(heap_size - overhead, page_size);
+	if (first_block_size < min_block_size)
+		return false;
+
+	start_block = (heap_block*)first_block_begin;
+	end_block = __heap_block_at(start_block, first_block_size);
 
 	*first_block = start_block;
 	*last_block = end_block;
@@ -237,6 +244,12 @@ void* heapAllocateAligned(heap_cntrl *theheap, uintptr_t size, uintptr_t alignme
 	if (block_size_floor < size)
 		return NULL;
 
+	/* only powers of two; anything up to page_size is the default alignment */
+	if ((alignment&(alignment - 1)) != 0)
+		return NULL;
+	if (alignment <= theheap->page_size)
+		alignment = 0;
+
 	sysSpinlockLock(&theheap->lock);
 
 	block =__heap_first(theheap);
@@ -284,7 +297,8 @@ bool heapFree(heap_cntrl *theheap, void *ptr)
 
 	alloc_begin = (uintptr_t)ptr;
 	block = __heap_block_of_alloc_area(alloc_begin, theheap->page_size);
-	if (!__heap_block_in(theheap, block)) {
+	/* last_block is the sentinel, never an allocated block */
+	if (!__heap_block_in(theheap, block) || block == theheap->last_block) {
 		sysSpinlockUnlock(&theheap->lock);
 		return false;
 	}

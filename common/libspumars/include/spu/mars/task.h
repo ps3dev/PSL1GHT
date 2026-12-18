@@ -73,6 +73,11 @@ void mars_task_exit(int32_t exit_code);
  * \note This function is a scheduling call and may cause a task switch and put
  * the caller task into a ready state.
  *
+ * \note A task switch, from this or any other <b>Task Switch Call</b>, saves
+ * the non-volatile registers $80 to $127 on the task's own stack: the task
+ * needs 768 bytes of stack beyond its own deepest use, or its stack runs into
+ * its heap.
+ *
  * \return
  *	MARS_SUCCESS		- successfully yielded task
  * \n	MARS_ERROR_FORMAT	- no context save area specified

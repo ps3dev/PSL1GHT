@@ -77,6 +77,12 @@ struct mars_workload_context *mars_module_get_workload(void);
  * \ingroup group_mars_workload_module
  * \brief <b>[MPU]</b> Gets pointer to workload context specified by id.
  *
+ * \note For any workload but the calling one, the context is read into the
+ * same buffer that \ref mars_module_workload_schedule_begin and
+ * \ref mars_module_workload_unschedule_begin hand out. The pointer is valid
+ * only up to the next call into the kernel, and calling this function between
+ * a begin and its end overwrites the context being scheduled or unscheduled.
+ *
  * \param[in] id		- id of workload
  * \return
  *	struct mars_workload_context *	- pointer to specified workload context
@@ -155,6 +161,8 @@ int mars_module_workload_signal_reset(void);
  * \ref mars_module_workload_schedule_end is made.
  * The user should make any necessary updates to the returned workload context
  * in between this begin call and the end call.
+ * Do not call \ref mars_module_get_workload_by_id for another workload in
+ * between: it reads that workload's context into the same buffer.
  *
  * \param[in] id		- id of workload
  * \param[in] priority		- scheduling priority of workload
@@ -200,6 +208,8 @@ int mars_module_workload_schedule_end(uint16_t id, int cancel);
  * \ref mars_module_workload_unschedule_end is made.
  * The user should make any necessary updates to the returned workload context
  * in between this begin call and the end call.
+ * Do not call \ref mars_module_get_workload_by_id for another workload in
+ * between: it reads that workload's context into the same buffer.
  *
  * When a workload is unscheduled, it will be put into a finished state and any
  * entities waiting on the workload to finish will be resumed.

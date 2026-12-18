@@ -10,6 +10,7 @@ thing libspumars does, in a few configurations, and prints how long one operatio
 | `event_flag` | a round trip between two tasks: set an event flag bit, wait for the other's | 1 pair on 1 SPU (every wait switches tasks), 1 pair on 2 SPUs, 3 pairs on 6 SPUs |
 | `host_queue` | a round trip from the PPU through a task and back over two task queues: signalling the PPU and waking it | 1 task on 1, 2, 3, 4 and 6 SPUs, 6 tasks on 6 SPUs |
 | `semaphore` | an acquire and release of a contended semaphore, checked by a counter it guards | 2 tasks on 2 SPUs, 6 and 24 tasks on 6 SPUs |
+| `host_wait` | PPU threads waiting on a task's event flag and pushing into a queue it keeps full: the host waits the others never reach. The task answers after a delay, so the threads sleep and only its signal wakes them; a watchdog ends the program with a `FAIL` if a signal is lost | event flag and full queue, each with 1 and 2 PPU threads and a delay of 0, 0 to 40 and 100 us, on 1 SPU |
 
 Build them all with `make` here, or one with `make` in its folder; `make run` in a folder sends it
 to the PS3 with `ps3load`. Each program builds against the installed libspumars.

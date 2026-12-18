@@ -23,9 +23,11 @@ s32 rsxHeapInit();
 void* rsxMalloc(u32 size);
 
 /*! \brief Dynamic allocation of aligned RSX memory.
-\param alignment The required alignment value.
+\param alignment The required alignment value. Must be a power of two; the
+buffer is always at least 16-byte aligned.
 \param size Size in bytes of buffer to be allocated.
-\return Pointer to the allocated buffer, or \c NULL if an error occured.
+\return Pointer to the allocated buffer, or \c NULL if an error occured or
+\p alignment is not a power of two.
 */
 void* rsxMemalign(u32 alignment,u32 size);
 
