@@ -259,7 +259,7 @@ Variables:
 |---|---|
 | `MODULE_NAME`, `MODULE_VERSION` (`major.minor`), `MODULE_ATTRIBUTES` | override `SYS_MODULE_INFO`; must agree with it when both are given |
 | `PRX_LIBRARY` | the library to build the stub for, when the module exports several |
-| `SPRX_FLAGS` | options for `make_sprx`; `--pad` for VSH plugins |
+| `SPRX_FLAGS` | options for `make_sprx`: `--pad` for VSH plugins, `--game` for a module that goes into a game's process |
 | `PRX_LDSCRIPT`, `PRX_CRT`, `PRX_LIBC`, `PRX_STUB_SRC` | locations of `lv2-prx.ld`, `lv2-prx-crt.o`, `lv2-prx-libc.o` and the stub sources |
 
 Without the rules, the same steps by hand:
@@ -279,8 +279,29 @@ make_sprx mymodule.prx mymodule.sprx          # signed; do not use fself on a mo
   it without them.
 - A VSH plugin links with `-nostdlib ... -llv2 -lvsh -lgcc` instead, and is
   signed with `make_sprx --pad`.
+- A module that goes into a game's process is signed with
+  `make_sprx --game` (see "Signing" below).
 - Run `prxgen build` on the unstripped link output: it needs the symbol table
   and the relocations that `-Wl,-q` keeps. Do not run `sprxlinker` on a module.
+
+## Signing
+
+`make_sprx` signs a module as a VSH module by default: the XMB's auth ID
+(`0x1070000052000001`) and VSH capabilities.  That is what a VSH plugin
+needs, and a homebrew application's own modules (loaded with
+`sysPrxLoadModule`, like the prxload sample's) load with it too.
+
+`make_sprx --game` signs it like `make_self` signs a game: the game auth ID
+(`0x1010000001000003`), application capabilities, and the section table.
+Use it for a module that goes into a game's process, such as one a VSH
+plugin loads into the running game with PS3MAPI
+(`ps3mapi_load_process_modules`).  On PS3HEN 4.84 a VSH-signed module there
+makes the load hang instead of failing: the call never returns, and the XMB
+then stays on its busy clock until a reboot.  Signed with `--game`, the same
+module loads, even with the in-game XMB open.  Sony-SDK modules made for
+games have the same auth ID.
+
+`--game` and `--pad` can be combined; the order doesn't matter.
 
 ## prxgen
 

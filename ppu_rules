@@ -105,7 +105,9 @@ PRX_NM			:=	$(PREFIX)nm
 PRX_LDFLAGS		:=	-nostartfiles -Wl,-q -Wl,--no-toc-optimize -Wl,--gc-sections -T $(PRX_LDSCRIPT)
 PRX_STUB_SRC	?=	$(PSL1GHT)/ppu/share/prx-stub
 # make_sprx options; VSH plugins need --pad (HEN/Cobra refuse a plugin file
-# shorter than its SCE header's header + ELF size).
+# shorter than its SCE header's header + ELF size).  A module for a game's
+# process needs --game (the game auth ID; the default is a VSH module, which
+# PS3HEN hangs loading into a game with PS3MAPI).
 SPRX_FLAGS		?=
 PRXGEN_FLAGS	=	$(if $(MODULE_NAME),--name $(MODULE_NAME)) \
 					$(if $(MODULE_VERSION),--version $(MODULE_VERSION)) \
