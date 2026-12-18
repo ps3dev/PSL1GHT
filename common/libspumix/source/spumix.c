@@ -1,0 +1,605 @@
+/*
+ * spumix on the MARS job queue.
+ *
+ * A thread of spumix's own wakes on every block the audio port plays and keeps the LEAD blocks
+ * after it mixed: for each it submits one mix job (spu/source/mix.c), which puts the block straight
+ * into the port's ring. Only one mix job is in flight at a time, as each takes the voice state the
+ * one before left: the thread waits for it before it makes the next. Between two jobs the thread
+ * owns the voice state: it applies what the user's calls asked for and runs the voices' callbacks.
+ *
+ * The user's calls never touch the voice state: they leave requests in host[], under snd_lock,
+ * and read shadow[], the voice state as of the last block.
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include <sys/event_queue.h>
+#include <sys/mutex.h>
+#include <sys/spu.h>
+#include <sys/thread.h>
+
+#include <audio/audio.h>
+
+#include <mars/context.h>
+#include <mars/jq.h>
+
+#include <spumix/spumix.h>
+#include "spumix_job.h"
+
+/* the mix job's ELF, which the Makefile makes into spumix_job.c */
+extern const unsigned char spumix_job_elf[];
+extern const unsigned int spumix_job_elf_size;
+
+#define THREAD_PRIO			100
+#define THREAD_STACKSIZE	16384
+
+#define LEAD				2		/* blocks mixed ahead of the one the port plays */
+#define WAKE_TIMEOUT		(20 * 1000)
+
+/* requests of the user's calls, applied before the next block */
+#define REQ_SET				0x01
+#define REQ_QUEUE			0x02
+#define REQ_STOP			0x04
+#define REQ_PAUSE			0x08
+#define REQ_VOLUME			0x10
+#define REQ_FREQ			0x20
+
+struct voice_host {
+	u32 req;					/* REQ_* */
+	struct mix_voice_state set;	/* REQ_SET: the voice from its start */
+	spuMixCallback set_cb;
+	u32 queue_start;			/* REQ_QUEUE */
+	u32 queue_end;
+	u32 pause;					/* REQ_PAUSE */
+	float vol_l;				/* REQ_VOLUME */
+	float vol_r;
+	u32 step;					/* REQ_FREQ */
+	spuMixCallback cb;				/* of the voice as it plays: spumix's thread only */
+};
+
+static struct mix_voice_state state[MIX_VOICES] __attribute__((aligned(128)));
+static struct mix_voice_state shadow[MIX_VOICES];
+static struct voice_host host[MIX_VOICES];
+static struct mix_job job;
+
+static audioPortConfig config __attribute__((aligned(128)));
+static u32 port_num;
+static sys_event_queue_t snd_queue;
+static sys_ipc_key_t snd_key;
+
+static struct mars_context *mars;
+static struct mars_context *mars_own;	/* the context of spuMixInit(), destroyed by spuMixEnd() */
+static struct mars_jq_id jq;
+static u64 program;
+static u64 fence;
+
+static sys_mutex_t snd_lock;
+static sys_ppu_thread_t thread_id;
+static volatile u32 running;
+static u32 inited;
+static u32 in_flight;
+static u32 next_slot;
+static volatile u32 underruns;
+
+static inline u32 ea32(const void *p)
+{
+	return (u32)(u64)p;
+}
+
+static void lock(void)
+{
+	sysMutexLock(snd_lock, 0);
+}
+
+static void unlock(void)
+{
+	sysMutexUnlock(snd_lock);
+}
+
+/* the requests of the user's calls, into the voice state: spumix's thread, snd_lock held */
+static void apply_requests(void)
+{
+	u32 v;
+
+	for (v = 0; v < MIX_VOICES; v++) {
+		struct voice_host *h = &host[v];
+		struct mix_voice_state *vs = &state[v];
+		u32 req = h->req;
+
+		h->req = 0;
+
+		if (req & REQ_STOP) {
+			vs->flags = 0;
+			vs->next_start = vs->next_end = 0;
+			h->cb = NULL;
+		}
+
+		if (req & REQ_SET) {
+			*vs = h->set;
+			h->cb = h->set_cb;
+		}
+
+		if (req & REQ_QUEUE) {
+			if (vs->flags & MIX_VS_ON) {
+				vs->next_start = h->queue_start;
+				vs->next_end = h->queue_end;
+			} else if (vs->flags & MIX_VS_DOUBLEBUFFER) {
+				/* it ran out before the buffer came: it goes on from the new one */
+				vs->flags = MIX_VS_ON | MIX_VS_DOUBLEBUFFER;
+				vs->pos = h->queue_start;
+				vs->end = h->queue_end;
+				vs->next_start = vs->next_end = 0;
+				vs->frac = 0;
+				vs->delay = 0;
+			}
+		}
+
+		if (req & REQ_PAUSE) {
+			if (h->pause)
+				vs->flags |= MIX_VS_PAUSED;
+			else
+				vs->flags &= ~MIX_VS_PAUSED;
+		}
+
+		if (req & REQ_VOLUME) {
+			vs->vol_l = h->vol_l;
+			vs->vol_r = h->vol_r;
+		}
+
+		if (req & REQ_FREQ)
+			vs->step = h->step;
+	}
+}
+
+/* asks the voices that play on without a next buffer for one: spumix's thread, no lock */
+static void run_callbacks(void)
+{
+	u32 v;
+
+	for (v = 0; v < MIX_VOICES; v++) {
+		const struct mix_voice_state *vs = &state[v];
+
+		if ((vs->flags & (MIX_VS_ON | MIX_VS_DOUBLEBUFFER)) == (MIX_VS_ON | MIX_VS_DOUBLEBUFFER) &&
+		    !vs->next_start && !(host[v].req & REQ_QUEUE) && host[v].cb)
+			host[v].cb(v);
+	}
+}
+
+/* the mix job for one block of the port: spumix's thread, snd_lock held */
+static void build_job(u32 slot)
+{
+	struct mix_inputs in;
+	struct mix_params params;
+
+	mix_plan(state, ea32(state), &in, &params);
+	params.mix_ea = config.audioDataStart + slot * MIX_BLOCK_BYTES;
+	params.state_ea = ea32(state);
+
+	memset(&job, 0, sizeof(job));
+	job.header.program_ea = program;
+	job.header.size = sizeof(job);
+	job.header.dma_ea_high = 0;
+	job.header.num_in = in.num;
+	job.header.in_size = in.size;
+	job.header.out_size = MIX_BLOCK_BYTES;
+	job.header.scratch_size = MIX_SCRATCH_BYTES;
+
+	memcpy(MARS_JOB_DMA(&job), in.dma, in.num * sizeof(in.dma[0]));
+	memcpy(MARS_JOB_USER_DATA(&job), &params, sizeof(params));
+}
+
+/* waits for the job in flight: the voice state is the thread's again */
+static void finish_job(void)
+{
+	if (!in_flight)
+		return;
+
+	mars_jq_fence_wait(fence);
+	in_flight = 0;
+}
+
+static void mix_block(u32 slot)
+{
+	int ret;
+
+	finish_job();
+
+	lock();
+	apply_requests();
+	unlock();
+
+	run_callbacks();
+
+	lock();
+	apply_requests();
+	memcpy(shadow, state, sizeof(shadow));
+	build_job(slot);
+	ret = mars_jq_submit(&jq, (const struct mars_job *)&job, 0, fence, 0);
+	if (ret == MARS_SUCCESS)
+		in_flight = 1;
+	else
+		printf("spumix: mars_jq_submit returned %d\n", ret);
+	unlock();
+}
+
+/* mixes the blocks up to LEAD after the one the port plays */
+static void fill_ahead(void)
+{
+	u32 n = (u32)config.numBlocks;
+	u32 read = (u32)*(volatile u64 *)(u64)config.readIndex;
+	u32 ahead = (next_slot + n - read) % n;
+
+	if (ahead == 0 || ahead > LEAD + 1) {
+		/* the port got to a block not mixed yet */
+		underruns++;
+		next_slot = (read + 1) % n;
+		ahead = 1;
+	}
+
+	while (ahead <= LEAD) {
+		mix_block(next_slot);
+		next_slot = (next_slot + 1) % n;
+		ahead++;
+	}
+}
+
+static void audio_thread(void *arg)
+{
+	sys_event_t event;
+
+	while (running) {
+		sysEventQueueReceive(snd_queue, &event, WAKE_TIMEOUT);
+		if (running)
+			fill_ahead();
+	}
+
+	finish_job();
+	sysThreadExit(0);
+}
+
+static s32 audio_open(void)
+{
+	audioPortParam params;
+
+	if (audioInit() < 0)
+		return SPUMIX_ERROR;
+
+	params.numChannels = AUDIO_PORT_2CH;
+	params.numBlocks = AUDIO_BLOCK_8;
+	params.attrib = AUDIO_PORT_INITLEVEL;
+	params.level = 1.0f;
+
+	if (audioPortOpen(&params, &port_num) < 0)
+		goto quit;
+
+	if (audioCreateNotifyEventQueue(&snd_queue, &snd_key) < 0)
+		goto close;
+	if (audioSetNotifyEventQueue(snd_key) < 0)
+		goto destroy;
+	sysEventQueueDrain(snd_queue);
+
+	if (audioGetPortConfig(port_num, &config) < 0 || config.channelCount != 2)
+		goto remove;
+
+	return SPUMIX_OK;
+
+remove:
+	audioRemoveNotifyEventQueue(snd_key);
+destroy:
+	sysEventQueueDestroy(snd_queue, 0);
+close:
+	audioPortClose(port_num);
+quit:
+	audioQuit();
+	return SPUMIX_ERROR;
+}
+
+static void audio_close(void)
+{
+	audioPortStop(port_num);
+	audioRemoveNotifyEventQueue(snd_key);
+	audioPortClose(port_num);
+	sysEventQueueDestroy(snd_queue, 0);
+	audioQuit();
+}
+
+s32 spuMixInitMars(struct mars_context *ctx)
+{
+	struct mars_jq_params params = { 0, 1, 255, 1, MARS_JQ_FLAG_NONE, 0 };
+	sys_mutex_attr_t attr;
+	int ret;
+
+	if (inited)
+		return SPUMIX_OK;
+	if (!ctx)
+		return SPUMIX_ERROR_INVALID;
+
+	mars = ctx;
+	memset(state, 0, sizeof(state));
+	memset(shadow, 0, sizeof(shadow));
+	memset(host, 0, sizeof(host));
+	in_flight = 0;
+	underruns = 0;
+
+	sysMutexAttrInitialize(attr);
+	if (sysMutexCreate(&snd_lock, &attr) != 0)
+		return SPUMIX_ERROR;
+
+	ret = mars_job_program_create(spumix_job_elf, spumix_job_elf_size, &program);
+	if (ret != MARS_SUCCESS) {
+		printf("spumix: mars_job_program_create returned %d\n", ret);
+		goto mutex;
+	}
+	ret = mars_jq_create(mars, &jq, "spumix", &params);
+	if (ret != MARS_SUCCESS) {
+		printf("spumix: mars_jq_create returned %d\n", ret);
+		goto program;
+	}
+	ret = mars_jq_fence_create(&fence);
+	if (ret != MARS_SUCCESS)
+		goto queue;
+
+	if (audio_open() != SPUMIX_OK)
+		goto fence;
+
+	if (audioPortStart(port_num) < 0)
+		goto audio;
+	next_slot = ((u32)*(volatile u64 *)(u64)config.readIndex + 1) % (u32)config.numBlocks;
+
+	running = 1;
+	if (sysThreadCreate(&thread_id, audio_thread, NULL, THREAD_PRIO, THREAD_STACKSIZE,
+			    THREAD_JOINABLE, "spumix") != 0) {
+		running = 0;
+		goto audio;
+	}
+
+	inited = 1;
+	return SPUMIX_OK;
+
+audio:
+	audio_close();
+fence:
+	mars_jq_fence_destroy(fence);
+queue:
+	mars_jq_destroy(&jq);
+program:
+	mars_job_program_destroy(program);
+mutex:
+	sysMutexDestroy(snd_lock);
+	return SPUMIX_ERROR;
+}
+
+s32 spuMixInit(void)
+{
+	s32 ret;
+
+	if (inited)
+		return SPUMIX_OK;
+
+	/* fails harmlessly when the program initialized the SPUs already */
+	sysSpuInitialize(6, 0);
+
+	if (mars_context_create(&mars_own, 1, 200, 100) != MARS_SUCCESS)
+		return SPUMIX_ERROR;
+
+	ret = spuMixInitMars(mars_own);
+	if (ret != SPUMIX_OK) {
+		mars_context_destroy(mars_own);
+		mars_own = NULL;
+	}
+	return ret;
+}
+
+s32 spuMixEnd(void)
+{
+	u64 retval;
+
+	if (!inited)
+		return SPUMIX_OK;
+
+	running = 0;
+	sysThreadJoin(thread_id, &retval);
+
+	audio_close();
+	mars_jq_destroy(&jq);
+	mars_jq_fence_destroy(fence);
+	mars_job_program_destroy(program);
+	sysMutexDestroy(snd_lock);
+
+	if (mars_own) {
+		mars_context_destroy(mars_own);
+		mars_own = NULL;
+	}
+	mars = NULL;
+	inited = 0;
+	return SPUMIX_OK;
+}
+
+static inline u32 freq_step(s32 freq)
+{
+	if (freq < SPUMIX_FREQ_MIN)
+		freq = SPUMIX_FREQ_MIN;
+	if (freq > SPUMIX_FREQ_MAX)
+		freq = SPUMIX_FREQ_MAX;
+	return (u32)(((u64)freq << MIX_FRAC_BITS) / MIX_RATE);
+}
+
+static inline float volume(s32 vol)
+{
+	if (vol < SPUMIX_VOL_MIN)
+		vol = SPUMIX_VOL_MIN;
+	if (vol > SPUMIX_VOL_MAX)
+		vol = SPUMIX_VOL_MAX;
+	return (float)vol / (float)SPUMIX_VOL_MAX;
+}
+
+/* whether the voice plays, or will once the requests are applied: snd_lock held */
+static inline int voice_active(s32 voice)
+{
+	u32 req = host[voice].req;
+
+	if (req & REQ_SET)
+		return 1;
+	if (req & REQ_STOP)
+		return 0;
+	return (shadow[voice].flags & MIX_VS_ON) != 0;
+}
+
+/* whether data of size bytes can be a buffer of a voice of format fmt */
+static inline int buffer_valid(const void *data, s32 size, u32 fmt)
+{
+	u64 ea = (u64)data;
+
+	if (!data || size <= 0)
+		return 0;
+	if ((ea >> 32) || ((ea + size) >> 32))
+		return 0;
+	if ((fmt & MIX_FMT_16BIT) && (ea & 1))
+		return 0;
+	return (u32)size >= MIX_FRAME_BYTES(fmt);
+}
+
+s32 spuMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *data, s32 size,
+		s32 volume_l, s32 volume_r, spuMixCallback cb)
+{
+	struct mix_voice_state *set;
+	u32 fmt = format & 3;
+	u32 fs = MIX_FRAME_BYTES(fmt);
+
+	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
+		return SPUMIX_ERROR_INVALID;
+	if (!buffer_valid(data, size, fmt))
+		return SPUMIX_ERROR_INVALID;
+	if (delay < 0)
+		delay = 0;
+
+	lock();
+	if (voice_active(voice)) {
+		unlock();
+		return SPUMIX_BUSY;
+	}
+
+	set = &host[voice].set;
+	memset(set, 0, sizeof(*set));
+	set->flags = MIX_VS_ON | (cb ? MIX_VS_DOUBLEBUFFER : 0);
+	set->format = fmt;
+	set->pos = ea32(data);
+	set->end = set->pos + (size / fs) * fs;
+	set->step = freq_step(freq);
+	set->delay = (u32)delay * (MIX_RATE / 1000);
+	set->vol_l = volume(volume_l);
+	set->vol_r = volume(volume_r);
+	host[voice].set_cb = cb;
+
+	host[voice].req = REQ_SET;
+	unlock();
+	return SPUMIX_OK;
+}
+
+s32 spuMixQueueBuffer(s32 voice, const void *data, s32 size)
+{
+	struct voice_host *h;
+	const struct mix_voice_state *vs;
+	u32 fmt, fs;
+	s32 ret = SPUMIX_OK;
+
+	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
+		return SPUMIX_ERROR_INVALID;
+
+	lock();
+	h = &host[voice];
+	/* the voice as it will be once the requests are applied */
+	vs = (h->req & REQ_SET) ? &h->set : &shadow[voice];
+	fmt = vs->format;
+	fs = MIX_FRAME_BYTES(fmt);
+
+	if (!buffer_valid(data, size, fmt))
+		ret = SPUMIX_ERROR_INVALID;
+	else if ((h->req & REQ_STOP) || !(vs->flags & MIX_VS_DOUBLEBUFFER))
+		ret = SPUMIX_ERROR_NO_CALLBACK;
+	else if ((h->req & REQ_QUEUE) || vs->next_start)
+		ret = SPUMIX_BUSY;
+	else {
+		h->queue_start = ea32(data);
+		h->queue_end = h->queue_start + (size / fs) * fs;
+		h->req |= REQ_QUEUE;
+	}
+	unlock();
+	return ret;
+}
+
+s32 spuMixStopVoice(s32 voice)
+{
+	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
+		return SPUMIX_ERROR_INVALID;
+
+	lock();
+	host[voice].req = REQ_STOP;
+	unlock();
+	return SPUMIX_OK;
+}
+
+s32 spuMixPauseVoice(s32 voice, s32 pause)
+{
+	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
+		return SPUMIX_ERROR_INVALID;
+
+	lock();
+	host[voice].pause = pause != 0;
+	host[voice].req |= REQ_PAUSE;
+	unlock();
+	return SPUMIX_OK;
+}
+
+s32 spuMixSetVoiceVolume(s32 voice, s32 volume_l, s32 volume_r)
+{
+	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
+		return SPUMIX_ERROR_INVALID;
+
+	lock();
+	host[voice].vol_l = volume(volume_l);
+	host[voice].vol_r = volume(volume_r);
+	host[voice].req |= REQ_VOLUME;
+	unlock();
+	return SPUMIX_OK;
+}
+
+s32 spuMixSetVoiceFreq(s32 voice, s32 freq)
+{
+	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
+		return SPUMIX_ERROR_INVALID;
+
+	lock();
+	host[voice].step = freq_step(freq);
+	host[voice].req |= REQ_FREQ;
+	unlock();
+	return SPUMIX_OK;
+}
+
+s32 spuMixVoiceStatus(s32 voice)
+{
+	s32 ret;
+	u32 flags;
+
+	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
+		return SPUMIX_ERROR_INVALID;
+
+	lock();
+	if (!voice_active(voice))
+		ret = SPUMIX_VOICE_UNUSED;
+	else {
+		flags = (host[voice].req & REQ_SET) ? host[voice].set.flags : shadow[voice].flags;
+		if (host[voice].req & REQ_PAUSE)
+			ret = host[voice].pause ? SPUMIX_VOICE_PAUSED : SPUMIX_VOICE_PLAYING;
+		else
+			ret = (flags & MIX_VS_PAUSED) ? SPUMIX_VOICE_PAUSED : SPUMIX_VOICE_PLAYING;
+	}
+	unlock();
+	return ret;
+}
+
+u32 spuMixUnderruns(void)
+{
+	return underruns;
+}
