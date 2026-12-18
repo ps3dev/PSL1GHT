@@ -129,7 +129,8 @@ Jobs belong to one of 16 groups. `mars_jq_barrier` orders the groups it names: t
 submitted after it start once those submitted before it finished. Jobs of other groups go on
 meanwhile, and a module whose job waits at a barrier leaves its SPU to other work after a short
 while, unless its modules busy-wait. A fence counts
-the jobs submitted with it, and `mars_jq_fence_wait` returns once they all finished.
+the jobs submitted with it, and `mars_jq_fence_wait` returns once they all finished;
+`mars_jq_fence_wait_timeout` gives up after a time, `mars_jq_fence_try_wait` at once.
 `mars_jq_invalidate` drops the programs and read-only data the modules cached.
 
 Options of a queue, in `struct mars_jq_params`:
@@ -165,7 +166,7 @@ buffers and the DMA tags of other jobs.
 | `source/main.c` | jobs fanned out over every SPU; barriers; invalidation; two programs in turn; a job that leaves room for one buffer slot only; what submit refuses; a full queue; exclusive jobs; a queue waiting at a barrier beside another; speed on one SPU with and without prefetch; how bursts of jobs spread over the SPUs |
 | `source/paths.c` | jobs computing in place; four inputs; read-only entries and their cache; a queue made where a destroyed one was; a stack of the job's own size; a queue on fewer SPUs than the context has; busy-waiting modules; more jobs of a group than its counters reach |
 | `source/reloc.c` | jobs whose text and initialized data hold addresses, of two programs in turn; programs that cannot be relocated; a program made 4 KB into the job's LS, and offsets refused; two programs in a queue's program area, with buffers after it, and the areas and jobs refused; programs a module keeps loaded: one made where a destroyed one was, two that overlap, five in turn; two programs in turn with and without an area, timed |
-| `source/threads.c` | several threads submitting to one queue and asleep on one fence; destroying a queue that still has jobs queued, or waiting at a barrier |
+| `source/threads.c` | several threads submitting to one queue and asleep on one fence; fence waits that give up; destroying a queue that still has jobs queued, or waiting at a barrier |
 | `spu/source/job.c` | the job all of them run, in a mode each test picks |
 
 Lines starting with `..` report timings, not checks:

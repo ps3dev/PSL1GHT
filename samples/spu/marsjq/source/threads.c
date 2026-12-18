@@ -366,9 +366,103 @@ static void test_destroy_pending(void)
 	free(in);
 }
 
+/*
+ * Waits on a fence that give up: at once, after a while asleep, and one that a job ends before
+ * its time is up.
+ */
+#define TIMEOUT_SHORT		5000		/* us: a wait that runs out */
+#define TIMEOUT_LATE		50000		/* us it may return after that */
+#define TIMEOUT_LONG		2000000		/* us: a wait that a job ends first */
+
+struct timed_sleeper {
+	uint64_t fence;
+	int ret;
+	s64 took;				/* us the wait took */
+	uint32_t woke;
+};
+
+static void timed_sleeper_main(void *arg)
+{
+	struct timed_sleeper *s = arg;
+	s64 start = sysGetSystemTime();
+
+	s->ret = mars_jq_fence_wait_timeout(s->fence, TIMEOUT_LONG);
+	s->took = sysGetSystemTime() - start;
+	__atomic_store_n(&s->woke, 1, __ATOMIC_SEQ_CST);
+
+	sysThreadExit(0);
+}
+
+static void test_fence_timeout(void)
+{
+	struct mars_jq_id jq;
+	struct timed_sleeper s;
+	sys_ppu_thread_t id;
+	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
+	uint32_t early, *in = words_alloc(1);
+	uint32_t *line = memalign(128, LINE_WORDS * sizeof(uint32_t));
+	struct jqtest_job *hold = jobs_alloc(1);
+	uint64_t fence;
+	s64 start, took;
+	u64 retval;
+	int ret;
+
+	fill(in, 1, 0);
+	ro->scale = 1;
+	memset(line, 0, LINE_WORDS * sizeof(uint32_t));
+	memset(&s, 0, sizeof(s));
+
+	CHECK(mars_jq_create(mars, &jq, "fence timeout", NULL));
+	CHECK(mars_jq_fence_create(&fence));
+	hold_init(hold, in, line, ro);
+	CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, fence, 0));
+
+	expect("a fence wait with no time returns at once while a job runs",
+	       mars_jq_fence_wait_timeout(fence, 0), MARS_ERROR_BUSY);
+
+	start = sysGetSystemTime();
+	ret = mars_jq_fence_wait_timeout(fence, TIMEOUT_SHORT);
+	took = sysGetSystemTime() - start;
+	if (ret == MARS_ERROR_BUSY && took >= TIMEOUT_SHORT && took < TIMEOUT_SHORT + TIMEOUT_LATE)
+		printf("  ok   a fence wait gave up after %lld us of %u\n", (long long)took,
+		       TIMEOUT_SHORT);
+	else {
+		printf("  FAIL a fence wait of %u us returned %d after %lld us\n", TIMEOUT_SHORT,
+		       ret, (long long)took);
+		failures++;
+	}
+
+	/* the thread is asleep when the job ends: the module must signal it as any other */
+	s.fence = fence;
+	CHECK(thread_start(&id, timed_sleeper_main, &s, "timed sleeper"));
+	wait_us(20000);
+	early = __atomic_load_n(&s.woke, __ATOMIC_SEQ_CST);
+	hold_release(line);
+	sysThreadJoin(id, &retval);
+	if (!early && s.ret == MARS_SUCCESS && s.took < TIMEOUT_LONG / 2)
+		printf("  ok   a job woke a fence wait with time left, after %lld us\n",
+		       (long long)s.took);
+	else {
+		printf("  FAIL a fence wait with time left: woke early %u, returned %d after %lld "
+		       "us of %u\n", early, s.ret, (long long)s.took, TIMEOUT_LONG);
+		failures++;
+	}
+
+	expect("a fence wait with time returns at once once its jobs finished",
+	       mars_jq_fence_wait_timeout(fence, TIMEOUT_SHORT), MARS_SUCCESS);
+	CHECK(mars_jq_destroy(&jq));
+
+	mars_jq_fence_destroy(fence);
+	free(hold);
+	free(line);
+	free(in);
+	free(ro);
+}
+
 void test_threads(void)
 {
 	test_submitters();
 	test_sleepers();
+	test_fence_timeout();
 	test_destroy_pending();
 }

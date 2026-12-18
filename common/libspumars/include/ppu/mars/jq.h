@@ -111,6 +111,20 @@ int mars_jq_fence_wait(uint64_t fence_ea);
 int mars_jq_fence_try_wait(uint64_t fence_ea);
 
 /**
+ * \brief <b>[host]</b> Like mars_jq_fence_wait(), but gives up after usec microseconds.
+ *
+ * It watches the fence for about 20 microseconds before it sleeps, so it may return that much
+ * later than usec. With usec 0 it is mars_jq_fence_try_wait().
+ *
+ * \return
+ *	MARS_SUCCESS		- every job submitted with the fence so far finished
+ * \n	MARS_ERROR_BUSY		- a job submitted with the fence had not finished after usec
+ * \n	MARS_ERROR_NULL		- fence_ea is 0
+ * \n	MARS_ERROR_ALIGN	- fence_ea is not aligned
+ */
+int mars_jq_fence_wait_timeout(uint64_t fence_ea, uint64_t usec);
+
+/**
  * \brief <b>[host]</b> Makes a job program from a job's SPU ELF.
  *
  * The program's loadable segments are copied and relocated to where the modules run them, so

@@ -43,6 +43,7 @@ struct mars_jq_id {
 	uint64_t jq_ea;
 };
 
+/* A field left 0 takes its default, so name only the fields set: { .num_spus = 1 } */
 struct mars_jq_params {
 	uint32_t depth;				/* commands the queue holds: power of 2, 0 for the default */
 	uint8_t num_spus;			/* modules running jobs: 0 for every MPU of the context */
