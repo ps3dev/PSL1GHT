@@ -21,8 +21,8 @@ SOURCES		:=	source
 DATA		:=
 INCLUDES	:=	include
 
-TITLE		:=	SPU mixer sample - PSL1GHT
-APPID		:=	SPUMIXTST
+TITLE		:=	Audio mixer sample - PSL1GHT
+APPID		:=	AUDMIXTST
 CONTENTID	:=	UP0001-$(APPID)_00-0000000000000000
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -36,7 +36,7 @@ LDFLAGS		=	$(MACHDEP) -Wl,-Map,$(notdir $@).map
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project
 #---------------------------------------------------------------------------------
-LIBS	:=	-lspumix -lspumarsjq -lspumars -laudio -lrt -llv2 -lm
+LIBS	:=	-laudiomix -lspumarsjq -lspumars -laudio -lrt -llv2 -lm
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing

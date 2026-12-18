@@ -19,7 +19,7 @@ TARGET		:=	$(notdir $(CURDIR))
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=
-INCLUDES	:=	../source ../../libspumars/include/spu ../../libspumars/include/common
+INCLUDES	:=	../source ../../../common/libspumars/include/spu ../../../common/libspumars/include/common
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -29,6 +29,10 @@ CFLAGS		=	$(JOB_CFLAGS) -Wall $(MACHDEP) $(INCLUDE)
 CXXFLAGS	=	$(CFLAGS)
 
 LDFLAGS		=	$(MACHDEP) -Wl,-Map,$(notdir $@).map
+
+# the job calls no library, and ppu/ is built before spu/ makes libsputhread: link without it
+comma		:=	,
+JOB_LDFLAGS	:=	$(filter-out -L$(PSL1GHT)/spu/lib -Wl$(comma)--start-group -lsputhread -Wl$(comma)--end-group,$(JOB_LDFLAGS))
 
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project
@@ -104,7 +108,7 @@ $(BUILD):
 #---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
-	@rm -fr $(BUILD) $(OUTPUT).job spumix_job.bin
+	@rm -fr $(BUILD) $(OUTPUT).job audiomix_job.bin
 
 #---------------------------------------------------------------------------------
 else
@@ -114,7 +118,7 @@ DEPENDS	:=	$(OFILES:.o=.d)
 #---------------------------------------------------------------------------------
 # main targets
 #---------------------------------------------------------------------------------
-$(CURDIR)/../spumix_job.bin: $(OUTPUT).job
+$(CURDIR)/../audiomix_job.bin: $(OUTPUT).job
 	cp $< $@
 
 $(OUTPUT).job:	$(OFILES)

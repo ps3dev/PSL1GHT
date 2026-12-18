@@ -1,8 +1,8 @@
-#ifndef __SPUMIX_JOB_H__
-#define __SPUMIX_JOB_H__
+#ifndef __AUDIOMIX_JOB_H__
+#define __AUDIOMIX_JOB_H__
 
 /*
- * What the PPU side of spumix and the mix job share: the voice state in main memory and the
+ * What the PPU side of audiomix and the mix job share: the voice state in main memory and the
  * mix job's descriptor.
  *
  * One mix job makes one block of the audio port: MIX_BLOCK_SAMPLES stereo float samples. Its
@@ -37,7 +37,7 @@
 #define MIX_VS_SWAPPED			0x0008	/* set by the job: the voice went on to its next buffer */
 #define MIX_VS_ENDED			0x0010	/* set by the job: the voice ran out of samples */
 
-/* mix_voice_state.format: as SPUMIX_FMT_* in spumix.h */
+/* mix_voice_state.format: as AUDIOMIX_FMT_* in audiomix.h */
 #define MIX_FMT_STEREO			0x1
 #define MIX_FMT_16BIT			0x2
 

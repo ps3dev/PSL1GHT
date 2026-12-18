@@ -1,5 +1,5 @@
 /*
- * Plays through what spumix does: one buffer on a voice, the same sound streamed in chunks
+ * Plays through what audiomix does: one buffer on a voice, the same sound streamed in chunks
  * through a voice's callback, and a resampled mono tone beside it. The sounds are made here: a
  * chime of three notes in stereo, and a sine tone.
  */
@@ -11,13 +11,13 @@
 
 #include <sys/systime.h>
 
-#include <spumix/spumix.h>
+#include <audiomix/audiomix.h>
 
 #define CHUNK_BYTES		8192
 #define TONE_FREQ		24000
 #define TONE_HZ			440
 
-#define CHIME_FRAMES	(SPUMIX_FREQ_48000 * 6 / 5)
+#define CHIME_FRAMES	(AUDIOMIX_FREQ_48000 * 6 / 5)
 #define CHIME_BYTES		((u32)(CHIME_FRAMES * 2 * sizeof(s16)))
 
 static s16 chime[CHIME_FRAMES * 2] __attribute__((aligned(128)));	/* 1.2 s of stereo at 48 kHz */
@@ -31,7 +31,7 @@ static void make_chime(void)
 	u32 i, n;
 
 	for (i = 0; i < CHIME_FRAMES; i++) {
-		float t = (float)i / SPUMIX_FREQ_48000;
+		float t = (float)i / AUDIOMIX_FREQ_48000;
 		float env = expf(-3.0f * t) * (i < 240 ? (float)i / 240.0f : 1.0f);
 		float l = 0.0f, r = 0.0f;
 
@@ -57,7 +57,7 @@ static void stream_cb(s32 voice)
 
 	if (!bytes)
 		return;
-	if (spuMixQueueBuffer(voice, (const u8 *)chime + stream_pos, bytes) == SPUMIX_OK) {
+	if (audioMixQueueBuffer(voice, (const u8 *)chime + stream_pos, bytes) == AUDIOMIX_OK) {
 		stream_pos += bytes;
 		stream_chunks++;
 	}
@@ -72,8 +72,8 @@ static s32 wait_voices(u32 mask, u32 timeout_ms)
 	for (;;) {
 		u32 playing = 0;
 
-		for (v = 0; v < SPUMIX_VOICES; v++)
-			if ((mask & (1 << v)) && spuMixVoiceStatus(v) != SPUMIX_VOICE_UNUSED)
+		for (v = 0; v < AUDIOMIX_VOICES; v++)
+			if ((mask & (1 << v)) && audioMixVoiceStatus(v) != AUDIOMIX_VOICE_UNUSED)
 				playing = 1;
 
 		if (!playing)
@@ -98,19 +98,19 @@ int main(int argc, char *argv[])
 	u32 i;
 	s32 ms;
 
-	printf("spumix: start\n");
+	printf("audiomix: start\n");
 
 	make_chime();
 	for (i = 0; i < TONE_FREQ; i++)
 		tone[i] = (s16)(sinf(2.0f * (float)M_PI * TONE_HZ * i / TONE_FREQ) * 8000.0f);
 
-	if (spuMixInit() != SPUMIX_OK) {
-		printf("  FAIL spuMixInit\n");
+	if (audioMixInit() != AUDIOMIX_OK) {
+		printf("  FAIL audioMixInit\n");
 		return 1;
 	}
 
 	/* one buffer */
-	spuMixSetVoice(0, SPUMIX_FMT_STEREO_16BIT, SPUMIX_FREQ_48000, 0, (const u8 *)chime,
+	audioMixSetVoice(0, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
 		    CHIME_BYTES, 255, 255, NULL);
 	ms = wait_voices(1 << 0, sound_ms * 2 + 500);
 	report("one buffer", ms, sound_ms);
@@ -118,9 +118,9 @@ int main(int argc, char *argv[])
 	/* the same sound in chunks through the callback, and a tone at half the rate */
 	stream_pos = CHUNK_BYTES;
 	stream_chunks = 1;
-	spuMixSetVoice(1, SPUMIX_FMT_STEREO_16BIT, SPUMIX_FREQ_48000, 0, (const u8 *)chime, CHUNK_BYTES,
-		    255, 255, stream_cb);
-	spuMixSetVoice(2, SPUMIX_FMT_MONO_16BIT, TONE_FREQ, 250, tone, sizeof(tone), 96, 96, NULL);
+	audioMixSetVoice(1, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+					 CHUNK_BYTES, 255, 255, stream_cb);
+	audioMixSetVoice(2, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 250, tone, sizeof(tone), 96, 96, NULL);
 	ms = wait_voices((1 << 1) | (1 << 2), sound_ms * 2 + 500);
 	report("streamed in chunks, with a tone", ms, sound_ms);
 	if (stream_pos != CHIME_BYTES)
@@ -128,9 +128,9 @@ int main(int argc, char *argv[])
 	else
 		printf("  ok   streamed %u chunks\n", stream_chunks);
 
-	printf("  ..   %u blocks played before they were mixed\n", spuMixUnderruns());
+	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());
 
-	spuMixEnd();
-	printf("spumix: end\n");
+	audioMixEnd();
+	printf("audiomix: end\n");
 	return 0;
 }

@@ -1,7 +1,7 @@
 /*
- * spumix on the MARS job queue.
+ * audiomix on the MARS job queue.
  *
- * A thread of spumix's own wakes on every block the audio port plays and keeps the LEAD blocks
+ * A thread of audiomix's own wakes on every block the audio port plays and keeps the LEAD blocks
  * after it mixed: for each it submits one mix job (spu/source/mix.c), which puts the block straight
  * into the port's ring. Only one mix job is in flight at a time, as each takes the voice state the
  * one before left: the thread waits for it before it makes the next. Between two jobs the thread
@@ -24,12 +24,12 @@
 #include <mars/context.h>
 #include <mars/jq.h>
 
-#include <spumix/spumix.h>
-#include "spumix_job.h"
+#include <audiomix/audiomix.h>
+#include "audiomix_job.h"
 
-/* the mix job's ELF, which the Makefile makes into spumix_job.c */
-extern const unsigned char spumix_job_elf[];
-extern const unsigned int spumix_job_elf_size;
+/* the mix job's ELF, which the Makefile makes into audiomix_job.c */
+extern const unsigned char audiomix_job_elf[];
+extern const unsigned int audiomix_job_elf_size;
 
 #define THREAD_PRIO			100
 #define THREAD_STACKSIZE	16384
@@ -48,14 +48,14 @@ extern const unsigned int spumix_job_elf_size;
 struct voice_host {
 	u32 req;					/* REQ_* */
 	struct mix_voice_state set;	/* REQ_SET: the voice from its start */
-	spuMixCallback set_cb;
+	audioMixCallback set_cb;
 	u32 queue_start;			/* REQ_QUEUE */
 	u32 queue_end;
 	u32 pause;					/* REQ_PAUSE */
 	float vol_l;				/* REQ_VOLUME */
 	float vol_r;
 	u32 step;					/* REQ_FREQ */
-	spuMixCallback cb;				/* of the voice as it plays: spumix's thread only */
+	audioMixCallback cb;				/* of the voice as it plays: audiomix's thread only */
 };
 
 static struct mix_voice_state state[MIX_VOICES] __attribute__((aligned(128)));
@@ -69,7 +69,8 @@ static sys_event_queue_t snd_queue;
 static sys_ipc_key_t snd_key;
 
 static struct mars_context *mars;
-static struct mars_context *mars_own;	/* the context of spuMixInit(), destroyed by spuMixEnd() */
+/* the context of audioMixInit(), destroyed by audioMixEnd() */
+static struct mars_context *mars_own;
 static struct mars_jq_id jq;
 static u64 program;
 static u64 fence;
@@ -97,7 +98,7 @@ static void unlock(void)
 	sysMutexUnlock(snd_lock);
 }
 
-/* the requests of the user's calls, into the voice state: spumix's thread, snd_lock held */
+/* the requests of the user's calls, into the voice state: audiomix's thread, snd_lock held */
 static void apply_requests(void)
 {
 	u32 v;
@@ -152,7 +153,7 @@ static void apply_requests(void)
 	}
 }
 
-/* asks the voices that play on without a next buffer for one: spumix's thread, no lock */
+/* asks the voices that play on without a next buffer for one: audiomix's thread, no lock */
 static void run_callbacks(void)
 {
 	u32 v;
@@ -166,7 +167,7 @@ static void run_callbacks(void)
 	}
 }
 
-/* the mix job for one block of the port: spumix's thread, snd_lock held */
+/* the mix job for one block of the port: audiomix's thread, snd_lock held */
 static void build_job(u32 slot)
 {
 	struct mix_inputs in;
@@ -219,7 +220,7 @@ static void mix_block(u32 slot)
 	if (ret == MARS_SUCCESS)
 		in_flight = 1;
 	else
-		printf("spumix: mars_jq_submit returned %d\n", ret);
+		printf("audiomix: mars_jq_submit returned %d\n", ret);
 	unlock();
 }
 
@@ -263,7 +264,7 @@ static s32 audio_open(void)
 	audioPortParam params;
 
 	if (audioInit() < 0)
-		return SPUMIX_ERROR;
+		return AUDIOMIX_ERROR;
 
 	params.numChannels = AUDIO_PORT_2CH;
 	params.numBlocks = AUDIO_BLOCK_8;
@@ -282,7 +283,7 @@ static s32 audio_open(void)
 	if (audioGetPortConfig(port_num, &config) < 0 || config.channelCount != 2)
 		goto remove;
 
-	return SPUMIX_OK;
+	return AUDIOMIX_OK;
 
 remove:
 	audioRemoveNotifyEventQueue(snd_key);
@@ -292,7 +293,7 @@ close:
 	audioPortClose(port_num);
 quit:
 	audioQuit();
-	return SPUMIX_ERROR;
+	return AUDIOMIX_ERROR;
 }
 
 static void audio_close(void)
@@ -304,16 +305,16 @@ static void audio_close(void)
 	audioQuit();
 }
 
-s32 spuMixInitMars(struct mars_context *ctx)
+s32 audioMixInitMars(struct mars_context *ctx)
 {
 	struct mars_jq_params params = { 0, 1, 255, 1, MARS_JQ_FLAG_NONE, 0 };
 	sys_mutex_attr_t attr;
 	int ret;
 
 	if (inited)
-		return SPUMIX_OK;
+		return AUDIOMIX_OK;
 	if (!ctx)
-		return SPUMIX_ERROR_INVALID;
+		return AUDIOMIX_ERROR_INVALID;
 
 	mars = ctx;
 	memset(state, 0, sizeof(state));
@@ -324,23 +325,23 @@ s32 spuMixInitMars(struct mars_context *ctx)
 
 	sysMutexAttrInitialize(attr);
 	if (sysMutexCreate(&snd_lock, &attr) != 0)
-		return SPUMIX_ERROR;
+		return AUDIOMIX_ERROR;
 
-	ret = mars_job_program_create(spumix_job_elf, spumix_job_elf_size, &program);
+	ret = mars_job_program_create(audiomix_job_elf, audiomix_job_elf_size, &program);
 	if (ret != MARS_SUCCESS) {
-		printf("spumix: mars_job_program_create returned %d\n", ret);
+		printf("audiomix: mars_job_program_create returned %d\n", ret);
 		goto mutex;
 	}
-	ret = mars_jq_create(mars, &jq, "spumix", &params);
+	ret = mars_jq_create(mars, &jq, "audiomix", &params);
 	if (ret != MARS_SUCCESS) {
-		printf("spumix: mars_jq_create returned %d\n", ret);
+		printf("audiomix: mars_jq_create returned %d\n", ret);
 		goto program;
 	}
 	ret = mars_jq_fence_create(&fence);
 	if (ret != MARS_SUCCESS)
 		goto queue;
 
-	if (audio_open() != SPUMIX_OK)
+	if (audio_open() != AUDIOMIX_OK)
 		goto fence;
 
 	if (audioPortStart(port_num) < 0)
@@ -349,13 +350,13 @@ s32 spuMixInitMars(struct mars_context *ctx)
 
 	running = 1;
 	if (sysThreadCreate(&thread_id, audio_thread, NULL, THREAD_PRIO, THREAD_STACKSIZE,
-			    THREAD_JOINABLE, "spumix") != 0) {
+			    THREAD_JOINABLE, "audiomix") != 0) {
 		running = 0;
 		goto audio;
 	}
 
 	inited = 1;
-	return SPUMIX_OK;
+	return AUDIOMIX_OK;
 
 audio:
 	audio_close();
@@ -367,36 +368,36 @@ program:
 	mars_job_program_destroy(program);
 mutex:
 	sysMutexDestroy(snd_lock);
-	return SPUMIX_ERROR;
+	return AUDIOMIX_ERROR;
 }
 
-s32 spuMixInit(void)
+s32 audioMixInit(void)
 {
 	s32 ret;
 
 	if (inited)
-		return SPUMIX_OK;
+		return AUDIOMIX_OK;
 
 	/* fails harmlessly when the program initialized the SPUs already */
 	sysSpuInitialize(6, 0);
 
 	if (mars_context_create(&mars_own, 1, 200, 100) != MARS_SUCCESS)
-		return SPUMIX_ERROR;
+		return AUDIOMIX_ERROR;
 
-	ret = spuMixInitMars(mars_own);
-	if (ret != SPUMIX_OK) {
+	ret = audioMixInitMars(mars_own);
+	if (ret != AUDIOMIX_OK) {
 		mars_context_destroy(mars_own);
 		mars_own = NULL;
 	}
 	return ret;
 }
 
-s32 spuMixEnd(void)
+s32 audioMixEnd(void)
 {
 	u64 retval;
 
 	if (!inited)
-		return SPUMIX_OK;
+		return AUDIOMIX_OK;
 
 	running = 0;
 	sysThreadJoin(thread_id, &retval);
@@ -413,25 +414,25 @@ s32 spuMixEnd(void)
 	}
 	mars = NULL;
 	inited = 0;
-	return SPUMIX_OK;
+	return AUDIOMIX_OK;
 }
 
 static inline u32 freq_step(s32 freq)
 {
-	if (freq < SPUMIX_FREQ_MIN)
-		freq = SPUMIX_FREQ_MIN;
-	if (freq > SPUMIX_FREQ_MAX)
-		freq = SPUMIX_FREQ_MAX;
+	if (freq < AUDIOMIX_FREQ_MIN)
+		freq = AUDIOMIX_FREQ_MIN;
+	if (freq > AUDIOMIX_FREQ_MAX)
+		freq = AUDIOMIX_FREQ_MAX;
 	return (u32)(((u64)freq << MIX_FRAC_BITS) / MIX_RATE);
 }
 
 static inline float volume(s32 vol)
 {
-	if (vol < SPUMIX_VOL_MIN)
-		vol = SPUMIX_VOL_MIN;
-	if (vol > SPUMIX_VOL_MAX)
-		vol = SPUMIX_VOL_MAX;
-	return (float)vol / (float)SPUMIX_VOL_MAX;
+	if (vol < AUDIOMIX_VOL_MIN)
+		vol = AUDIOMIX_VOL_MIN;
+	if (vol > AUDIOMIX_VOL_MAX)
+		vol = AUDIOMIX_VOL_MAX;
+	return (float)vol / (float)AUDIOMIX_VOL_MAX;
 }
 
 /* whether the voice plays, or will once the requests are applied: snd_lock held */
@@ -460,24 +461,24 @@ static inline int buffer_valid(const void *data, s32 size, u32 fmt)
 	return (u32)size >= MIX_FRAME_BYTES(fmt);
 }
 
-s32 spuMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *data, s32 size,
-		s32 volume_l, s32 volume_r, spuMixCallback cb)
+s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *data, s32 size,
+		s32 volume_l, s32 volume_r, audioMixCallback cb)
 {
 	struct mix_voice_state *set;
 	u32 fmt = format & 3;
 	u32 fs = MIX_FRAME_BYTES(fmt);
 
-	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
-		return SPUMIX_ERROR_INVALID;
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
 	if (!buffer_valid(data, size, fmt))
-		return SPUMIX_ERROR_INVALID;
+		return AUDIOMIX_ERROR_INVALID;
 	if (delay < 0)
 		delay = 0;
 
 	lock();
 	if (voice_active(voice)) {
 		unlock();
-		return SPUMIX_BUSY;
+		return AUDIOMIX_BUSY;
 	}
 
 	set = &host[voice].set;
@@ -494,18 +495,18 @@ s32 spuMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *data,
 
 	host[voice].req = REQ_SET;
 	unlock();
-	return SPUMIX_OK;
+	return AUDIOMIX_OK;
 }
 
-s32 spuMixQueueBuffer(s32 voice, const void *data, s32 size)
+s32 audioMixQueueBuffer(s32 voice, const void *data, s32 size)
 {
 	struct voice_host *h;
 	const struct mix_voice_state *vs;
 	u32 fmt, fs;
-	s32 ret = SPUMIX_OK;
+	s32 ret = AUDIOMIX_OK;
 
-	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
-		return SPUMIX_ERROR_INVALID;
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
 	h = &host[voice];
@@ -515,11 +516,11 @@ s32 spuMixQueueBuffer(s32 voice, const void *data, s32 size)
 	fs = MIX_FRAME_BYTES(fmt);
 
 	if (!buffer_valid(data, size, fmt))
-		ret = SPUMIX_ERROR_INVALID;
+		ret = AUDIOMIX_ERROR_INVALID;
 	else if ((h->req & REQ_STOP) || !(vs->flags & MIX_VS_DOUBLEBUFFER))
-		ret = SPUMIX_ERROR_NO_CALLBACK;
+		ret = AUDIOMIX_ERROR_NO_CALLBACK;
 	else if ((h->req & REQ_QUEUE) || vs->next_start)
-		ret = SPUMIX_BUSY;
+		ret = AUDIOMIX_BUSY;
 	else {
 		h->queue_start = ea32(data);
 		h->queue_end = h->queue_start + (size / fs) * fs;
@@ -529,77 +530,77 @@ s32 spuMixQueueBuffer(s32 voice, const void *data, s32 size)
 	return ret;
 }
 
-s32 spuMixStopVoice(s32 voice)
+s32 audioMixStopVoice(s32 voice)
 {
-	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
-		return SPUMIX_ERROR_INVALID;
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
 	host[voice].req = REQ_STOP;
 	unlock();
-	return SPUMIX_OK;
+	return AUDIOMIX_OK;
 }
 
-s32 spuMixPauseVoice(s32 voice, s32 pause)
+s32 audioMixPauseVoice(s32 voice, s32 pause)
 {
-	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
-		return SPUMIX_ERROR_INVALID;
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
 	host[voice].pause = pause != 0;
 	host[voice].req |= REQ_PAUSE;
 	unlock();
-	return SPUMIX_OK;
+	return AUDIOMIX_OK;
 }
 
-s32 spuMixSetVoiceVolume(s32 voice, s32 volume_l, s32 volume_r)
+s32 audioMixSetVoiceVolume(s32 voice, s32 volume_l, s32 volume_r)
 {
-	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
-		return SPUMIX_ERROR_INVALID;
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
 	host[voice].vol_l = volume(volume_l);
 	host[voice].vol_r = volume(volume_r);
 	host[voice].req |= REQ_VOLUME;
 	unlock();
-	return SPUMIX_OK;
+	return AUDIOMIX_OK;
 }
 
-s32 spuMixSetVoiceFreq(s32 voice, s32 freq)
+s32 audioMixSetVoiceFreq(s32 voice, s32 freq)
 {
-	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
-		return SPUMIX_ERROR_INVALID;
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
 	host[voice].step = freq_step(freq);
 	host[voice].req |= REQ_FREQ;
 	unlock();
-	return SPUMIX_OK;
+	return AUDIOMIX_OK;
 }
 
-s32 spuMixVoiceStatus(s32 voice)
+s32 audioMixVoiceStatus(s32 voice)
 {
 	s32 ret;
 	u32 flags;
 
-	if (!inited || voice < 0 || voice >= SPUMIX_VOICES)
-		return SPUMIX_ERROR_INVALID;
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
 	if (!voice_active(voice))
-		ret = SPUMIX_VOICE_UNUSED;
+		ret = AUDIOMIX_VOICE_UNUSED;
 	else {
 		flags = (host[voice].req & REQ_SET) ? host[voice].set.flags : shadow[voice].flags;
 		if (host[voice].req & REQ_PAUSE)
-			ret = host[voice].pause ? SPUMIX_VOICE_PAUSED : SPUMIX_VOICE_PLAYING;
+			ret = host[voice].pause ? AUDIOMIX_VOICE_PAUSED : AUDIOMIX_VOICE_PLAYING;
 		else
-			ret = (flags & MIX_VS_PAUSED) ? SPUMIX_VOICE_PAUSED : SPUMIX_VOICE_PLAYING;
+			ret = (flags & MIX_VS_PAUSED) ? AUDIOMIX_VOICE_PAUSED : AUDIOMIX_VOICE_PLAYING;
 	}
 	unlock();
 	return ret;
 }
 
-u32 spuMixUnderruns(void)
+u32 audioMixUnderruns(void)
 {
 	return underruns;
 }

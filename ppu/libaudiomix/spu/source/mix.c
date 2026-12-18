@@ -1,8 +1,8 @@
 /*
- * The mix job: one block of the audio port from the voices of spumix.
+ * The mix job: one block of the audio port from the voices of audiomix.
  *
  * Its input buffer holds the voice state first, then the sample segments the host loaded for
- * the block (see spumix_job.h). For each playing voice it
+ * the block (see audiomix_job.h). For each playing voice it
  *
  *   1. converts the voice's frames to float pairs (L, R) in its scratch, 16 bytes of samples at a
  *      time with one shuffle per output vector; a mono frame becomes a pair of equal values;
@@ -22,7 +22,7 @@
 
 #include <mars/job.h>
 
-#include "spumix_job.h"
+#include "audiomix_job.h"
 
 #define Z	0x80	/* a shuffle control byte that makes 0x00 */
 

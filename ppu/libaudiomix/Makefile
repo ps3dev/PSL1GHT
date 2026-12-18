@@ -1,12 +1,15 @@
 #---------------------------------------------------------------------------------
-# libspumix: lib/libspumix.a with the mix job built in; its sample is samples/audio/spumixtest
+# libaudiomix: lib/libaudiomix.a with the mix job built in; its sample is samples/audio/audiomixtest
 #
 #   make            the mix job in spu/, then the library
-#   make install    libspumix.a and spumix/spumix.h into $(PSL1GHT)/ppu
+#   make install    libaudiomix.a into $(PSL1GHT)/ppu/lib; its header,
+#                   ppu/include/audiomix/audiomix.h, is installed with the other
+#                   ppu/include headers by ppu/Makefile
 #   make clean
 #
-# Like libspumars it builds from the headers of this PSL1GHT tree, before PSL1GHT is installed,
-# and embeds its SPU program as C with bin2c (base_rules), as bin2s is built only after common/.
+# It builds from the headers of this PSL1GHT tree (libspumars' from common/), before PSL1GHT is
+# installed, and embeds its SPU program as C with bin2c (base_rules), as bin2s is built only
+# after ppu/.
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------
@@ -16,7 +19,7 @@ endif
 
 include $(PSL1GHT)/ppu_rules
 
-TARGET		:=	libspumix
+TARGET		:=	libaudiomix
 LIBDIR		:=	lib
 BUILD		:=	build
 
@@ -31,16 +34,15 @@ export OUTPUT	:=	$(CURDIR)/$(LIBDIR)/$(TARGET)
 export VPATH	:=	$(CURDIR)/source
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
-# the mix job first: spumix.c finds it by symbol
-export OFILES	:=	spumix_job.o spumix.o
+# the mix job first: audiomix.c finds it by symbol
+export OFILES	:=	audiomix_job.o audiomix.o
 
-export INCLUDE	:=	-I$(CURDIR)/include \
-					-I$(CURDIR)/source \
-					-I$(CURDIR)/../libspumars/include/common \
-					-I$(CURDIR)/../libspumars/include/ppu \
-					-I$(CURDIR)/../../ppu/include
+export INCLUDE	:=	-I$(CURDIR)/source \
+					-I$(CURDIR)/../../common/libspumars/include/common \
+					-I$(CURDIR)/../../common/libspumars/include/ppu \
+					-I$(CURDIR)/../include
 
-.PHONY: all job $(BUILD) install install-header clean
+.PHONY: all job $(BUILD) install clean
 
 #---------------------------------------------------------------------------------
 all: $(BUILD)
@@ -53,11 +55,7 @@ $(BUILD): job
 	@[ -d $(LIBDIR) ] || mkdir -p $(LIBDIR)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
-install-header:
-	@[ -d $(PSL1GHT)/ppu/include ] || mkdir -p $(PSL1GHT)/ppu/include
-	@cp -frv $(CURDIR)/include/spumix $(PSL1GHT)/ppu/include
-
-install: all install-header
+install: all
 	@[ -d $(PSL1GHT)/ppu/lib ] || mkdir -p $(PSL1GHT)/ppu/lib
 	@cp -frv $(OUTPUT).a $(PSL1GHT)/ppu/lib
 
@@ -74,8 +72,8 @@ DEPENDS	:=	$(OFILES:.o=.d)
 $(OUTPUT).a: $(OFILES)
 
 # the mix job's ELF as a C array, with its size
-spumix_job.c: $(BASEDIR)/spu/spumix_job.bin
-	$(call bin2c,spumix_job_elf)
+audiomix_job.c: $(BASEDIR)/spu/audiomix_job.bin
+	$(call bin2c,audiomix_job_elf)
 
 -include $(DEPENDS)
 
