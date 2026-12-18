@@ -25,6 +25,7 @@ struct jqtest_ro {
 #define JQTEST_STACK			5	/* use arg bytes of stack, report whether scratch and ro survived */
 #define JQTEST_RELOC			6	/* report whether the addresses in its text and data are where
 					   it runs, and call through a table of them with arg */
+#define JQTEST_FAIL				7	/* compute, and fail with arg: 0 sets 1, then unsets it */
 
 /* what a JQTEST_FILL job puts to out_ea: 16 bytes */
 #define JQTEST_FILL_OK			0x600df111

@@ -137,6 +137,28 @@ int mars_jq_fence_wait_timeout(uint64_t fence_ea, uint64_t usec)
 	return fence_wait(fence_ea, 1, usec);
 }
 
+int mars_jq_fence_failed(uint64_t fence_ea, uint32_t *count, int32_t *error)
+{
+	int ret;
+	uint64_t both;
+	struct mars_jq_fence *fence;
+
+	if (!count)
+		return MARS_ERROR_NULL;
+
+	ret = fence_get(fence_ea, &fence);
+	if (ret != MARS_SUCCESS)
+		return ret;
+
+	/* one load: a module stores both in the update that counts the job done */
+	both = __atomic_load_n((uint64_t *)&fence->failed, __ATOMIC_ACQUIRE);
+	*count = (uint32_t)(both >> 32);
+	if (error)
+		*error = (int32_t)(uint32_t)both;
+
+	return MARS_SUCCESS;
+}
+
 int mars_jq_fence_try_wait(uint64_t fence_ea)
 {
 	int ret;

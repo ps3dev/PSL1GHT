@@ -216,6 +216,13 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 		return;
 	}
 
+	/* a job may set its error and take it back: only the last counts */
+	if (params->copy == JQTEST_FAIL) {
+		mars_job_fail(env, params->arg ? (int32_t)params->arg : 1);
+		if (!params->arg)
+			mars_job_fail(env, 0);
+	}
+
 	runs++;
 	seed++;
 

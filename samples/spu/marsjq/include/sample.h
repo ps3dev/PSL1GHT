@@ -63,6 +63,16 @@ void test_threads(void);
 /* the tests of tasks.c: jobs submitted from MARS tasks */
 void test_tasks(void);
 
+/* a JQTEST_HOLD job on line, a 128-byte line of its own; let go; wait a second for it to start */
+void hold_init(struct jqtest_job *job, const uint32_t *in, uint32_t *line,
+	       const struct jqtest_ro *ro);
+void hold_release(uint32_t *line);
+int hold_started(const uint32_t *line);
+int hold_wait_started(const uint32_t *line);
+
+/* the tests of failed.c: jobs that fail, and what their fences say */
+void test_failed(void);
+
 /* the tests of reloc.c: programs relocated to where they run, and ones that cannot be */
 void test_reloc(struct jqtest_ro *ro);
 

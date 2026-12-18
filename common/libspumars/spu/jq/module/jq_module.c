@@ -56,7 +56,10 @@ typedef char jq_meta_fits[sizeof(struct jq_meta) <= MARS_JQ_LS_META_SIZE ? 1 : -
 struct jq_taken {
 	uint64_t job_ea;
 	uint64_t fence_ea;
-	uint32_t generation;
+	union {
+		uint32_t generation;	/* until it ran */
+		int32_t error;			/* once it ran: what it failed with, 0 if it did not */
+	};
 	uint16_t job_size;			/* at most MARS_JOB_SIZE_MAX */
 	uint16_t gate;
 	uint8_t group;
@@ -482,6 +485,8 @@ static void count_done(const struct jq_taken *taken)
 	do {
 		getllar(&line, taken->fence_ea);
 		line.fence.done++;
+		if (taken->error && !line.fence.failed++)
+			line.fence.error = taken->error;
 	} while (!putllc(&line, taken->fence_ea));
 
 	/* sleep as read with the update: a host thread asleep for this count learns of it */
@@ -845,6 +850,8 @@ void __module_main(void)
 				pending_finish();
 		}
 
+		/* a job that does not fit its LS fails unrun */
+		env.error = run ? 0 : MARS_ERROR_LIMIT;
 		if (run)
 			jq_job_call(entry, &env, job_desc(cur.slot), (void *)stack_top);
 
@@ -853,6 +860,7 @@ void __module_main(void)
 
 		/* this job's goes out while the next runs: it counts once it is in main memory */
 		pending = cur;
+		pending.error = env.error;
 		pending_set = 1;
 
 		/* but not that of a job that runs alone */

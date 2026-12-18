@@ -156,6 +156,24 @@ int mars_jq_fence_try_wait(uint64_t fence_ea);
 int mars_jq_fence_wait_timeout(uint64_t fence_ea, uint64_t usec);
 
 /**
+ * \brief <b>[host]</b> Reads how many jobs counted on the fence failed, and the first error.
+ *
+ * A job fails when it calls mars_job_fail(), or with MARS_ERROR_LIMIT when the module could not
+ * fit it in LS and did not run it. It still counts as finished. The count and the error are of
+ * all jobs the fence counted since it was made: read them once mars_jq_fence_wait() returned,
+ * and the jobs it waited for are in them.
+ *
+ * \param[in] fence_ea		- the fence
+ * \param[out] count		- jobs that failed
+ * \param[out] error		- what the first of them failed with, 0 when none did; may be NULL
+ * \return
+ *	MARS_SUCCESS		- count and error read
+ * \n	MARS_ERROR_NULL		- fence_ea or count is 0
+ * \n	MARS_ERROR_ALIGN	- fence_ea is not aligned
+ */
+int mars_jq_fence_failed(uint64_t fence_ea, uint32_t *count, int32_t *error);
+
+/**
  * \brief <b>[host]</b> Makes a job program from a job's SPU ELF.
  *
  * The program's loadable segments are copied and relocated to where the modules run them, so

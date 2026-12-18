@@ -34,30 +34,6 @@ static void wait_us(s64 us)
 		;
 }
 
-static void hold_init(struct jqtest_job *job, const uint32_t *in, uint32_t *line,
-		      const struct jqtest_ro *ro)
-{
-	job_init(job, in, line, ro, 0);
-	((struct jqtest_params *)MARS_JOB_USER_DATA(job))->copy = JQTEST_HOLD;
-}
-
-static void hold_release(uint32_t *line)
-{
-	__atomic_store_n(&line[0], 1, __ATOMIC_SEQ_CST);
-}
-
-/* waits up to a second for the hold job of line to start */
-static int hold_wait_started(const uint32_t *line)
-{
-	s64 start = sysGetSystemTime();
-
-	while (!__atomic_load_n(&line[4], __ATOMIC_SEQ_CST)) {
-		if (sysGetSystemTime() - start > 1000000)
-			return 0;
-	}
-	return 1;
-}
-
 static void plan_init(struct jqtest_task_plan *plan, const struct mars_jq_id *jq, uint64_t fence,
 		      const uint32_t *in, uint32_t *out, const struct jqtest_ro *ro,
 		      uint32_t first, uint32_t jobs)

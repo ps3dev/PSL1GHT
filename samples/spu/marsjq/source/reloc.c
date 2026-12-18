@@ -136,11 +136,11 @@ static void test_refused_programs(void)
 		struct elf_phdr *phdr = (struct elf_phdr *)(elf + ehdr->phoff + i * ehdr->phentsize);
 
 		if (phdr->type == ELF_PT_LOAD) {
-			phdr->vaddr += 0x5a00;
-			phdr->paddr += 0x5a00;
+			phdr->vaddr += 0x40000 - MARS_JOB_LS_MAX;
+			phdr->paddr += 0x40000 - MARS_JOB_LS_MAX;
 		}
 	}
-	ehdr->entry += 0x5a00;
+	ehdr->entry += 0x40000 - MARS_JOB_LS_MAX;
 	expect_program("refuses a program not linked from 0", elf, MARS_ERROR_FORMAT);
 	free(elf);
 

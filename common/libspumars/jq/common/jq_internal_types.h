@@ -163,7 +163,9 @@ struct mars_jq_fence {
 	uint32_t done;			/* jobs finished: the watch point of waiting host threads */
 	uint32_t submitted;		/* jobs submitted with the fence */
 	uint64_t sleep;			/* MARS_JQ_FENCE_SLEEP(): host threads asleep on done, and for what */
-	uint32_t pad[28];
+	uint32_t failed;		/* of done, jobs that failed: mars_job_fail(), or not run */
+	int32_t error;			/* what the first of them failed with: read with failed, at once */
+	uint32_t pad[26];
 } __attribute__((aligned(MARS_JQ_FENCE_ALIGN)));
 
 /*

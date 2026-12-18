@@ -526,23 +526,6 @@ static void test_stack(void)
 /* lines of 128 bytes a JQTEST_HOLD job watches and says it started in: one per job */
 #define HOLD_LINE_WORDS	32
 
-static void hold_init(struct jqtest_job *job, const uint32_t *in, uint32_t *line,
-		      const struct jqtest_ro *ro)
-{
-	job_init(job, in, line, ro, 0);
-	params_of(job)->copy = JQTEST_HOLD;
-}
-
-static int hold_started(const uint32_t *line)
-{
-	return __atomic_load_n(&line[4], __ATOMIC_SEQ_CST) != 0;
-}
-
-static void hold_release(uint32_t *line)
-{
-	__atomic_store_n(&line[0], 1, __ATOMIC_SEQ_CST);
-}
-
 static void wait_us(s64 us)
 {
 	s64 start = sysGetSystemTime();
