@@ -85,7 +85,7 @@ install: all install-header
 librsxcgc.o: $(OBJS)
 #---------------------------------------------------------------------------------
 	$(VERB) echo linking ... $(notdir $@)
-	$(VERB) $(CC) -r -nostdlib $^ -o librsxcgc_all.o
+	$(VERB) $(PREFIX)ld -r $^ -o librsxcgc_all.o
 	$(VERB) $(OBJCOPY) --keep-global-symbol=rsxCgcCompile --keep-global-symbol=rsxCgcFreeResult \
 		librsxcgc_all.o $@
 
