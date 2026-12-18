@@ -30,11 +30,12 @@ static void callback_process(struct mars_context *mars, uint16_t workload_id)
 	uint64_t workload_callback_ea;
 	struct mars_workload_callback *workload_callback;
 	struct mars_callback_args out;
+	int spins = 0;
 
-	/* busy loop until workload is put into wait state */
+	/* wait until workload is put into wait state */
 	while (!mars_workload_queue_query(mars, workload_id,
-					  MARS_WORKLOAD_QUERY_IS_WAITING)) {
-	}
+					  MARS_WORKLOAD_QUERY_IS_WAITING))
+		mars_spin_wait(&spins);
 
 	/* get ea of workload callback structure */
 	workload_callback_ea =

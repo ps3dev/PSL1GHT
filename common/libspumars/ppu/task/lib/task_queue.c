@@ -58,6 +58,7 @@ int mars_task_queue_create(struct mars_context *mars,
 
 	/* initialize queue instance */
 	queue->mars_context_ea = mars_ptr_to_ea(mars);
+	queue->host_wait_count = 0;
 	queue->buffer_ea = buffer_ea;
 	queue->push_ea = buffer_ea;
 	queue->pop_ea = buffer_ea;
@@ -195,6 +196,36 @@ static void push_update(struct mars_task_queue *queue)
 		queue->push_ea = queue->buffer_ea;
 }
 
+/*
+ * Wait until test passes for the queue's count, with the queue unlocked meanwhile, and lock it
+ * again. A task signals the host only while a host thread sleeps on the queue, as that signal
+ * waits for lv2: so watch the count for a while first, and count this thread in the queue, under
+ * its lock, only when it has to sleep.
+ */
+static int wait_count(uint64_t queue_ea, struct mars_task_queue *queue,
+		      int (*test)(uint32_t, void *))
+{
+	int ret;
+
+	mars_mutex_unlock_put(queue_ea, (struct mars_mutex *)queue);
+
+	ret = mars_ea_cond_spin(queue_count_ea(queue_ea), test, queue);
+
+	mars_mutex_lock_get(queue_ea, (struct mars_mutex *)queue);
+
+	if (ret < 0 && (*test)(queue->count, queue) < 0) {
+		queue->host_wait_count++;
+		mars_mutex_unlock_put(queue_ea, (struct mars_mutex *)queue);
+
+		ret = mars_ea_cond_sleep(queue_count_ea(queue_ea), test, queue);
+
+		mars_mutex_lock_get(queue_ea, (struct mars_mutex *)queue);
+		queue->host_wait_count--;
+	}
+
+	return ret < 0 ? MARS_SUCCESS : ret;
+}
+
 static int test_not_full(uint32_t count, void *param)
 {
 	const struct mars_task_queue *queue =
@@ -228,18 +259,14 @@ static int push(uint64_t queue_ea, const void *data, int try)
 
 	/* queue is full so wait */
 	while (queue->count == queue->depth) {
-		mars_mutex_unlock_put(queue_ea, (struct mars_mutex *)queue);
-
 		/* only try so return busy */
+		ret = MARS_ERROR_BUSY;
 		if (try)
-			return MARS_ERROR_BUSY;
+			goto end;
 
-		ret = mars_ea_cond_wait(queue_count_ea(queue_ea),
-					test_not_full, queue);
+		ret = wait_count(queue_ea, queue, test_not_full);
 		if (ret)
-			return ret;
-
-		mars_mutex_lock_get(queue_ea, (struct mars_mutex *)queue);
+			goto end;
 	}
 
 	/* copy data into queue */
@@ -323,18 +350,14 @@ static int pop(uint64_t queue_ea, void *data, int peek, int try)
 
 	/* queue is empty so wait */
 	while (!queue->count) {
-		mars_mutex_unlock_put(queue_ea, (struct mars_mutex *)queue);
-
 		/* only try so return busy */
+		ret = MARS_ERROR_BUSY;
 		if (try)
-			return MARS_ERROR_BUSY;
+			goto end;
 
-		ret = mars_ea_cond_wait(queue_count_ea(queue_ea),
-					test_not_empty, queue);
+		ret = wait_count(queue_ea, queue, test_not_empty);
 		if (ret)
-			return ret;
-
-		mars_mutex_lock_get(queue_ea, (struct mars_mutex *)queue);
+			goto end;
 	}
 
 	/* copy data from queue */

@@ -1,4 +1,5 @@
 #include <string.h>
+#include <ppu_intrinsics.h>
 
 #include <mars/base.h>
 #include <mars/error.h>
@@ -285,6 +286,7 @@ int mars_workload_queue_destroy(struct mars_context *mars)
 int mars_workload_queue_exit(struct mars_context *mars)
 {
 	uint64_t queue_ea;
+	uint64_t flag_ea;
 
 	/* check function params */
 	if (!mars)
@@ -293,12 +295,13 @@ int mars_workload_queue_exit(struct mars_context *mars)
 		return MARS_ERROR_PARAMS;
 
 	queue_ea = mars->workload_queue_ea;
+	flag_ea = queue_ea + offsetof(struct mars_workload_queue_header, flag);
 
 	mars_mutex_lock(queue_ea);
 
-	mars_ea_put_uint32(queue_ea +
-			   offsetof(struct mars_workload_queue_header, flag),
-			   MARS_WORKLOAD_QUEUE_FLAG_EXIT);
+	/* keep the count of waiting host threads */
+	mars_ea_put_uint32(flag_ea, mars_ea_get_uint32(flag_ea) |
+				    MARS_WORKLOAD_QUEUE_FLAG_EXIT);
 
 	mars_mutex_unlock(queue_ea);
 
@@ -540,6 +543,9 @@ int mars_workload_queue_add_begin(struct mars_context *mars,
 {
 	int ret;
 	int block;
+	int n;
+	uint32_t first;
+	uint32_t spread;
 	int index = 0;
 	uint64_t queue_ea;
 
@@ -558,9 +564,22 @@ int mars_workload_queue_add_begin(struct mars_context *mars,
 
 	queue_ea = mars->workload_queue_ea;
 
+	/* spread workloads over as many blocks as there are kernels, in turn, before filling the
+	 * rest: workloads in one block share its lock, which every kernel takes that runs one of
+	 * them, so kernels running workloads of different blocks never wait for each other */
+	spread = mars->mpu_context_count;
+	if (spread < 1)
+		spread = 1;
+	if (spread > MARS_WORKLOAD_NUM_BLOCKS)
+		spread = MARS_WORKLOAD_NUM_BLOCKS;
+	first = mars->next_block++ % spread;
+
 	/* find free workload queue entry */
-	for (block = 0; block < MARS_WORKLOAD_NUM_BLOCKS; block++) {
-		uint64_t block_ea = get_block_ea(queue_ea, block);
+	for (n = 0; n < MARS_WORKLOAD_NUM_BLOCKS; n++) {
+		uint64_t block_ea;
+
+		block = n < spread ? (first + n) % spread : n;
+		block_ea = get_block_ea(queue_ea, block);
 
 		index = alloc_block(block_ea);
 		if (index >= 0)
@@ -568,7 +587,7 @@ int mars_workload_queue_add_begin(struct mars_context *mars,
 	}
 
 	/* no more free workload queue entry */
-	if (block >= MARS_WORKLOAD_NUM_BLOCKS)
+	if (n >= MARS_WORKLOAD_NUM_BLOCKS)
 		return MARS_ERROR_LIMIT;
 
 	/* calculate and return workload id */
@@ -799,6 +818,27 @@ static int is_workload_finished(uint32_t upper, void *param)
 	}
 }
 
+/*
+ * Count the calling thread in (delta 1) or out (delta -1) of the host threads waiting for a
+ * workload to finish: kernels signal the host that a workload finished only while some are.
+ */
+static void host_wait_count(uint64_t queue_ea, int delta)
+{
+	uint64_t flag_ea =
+		queue_ea + offsetof(struct mars_workload_queue_header, flag);
+
+	mars_mutex_lock(queue_ea);
+
+	mars_ea_put_uint32(flag_ea, mars_ea_get_uint32(flag_ea) +
+			   delta * MARS_WORKLOAD_QUEUE_FLAG_HOST_WAIT_ONE);
+
+	mars_mutex_unlock(queue_ea);
+
+	/* the count has to be visible before the waiting thread reads the workload's state: a
+	 * kernel reads the count after it stores the state, so one of them sees the other */
+	__sync();
+}
+
 static int workload_queue_wait(struct mars_context *mars,
 			       uint16_t id,
 			       int try,
@@ -834,7 +874,16 @@ static int workload_queue_wait(struct mars_context *mars,
 		if (ret < 0)
 			ret = MARS_ERROR_BUSY;
 	} else {
-		ret = mars_ea_cond_wait(bits_ea, is_workload_finished, NULL);
+		/* most workloads finish soon: watch for that first, and count
+		 * this thread as waiting, for the kernels to signal, only when
+		 * it has to sleep */
+		ret = mars_ea_cond_spin(bits_ea, is_workload_finished, NULL);
+		if (ret < 0) {
+			host_wait_count(queue_ea, 1);
+			ret = mars_ea_cond_sleep(bits_ea, is_workload_finished,
+						 NULL);
+			host_wait_count(queue_ea, -1);
+		}
 	}
 
 	if (ret != MARS_SUCCESS)

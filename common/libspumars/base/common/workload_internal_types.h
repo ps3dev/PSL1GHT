@@ -42,6 +42,12 @@
 #define MARS_WORKLOAD_QUEUE_FLAG_NONE				0x0	/* no flag set */
 #define MARS_WORKLOAD_QUEUE_FLAG_EXIT				0x1	/* exit flag */
 
+/* The upper 16 bits of the queue header's flag count the host threads waiting for a workload to
+ * finish. Kernels signal the host that a workload finished only while it isn't 0. The host
+ * changes it only under the header's lock, and the exit flag leaves it as it is. */
+#define MARS_WORKLOAD_QUEUE_FLAG_HOST_WAIT_ONE		0x00010000
+#define MARS_WORKLOAD_QUEUE_FLAG_HOST_WAIT_MASK		0xffff0000
+
 #define MARS_WORKLOAD_BLOCK_PRIORITY_MIN			MARS_WORKLOAD_PRIORITY_MIN
 #define MARS_WORKLOAD_BLOCK_PRIORITY_MAX			MARS_WORKLOAD_PRIORITY_MAX
 

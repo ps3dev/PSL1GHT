@@ -11,7 +11,9 @@
 #define MARS_TASK_CONTEXT_ALIGN					MARS_WORKLOAD_CONTEXT_ALIGN
 #define MARS_TASK_CONTEXT_SAVE_ALIGN			128
 
-#define MARS_TASK_REGISTER_SAVE_AREA_SIZE 		(16 * (127 - 80))
+/* room for the non-volatile registers $80 to $127, which a task saves on its stack: the context
+ * save area is this much larger than the size given for it */
+#define MARS_TASK_REGISTER_SAVE_AREA_SIZE 		(16 * (127 - 80 + 1))
 
 struct mars_task_context {
 	uint8_t workload_reserved[MARS_WORKLOAD_RESERVED_SIZE];

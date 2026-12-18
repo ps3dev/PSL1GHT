@@ -20,8 +20,12 @@
 
 #define MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS				0x0
 #define MARS_KERNEL_UPDATE_HEADER_BITS_STATE				0x1
-#define MARS_KERNEL_UPDATE_HEADER_BITS_COUNTER				0x2
-#define MARS_KERNEL_UPDATE_HEADER_BITS_COUNTER_RESET		0x4
+#define MARS_KERNEL_UPDATE_HEADER_BITS_RESERVE				0x2
+
+/* search_block: the waiting workloads, or the ready ones, waiting for a busy block or not */
+#define MARS_KERNEL_SEARCH_WAITING					0x0
+#define MARS_KERNEL_SEARCH_READY					0x1
+#define MARS_KERNEL_SEARCH_READY_NOWAIT					0x2
 
 /* kernel */
 union mars_kernel_buffer kernel_buffer;
@@ -32,7 +36,8 @@ static uint64_t kernel_params_ea;
 static struct mars_workload_queue_header queue_header;
 static struct mars_workload_queue_block queue_block;
 
-/* workload */
+/* workload; workload_buf holds the context a schedule or unschedule begin hands to the module up
+ * to its end, or the one get_workload_by_id read, up to the next syscall */
 static struct mars_workload_context workload_buf;
 static struct mars_workload_context workload;
 static uint16_t workload_id;
@@ -66,55 +71,25 @@ static void kernel_memcpy(void *dst, const void *src, int size)
 		*vptr_dst++ = *vptr_src++;
 }
 
-static int kernel_memcmp(const void *s1, const void *s2, int size)
+/* Whether two 16-byte aligned buffers hold the same bytes (size a multiple of 16) */
+static int __attribute__((noinline, optimize("no-unroll-loops", "no-modulo-sched"))) kernel_memeq(const void *s1, const void *s2, int size)
 {
-	unsigned int offset1, offset2;
-	__vector int n_v;
-	__vector unsigned char shuffle1, shuffle2;
-	__vector const unsigned char *vptr_1 = (__vector const unsigned char*)s1;
-	__vector const unsigned char *vptr_2 = (__vector const unsigned char*)s2;
-	__vector unsigned int neq_v, tmp1_v, shift_n_v, mask_v, gt_v, lt_v;
-	__vector unsigned char data1A, data1B, data1, data2A, data2B, data2;
+	__vector const unsigned int *vptr_1 = (__vector const unsigned int *)s1;
+	__vector const unsigned int *vptr_2 = (__vector const unsigned int *)s2;
+	__vector unsigned int diff = spu_splats(0u);
 
-	n_v = spu_promote(size, 0);
-	data1 = data2 = spu_splats((unsigned char)0);
-	
-	offset1 = (unsigned int)(vptr_1)&15;
-	offset2 = (unsigned int)(vptr_2)&15;
-	
-	shuffle1 = (__vector unsigned char)spu_add((__vector unsigned int)spu_splats((unsigned char)offset1), 
-					   						   ((__vector unsigned int) {0x00010203, 0x04050607, 0x08090A0B, 0x0C0D0E0F}));
-	shuffle2 = (__vector unsigned char)spu_add((__vector unsigned int)spu_splats((unsigned char)offset2), 
-					   						   ((__vector unsigned int) {0x00010203, 0x04050607, 0x08090A0B, 0x0C0D0E0F}));
-	
-	data1A = *vptr_1++;
-	data2A = *vptr_2++;			   					   
-	do {
-		data1B = *vptr_1++;
-		data2B = *vptr_2++;
-		
-		data1 = spu_shuffle(data1A, data1B, shuffle1);
-		data2 = spu_shuffle(data2A, data2B, shuffle2);
-		
-		data1A = data1B;
-		data2A = data2B;
-		
-		neq_v = spu_gather(spu_xor(spu_cmpeq(data1, data2), -1));
-		n_v = spu_add(n_v, -16);
-		tmp1_v = spu_cmpeq(neq_v, 0);
-		tmp1_v = spu_and(tmp1_v, spu_cmpgt(n_v, 0));
-	} while(spu_extract(tmp1_v, 0));
-	
-	mask_v = spu_splats((unsigned int)0xFFFF);
-	shift_n_v = spu_andc((__vector unsigned int)spu_sub(0, n_v), spu_cmpgt(n_v, -1));
-	mask_v = spu_and(spu_sl(mask_v, spu_extract(shift_n_v, 0)), mask_v);
-	
-	gt_v = spu_gather(spu_cmpgt(data1, data2));
-	lt_v = spu_gather(spu_cmpgt(data2, data1));
-	gt_v = spu_sub(-1, spu_sl(spu_cmpgt(gt_v, lt_v), 1));
-	
-	mask_v = spu_cmpeq(spu_and(neq_v, mask_v), 0);
-	return (spu_extract(spu_andc(gt_v, mask_v), 0));
+	for (; size > 0; size -= 16)
+		diff = spu_or(diff, spu_xor(*vptr_1++, *vptr_2++));
+
+	/* one bit for each word that is equal in all of them */
+	return spu_extract(spu_gather(spu_cmpeq(diff, 0u)), 0) == 0xf;
+}
+
+/* Read a 128-byte line of the workload queue as one consistent snapshot, without locking it */
+static void atomic_get(void *ls, uint64_t ea)
+{
+	mfc_getllar(ls, ea, 0, 0);
+	mfc_read_atomic_status();
 }
 
 static uint32_t get_ticks()
@@ -154,24 +129,23 @@ static uint64_t get_workload_ea(uint16_t id)
 
 static struct mars_workload_context *get_workload_by_id(uint16_t id)
 {
-	static struct mars_workload_context ret_workload;
-
 	/* id is caller workload's id so return current workload */
 	if (id == workload_id)
 		return &workload;
 
 	/* get the workload context from workload queue */
-	dma_get(&ret_workload, get_workload_ea(id), MARS_WORKLOAD_CONTEXT_SIZE, MARS_KERNEL_DMA_TAG);
+	dma_get(&workload_buf, get_workload_ea(id), MARS_WORKLOAD_CONTEXT_SIZE, MARS_KERNEL_DMA_TAG);
 	dma_wait(MARS_KERNEL_DMA_TAG);
 
-	return &ret_workload;
+	return &workload_buf;
 }
 
-static uint64_t get_block_ea(int block)
+static uint64_t __attribute__((noinline)) get_block_ea(int block)
 {
+	/* the offset in one 32-bit value, for one 64-bit addition */
 	return queue_header.queue_ea +
-	       offsetof(struct mars_workload_queue, block) +
-	       MARS_WORKLOAD_QUEUE_BLOCK_SIZE * block;
+	       (uint32_t)(offsetof(struct mars_workload_queue, block) +
+			  MARS_WORKLOAD_QUEUE_BLOCK_SIZE * block);
 }
 
 static uint64_t get_block_bits(uint16_t id)
@@ -192,36 +166,44 @@ static uint64_t get_block_bits(uint16_t id)
 	/* calculate block ea */
 	block_ea = get_block_ea(block);
 
-	/* lock the queue block */
-	mutex_lock_get(block_ea, (struct mars_mutex *)&queue_block);
+	/* reading needs no lock: a snapshot of the block is enough */
+	atomic_get(&kernel_buffer.workload_queue_block, block_ea);
 
-	block_bits = queue_block.bits[index];
-
-	/* unlock the queue block */
-	mutex_unlock_put(block_ea, (struct mars_mutex *)&queue_block);
+	block_bits = kernel_buffer.workload_queue_block.bits[index];
 
 	return block_bits;
 }
 
+/*
+ * Update the queue header:
+ * - MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS: count an access, which wakes idle kernels
+ * - MARS_KERNEL_UPDATE_HEADER_BITS_STATE: set the ready, waiting and priority bits of block from
+ *   queue_block, which the caller holds locked
+ * - MARS_KERNEL_UPDATE_HEADER_BITS_RESERVE: the same, after a workload of block was reserved; a
+ *   block left with no ready workload keeps its ready bit, for the next kernel that finds the
+ *   block empty to clear (in search_block)
+ * The header is locked only if its bits change: every kernel locks it, so each lock spared is
+ * one less wait for the others. The bits of a block change only under the block's lock, on the
+ * host as here, so the header read while the caller holds the block shows them as they are.
+ */
 static void update_header_bits(int mode, int block)
 {
 	int index;
-	uint16_t *block_bits = &queue_header.bits[block];
+	uint16_t bits;
 	uint8_t block_ready = MARS_WORKLOAD_BLOCK_READY_OFF;
 	uint8_t block_waiting = MARS_WORKLOAD_BLOCK_WAITING_OFF;
 	uint8_t block_priority = MARS_WORKLOAD_BLOCK_PRIORITY_MIN;
-	uint8_t block_counter = MARS_WORKLOAD_BLOCK_COUNTER_MIN;
 
-	if (mode & MARS_KERNEL_UPDATE_HEADER_BITS_STATE) {
+	if (mode != MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS) {
 		/* search through currently locked queue block workload bits */
 		for (index = 1; index < MARS_WORKLOAD_PER_BLOCK; index++) {
-			uint64_t *bits = &queue_block.bits[index];
-			uint8_t state = MARS_BITS_GET(bits, WORKLOAD_STATE);
+			uint64_t *wl_bits = &queue_block.bits[index];
+			uint8_t state = MARS_BITS_GET(wl_bits, WORKLOAD_STATE);
 
 			/* workload state is ready so check priority */
 			if (state & MARS_WORKLOAD_STATE_READY) {
 				uint8_t priority =
-					MARS_BITS_GET(bits, WORKLOAD_PRIORITY);
+					MARS_BITS_GET(wl_bits, WORKLOAD_PRIORITY);
 
 				/* set block priority if higher then current */
 				if (priority > block_priority)
@@ -234,31 +216,29 @@ static void update_header_bits(int mode, int block)
 				block_waiting = MARS_WORKLOAD_BLOCK_WAITING_ON;
 			}
 		}
+
+		/* reserving runs no workload that waits, so with no ready one left nothing changes */
+		if (mode == MARS_KERNEL_UPDATE_HEADER_BITS_RESERVE && !block_ready)
+			return;
+
+		/* leave the header alone if the bits of block stay the same */
+		atomic_get(&kernel_buffer.workload_queue_header,
+			   kernel_params.workload_queue_ea);
+		bits = kernel_buffer.workload_queue_header.bits[block];
+		MARS_BITS_SET(&bits, BLOCK_READY, block_ready);
+		MARS_BITS_SET(&bits, BLOCK_WAITING, block_waiting);
+		MARS_BITS_SET(&bits, BLOCK_PRIORITY, block_priority);
+		if (bits == kernel_buffer.workload_queue_header.bits[block])
+			return;
 	}
 
 	/* lock the queue header */
 	mutex_lock_get(kernel_params.workload_queue_ea,
 		       (struct mars_mutex *)&queue_header);
 
-	/* update header bits state */
-	if (mode & MARS_KERNEL_UPDATE_HEADER_BITS_STATE) {
-		/* set the info bits inside queue header for this queue block */
-		MARS_BITS_SET(block_bits, BLOCK_READY, block_ready);
-		MARS_BITS_SET(block_bits, BLOCK_WAITING, block_waiting);
-		MARS_BITS_SET(block_bits, BLOCK_PRIORITY, block_priority);
-	/* update header bits counter */
-	} else if (mode) {
-		/* reset is not specified so increment current block counter */
-		if (mode & MARS_KERNEL_UPDATE_HEADER_BITS_COUNTER) {
-			block_counter =
-				MARS_BITS_GET(block_bits, BLOCK_COUNTER);
-			if (block_counter < MARS_WORKLOAD_BLOCK_COUNTER_MAX)
-				block_counter++;
-		}
-
-		/* set the block counter bits */
-		MARS_BITS_SET(block_bits, BLOCK_COUNTER, block_counter);
-	}
+	/* set the info bits inside queue header for this queue block */
+	if (mode != MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS)
+		queue_header.bits[block] = bits;
 
 	/* increment the header access value */
 	queue_header.access++;
@@ -347,33 +327,30 @@ static int change_state(uint16_t id,
 
 static int workload_query(uint16_t id, int query)
 {
-	uint64_t bits = get_block_bits(id);
+	uint32_t bits;
+	uint32_t state;
 
-	switch (query) {
-	case MARS_WORKLOAD_QUERY_IS_MODULE_CACHED:
+	/* these two are known here, without reading the queue */
+	if (query == MARS_WORKLOAD_QUERY_IS_MODULE_CACHED)
 		return workload_module_is_cached;
-	case MARS_WORKLOAD_QUERY_IS_CONTEXT_CACHED:
+	if (query == MARS_WORKLOAD_QUERY_IS_CONTEXT_CACHED)
 		return (id == workload_id && workload_is_cached);
-	case MARS_WORKLOAD_QUERY_IS_INITIALIZED:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE));
-	case MARS_WORKLOAD_QUERY_IS_READY:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE) &
-			MARS_WORKLOAD_STATE_READY);
-	case MARS_WORKLOAD_QUERY_IS_WAITING:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE) &
-			MARS_WORKLOAD_STATE_WAITING);
-	case MARS_WORKLOAD_QUERY_IS_RUNNING:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE) &
-			MARS_WORKLOAD_STATE_RUNNING);
-	case MARS_WORKLOAD_QUERY_IS_FINISHED:
-		return (MARS_BITS_GET(&bits, WORKLOAD_STATE) &
-			MARS_WORKLOAD_STATE_FINISHED);
-	case MARS_WORKLOAD_QUERY_IS_SIGNAL_SET:
-		return (MARS_BITS_GET(&bits, WORKLOAD_SIGNAL) &
-			MARS_WORKLOAD_SIGNAL_ON);
-	}
 
-	return 0;
+	/* the state and the signal are in the upper word */
+	bits = (uint32_t)(get_block_bits(id) >> 32);
+	state = bits >> (MARS_BITS_SHIFT_WORKLOAD_STATE - 32);
+
+	if (query == MARS_WORKLOAD_QUERY_IS_INITIALIZED)
+		return state;
+	if (query == MARS_WORKLOAD_QUERY_IS_SIGNAL_SET)
+		return bits & (MARS_WORKLOAD_SIGNAL_ON << (MARS_BITS_SHIFT_WORKLOAD_SIGNAL - 32));
+
+	/* ready, waiting, running and finished query the state bits in the same order */
+	if ((unsigned int)(query - MARS_WORKLOAD_QUERY_IS_READY) >
+	    MARS_WORKLOAD_QUERY_IS_FINISHED - MARS_WORKLOAD_QUERY_IS_READY)
+		return 0;
+
+	return state & (MARS_WORKLOAD_STATE_READY << (query - MARS_WORKLOAD_QUERY_IS_READY));
 }
 
 static uint64_t set_wait_id_bits(uint64_t bits, uint64_t id)
@@ -403,18 +380,22 @@ static uint64_t set_signal_bits(uint64_t bits, uint64_t signal)
 {
 	MARS_BITS_SET(&bits, WORKLOAD_SIGNAL, signal);
 
-	/* update queue header bits access in case kernel is idle */
-	update_header_bits(MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS, 0);
-
 	return bits;
 }
 
 static int workload_signal_set(uint16_t id)
 {
-	return change_bits(id,
-			   check_state_bits_not, MARS_WORKLOAD_STATE_NONE,
-			   set_signal_bits, MARS_WORKLOAD_SIGNAL_ON,
-			   NULL);
+	int ret = change_bits(id,
+			      check_state_bits_not, MARS_WORKLOAD_STATE_NONE,
+			      set_signal_bits, MARS_WORKLOAD_SIGNAL_ON,
+			      NULL);
+
+	/* wake idle kernels to look for the signalled workload only now, with the signal stored and
+	 * its block let go: woken before, one could read the block as it was, and sleep again */
+	if (ret == MARS_SUCCESS)
+		update_header_bits(MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS, 0);
+
+	return ret;
 }
 
 static int workload_signal_reset(void)
@@ -537,6 +518,10 @@ static int workload_unschedule_end(uint16_t id)
 	if (ret != MARS_SUCCESS)
 		return ret;
 
+	/* a workload may wait for this one: wake idle kernels to look again,
+	 * as the header bits may not have changed */
+	update_header_bits(MARS_KERNEL_UPDATE_HEADER_BITS_ACCESS, 0);
+
 	/* calculate block/index from id */
 	block = id / MARS_WORKLOAD_PER_BLOCK;
 	index = id % MARS_WORKLOAD_PER_BLOCK;
@@ -550,15 +535,44 @@ static int workload_unschedule_end(uint16_t id)
 	return MARS_SUCCESS;
 }
 
-static void host_signal_send(uint64_t watch_point_ea)
+/* lv2's answer to an event the host's event queue has no room for (CELL_EBUSY) */
+#define MARS_KERNEL_EVENT_BUSY		0x8001000A
+
+/* the time to let the host's handler thread drain its queue before sending again: about 10 us in
+ * decrementer ticks (79.8 MHz) */
+#define MARS_KERNEL_EVENT_RETRY_TICKS	800
+
+static void __attribute__((optimize("no-unroll-loops", "no-modulo-sched")))
+host_signal_send(uint64_t watch_point_ea)
 {
-	spu_thread_send_event(MARS_KERNEL_SPU_EVENT_PORT, (uint32_t)(watch_point_ea >> 32), (watch_point_ea & 0xffffffff));
+	/* spu_thread_send_event, inline: the kernel's inbound mailbox is never used, so it needs no
+	 * check that it is empty */
+	uint32_t event = (MARS_KERNEL_SPU_EVENT_PORT << EVENT_PORT_SHIFT) |
+			 ((uint32_t)(watch_point_ea >> 32) & EVENT_DATA0_MASK);
+
+	/* the host's event queue fills up when its handler thread falls behind; an event it turned
+	 * away would leave a host thread waiting for good, so send it again until it is taken */
+	for (;;) {
+		uint32_t start;
+
+		spu_writech(SPU_WrOutMbox, (uint32_t)watch_point_ea);
+		spu_writech(SPU_WrOutIntrMbox, event);
+		if (spu_readch(SPU_RdInMbox) != MARS_KERNEL_EVENT_BUSY)
+			return;
+
+		/* the decrementer counts down */
+		start = spu_read_decrementer();
+		while (start - spu_read_decrementer() <
+		       MARS_KERNEL_EVENT_RETRY_TICKS)
+			;
+	}
 }
 
 static int host_callback_queue_push(void)
 {
 	uint64_t queue_ea = kernel_params.callback_queue_ea;
-	struct mars_callback_queue *queue = &kernel_buffer.callback_queue;
+	/* not kernel_buffer, which mutex_unlock_put reads the lock into */
+	struct mars_callback_queue *queue = (struct mars_callback_queue *)&queue_block;
 
 	/* lock the queue */
 	mutex_lock_get(queue_ea, (struct mars_mutex *)queue);
@@ -672,6 +686,120 @@ void __workload_exit(uint8_t state)
 	workload_state = state;
 }
 
+/*
+ * Whether a waiting workload, with these bits in blk (block number block), can run again:
+ * 1 when the workload it waits for has finished, 2 when it waits for a signal and has one,
+ * 0 when it still has to wait.
+ */
+static int wait_is_over(int block, const struct mars_workload_queue_block *blk, uint64_t bits)
+{
+	uint16_t wait_id = MARS_BITS_GET(&bits, WORKLOAD_WAIT_ID);
+
+	/* waiting for workload to finish so check its state */
+	if (wait_id != MARS_WORKLOAD_ID_NONE) {
+		const struct mars_workload_queue_block *wait_block = blk;
+		int bl = wait_id / MARS_WORKLOAD_PER_BLOCK;
+		int id = wait_id % MARS_WORKLOAD_PER_BLOCK;
+
+		/* the workload is in another block, so fetch that one */
+		if (block != bl) {
+			wait_block = &kernel_buffer.workload_queue_block;
+			atomic_get(&kernel_buffer.workload_queue_block, get_block_ea(bl));
+		}
+
+		return (MARS_BITS_GET(&wait_block->bits[id], WORKLOAD_STATE) &
+			MARS_WORKLOAD_STATE_FINISHED) ? 1 : 0;
+	}
+
+	/* waiting for signal so check signal bit */
+	return (MARS_BITS_GET(&bits, WORKLOAD_SIGNAL) &
+		MARS_WORKLOAD_SIGNAL_ON) ? 2 : 0;
+}
+
+/*
+ * Read the block at block_ea into queue_block, once no one holds it or waits to: what a holder
+ * changes is written back only as it lets go, so a kernel that looked at it before would see it
+ * as it was. A kernel woken with the others would otherwise queue up behind them all for the
+ * one workload one of them takes; this one sleeps until the block changes, and takes no ticket.
+ * With nowait it returns -1 for a busy block instead of sleeping, 0 once it read a free one.
+ */
+static inline int __attribute__((always_inline))
+get_free_block(uint64_t block_ea, int nowait)
+{
+	spu_write_event_mask(MFC_LLR_LOST_EVENT);
+
+	for (;;) {
+		uint32_t status;
+
+		/* drop an event left from before: one after the read below means the block changed */
+		spu_write_event_ack(MFC_LLR_LOST_EVENT);
+
+		atomic_get(&queue_block, block_ea);
+
+		status = (uint32_t)(queue_block.bits[0] >> 32);
+		if ((status >> 24) != MARS_MUTEX_LOCKED &&
+		    ((status >> 8) & 0xff) == (status & 0xff))
+			break;
+
+		if (nowait)
+			return -1;
+
+		/* wait until the block is changed */
+		spu_read_event_status();
+	}
+
+	spu_write_event_ack(MFC_LLR_LOST_EVENT);
+
+	return 0;
+}
+
+/*
+ * Lock the block at block_ea into queue_block at once, if no one holds it or waits for it: 0 if
+ * it did, -1 if not. With queue it locks only a block the host holds with no one waiting for
+ * it, by queuing for it, and -1 for any other: a free one is better looked at first. The
+ * kernels woken together all find the same in a block; of them one takes it, and the others
+ * look again later, rather than queue up for it one after another to find nothing left to do.
+ * The lock is the mutex's own, released with mutex_unlock_put.
+ */
+typedef uint32_t kernel_mutex_word __attribute__((may_alias));
+
+static int __attribute__((noinline)) block_try_lock(uint64_t block_ea, int queue)
+{
+	kernel_mutex_word *status = (kernel_mutex_word *)&queue_block;
+	uint32_t bits;
+
+	mfc_getllar(&queue_block, block_ea, 0, 0);
+	mfc_read_atomic_status();
+
+	/* the status as one word: lock, pad, current_id, next_id */
+	bits = *status;
+	if (((bits >> 8) & 0xff) != (bits & 0xff))
+		return -1;
+	if (queue)
+		return (bits >> 16) == ((MARS_MUTEX_LOCKED << 8) | MARS_MUTEX_HOLDER_HOST) ?
+		       mutex_lock_get(block_ea, (struct mars_mutex *)&queue_block) : -1;
+	if ((bits >> 24) == MARS_MUTEX_LOCKED)
+		return -1;
+
+	/* lock it as a kernel, and take the next id, whose turn it is: both ids move past it, the
+	 * carry of one that wraps undone */
+	*status = (bits + ((MARS_MUTEX_LOCKED << 24) | 0x0101) -
+		   ((bits & 0xff) == 0xff ? 0x10100 : 0)) | (MARS_MUTEX_HOLDER_KERNEL << 16);
+	spu_dsync();
+
+	mfc_putllc(&queue_block, block_ea, 0, 0);
+	return (mfc_read_atomic_status() & MFC_PUTLLC_STATUS) ? -1 : 0;
+}
+
+/*
+ * ready: reserve the workload in block to run next; if block has none, clear its ready bit.
+ * !ready: make ready the waiting workloads in block whose wait is over.
+ * Returns the index of a workload it reserved or made ready, -1 if none; with ready
+ * MARS_KERNEL_SEARCH_READY_NOWAIT, -2 for a block busy or taken by another kernel first, without
+ * waiting for it. A waiting workload another kernel took the block for first counts as made
+ * ready, for a look again. With MARS_KERNEL_SEARCH_READY it queues for a block the host holds
+ * with no one waiting for it, else waits until the block is free and looks.
+ */
 static int search_block(int block, int ready)
 {
 	int i;
@@ -680,16 +808,59 @@ static int search_block(int block, int ready)
 	uint16_t max_counter = 0;
 	uint64_t block_ea = get_block_ea(block);
 
-	/* lock the queue block */
-	mutex_lock_get(block_ea, (struct mars_mutex *)&queue_block);
+	/* waiting for a busy block with a ready workload: queue for it if the host holds it and no
+	 * one else waits yet, so as to come in right after the host while it schedules; else wait
+	 * until it is free and look, which finds the workload taken after another kernel's turn,
+	 * without locking, and reads the block only as it changes */
+	if (ready == MARS_KERNEL_SEARCH_READY && !block_try_lock(block_ea, 1))
+		goto locked;
 
+	/* look without the lock first, as locking writes the block back and so disturbs every other
+	 * kernel that reads it */
+	if (get_free_block(block_ea, ready == MARS_KERNEL_SEARCH_READY_NOWAIT))
+		return -2;
+
+	if (ready) {
+		for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++)
+			if (MARS_BITS_GET(&queue_block.bits[i], WORKLOAD_STATE) &
+			    MARS_WORKLOAD_STATE_READY)
+				break;
+
+		/* none ready: the ready bit is stale, and needs the lock to clear, unless another
+		 * kernel cleared it already */
+		if (i == MARS_WORKLOAD_PER_BLOCK) {
+			atomic_get(&kernel_buffer.workload_queue_header,
+				   kernel_params.workload_queue_ea);
+			if (!MARS_BITS_GET(&kernel_buffer.workload_queue_header.bits[block],
+					   BLOCK_READY))
+				return -1;
+		}
+	} else {
+		/* most passes find no wait over */
+		for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++) {
+			uint64_t bits = queue_block.bits[i];
+
+			if ((MARS_BITS_GET(&bits, WORKLOAD_STATE) &
+			     MARS_WORKLOAD_STATE_WAITING) &&
+			    wait_is_over(block, &queue_block, bits))
+				break;
+		}
+
+		if (i == MARS_WORKLOAD_PER_BLOCK)
+			return -1;
+	}
+
+	/* lock the queue block unless another kernel took it first, which gives 0 for a wait over,
+	 * -1 after waiting for a busy block and -2 for one passed over */
+	if (block_try_lock(block_ea, 0))
+		return -ready;
+
+locked:
 	/* search through all workloads in block */
 	for (i = 1; i < MARS_WORKLOAD_PER_BLOCK; i++) {
 		uint64_t *bits   = &queue_block.bits[i];
 		uint8_t state    = MARS_BITS_GET(bits, WORKLOAD_STATE);
 		uint8_t priority = MARS_BITS_GET(bits, WORKLOAD_PRIORITY);
-		uint8_t signal   = MARS_BITS_GET(bits, WORKLOAD_SIGNAL);
-		uint16_t wait_id = MARS_BITS_GET(bits, WORKLOAD_WAIT_ID);
 		uint16_t counter = MARS_BITS_GET(bits, WORKLOAD_COUNTER);
 
 		/* found workload in ready state */
@@ -708,48 +879,17 @@ static int search_block(int block, int ready)
 					      counter + 1);
 		/* found workload in waiting state */
 		} else if (!ready && (state & MARS_WORKLOAD_STATE_WAITING)) {
-			/* waiting for workload to finish so check status */
-			if (wait_id != MARS_WORKLOAD_ID_NONE) {
-				struct mars_workload_queue_block *wait_block;
-				uint8_t wait_state;
+			int over = wait_is_over(block, &queue_block, *bits);
 
-				int bl = wait_id / MARS_WORKLOAD_PER_BLOCK;
-				int id = wait_id % MARS_WORKLOAD_PER_BLOCK;
-
-				/* check if workload id is in the same block */
-				if (block != bl) {
-					/* set pointer to check buffer block */
-					wait_block =
-					    &kernel_buffer.workload_queue_block;
-
-					/* fetch the necessary block */
-					dma_get(wait_block, get_block_ea(bl),
-						MARS_WORKLOAD_QUEUE_BLOCK_SIZE,
-						MARS_KERNEL_DMA_TAG);
-					dma_wait(MARS_KERNEL_DMA_TAG);
-				} else {
-					/* set pointer to check current block */
-					wait_block = &queue_block;
-				}
-
-				/* get state of workload its waiting for */
-				wait_state =
-					MARS_BITS_GET(&wait_block->bits[id],
-						      WORKLOAD_STATE);
-
-				/* check if workload is finished and reset */
-				if (wait_state & MARS_WORKLOAD_STATE_FINISHED) {
-					MARS_BITS_SET(bits, WORKLOAD_WAIT_ID,
-						MARS_WORKLOAD_ID_NONE);
-					MARS_BITS_SET(bits, WORKLOAD_STATE,
-						MARS_WORKLOAD_STATE_READY);
-
-					index = i;
-				}
-			/* waiting for signal so check signal bit and reset */
-			} else if (signal & MARS_WORKLOAD_SIGNAL_ON) {
+			/* wait is over so reset what it waited for */
+			if (over == 1)
+				MARS_BITS_SET(bits, WORKLOAD_WAIT_ID,
+					      MARS_WORKLOAD_ID_NONE);
+			else if (over == 2)
 				MARS_BITS_SET(bits, WORKLOAD_SIGNAL,
 					      MARS_WORKLOAD_SIGNAL_OFF);
+
+			if (over) {
 				MARS_BITS_SET(bits, WORKLOAD_STATE,
 					      MARS_WORKLOAD_STATE_READY);
 
@@ -759,40 +899,35 @@ static int search_block(int block, int ready)
 	}
 
 	/* index is set so reserve the runnable workload */
-	if (index >= 0) {
-		if (ready) {
-			/* update the current state of the workload */
-			MARS_BITS_SET(&queue_block.bits[index],
-				      WORKLOAD_STATE,
-				      MARS_WORKLOAD_STATE_RUNNING);
+	if (index >= 0 && ready) {
+		/* update the current state of the workload */
+		MARS_BITS_SET(&queue_block.bits[index],
+			      WORKLOAD_STATE,
+			      MARS_WORKLOAD_STATE_RUNNING);
 
-			/* reset the counter for reserved workload */
-			MARS_BITS_SET(&queue_block.bits[index],
-				      WORKLOAD_COUNTER,
-				      MARS_WORKLOAD_COUNTER_MIN);
+		/* reset the counter for reserved workload */
+		MARS_BITS_SET(&queue_block.bits[index],
+			      WORKLOAD_COUNTER,
+			      MARS_WORKLOAD_COUNTER_MIN);
 
-			/* check if kernel ran this workload most recently */
-			workload_is_cached =
-				(workload_id ==
-				 MARS_WORKLOAD_PER_BLOCK * block + index) &&
-				(kernel_params.kernel_id ==
-				 MARS_BITS_GET(&queue_block.bits[index],
-					       WORKLOAD_KERNEL_ID));
+		/* check if kernel ran this workload most recently */
+		workload_is_cached =
+			(workload_id ==
+			 MARS_WORKLOAD_PER_BLOCK * block + index) &&
+			(kernel_params.kernel_id ==
+			 MARS_BITS_GET(&queue_block.bits[index],
+				       WORKLOAD_KERNEL_ID));
 
-			/* set the kernel id of this kernel into block bits */
-			MARS_BITS_SET(&queue_block.bits[index],
-				      WORKLOAD_KERNEL_ID,
-				      kernel_params.kernel_id);
-
-			/* reset block counter */
-			update_header_bits(
-				MARS_KERNEL_UPDATE_HEADER_BITS_COUNTER_RESET,
-				block);
-		}
-
-		/* update queue header bits */
-		update_header_bits(MARS_KERNEL_UPDATE_HEADER_BITS_STATE, block);
+		/* set the kernel id of this kernel into block bits */
+		MARS_BITS_SET(&queue_block.bits[index],
+			      WORKLOAD_KERNEL_ID,
+			      kernel_params.kernel_id);
 	}
+
+	/* update queue header bits */
+	update_header_bits(index >= 0 && ready ?
+			   MARS_KERNEL_UPDATE_HEADER_BITS_RESERVE :
+			   MARS_KERNEL_UPDATE_HEADER_BITS_STATE, block);
 
 	/* unlock the queue block */
 	mutex_unlock_put(block_ea, (struct mars_mutex *)&queue_block);
@@ -801,6 +936,7 @@ static int search_block(int block, int ready)
 	return index;
 }
 
+/* Called after the workload's finished state is stored, with its block unlocked */
 static void notify_host_bits(uint64_t block_ea, int index)
 {
 	uint64_t bits_ea =
@@ -808,17 +944,51 @@ static void notify_host_bits(uint64_t block_ea, int index)
 		offsetof(struct mars_workload_queue_block, bits) +
 		sizeof(uint64_t) * index;
 
+	/* signalling the host waits for lv2, so do it only if a host thread waits for a workload.
+	 * A host thread counts itself in the queue header before it reads the workload's state;
+	 * this reads the count after the state was stored, so one of the two sees the other. */
+	atomic_get(&kernel_buffer.workload_queue_header,
+		   kernel_params.workload_queue_ea);
+	if (!(kernel_buffer.workload_queue_header.flag &
+	      MARS_WORKLOAD_QUEUE_FLAG_HOST_WAIT_MASK))
+		return;
+
 	host_signal_send(bits_ea);
 }
+
+/*
+ * The number of blocks to scan in the queue header: up to the end of the last quadword with a
+ * block bit set, as the host fills blocks from the first. A scan of all 50 would branch on every
+ * one. The header is 8 quadwords of 8 halfwords, the block bits the last 50: quadword 1 holds
+ * blocks 0 and 1, so these are always scanned, and quadword n ends with block 8n - 7.
+ */
+static inline int __attribute__((always_inline))
+header_blocks(void)
+{
+	const vec_uint4 *qw = (const vec_uint4 *)&queue_header;
+	vec_uint4 used = spu_splats((unsigned int)((MARS_BITS_MASK_BLOCK_READY |
+						    MARS_BITS_MASK_BLOCK_WAITING) * 0x10001));
+	int n = MARS_WORKLOAD_QUEUE_HEADER_SIZE / 16;
+
+	/* the block bits of the 8 halfwords of a quadword, or'ed together */
+	while (--n > 1 && !spu_extract(spu_orx(spu_and(qw[n], used)), 0))
+		;
+
+	return n * 8 - 6;
+}
+
+/* the block the next search for a ready block starts at */
+static int first_block;
 
 static int workload_reserve(void)
 {	
 	int i;
-	int block = -1;
+	int block;
+	int limit;
+	int busy = -1;
 	int index;
 	int retry = 0;
 	uint8_t max_block_priority = 0;
-	uint16_t max_block_counter = 0;
 
 	/* get the workload queue header */
 	dma_get(&queue_header, kernel_params.workload_queue_ea,
@@ -829,42 +999,69 @@ static int workload_reserve(void)
 	if (queue_header.flag & MARS_WORKLOAD_QUEUE_FLAG_EXIT)
 		return MARS_KERNEL_STATUS_EXIT;
 
-	/* search workload queue header for highest priority ready block that
-	 * has waited the longest in ready state */
-	for (i = 0; i < MARS_WORKLOAD_NUM_BLOCKS; i++) {
+	/* search workload queue header for the highest priority ready block; of
+	 * equal ones take the first from first_block on, which moves past each
+	 * block served, so this kernel serves them in turn */
+scan:
+	/* the blocks in use: first_block may be past them after blocks were freed */
+	block = -1;
+	limit = header_blocks();
+	i = first_block = first_block < limit ? first_block : 0;
+	do {
 		uint16_t *bits = &queue_header.bits[i];
 		uint8_t block_ready    = MARS_BITS_GET(bits, BLOCK_READY);
 		uint8_t block_waiting  = MARS_BITS_GET(bits, BLOCK_WAITING);
 		uint8_t block_priority = MARS_BITS_GET(bits, BLOCK_PRIORITY);
-		uint16_t block_counter = MARS_BITS_GET(bits, BLOCK_COUNTER);
 
 		/* block is ready so check scheduling conditions */
-		if (block_ready) {
-			if (block < 0 || block_priority > max_block_priority ||
-			    (block_priority == max_block_priority &&
-			     block_counter > max_block_counter)) {
-				block = i;
-				max_block_priority = block_priority;
-				max_block_counter = block_counter;
-			}
-
-			/* increment block counter */
-			update_header_bits(
-				MARS_KERNEL_UPDATE_HEADER_BITS_COUNTER, i);
+		if (block_ready &&
+		    (block < 0 || block_priority > max_block_priority)) {
+			block = i;
+			max_block_priority = block_priority;
 		}
 
 		/* block is waiting so check block */
 		if (block_waiting)
-			retry |= (search_block(i, 0) >= 0);
-	}
+			retry |= (search_block(i, MARS_KERNEL_SEARCH_WAITING) >= 0);
 
-	/* no runnable workload found */
-	if (block < 0)
+		if (++i == limit)
+			i = 0;
+	} while (i != first_block);
+
+	if (block < 0) {
+		/* every ready block was busy or had none: queue for the first busy one if the host
+		 * holds it and no one else waits for it, else wait until it is free */
+		if (busy >= 0) {
+			block = busy;
+			index = search_block(block, MARS_KERNEL_SEARCH_READY);
+			goto found;
+		}
+
+		/* no runnable workload found */
 		return retry ?
 			MARS_KERNEL_STATUS_RETRY : MARS_KERNEL_STATUS_IDLE;
+	}
 
-	/* search block for workload index to run */
-	index = search_block(block, 1);
+	/* search block for workload index to run, passing over it if it is busy: another kernel is
+	 * likely taking the workload in it, while another block may have one free to take */
+	index = search_block(block, MARS_KERNEL_SEARCH_READY_NOWAIT);
+	if (index < 0) {
+		if (index < -1 && busy < 0)
+			busy = block;
+
+		/* scan the other ready blocks; the header is changed here, so idle_wait must not
+		 * compare it: retry */
+		MARS_BITS_SET(&queue_header.bits[block], BLOCK_READY,
+			      MARS_WORKLOAD_BLOCK_READY_OFF);
+		max_block_priority = 0;
+		retry = 1;
+		goto scan;
+	}
+
+found:
+	/* start the next search past the block tried last, whether it gave a workload or not */
+	first_block = block + 1 < MARS_WORKLOAD_NUM_BLOCKS ? block + 1 : 0;
+
 	if (index < 0)
 		return MARS_KERNEL_STATUS_RETRY;
 
@@ -926,8 +1123,8 @@ static void workload_module_load(void)
 	__vector unsigned char *bss_ptr, *bss_end;
 
 	workload_module_is_cached =
-		!(kernel_memcmp(&cached_workload_module, workload_module,
-				MARS_WORKLOAD_MODULE_SIZE));
+		kernel_memeq(&cached_workload_module, workload_module,
+			     MARS_WORKLOAD_MODULE_SIZE);
 
 	/* only reload the readonly text segment if different from cached */
 	if (!workload_module_is_cached) {
@@ -971,19 +1168,22 @@ static void idle_wait(void)
 	/* set event mask for the lost event */
 	spu_write_event_mask(MFC_LLR_LOST_EVENT);
 
+	/* drop an event left by an earlier reservation (atomic_get leaves one): a change made since
+	 * the queue header was last read is caught by the compare below instead */
+	spu_write_event_ack(MFC_LLR_LOST_EVENT);
+
 	/* get current atomic state of queue header */
 	mfc_getllar(cur_queue_header, kernel_params.workload_queue_ea, 0, 0);
 	mfc_read_atomic_status();
 
 	/* check if queue header has been modified since we last fetched it */
-	if (!kernel_memcmp(&queue_header, cur_queue_header,
-			   MARS_WORKLOAD_QUEUE_HEADER_SIZE)) {
+	if (kernel_memeq(&queue_header, cur_queue_header,
+			 MARS_WORKLOAD_QUEUE_HEADER_SIZE)) {
 		/* wait until queue header is modified */
 		spu_read_event_status();
-		spu_write_event_ack(MFC_LLR_LOST_EVENT);
 	}
 
-	/* clear any remnant lost event */
+	/* clear the lost event */
 	spu_write_event_ack(MFC_LLR_LOST_EVENT);
 }
 

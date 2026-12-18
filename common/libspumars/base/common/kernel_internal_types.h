@@ -16,6 +16,12 @@
 #define MARS_KERNEL_DMA_TAG							31
 #define MARS_KERNEL_SPU_EVENT_PORT					63
 
+/* who holds a mutex, in the pad byte of its status: the kernel queues for a ready block only
+ * behind the host, which holds one long while it schedules; behind another kernel it finds the
+ * workload taken by its turn */
+#define MARS_MUTEX_HOLDER_HOST						0x0
+#define MARS_MUTEX_HOLDER_KERNEL					0x1
+
 #define MARS_KERNEL_PARAMS_SIZE						128
 #define MARS_KERNEL_PARAMS_ALIGN					128
 
@@ -78,6 +84,7 @@ struct mars_kernel_params {
 
 /* mars kernel buffer */
 union mars_kernel_buffer {
+	struct mars_mutex mutex;
 	struct mars_callback_queue callback_queue;
 	struct mars_workload_queue_header workload_queue_header;
 	struct mars_workload_queue_block workload_queue_block;

@@ -202,6 +202,17 @@ int mars_ea_cond_wait(uint64_t watch_point_ea,
 		      int (*test_cond)(uint32_t , void *),
 		      void *test_cond_param);
 
+/*
+ * mars_ea_cond_wait in two steps: mars_ea_cond_spin watches the value for a short time and returns
+ * <0 if test_cond still fails, mars_ea_cond_sleep sleeps until a signal makes test_cond pass.
+ */
+int mars_ea_cond_spin(uint64_t watch_point_ea,
+		      int (*test_cond)(uint32_t , void *),
+		      void *test_cond_param);
+int mars_ea_cond_sleep(uint64_t watch_point_ea,
+		       int (*test_cond)(uint32_t , void *),
+		       void *test_cond_param);
+
 int mars_ea_cond_signal(uint64_t watch_point_ea, int broadcast);
 
 #ifdef MARS_ENABLE_DISCRETE_SHARED_MEMORY

@@ -43,11 +43,12 @@ int mars_task_queue_clear(uint64_t queue_ea)
 
 	mars_mutex_lock_get(queue_ea, (struct mars_mutex *)&queue);
 
-	/* whether signal the waiting host */
+	/* whether signal the waiting host: only one asleep needs it */
 	signal_host =
 		(queue.count == queue.depth &&
 		 queue.direction != MARS_TASK_QUEUE_MPU_TO_HOST &&
-		 queue.direction != MARS_TASK_QUEUE_MPU_TO_MPU);
+		 queue.direction != MARS_TASK_QUEUE_MPU_TO_MPU &&
+		 queue.host_wait_count);
 
 	/* signal all waiting tasks that queue is ready for push */
 	for (i = 0; i < queue.push_wait_count; i++)
@@ -75,11 +76,12 @@ static int push_update(void)
 {
 	int signal_host;
 
-	/* whether signal the waiting host */
+	/* whether signal the waiting host: only one asleep needs it */
 	signal_host =
 		(queue.count == 0 &&
 		 queue.direction != MARS_TASK_QUEUE_HOST_TO_MPU &&
-		 queue.direction != MARS_TASK_QUEUE_MPU_TO_MPU);
+		 queue.direction != MARS_TASK_QUEUE_MPU_TO_MPU &&
+		 queue.host_wait_count);
 
 	/* signal waiting task that queue is ready for pop */
 	if (queue.pop_wait_count) {
@@ -247,11 +249,12 @@ static int pop_update(void)
 {
 	int signal_host;
 
-	/* whether signal the waiting host */
+	/* whether signal the waiting host: only one asleep needs it */
 	signal_host =
 		(queue.count == queue.depth &&
 		 queue.direction != MARS_TASK_QUEUE_MPU_TO_HOST &&
-		 queue.direction != MARS_TASK_QUEUE_MPU_TO_MPU);
+		 queue.direction != MARS_TASK_QUEUE_MPU_TO_MPU &&
+		 queue.host_wait_count);
 
 	/* signal waiting task that queue is ready for push */
 	if (queue.push_wait_count) {

@@ -7,6 +7,9 @@
 #include <mars/error.h>
 #include <mars/mutex.h>
 
+#include "context_internal.h"
+#include "kernel_internal_types.h"
+
 union mars_mutex_header {
 	struct mars_mutex_status status;
 	uint32_t bits;
@@ -70,36 +73,39 @@ int mars_mutex_lock(uint64_t mutex_ea)
 	struct mars_mutex *mutex = mars_ea_to_ptr(mutex_ea);
 	union mars_mutex_header header;
 	uint8_t id;
-	int retry;
+	int spins = 0;
 
 	if (!mutex_ea)
 		return MARS_ERROR_NULL;
 
+	/* get my id: a failed stwcx only means the word changed meanwhile, so try again at once */
 	do {
 		header.bits = __lwarx(&mutex->status);
-
-		/* get my id */
 		id = header.status.next_id++;
-		if ((retry = !__stwcx(&mutex->status, header.bits)))
-			sysThreadYield(); //sched_yield();
-	} while (retry);
+	} while (!__stwcx(&mutex->status, header.bits));
 
-	do {
-		header.bits = __lwarx(&mutex->status);
-
+	while (1) {
+		/* wait until it is my turn and the mutex is released, watching with plain loads: a
+		 * reservation would take the line from the SPUs each time */
+		header.bits = *(volatile uint32_t *)&mutex->status;
 		if (header.status.lock == MARS_MUTEX_LOCKED ||
 		    header.status.current_id != id) {
-			/* wait until mutex is released */
-			sysThreadYield(); //sched_yield();
-			retry = 1;
+			mars_spin_wait(&spins);
+			continue;
 		}
-		else {
-			/* get lock */
-			header.status.lock = MARS_MUTEX_LOCKED;
-			header.status.current_id++;
-			retry = !__stwcx(&mutex->status, header.bits);
-		}
-	} while (retry);
+
+		/* get lock, again at once if the word changed meanwhile */
+		header.bits = __lwarx(&mutex->status);
+		if (header.status.lock == MARS_MUTEX_LOCKED ||
+		    header.status.current_id != id)
+			continue;
+
+		header.status.lock = MARS_MUTEX_LOCKED;
+		header.status.pad = MARS_MUTEX_HOLDER_HOST;
+		header.status.current_id++;
+		if (__stwcx(&mutex->status, header.bits))
+			break;
+	}
 
 	__isync();
 

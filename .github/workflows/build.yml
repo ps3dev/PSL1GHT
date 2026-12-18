@@ -70,18 +70,34 @@ jobs:
       run: |
         set -euo pipefail
         missing=0
+        # TARGETS := a b c # disabled d e
+        targets_of() { sed -n 's/^TARGETS[[:space:]]*:=\([^#]*\).*/\1/p' "$1"; }
         for category in samples/*/; do
           [ -f "${category}Makefile" ] || continue
-          # TARGETS := a b c # disabled d e
-          targets=$(sed -n 's/^TARGETS[[:space:]]*:=\([^#]*\).*/\1/p' "${category}Makefile")
-          for t in $targets; do
-            self="${category}${t}/${t}.self"
-            if [ -f "$self" ]; then
-              echo "ok      $self"
-            else
-              echo "MISSING $self"
-              missing=1
+          for t in $(targets_of "${category}Makefile"); do
+            dir="${category}${t}"
+            nested=$(targets_of "${dir}/Makefile" 2>/dev/null || true)
+            if [ -z "$nested" ]; then
+              self="${dir}/${t}.self"
+              if [ -f "$self" ]; then
+                echo "ok      $self"
+              else
+                echo "MISSING $self"
+                missing=1
+              fi
+              continue
             fi
+            # a group of samples, each in a folder of its own: they name
+            # their .self as they like, so look for one in each
+            for n in $nested; do
+              selfs=$(find "${dir}/${n}" -maxdepth 1 -name '*.self' ! -name '*.fake.self' 2>/dev/null || true)
+              if [ -n "$selfs" ]; then
+                echo "ok      $selfs"
+              else
+                echo "MISSING ${dir}/${n}/*.self"
+                missing=1
+              fi
+            done
           done
         done
         exit $missing
@@ -132,6 +148,7 @@ jobs:
         path: |
           psl1ght-samples.log
           samples/*/*/*.self
+          samples/*/*/*/*.self
           samples/*/*/*.elf
           samples/*/*/*.prx
           samples/*/*/*.sprx

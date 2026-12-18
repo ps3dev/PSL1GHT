@@ -89,9 +89,11 @@ int mars_task_event_flag_set(uint64_t event_flag_ea, uint32_t bits)
 
 	mars_mutex_unlock_put(event_flag_ea, (struct mars_mutex *)&event_flag);
 
-	/* signal the waiting host */
+	/* signal the waiting host: only one asleep needs it, and counts itself in the event flag
+	 * under its lock */
 	if (event_flag.direction != MARS_TASK_EVENT_FLAG_HOST_TO_MPU &&
-	    event_flag.direction != MARS_TASK_EVENT_FLAG_MPU_TO_MPU)
+	    event_flag.direction != MARS_TASK_EVENT_FLAG_MPU_TO_MPU &&
+	    event_flag.host_wait_count)
 		mars_task_module_signal_host(event_flag_ea +
 			offsetof(struct mars_task_event_flag, bits));
 
