@@ -34,6 +34,16 @@
 #define KEY(SUFFIX) appold_##SUFFIX
 #endif
 
+#ifdef SPRX
+/* make_sprx --game: a module for a game's process (one a game loads, or one
+   loaded into a game with PS3MAPI), signed like make_self signs a game: the
+   game auth ID, application capabilities, the section table.  Without it the
+   module is signed as a VSH module (the XMB's auth ID), which is what VSH
+   plugins need; PS3HEN hangs loading such a module into a game process (the
+   load never returns and the XMB waits for it). */
+static int game_module = 0;
+#endif
+
 u8 nubpadding_static[] = {
   0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x30,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -125,7 +135,7 @@ void init_Self_Ihdr(Self_Ihdr* hdr) {
   set_u32(&(hdr->i_apptype), 8);
 #else
 #ifdef SPRX
-  set_u64(&(hdr->i_authid), 0x1070000052000001LL);
+  set_u64(&(hdr->i_authid), game_module ? 0x1010000001000003LL : 0x1070000052000001LL);
 #else
   //set_u64(&(hdr->i_authid), 0x10700003FD000001LL);
   //set_u64(&(hdr->i_authid), 0x10700003FF000001LL);
@@ -388,13 +398,30 @@ int main(int argc, char* argv[]) {
   }
 #else
   if(argc < 3) {
+#ifdef SPRX
+    printf("usage: %s input.prx output.sprx [--pad] [--game]\n", argv[0]);
+    printf("  --pad   pad the output to header + ELF size (needed for VSH plugins)\n");
+    printf("  --game  sign for a game's process (game auth ID); default: a VSH module\n");
+#else
     printf("usage: %s input.elf output.self [--pad]\n", argv[0]);
     printf("  --pad  pad the output to header + ELF size (needed for VSH plugins)\n");
+#endif
     return 1;
   }
 #endif
-  for(i = 3; i < argc; i++)
+  for(i = 3; i < argc; i++) {
     if(!strcmp(argv[i], "--pad")) pad_to_elf_size = 1;
+#ifdef SPRX
+    if(!strcmp(argv[i], "--game")) game_module = 1;
+#endif
+  }
+#ifdef SPRX
+  if(game_module) {
+    /* the application capabilities, as make_self writes them */
+    nubpadding_static[0x27] = 0x3B;
+    nubpadding_static[0x2D] = 0x00;
+  }
+#endif
 
 // init randomness
   gmp_randinit_default(r_state);
@@ -539,10 +566,13 @@ int main(int argc, char* argv[]) {
     segment_ptr = segment_ptr->next_segment;
   }
   // 0x*** -- section table
-#ifndef SPRX
-  set_u64(&(output_extended_self_header.e_shoff), running_size);
-  add_file_section(input_elf_data+get_u64(&(input_elf_header->e_shoff)), get_u16(&(input_elf_header->e_shnum)) * sizeof(Elf64_Shdr));
+#ifdef SPRX
+  if(game_module)
 #endif
+  {
+    set_u64(&(output_extended_self_header.e_shoff), running_size);
+    add_file_section(input_elf_data+get_u64(&(input_elf_header->e_shoff)), get_u16(&(input_elf_header->e_shnum)) * sizeof(Elf64_Shdr));
+  }
   // ***DONE***
 
   printf("file built\n");
