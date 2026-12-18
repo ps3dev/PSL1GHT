@@ -6,7 +6,7 @@
 #   make clean
 #
 # Like libspumars it builds from the headers of this PSL1GHT tree, before PSL1GHT is installed,
-# and embeds its SPU program as C made with od, as bin2s is built only after common/.
+# and embeds its SPU program as C with bin2c (base_rules), as bin2s is built only after common/.
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------
@@ -75,13 +75,7 @@ $(OUTPUT).a: $(OFILES)
 
 # the mix job's ELF as a C array, with its size
 spumix_job.c: $(BASEDIR)/spu/spumix_job.bin
-	@echo generating ... $(notdir $@)
-	@echo '__attribute__((aligned(128))) const unsigned char spumix_job_elf[] = {' > $@.tmp
-	@od -v -A n -t x1 $< | \
-		sed -e '/^$$/d' -e 's/  */,0x/g' -e 's/^,//' -e 's/ *$$/,/' -e 's/,0x,$$//' >> $@.tmp
-	@echo '};' >> $@.tmp
-	@echo 'const unsigned int spumix_job_elf_size = sizeof(spumix_job_elf);' >> $@.tmp
-	@mv -f $@.tmp $@
+	$(call bin2c,spumix_job_elf)
 
 -include $(DEPENDS)
 
