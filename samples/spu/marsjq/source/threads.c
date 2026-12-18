@@ -68,10 +68,12 @@ static int thread_start(sys_ppu_thread_t *id, void (*entry)(void *), void *arg, 
 
 /*
  * 4 threads submit 256 jobs each to one queue of the smallest depth, each with a fence of its
- * own: they find it full again and again, and sleep for room side by side.
+ * own: they find it full again and again, and sleep for room side by side. Then the same in lists
+ * of SUBMITTER_LIST jobs, which take what room there is.
  */
 #define SUBMITTERS			4
 #define SUBMITTER_JOBS		256
+#define SUBMITTER_LIST		7
 
 struct submitter {
 	const struct mars_jq_id *jq;
@@ -82,29 +84,37 @@ struct submitter {
 	uint64_t fence;
 	int ret;				/* the first call that did not return MARS_SUCCESS, or 0 */
 	uint32_t submitted;
+	uint32_t list;			/* jobs a submit takes */
 };
 
 static void submitter_main(void *arg)
 {
 	struct submitter *s = arg;
-	uint32_t j;
+	const struct mars_job *list[SUBMITTER_LIST];
+	uint32_t j, n, k;
 	int ret;
 
-	for (j = 0; j < SUBMITTER_JOBS; j++) {
-		job_init(&s->jobs[j], s->in + j * JQTEST_WORDS, s->out + j * JQTEST_WORDS, s->ro, j);
-		ret = mars_jq_submit(s->jq, (struct mars_job *)&s->jobs[j], 0, s->fence, 0);
+	for (j = 0; j < SUBMITTER_JOBS; j += n) {
+		n = SUBMITTER_JOBS - j < s->list ? SUBMITTER_JOBS - j : s->list;
+		for (k = 0; k < n; k++) {
+			job_init(&s->jobs[j + k], s->in + (j + k) * JQTEST_WORDS,
+				 s->out + (j + k) * JQTEST_WORDS, s->ro, j + k);
+			list[k] = (const struct mars_job *)&s->jobs[j + k];
+		}
+		ret = n == 1 ? mars_jq_submit(s->jq, list[0], 0, s->fence, 0) :
+			mars_jq_submit_list(s->jq, list, n, 0, s->fence, 0);
 		if (ret != MARS_SUCCESS) {
 			s->ret = ret;
 			sysThreadExit(0);
 		}
-		s->submitted++;
+		s->submitted += n;
 	}
 	s->ret = mars_jq_fence_wait(s->fence);
 
 	sysThreadExit(0);
 }
 
-static void test_submitters(void)
+static void test_submitters(uint32_t list)
 {
 	struct mars_jq_params params = { MARS_JQ_DEPTH_MIN, 0, 0, 0, MARS_JQ_FLAG_NONE };
 	struct mars_jq_id jq;
@@ -126,6 +136,7 @@ static void test_submitters(void)
 		s[t].in = in;
 		s[t].out = words_alloc(SUBMITTER_JOBS);
 		s[t].ro = ro;
+		s[t].list = list;
 		memset(s[t].out, 0, SUBMITTER_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 		CHECK(mars_jq_fence_create(&s[t].fence));
 	}
@@ -136,7 +147,8 @@ static void test_submitters(void)
 	CHECK(mars_jq_destroy(&jq));
 
 	for (t = 0; t < SUBMITTERS; t++) {
-		snprintf(what, sizeof(what), "submitting thread %u of %u", t + 1, SUBMITTERS);
+		snprintf(what, sizeof(what), "submitting thread %u of %u%s", t + 1, SUBMITTERS,
+			 list > 1 ? ", in lists" : "");
 		if (s[t].ret != MARS_SUCCESS) {
 			printf("  FAIL %s: returned %d after %u submits\n", what, s[t].ret,
 			       s[t].submitted);
@@ -647,7 +659,8 @@ static void test_copies_held(void)
 
 void test_threads(void)
 {
-	test_submitters();
+	test_submitters(1);
+	test_submitters(SUBMITTER_LIST);
 	test_sleepers();
 	test_fence_timeout();
 	test_held_full(0);

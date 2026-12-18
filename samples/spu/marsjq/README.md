@@ -153,6 +153,12 @@ full; `MARS_JQ_SUBMIT_EXCLUSIVE` runs the job alone on its SPU, with the local s
 buffers and the DMA tags of other jobs; `MARS_JQ_SUBMIT_COPY` runs it from a copy of its
 descriptor.
 
+`mars_jq_submit_list` submits several jobs of one group on one fence: it checks every descriptor
+first and submits none when one is refused, then claims as many positions as the queue has room
+for in one update, counts them on the fence at once and wakes idle modules once. On the PS3,
+1024 jobs cost the host about 330 us as one list against 1100 to 1500 us one at a time. With
+`MARS_JQ_SUBMIT_TRY` a list goes in whole or not at all.
+
 ## Limits
 
 | What | Limit |
@@ -168,9 +174,9 @@ descriptor.
 | File | Tests |
 |---|---|
 | `source/main.c` | jobs fanned out over every SPU; barriers; invalidation; two programs in turn; a job that leaves room for one buffer slot only; what submit refuses; a full queue; exclusive jobs; a queue waiting at a barrier beside another; speed on one SPU with and without prefetch; how bursts of jobs spread over the SPUs |
-| `source/paths.c` | jobs computing in place; four inputs; read-only entries and their cache; a queue made where a destroyed one was; a stack of the job's own size; a queue on fewer SPUs than the context has; busy-waiting modules; more jobs of a group than its counters reach; jobs from copies of one descriptor written anew for each, and the copy sizes and descriptors refused |
+| `source/paths.c` | jobs computing in place; four inputs; read-only entries and their cache; a queue made where a destroyed one was; a stack of the job's own size; a queue on fewer SPUs than the context has; busy-waiting modules; more jobs of a group than its counters reach; jobs from copies of one descriptor written anew for each, and the copy sizes and descriptors refused; lists of jobs: refused ones leave nothing, longer than the queue, from copies, all or none with `MARS_JQ_SUBMIT_TRY`, a fence counting each job of a list, and the host's cost timed |
 | `source/reloc.c` | jobs whose text and initialized data hold addresses, of two programs in turn; programs that cannot be relocated; a program made 4 KB into the job's LS, and offsets refused; two programs in a queue's program area, with buffers after it, and the areas and jobs refused; programs a module keeps loaded: one made where a destroyed one was, two that overlap, five in turn; two programs in turn with and without an area, timed |
-| `source/threads.c` | several threads submitting to one queue and asleep on one fence; fence waits that give up; a module that leaves its SPU at a barrier holding a full take, of descriptors and of copies; copies a module holds off its SPU while other jobs go through every other copy; destroying a queue that still has jobs queued, or waiting at a barrier |
+| `source/threads.c` | several threads submitting to one queue, one job at a time and in lists, and asleep on one fence; fence waits that give up; a module that leaves its SPU at a barrier holding a full take, of descriptors and of copies; copies a module holds off its SPU while other jobs go through every other copy; destroying a queue that still has jobs queued, or waiting at a barrier |
 | `spu/source/job.c` | the job all of them run, in a mode each test picks |
 
 Lines starting with `..` report timings, not checks:

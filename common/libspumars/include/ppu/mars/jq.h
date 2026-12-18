@@ -83,6 +83,28 @@ int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 		   uint8_t group, uint64_t fence_ea, uint32_t flags);
 
 /**
+ * \brief <b>[host]</b> Submits count jobs of one group, counted on one fence, as
+ * mars_jq_submit() would one after the other.
+ *
+ * Every descriptor is checked first: when one is refused, none is submitted. The jobs take
+ * positions in the queue in their order, as many at a time as it has room for, and each run of
+ * them costs one update of the queue's tail and of the fence, and wakes idle modules once.
+ * Jobs submitted meanwhile by other threads may come between two runs. With MARS_JQ_SUBMIT_TRY
+ * all of them are submitted or none: MARS_ERROR_BUSY when the queue has no room for count
+ * jobs, MARS_ERROR_PARAMS when count is larger than its depth.
+ *
+ * \param[in] id		- the job queue
+ * \param[in] jobs		- count job descriptors, as for mars_jq_submit()
+ * \param[in] count		- jobs in jobs: 0 submits none
+ * \param[in] group		- the jobs' group, 0 to MARS_JQ_GROUPS - 1
+ * \param[in] fence_ea		- fence to count the jobs on, or 0
+ * \param[in] flags		- MARS_JQ_SUBMIT_*, for every job
+ * \return as mars_jq_submit()
+ */
+int mars_jq_submit_list(const struct mars_jq_id *id, const struct mars_job *const *jobs,
+			uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags);
+
+/**
  * \brief <b>[host]</b> Orders the jobs of the groups in group_mask.
  *
  * Jobs of those groups submitted after the barrier start only once all jobs of those groups

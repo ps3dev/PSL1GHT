@@ -360,67 +360,119 @@ static uint64_t copy_take(struct mars_jq *jq, const struct mars_job *job)
 	}
 }
 
-static int push_command(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
-			uint64_t job_ea, uint32_t job_size, uint64_t fence_ea, uint32_t flags)
+/*
+ * Claims up to count free positions from the tail at once, all count with MARS_JQ_SUBMIT_TRY.
+ * Returns how many, with *pos_ret the first, or 0 with *ret_ret set when it gave up.
+ */
+static uint32_t claim(struct mars_jq *jq, uint32_t count, uint32_t flags, uint32_t *pos_ret,
+		      int *ret_ret)
 {
-	int ret;
-	uint32_t pos, mask = jq->config.depth - 1;
+	uint32_t pos, n, mask = jq->config.depth - 1;
 	struct mars_jq_command *ring = mars_ea_to_ptr(jq->config.ring_ea);
-	struct mars_jq_command *command;
 
 	pos = __atomic_load_n(&jq->tail.tail, __ATOMIC_RELAXED);
 	for (;;) {
-		uint32_t seq;
-		int32_t diff;
+		int32_t diff = 0;
 
-		command = &ring[pos & mask];
-		seq = __atomic_load_n(&command->seq, __ATOMIC_ACQUIRE);
-		diff = (int32_t)(seq - pos);
+		/* the positions from the tail that are free: their seq is their position */
+		for (n = 0; n < count; n++) {
+			uint32_t seq = __atomic_load_n(&ring[(pos + n) & mask].seq, __ATOMIC_ACQUIRE);
 
-		if (diff == 0) {
-			/* free: claim it, or learn the tail another submitter moved it to */
-			if (__atomic_compare_exchange_n(&jq->tail.tail, &pos, pos + 1, 1,
-							__ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			diff = (int32_t)(seq - (pos + n));
+			if (diff)
 				break;
-		} else if (diff < 0) {
-			/* still holds the command of a lap before: the ring is full */
-			if (flags & MARS_JQ_SUBMIT_TRY)
-				return MARS_ERROR_BUSY;
+		}
 
-			ret = wait_room(jq, pos);
-			if (ret != MARS_SUCCESS)
-				return ret;
+		if (n == count || (n && !(flags & MARS_JQ_SUBMIT_TRY))) {
+			/* claim them, or learn the tail another submitter moved it to */
+			if (__atomic_compare_exchange_n(&jq->tail.tail, &pos, pos + n, 1,
+							__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+				*pos_ret = pos;
+				return n;
+			}
+		} else if (diff < 0) {
+			/*
+			 * The position after the free ones holds the command of a lap before: the
+			 * ring is full there. A submitter's position is never behind it, so count
+			 * positions from the tail do not fit.
+			 */
+			if (flags & MARS_JQ_SUBMIT_TRY) {
+				*ret_ret = MARS_ERROR_BUSY;
+				return 0;
+			}
+
+			*ret_ret = wait_room(jq, pos);
+			if (*ret_ret != MARS_SUCCESS)
+				return 0;
 
 			pos = __atomic_load_n(&jq->tail.tail, __ATOMIC_RELAXED);
 		} else {
-			/* another submitter claimed it meanwhile */
+			/* another submitter claimed a position meanwhile: pos is behind the tail */
 			pos = __atomic_load_n(&jq->tail.tail, __ATOMIC_RELAXED);
 		}
 	}
+}
 
-	/* the copy is written before the command is stored, which makes it the modules' */
-	if (command_flags & MARS_JQ_COMMAND_FLAG_COPY)
-		job_ea = copy_take(jq, mars_ea_to_ptr(job_ea));
+/*
+ * Stores count commands: the jobs of jobs, or one command of type without a job when jobs is
+ * NULL. They take positions in turn, as many at once as are free, so that the jobs of one call
+ * lie side by side in the ring as far as it has room, and each run of them is counted on the
+ * fence and wakes idle modules once.
+ */
+static int push_commands(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
+			 const struct mars_job *const *jobs, uint32_t count, uint64_t fence_ea,
+			 uint32_t flags)
+{
+	int ret = MARS_SUCCESS;
+	uint32_t pos, n, i, mask = jq->config.depth - 1;
+	struct mars_jq_command *ring = mars_ea_to_ptr(jq->config.ring_ea);
 
-	command->type = type;
-	command->flags = command_flags;
-	command->group = group;
-	command->job_ea = job_ea;
-	command->fence_ea = fence_ea;
-	command->job_size = job_size;
-	command->pad = 0;
+	while (count) {
+		n = claim(jq, count, flags, &pos, &ret);
+		if (!n)
+			return ret;
 
-	/* counted before a module can finish the job, so a wait for it never misses it */
-	if (fence_ea) {
-		struct mars_jq_fence *fence = mars_ea_to_ptr(fence_ea);
+		for (i = 0; i < n; i++) {
+			struct mars_jq_command *command = &ring[(pos + i) & mask];
+			uint64_t job_ea = 0;
+			uint32_t job_size = 0;
 
-		__atomic_add_fetch(&fence->submitted, 1, __ATOMIC_SEQ_CST);
+			if (jobs) {
+				job_ea = mars_ptr_to_ea(jobs[i]);
+				job_size = jobs[i]->header.size;
+
+				/* the copy is written before the command is stored, which makes it
+				 * the modules' */
+				if (command_flags & MARS_JQ_COMMAND_FLAG_COPY)
+					job_ea = copy_take(jq, jobs[i]);
+			}
+
+			command->type = type;
+			command->flags = command_flags;
+			command->group = group;
+			command->job_ea = job_ea;
+			command->fence_ea = fence_ea;
+			command->job_size = job_size;
+			command->pad = 0;
+		}
+
+		/* counted before a module can finish the jobs, so a wait for them never misses one */
+		if (fence_ea) {
+			struct mars_jq_fence *fence = mars_ea_to_ptr(fence_ea);
+
+			__atomic_add_fetch(&fence->submitted, n, __ATOMIC_SEQ_CST);
+		}
+
+		/* each command is complete before a module can see it */
+		for (i = 0; i < n; i++)
+			__atomic_store_n(&ring[(pos + i) & mask].seq, pos + i + 1, __ATOMIC_RELEASE);
+
+		wake_idle(jq);
+
+		if (jobs)
+			jobs += n;
+		count -= n;
 	}
-
-	/* the command is complete before a module can see it */
-	__atomic_store_n(&command->seq, pos + 1, __ATOMIC_RELEASE);
-
-	wake_idle(jq);
 
 	return MARS_SUCCESS;
 }
@@ -431,14 +483,14 @@ static int push_command(struct mars_jq *jq, uint8_t type, uint8_t command_flags,
  * for, and destroy frees nothing a submit still writes to.
  */
 static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
-		uint64_t job_ea, uint32_t job_size, uint64_t fence_ea, uint32_t flags)
+		const struct mars_job *const *jobs, uint32_t count, uint64_t fence_ea,
+		uint32_t flags)
 {
 	int ret = MARS_ERROR_STATE;
 
 	__atomic_add_fetch(&jq->tail.submitting, 1, __ATOMIC_SEQ_CST);
 	if (!__atomic_load_n(&jq->tail.closing, __ATOMIC_SEQ_CST))
-		ret = push_command(jq, type, command_flags, group, job_ea, job_size, fence_ea,
-				   flags);
+		ret = push_commands(jq, type, command_flags, group, jobs, count, fence_ea, flags);
 	__atomic_sub_fetch(&jq->tail.submitting, 1, __ATOMIC_SEQ_CST);
 
 	return ret;
@@ -503,12 +555,14 @@ static int job_check(const struct mars_job *job, uint32_t program_area)
 	return MARS_SUCCESS;
 }
 
-int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
-		   uint8_t group, uint64_t fence_ea, uint32_t flags)
+static int jobs_check(const struct mars_jq_id *id, const struct mars_job *const *jobs,
+		      uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags)
 {
+	const struct mars_jq_config *config;
+	uint32_t i;
 	int ret;
 
-	if (!id || !job)
+	if (!id || !jobs)
 		return MARS_ERROR_NULL;
 	if (!id->jq_ea)
 		return MARS_ERROR_PARAMS;
@@ -516,26 +570,68 @@ int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 		return MARS_ERROR_PARAMS;
 	if (flags & ~(MARS_JQ_SUBMIT_TRY | MARS_JQ_SUBMIT_EXCLUSIVE | MARS_JQ_SUBMIT_COPY))
 		return MARS_ERROR_PARAMS;
-	if ((uintptr_t)job & MARS_JOB_ALIGN_MASK)
-		return MARS_ERROR_ALIGN;
 	if (fence_ea & MARS_JQ_FENCE_ALIGN_MASK)
 		return MARS_ERROR_ALIGN;
 
-	ret = job_check(job, jq_get(id)->config.program_area);
-	if (ret != MARS_SUCCESS)
-		return ret;
+	config = &jq_get(id)->config;
+	if ((flags & MARS_JQ_SUBMIT_TRY) && count > config->depth)
+		return MARS_ERROR_PARAMS;
+	if ((flags & MARS_JQ_SUBMIT_COPY) && !config->copy_size)
+		return MARS_ERROR_PARAMS;
 
-	if (flags & MARS_JQ_SUBMIT_COPY) {
-		if (!jq_get(id)->config.copy_size)
-			return MARS_ERROR_PARAMS;
-		if (job->header.size > jq_get(id)->config.copy_size)
+	for (i = 0; i < count; i++) {
+		if (!jobs[i])
+			return MARS_ERROR_NULL;
+		if ((uintptr_t)jobs[i] & MARS_JOB_ALIGN_MASK)
+			return MARS_ERROR_ALIGN;
+
+		ret = job_check(jobs[i], config->program_area);
+		if (ret != MARS_SUCCESS)
+			return ret;
+
+		if ((flags & MARS_JQ_SUBMIT_COPY) && jobs[i]->header.size > config->copy_size)
 			return MARS_ERROR_LIMIT;
 	}
 
+	return MARS_SUCCESS;
+}
+
+static int jobs_push(const struct mars_jq_id *id, const struct mars_job *const *jobs,
+		     uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags)
+{
 	return push(jq_get(id), MARS_JQ_COMMAND_JOB,
 		    ((flags & MARS_JQ_SUBMIT_EXCLUSIVE) ? MARS_JQ_COMMAND_FLAG_EXCLUSIVE : 0) |
 		    ((flags & MARS_JQ_SUBMIT_COPY) ? MARS_JQ_COMMAND_FLAG_COPY : 0),
-		    group, mars_ptr_to_ea(job), job->header.size, fence_ea, flags);
+		    group, jobs, count, fence_ea, flags);
+}
+
+int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
+		   uint8_t group, uint64_t fence_ea, uint32_t flags)
+{
+	int ret;
+
+	if (!job)
+		return MARS_ERROR_NULL;
+
+	ret = jobs_check(id, &job, 1, group, fence_ea, flags);
+	if (ret != MARS_SUCCESS)
+		return ret;
+
+	return jobs_push(id, &job, 1, group, fence_ea, flags);
+}
+
+int mars_jq_submit_list(const struct mars_jq_id *id, const struct mars_job *const *jobs,
+			uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags)
+{
+	int ret;
+
+	ret = jobs_check(id, jobs, count, group, fence_ea, flags);
+	if (ret != MARS_SUCCESS)
+		return ret;
+	if (!count)
+		return MARS_SUCCESS;
+
+	return jobs_push(id, jobs, count, group, fence_ea, flags);
 }
 
 int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t flags)
@@ -549,7 +645,7 @@ int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t f
 	if (flags & ~MARS_JQ_SUBMIT_TRY)
 		return MARS_ERROR_PARAMS;
 
-	return push(jq_get(id), MARS_JQ_COMMAND_BARRIER, 0, group_mask, 0, 0, 0, flags);
+	return push(jq_get(id), MARS_JQ_COMMAND_BARRIER, 0, group_mask, NULL, 1, 0, flags);
 }
 
 int mars_jq_invalidate(const struct mars_jq_id *id, uint32_t flags)
@@ -561,5 +657,5 @@ int mars_jq_invalidate(const struct mars_jq_id *id, uint32_t flags)
 	if (flags & ~MARS_JQ_SUBMIT_TRY)
 		return MARS_ERROR_PARAMS;
 
-	return push(jq_get(id), MARS_JQ_COMMAND_INVALIDATE, 0, 0, 0, 0, 0, flags);
+	return push(jq_get(id), MARS_JQ_COMMAND_INVALIDATE, 0, 0, NULL, 1, 0, flags);
 }
