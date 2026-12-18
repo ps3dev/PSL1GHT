@@ -79,6 +79,11 @@ addresses in initialized data included. `spu_rules` has what that takes: compile
 `mars_job_program_create_at` makes the program to run further into the job's LS, at an offset
 that is a multiple of 128; `mars_job_program_create` makes it at 0.
 
+An existing PSL1GHT install has the `spu_rules` from before the job queue: `make install` does not
+replace it, `make install-ctrl` at the top of PSL1GHT does. With the old rules, which have other
+`JOB_CFLAGS` and `JOB_LDFLAGS` and no `%.job` rule, building a job fails with
+`creating run-time relocation for '...'`, which does not say why.
+
 ## Running jobs
 
 On the PPU, from `<mars/jq.h>`:
