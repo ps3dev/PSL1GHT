@@ -7,7 +7,9 @@
 
 #include <ppu-types.h>
 
-#define CPU_ALIGNMENT				PPU_ALIGNMENT
+/* default alignment of heap blocks: 16 so plain allocations suit vector
+   types and RSX data. Must be a power of two. */
+#define CPU_ALIGNMENT				16
 
 #define HEAP_BLOCK_PREV_USED		((uintptr_t) 1)
 #define HEAP_BLOCK_ALLOC_BONUS		(sizeof(uintptr_t))

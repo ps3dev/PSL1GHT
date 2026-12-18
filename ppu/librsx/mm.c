@@ -2,6 +2,7 @@
 
 #include <gcm_sys.h>
 #include <sys/heap.h>
+#include <rsx/mm.h>
 
 #define SAFE_AREA			4096
 
@@ -10,7 +11,7 @@ static gcmConfiguration __rsx_config;
 static heap_cntrl __rsx_heap;
 static u32 __rsxheap_initialized = 0;
 
-s64 rsxHeapInit()
+s32 rsxHeapInit()
 {
 	if(!__rsxheap_initialized) {
 		void *heapBuffer;
@@ -20,11 +21,12 @@ s64 rsxHeapInit()
 		
 		heapBuffer = __rsx_config.localAddress;
 		heapBufferSize = __rsx_config.localSize - SAFE_AREA;
-		heapInit(&__rsx_heap,heapBuffer,heapBufferSize);
+		if(heapInit(&__rsx_heap,heapBuffer,heapBufferSize)==0)
+			return -1;
 		__rsxheap_initialized = 1;
 	}
 
-	return 1;
+	return 0;
 }
 
 void* rsxMemalign(u32 alignment,u32 size)
