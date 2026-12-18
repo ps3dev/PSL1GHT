@@ -60,6 +60,9 @@ void test_queue_options(struct jqtest_ro *ro);
 /* the tests of threads.c: several threads on a queue or fence, and destroy with work left */
 void test_threads(void);
 
+/* the tests of tasks.c: jobs submitted from MARS tasks */
+void test_tasks(void);
+
 /* the tests of reloc.c: programs relocated to where they run, and ones that cannot be */
 void test_reloc(struct jqtest_ro *ro);
 

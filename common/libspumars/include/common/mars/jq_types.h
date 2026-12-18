@@ -62,7 +62,7 @@ struct mars_jq_params {
 	uint32_t copy_size;			/* bytes of the largest descriptor MARS_JQ_SUBMIT_COPY copies, a
 					   multiple of 16 up to MARS_JOB_SIZE_MAX: the queue keeps
 					   room for as many copies as it can have jobs. 0 for no
-					   copies */
+					   copies. A task's mars_task_jq_submit() always copies */
 };
 
 #ifdef __cplusplus

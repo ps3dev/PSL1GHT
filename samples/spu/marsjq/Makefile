@@ -36,7 +36,7 @@ LDFLAGS		=	$(MACHDEP) -Wl,-Map,$(notdir $@).map
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project
 #---------------------------------------------------------------------------------
-LIBS	:=	-lspumarsjq -lspumars -lrt -llv2 -lm
+LIBS	:=	-lspumarsjq -lspumarstask -lspumars -lrt -llv2 -lm
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
@@ -68,7 +68,7 @@ CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 sFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*))) \
-				job.bin
+				job.bin task.bin
 
 #---------------------------------------------------------------------------------
 # use CXX for linking C++ projects, CC for standard C
@@ -108,12 +108,15 @@ $(BUILD): bin
 #---------------------------------------------------------------------------------
 bin:
 	@$(MAKE) --no-print-directory -C spu
+	@$(MAKE) --no-print-directory -C task
 
 #---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
 	@$(MAKE) --no-print-directory -C spu clean
-	@rm -fr $(BUILD) $(OUTPUT).elf $(OUTPUT).self $(OUTPUT).fake.self $(DATA)/job.bin
+	@$(MAKE) --no-print-directory -C task clean
+	@rm -fr $(BUILD) $(OUTPUT).elf $(OUTPUT).self $(OUTPUT).fake.self $(DATA)/job.bin \
+		$(DATA)/task.bin
 
 #---------------------------------------------------------------------------------
 run:

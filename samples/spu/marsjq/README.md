@@ -159,6 +159,20 @@ for in one update, counts them on the fence at once and wakes idle modules once.
 1024 jobs cost the host about 330 us as one list against 1100 to 1500 us one at a time. With
 `MARS_JQ_SUBMIT_TRY` a list goes in whole or not at all.
 
+A MARS task submits jobs too, with `mars_task_jq_submit` from `<mars/task_jq.h>` in
+`libspumarstask`. It builds the descriptor in its own local storage, and the job runs from a copy
+of it, so the queue needs a `copy_size`. A task finding the queue full yields until there is room,
+unless it gives `MARS_JQ_SUBMIT_TRY`; its submits wake idle modules and count on fences the host
+waits for. `task/source/task.c` here is such a task:
+
+```c
+struct mars_jq_id id = { mars_context_ea, jq_ea };	/* passed in by the host */
+
+job.header.program_ea = program_ea;
+...
+ret = mars_task_jq_submit(&id, (const struct mars_job *)&job, 0, fence_ea, 0);
+```
+
 ## Limits
 
 | What | Limit |
@@ -177,7 +191,9 @@ for in one update, counts them on the fence at once and wakes idle modules once.
 | `source/paths.c` | jobs computing in place; four inputs; read-only entries and their cache; a queue made where a destroyed one was; a stack of the job's own size; a queue on fewer SPUs than the context has; busy-waiting modules; more jobs of a group than its counters reach; jobs from copies of one descriptor written anew for each, and the copy sizes and descriptors refused; lists of jobs: refused ones leave nothing, longer than the queue, from copies, all or none with `MARS_JQ_SUBMIT_TRY`, a fence counting each job of a list, and the host's cost timed |
 | `source/reloc.c` | jobs whose text and initialized data hold addresses, of two programs in turn; programs that cannot be relocated; a program made 4 KB into the job's LS, and offsets refused; two programs in a queue's program area, with buffers after it, and the areas and jobs refused; programs a module keeps loaded: one made where a destroyed one was, two that overlap, five in turn; two programs in turn with and without an area, timed |
 | `source/threads.c` | several threads submitting to one queue, one job at a time and in lists, and asleep on one fence; fence waits that give up; a module that leaves its SPU at a barrier holding a full take, of descriptors and of copies; copies a module holds off its SPU while other jobs go through every other copy; destroying a queue that still has jobs queued, or waiting at a barrier |
+| `source/tasks.c` | jobs submitted from MARS tasks: what a task's submit refuses; a task filling a queue of 16 from idle modules; two tasks and the host on one queue at once; `MARS_JQ_SUBMIT_TRY` from a task behind a hold, and the fence counting its jobs; copies a task took that a module holds off its SPU |
 | `spu/source/job.c` | the job all of them run, in a mode each test picks |
+| `task/source/task.c` | the MARS task that submits jobs for `source/tasks.c` |
 
 Lines starting with `..` report timings, not checks:
 

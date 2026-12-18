@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+#include "mars/error.h"
 #include "mars/workload_types.h"
 #include "mars/jq_types.h"
 #include "mars/job_types.h"
@@ -270,5 +271,63 @@ static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *progra
 }
 
 #define MARS_JQ_LS_JOB_MAX					MARS_JOB_LS_MAX
+
+/*
+ * What submit checks of a descriptor before it looks at the program: MARS_SUCCESS, or what it
+ * refuses the job with. The caller then checks with mars_jq_ls_job_need() that the job fits
+ * with its program, whose header it has where it can read it: on the host in place, on an SPU
+ * a copy in LS.
+ */
+static inline int mars_jq_job_check(const struct mars_job *job)
+{
+	const struct mars_job_header *header = &job->header;
+	const struct mars_job_dma *dma = MARS_JOB_DMA(job);
+	uint32_t i, in_size = 0;
+
+	if (header->size < MARS_JOB_SIZE_MIN || header->size > MARS_JOB_SIZE_MAX ||
+	    (header->size & MARS_JOB_ALIGN_MASK))
+		return MARS_ERROR_FORMAT;
+	if (!header->program_ea)
+		return MARS_ERROR_FORMAT;
+	if (header->flags & ~MARS_JOB_FLAG_INOUT)
+		return MARS_ERROR_FORMAT;
+	if ((header->flags & MARS_JOB_FLAG_INOUT) && header->out_size)
+		return MARS_ERROR_FORMAT;
+	if (header->num_ro > MARS_JOB_RO_MAX)
+		return MARS_ERROR_FORMAT;
+	if (MARS_JOB_HEADER_SIZE + sizeof(struct mars_job_dma) *
+	    (header->num_in + header->num_ro) > header->size)
+		return MARS_ERROR_FORMAT;
+	if ((header->in_size | header->out_size | header->scratch_size | header->stack_size) & 0xf)
+		return MARS_ERROR_FORMAT;
+
+	/* inputs land back to back by one list DMA: each a multiple of 16 bytes, at most 16 KB */
+	for (i = 0; i < header->num_in; i++) {
+		if (!dma[i].size || dma[i].size > MARS_JOB_DMA_SIZE_MAX ||
+		    ((dma[i].size | dma[i].eal) & 0xf))
+			return MARS_ERROR_FORMAT;
+		in_size += dma[i].size;
+	}
+	if (in_size > header->in_size)
+		return MARS_ERROR_FORMAT;
+
+	/* read-only data is moved in 16-byte blocks of any number */
+	for (; i < header->num_in + header->num_ro; i++) {
+		if (!dma[i].size || ((dma[i].size | dma[i].eal) & 0xf))
+			return MARS_ERROR_FORMAT;
+		if (dma[i].size > MARS_JQ_LS_JOB_MAX)
+			return MARS_ERROR_LIMIT;
+	}
+
+	/* each size on its own first: a sum of sizes past LS could wrap around to a small one */
+	if (header->in_size > MARS_JQ_LS_JOB_MAX || header->out_size > MARS_JQ_LS_JOB_MAX ||
+	    header->scratch_size > MARS_JQ_LS_JOB_MAX || header->stack_size > MARS_JQ_LS_JOB_MAX)
+		return MARS_ERROR_LIMIT;
+
+	if (header->program_ea & (MARS_JOB_PROGRAM_ALIGN - 1))
+		return MARS_ERROR_ALIGN;
+
+	return MARS_SUCCESS;
+}
 
 #endif /* __MARS_JQ_INTERNAL_TYPES_H__ */

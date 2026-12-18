@@ -498,58 +498,17 @@ static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_
 
 static int job_check(const struct mars_job *job, uint32_t program_area)
 {
-	const struct mars_job_header *header = &job->header;
-	const struct mars_job_dma *dma = MARS_JOB_DMA(job);
 	const struct mars_job_program *program;
-	uint32_t i, in_size = 0;
+	int ret;
 
-	if (header->size < MARS_JOB_SIZE_MIN || header->size > MARS_JOB_SIZE_MAX ||
-	    (header->size & MARS_JOB_ALIGN_MASK))
-		return MARS_ERROR_FORMAT;
-	if (!header->program_ea)
-		return MARS_ERROR_FORMAT;
-	if (header->flags & ~MARS_JOB_FLAG_INOUT)
-		return MARS_ERROR_FORMAT;
-	if ((header->flags & MARS_JOB_FLAG_INOUT) && header->out_size)
-		return MARS_ERROR_FORMAT;
-	if (header->num_ro > MARS_JOB_RO_MAX)
-		return MARS_ERROR_FORMAT;
-	if (MARS_JOB_HEADER_SIZE + sizeof(struct mars_job_dma) *
-	    (header->num_in + header->num_ro) > header->size)
-		return MARS_ERROR_FORMAT;
-	if ((header->in_size | header->out_size | header->scratch_size | header->stack_size) & 0xf)
-		return MARS_ERROR_FORMAT;
-
-	/* inputs land back to back by one list DMA: each a multiple of 16 bytes, at most 16 KB */
-	for (i = 0; i < header->num_in; i++) {
-		if (!dma[i].size || dma[i].size > MARS_JOB_DMA_SIZE_MAX ||
-		    ((dma[i].size | dma[i].eal) & 0xf))
-			return MARS_ERROR_FORMAT;
-		in_size += dma[i].size;
-	}
-	if (in_size > header->in_size)
-		return MARS_ERROR_FORMAT;
-
-	/* read-only data is moved in 16-byte blocks of any number */
-	for (; i < header->num_in + header->num_ro; i++) {
-		if (!dma[i].size || ((dma[i].size | dma[i].eal) & 0xf))
-			return MARS_ERROR_FORMAT;
-		if (dma[i].size > MARS_JQ_LS_JOB_MAX)
-			return MARS_ERROR_LIMIT;
-	}
-
-	/* each size on its own first: a sum of sizes past LS could wrap around to a small one */
-	if (header->in_size > MARS_JQ_LS_JOB_MAX || header->out_size > MARS_JQ_LS_JOB_MAX ||
-	    header->scratch_size > MARS_JQ_LS_JOB_MAX || header->stack_size > MARS_JQ_LS_JOB_MAX)
-		return MARS_ERROR_LIMIT;
-
-	if (header->program_ea & (MARS_JOB_PROGRAM_ALIGN - 1))
-		return MARS_ERROR_ALIGN;
+	ret = mars_jq_job_check(job);
+	if (ret != MARS_SUCCESS)
+		return ret;
 
 	/* a module runs only what fits in its LS */
-	program = mars_ea_to_ptr(header->program_ea);
-	if (mars_jq_ls_job_need(program, program_area, header, dma + header->num_in) >
-	    MARS_JQ_LS_JOB_MAX)
+	program = mars_ea_to_ptr(job->header.program_ea);
+	if (mars_jq_ls_job_need(program, program_area, &job->header,
+				MARS_JOB_DMA(job) + job->header.num_in) > MARS_JQ_LS_JOB_MAX)
 		return MARS_ERROR_LIMIT;
 
 	return MARS_SUCCESS;

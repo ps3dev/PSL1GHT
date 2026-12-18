@@ -65,7 +65,7 @@ VPATH :=	$(BASEDIR) \
 #---------------------------------------------------------------------------------
 OBJS_LIB_BASE	:= module.o
 
-OBJS_LIB_TASK	:= task.o task_barrier.o task_event_flag.o \
+OBJS_LIB_TASK	:= task.o task_barrier.o task_event_flag.o task_jq.o \
 			       task_queue.o task_semaphore.o task_signal.o
 			   
 OBJS_KERNEL		:= kernel_crt.o switch.o kernel.o dma.o mutex.o

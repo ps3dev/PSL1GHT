@@ -883,7 +883,7 @@ static void test_lists(struct jqtest_ro *ro)
 	uint32_t j, last, *in = words_alloc(LIST_SPEED_JOBS), *out = words_alloc(LIST_SPEED_JOBS);
 	uint32_t *line = memalign(128, HOLD_LINE_WORDS * sizeof(uint32_t));
 	uint64_t fence;
-	s64 start, one, listed;
+	s64 start, one = 0, listed = 0;
 	int ret;
 
 	fill(in, LIST_SPEED_JOBS, 127);

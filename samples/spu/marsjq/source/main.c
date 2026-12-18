@@ -675,6 +675,7 @@ int main(int argc, char *argv[])
 	test_paths();
 	test_queue_options(&ro[13]);
 	test_threads();
+	test_tasks();
 	test_reloc(&ro[12]);
 
 	mars_job_program_destroy(program2);

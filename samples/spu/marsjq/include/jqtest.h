@@ -102,4 +102,35 @@ struct jqtest_reloc {
 	uint32_t pad[2];
 } __attribute__((aligned(16)));
 
+/*
+ * What the sample's MARS task does, read from main memory, 128-byte aligned. JQTEST_TASK_RUN:
+ * submit jobs jobs, numbered from first, each as job_init() makes job number j on the host:
+ * in and out at j's place, add j, one pass. JQTEST_TASK_REFUSED: submit four jobs that are
+ * refused, and say how in codes.
+ */
+#define JQTEST_TASK_RUN			0
+#define JQTEST_TASK_REFUSED		1
+
+struct jqtest_task_plan {
+	uint64_t mars_context_ea;	/* the queue's id */
+	uint64_t jq_ea;
+	uint64_t nocopy_jq_ea;		/* REFUSED: a queue of the context without copies */
+	uint64_t fence_ea;
+	uint64_t program_ea;
+	uint64_t in_ea;
+	uint64_t out_ea;
+	uint64_t ro_ea;
+	uint32_t mode;
+	uint32_t jobs;
+	uint32_t first;
+	uint32_t group;
+	uint32_t flags;				/* for mars_task_jq_submit() */
+	/* written by the task */
+	int32_t ret;				/* the first submit that failed, but with BUSY, or 0 */
+	uint32_t submitted;
+	uint32_t busy;				/* submits that returned MARS_ERROR_BUSY */
+	int32_t codes[4];			/* REFUSED: group 16, size 0, larger than copy_size, no copies */
+	uint32_t pad[8];
+} __attribute__((aligned(128)));
+
 #endif /* __JQTEST_H__ */
