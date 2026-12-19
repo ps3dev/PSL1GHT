@@ -6,8 +6,8 @@
  * that loops it by its flags; the chime from stereo PS-ADPCM, from a Vita VAG and from a VAGi
  * re-interleaved; voices' positions against the clock, two voices started together under
  * audioMixHold(), a group faded out with its voices, marker callbacks, a voice's low-pass filter
- * swept, the reverb, the output tap, volume envelopes, and in 7.1 and 5.1, with sounds placed
- * round the listener.
+ * swept, the reverb, the output tap, volume envelopes, sounds in 3D, and in 7.1 and 5.1, with
+ * sounds placed round the listener.
  * Last it times the mix jobs on the SPU under loads from none to 16 voices at 144 kHz. The sounds
  * are made here: a chime of three notes in stereo, and a sine tone of a whole number of periods,
  * so that it loops smoothly, which is also encoded to PS-ADPCM.
@@ -884,6 +884,94 @@ static void test_envelope(void)
 	audioMixSetTap(NULL, NULL);
 }
 
+/* the peaks on L and R after 100 ms, over 300 ms */
+static void measure(void)
+{
+	usleep(100 * 1000);
+	tap_peak_l = tap_peak_r = 0.0f;
+	usleep(300 * 1000);
+}
+
+/*
+ * 3D in stereo, measured through the tap: the tone, 0.2441 at full volume, 10 to the right with
+ * near 1 is at 0.1 of it, all on R by sqrt(2), L under -80 dB; with the listener turned to face it, on both at
+ * 0.1. At 100, the far end, at 0.01, then muffled there to 1 kHz: an octave above, the tone is
+ * through two one-pole stages at about a quarter. Then a tone flying past, for the ear.
+ */
+static void test_3d(void)
+{
+	char line[128];
+	float l, r, open;
+	s32 i;
+
+	check("3D settings out of range refused",
+	      audioMixSetVoice3DRange(12, 0.0f, 10.0f, 0) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoice3DRange(12, 5.0f, 5.0f, 0) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoice3DRange(12, 1.0f, 100.0f, 30000) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetListener(NAN, 0.0f, 0.0f, 0.0f) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoice3D(12, 0.0f, INFINITY, 0.0f) == AUDIOMIX_ERROR_INVALID);
+
+	tap_count = tap_gaps = tap_bad = 0;
+	tap_channels = 2;
+	audioMixSetTap(tap, &tap_tag);
+
+	/* placed before it is set: it starts there */
+	audioMixSetVoice3D(12, 10.0f, 0.0f, 0.0f);
+	audioMixSetVoice(12, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 255, 255, NULL);
+	audioMixSetVoiceLoop(12, 0, 0);
+	measure();
+	snprintf(line, sizeof(line), "in 3D, 10 to the right: L %.4f R %.4f, of 0 and 0.0345",
+		 tap_peak_l, tap_peak_r);
+	check(line, tap_peak_l < 1.0e-4f && tap_peak_r > 0.0335f && tap_peak_r < 0.0355f);
+
+	audioMixSetListener(0.0f, 0.0f, 0.0f, 90.0f);
+	measure();
+	snprintf(line, sizeof(line), "the listener turned to face it: L %.4f R %.4f, of 0.0244",
+		 tap_peak_l, tap_peak_r);
+	check(line, tap_peak_l > 0.0237f && tap_peak_l < 0.0251f && tap_peak_r > 0.0237f &&
+	      tap_peak_r < 0.0251f);
+
+	audioMixSetVoiceFreq(12, TONE_FREQ * 4);
+	audioMixSetVoice3D(12, 100.0f, 0.0f, 0.0f);
+	measure();
+	open = tap_peak_l;
+	audioMixSetVoice3DRange(12, 1.0f, 100.0f, 1000);
+	measure();
+	l = tap_peak_l;
+	snprintf(line, sizeof(line), "at 100, the tone at 1760 Hz: %.5f of 0.00244, muffled to 1 kHz "
+		 "%.5f, %.2f of it", open, l, open > 0.0f ? l / open : 0.0f);
+	check(line, open > 0.0023f && open < 0.0026f && l / open > 0.2f && l / open < 0.3f);
+	audioMixStopVoice(12);
+	wait_voices(1 << 12, 500);
+
+	printf("  ..   a tone flying past from left to right, 3 ahead, muffled when far\n");
+	audioMixSetListener(0.0f, 0.0f, 0.0f, 0.0f);
+	audioMixSetVoice3DRange(12, 2.0f, 40.0f, 2000);
+	audioMixSetVoice3D(12, -40.0f, 0.0f, 3.0f);
+	audioMixSetVoice(12, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 255, 255, NULL);
+	audioMixSetVoiceLoop(12, 0, 0);
+	l = r = 0.0f;
+	for (i = 0; i <= 150; i++) {
+		audioMixSetVoice3D(12, -40.0f + (float)i * 80.0f / 150.0f, 0.0f, 3.0f);
+		if (i == 75) {
+			tap_peak_l = tap_peak_r = 0.0f;
+		}
+		if (i == 80) {
+			l = tap_peak_l;
+			r = tap_peak_r;
+		}
+		usleep(20 * 1000);
+	}
+	snprintf(line, sizeof(line), "passing in front: L %.4f R %.4f, louder than far off", l, r);
+	check(line, l > 0.1f && r > 0.1f && !tap_bad);
+	audioMixStopVoice(12);
+	wait_voices(1 << 12, 500);
+
+	audioMixSetVoice3DRange(12, 1.0f, 100.0f, 0);
+	audioMixSetVoicePan(12, 0, 60);
+	audioMixSetTap(NULL, NULL);
+}
+
 static void test_pause_stop(void)
 {
 	audioMixSetVoice(4, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
@@ -1137,6 +1225,38 @@ static void test_surround(s32 speakers)
 	audioMixSetReverb(0, 0, 0);
 	usleep(100 * 1000);
 
+	/*
+	 * In 3D, 10 behind the listener, near 1: the tone's two channels between the back pair, or
+	 * in 5.1 the surround pair, each at 2 * 0.2441 * 0.7071 * 0.1; then the listener turned
+	 * round, the tone ahead, on C at 2 * 0.2441 * 0.1. The others under -80 dB: a direction
+	 * from a place is a little off in float, which leaves about 1e-7 on a speaker beside.
+	 */
+	printf("  ..   the tone in 3D, behind the listener, then ahead as it turns round\n");
+	audioMixSetVoice3D(0, 0.0f, 0.0f, -10.0f);
+	audioMixSetVoice(0, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 255, 255, NULL);
+	audioMixSetVoiceLoop(0, 0, 0);
+	for (i = 0; i < 2; i++) {
+		u32 a = i ? 2 : speakers == AUDIOMIX_SPEAKERS_7_1 ? 6 : 4, b = i ? 2 : a + 1;
+		float want = i ? 0.0488f : 0.0345f, other = 0.0f;
+
+		if (i)
+			audioMixSetListener(0.0f, 0.0f, 0.0f, 180.0f);
+		usleep(100 * 1000);
+		clear_peaks();
+		usleep(300 * 1000);
+		for (c = 0; c < 8; c++)
+			if (c != a && c != b && tap_peak[c] > other)
+				other = tap_peak[c];
+		snprintf(line, sizeof(line), "%s: channels %u and %u at %.4f and %.4f of %.4f, the others "
+			 "at %.4f", i ? "turned round, ahead" : "10 behind", a, b, tap_peak[a], tap_peak[b],
+			 want, other);
+		check(line, tap_peak[a] > want * 0.97f && tap_peak[a] < want * 1.03f &&
+		      tap_peak[b] > want * 0.97f && tap_peak[b] < want * 1.03f && other < 1.0e-4f);
+	}
+	audioMixStopVoice(0);
+	wait_voices(1 << 0, 500);
+	usleep(50 * 1000);
+
 	check("tap: blocks without a gap, 8 channels each", !tap_gaps && !tap_bad && tap_count > 500);
 	audioMixSetTap(NULL, NULL);
 
@@ -1203,6 +1323,7 @@ int main(int argc, char *argv[])
 	test_reverb();
 	test_tap();
 	test_envelope();
+	test_3d();
 	time_jobs(loads, sizeof(loads) / sizeof(loads[0]), 0);
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());

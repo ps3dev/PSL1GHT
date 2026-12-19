@@ -300,6 +300,34 @@ s32 audioMixSetVoiceReverb(s32 voice, s32 send);
 s32 audioMixSetVoicePan(s32 voice, s32 angle, s32 spread);
 
 /*
+ * Where the listener is, for the voices in 3D: x to its right, y up and z ahead when yaw is 0;
+ * yaw in degrees turns it to the right, 90 to face +x. Units are the caller's, as for
+ * audioMixSetVoice3DRange(). The listener starts at 0, 0, 0, facing +z. Every voice in 3D is
+ * placed anew; changes slide over 5 ms, so calling it once a frame moves them smoothly.
+ */
+s32 audioMixSetListener(float x, float y, float z, float yaw);
+
+/*
+ * Puts a voice in 3D, at x, y, z: placed round the listener by its direction in the horizontal,
+ * through the pan as audioMixSetVoicePan() with spread 0 places it, and turned down by its
+ * distance. Within near of the listener, its L and R spread apart, to the sides, or in stereo to
+ * the middle, as it comes on top of it. The place belongs to the voice, not the sound: it is
+ * kept for the sounds set on it later, which start there; audioMixSetVoicePan() takes the voice
+ * out of 3D. Changes slide over 5 ms. The mix job is unchanged: 3D costs the SPU nothing, but for
+ * the low-pass of a voice muffled by distance.
+ */
+s32 audioMixSetVoice3D(s32 voice, float x, float y, float z);
+
+/*
+ * A voice's range in 3D: at full volume within near, near / distance past it, and from far on
+ * as at far; with far_cutoff, in Hz, also muffled from near on, through the voice's low-pass
+ * down to far_cutoff at far, evenly in octaves over the distance in octaves; 0 for none. The
+ * voice's own audioMixSetVoiceFilter() still applies where it muffles more. Kept for the voice
+ * as its place is; at the start near 1, far 100, far_cutoff 0.
+ */
+s32 audioMixSetVoice3DRange(s32 voice, float near, float far, s32 far_cutoff);
+
+/*
  * Gives a voice a volume envelope, which multiplies its volume: from silence it rises in attack
  * ms to full, falls in decay ms to sustain, 0 to 255, and holds there until
  * audioMixReleaseVoice(), from which it falls in release ms to silence and the voice stops. The
