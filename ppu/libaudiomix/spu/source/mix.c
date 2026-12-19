@@ -9,9 +9,11 @@
  *   2. joins the frames of the voice's next buffer to them, moved by one frame where the first
  *      segment had an odd number of frames, or the frames of its loop, as often as the block
  *      needs them;
- *   3. resamples them by linear interpolation into its output, two output frames per vector:
- *      the place of every output frame follows from the block's start, so no frame waits for the
- *      one before; at 48 kHz from a whole frame it adds the frames as they are. The volume slides
+ *   3. resamples them into its output, by cubic (Catmull-Rom) or linear interpolation, two output
+ *      frames per vector: the place of every output frame follows from the block's start, so no
+ *      frame waits for the one before; at 48 kHz from a whole frame it adds the frames as they
+ *      are, which both interpolations give there. Cubic interpolation needs the frame before the
+ *      voice's first, which the voice state keeps from the block before. The volume slides
  *      over the block from where the last block left it to the voice's target, or to 0 where the
  *      voice stops or pauses.
  *
@@ -31,6 +33,9 @@
 #include "audiomix_job.h"
 
 #define Z	0x80	/* a shuffle control byte that makes 0x00 */
+
+/* jobs build with -Os, which would call these for every pair of output frames */
+#define INLINE	static inline __attribute__((always_inline))
 
 /*
  * Per format, the shuffles that turn 16 bytes of samples into float pairs: each puts a sample
@@ -91,7 +96,7 @@ static const vec_uchar16 upper_mask = { 0, 0, 0, 0, 0, 0, 0, 0,
  * frames i = 2m and 2m + 1, so that the last frame has got all the way. The next pair's is
  * RAMP_STEP more.
  */
-static inline vec_float4 ramp_at(uint32_t m)
+INLINE vec_float4 ramp_at(uint32_t m)
 {
 	float a = (float)(2 * m + 1) * (1.0f / MIX_BLOCK_SAMPLES);
 	float b = (float)(2 * m + 2) * (1.0f / MIX_BLOCK_SAMPLES);
@@ -143,7 +148,7 @@ static void join(vec_float4 *f, uint32_t n0, const vec_float4 *t, uint32_t n1)
  * Adds output frames at places pa and pb of f, in 16.16 frames, to the pair *o: each the frame
  * at its place interpolated with the next, times vol.
  */
-static inline void mix_pair(vec_float4 *o, const vec_float4 *f, uint32_t pa, uint32_t pb,
+INLINE void mix_pair(vec_float4 *o, const vec_float4 *f, uint32_t pa, uint32_t pb,
 			    vec_float4 vol)
 {
 	uint32_t ka = pa >> MIX_FRAC_BITS, kb = pb >> MIX_FRAC_BITS;
@@ -158,12 +163,40 @@ static inline void mix_pair(vec_float4 *o, const vec_float4 *f, uint32_t pa, uin
 }
 
 /*
- * The frames of a voice in f, avail of them and zeros after, into out from output frame d on,
- * where the voice's resampler stands at frac. The volume slides over the block from vol by dvol,
- * both as (L, R, L, R).
+ * As mix_pair(), by Catmull-Rom interpolation of the frames at and after each place with the one
+ * before and the one after them, p0 to p3, at t of the way from p1 to p2:
+ *
+ *   p1 + t/2 (p2 - p0 + t (2 p0 - 5 p1 + 4 p2 - p3 + t (3 (p1 - p2) + p3 - p0)))
+ */
+INLINE void mix_pair_cubic(vec_float4 *o, const vec_float4 *f, uint32_t pa, uint32_t pb,
+			   vec_float4 vol)
+{
+	/* the 4 frames from the one before each place on lie in 3 vectors from frame k - 1's */
+	int32_t ka = (int32_t)(pa >> MIX_FRAC_BITS) - 1, kb = (int32_t)(pb >> MIX_FRAC_BITS) - 1;
+	const vec_float4 *va = f + (ka >> 1), *vb = f + (kb >> 1);
+	vec_uchar16 sa = pair_pat[ka & 1], sb = pair_pat[kb & 1];
+	vec_float4 qa0 = spu_shuffle(va[0], va[1], sa), qa1 = spu_shuffle(va[1], va[2], sa);
+	vec_float4 qb0 = spu_shuffle(vb[0], vb[1], sb), qb1 = spu_shuffle(vb[1], vb[2], sb);
+	vec_float4 p0 = spu_shuffle(qa0, qb0, lo_lo), p1 = spu_shuffle(qa0, qb0, hi_hi);
+	vec_float4 p2 = spu_shuffle(qa1, qb1, lo_lo), p3 = spu_shuffle(qa1, qb1, hi_hi);
+	vec_uint4 pos = spu_shuffle(spu_promote(pa, 0), spu_promote(pb, 0), pos_pat);
+	vec_float4 t = spu_convtf(spu_and(pos, (unsigned int)MIX_FRAC_MASK), MIX_FRAC_BITS);
+	vec_float4 a = spu_sub(p2, p0);
+	vec_float4 b = spu_nmsub(spu_splats(5.0f), p1,
+				 spu_madd(spu_splats(4.0f), p2, spu_sub(spu_add(p0, p0), p3)));
+	vec_float4 c = spu_madd(spu_splats(3.0f), spu_sub(p1, p2), spu_sub(p3, p0));
+	vec_float4 y = spu_madd(spu_madd(spu_madd(c, t, b), t, a), spu_mul(t, spu_splats(0.5f)), p1);
+
+	*o = spu_madd(y, vol, *o);
+}
+
+/*
+ * The frames of a voice in f, avail of them and zeros after, the one before them in front, into
+ * out from output frame d on, where the voice's resampler stands at frac. The volume slides over
+ * the block from vol by dvol, both as (L, R, L, R).
  */
 static void resample(vec_float4 *out, const vec_float4 *f, uint32_t avail, uint32_t d,
-		     uint32_t frac, uint32_t step, vec_float4 vol, vec_float4 dvol)
+		     uint32_t frac, uint32_t step, vec_float4 vol, vec_float4 dvol, uint32_t cubic)
 {
 	vec_float4 k_step = spu_splats(RAMP_STEP), k = ramp_at(d >> 1);
 	uint32_t i = d, p = frac;
@@ -185,16 +218,36 @@ static void resample(vec_float4 *out, const vec_float4 *f, uint32_t avail, uint3
 		vec_float4 upper = spu_sel(spu_splats(0.0f), spu_madd(dvol, k, vol),
 					   (vec_uint4)upper_mask);
 
-		mix_pair(&out[i >> 1], f, p, p, upper);
+		if (cubic)
+			mix_pair_cubic(&out[i >> 1], f, p, p, upper);
+		else
+			mix_pair(&out[i >> 1], f, p, p, upper);
 		i++;
 		p += step;
 		k = spu_add(k, k_step);
 	}
 
 	/* a frame past what was loaded adds zeros: f holds 4 of them after avail */
-	for (; i < MIX_BLOCK_SAMPLES && (p >> MIX_FRAC_BITS) < avail;
-	     i += 2, p += 2 * step, k = spu_add(k, k_step))
-		mix_pair(&out[i >> 1], f, p, p + step, spu_madd(dvol, k, vol));
+	if (cubic) {
+		for (; i < MIX_BLOCK_SAMPLES && ((p + step) >> MIX_FRAC_BITS) < avail;
+		     i += 2, p += 2 * step, k = spu_add(k, k_step))
+			mix_pair_cubic(&out[i >> 1], f, p, p + step, spu_madd(dvol, k, vol));
+
+		/*
+		 * Where the voice runs out between the frames of a pair, its second is past the end,
+		 * but would still take some of the last frame, as the one before: its first alone.
+		 */
+		if (i < MIX_BLOCK_SAMPLES && (p >> MIX_FRAC_BITS) < avail) {
+			vec_float4 lower = spu_sel(spu_madd(dvol, k, vol), spu_splats(0.0f),
+						   (vec_uint4)upper_mask);
+
+			mix_pair_cubic(&out[i >> 1], f, p, p, lower);
+		}
+	} else {
+		for (; i < MIX_BLOCK_SAMPLES && (p >> MIX_FRAC_BITS) < avail;
+		     i += 2, p += 2 * step, k = spu_add(k, k_step))
+			mix_pair(&out[i >> 1], f, p, p + step, spu_madd(dvol, k, vol));
+	}
 }
 
 /*
@@ -231,13 +284,13 @@ static void advance(struct mix_voice_state *vs, uint32_t k)
 }
 
 /* (l, r, l, r) */
-static inline vec_float4 pair_of(float l, float r)
+INLINE vec_float4 pair_of(float l, float r)
 {
 	return spu_insert(r, spu_insert(r, spu_splats(l), 1), 3);
 }
 
-static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg,
-		      const uint8_t *in, vec_float4 *f, vec_float4 *t, vec_float4 *out)
+static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, const uint8_t *in,
+		      vec_float4 *f, vec_float4 *t, vec_float4 *out, uint32_t cubic)
 {
 	uint32_t n0 = seg[0].frames, n1 = seg[1].frames, avail = n0;
 	uint32_t fade = vs->flags & (MIX_VS_STOPPING | MIX_VS_PAUSING);
@@ -251,10 +304,17 @@ static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg,
 	d = vs->delay;
 	vs->delay = 0;
 
+	end = vs->frac + vs->step * (MIX_BLOCK_SAMPLES - d);
+
 	if (n0) {
-		float *pad;
+		float *pad, *last;
 		vec_float4 vol = pair_of(vs->vol_l, vs->vol_r);
 		vec_float4 dvol = spu_sub(pair_of(tgt_l, tgt_r), vol);
+		uint32_t k = end >> MIX_FRAC_BITS;
+
+		/* the frame before the voice's first: frame -1, the upper half of f[-1] */
+		((float *)f)[-2] = vs->prev_l;
+		((float *)f)[-1] = vs->prev_r;
 
 		convert(f, in + seg[0].off, n0, vs->format);
 		if (n1) {
@@ -271,14 +331,20 @@ static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg,
 		pad = (float *)f + 2 * avail;
 		pad[0] = pad[1] = pad[2] = pad[3] = pad[4] = pad[5] = pad[6] = pad[7] = 0.0f;
 
-		resample(out, f, avail, d, vs->frac, vs->step, vol, dvol);
+		resample(out, f, avail, d, vs->frac, vs->step, vol, dvol, cubic);
+
+		/* the frame before where the voice goes on, if it does */
+		if (k <= avail) {
+			last = (float *)f + 2 * ((int32_t)k - 1);
+			vs->prev_l = last[0];
+			vs->prev_r = last[1];
+		}
 	}
 
 	/*
 	 * Where the voice stands after the block. Where it ran out of frames in it, the host loaded
 	 * all it had: this is past them, and ends it.
 	 */
-	end = vs->frac + vs->step * (MIX_BLOCK_SAMPLES - d);
 	vs->frac = end & MIX_FRAC_MASK;
 	advance(vs, end >> MIX_FRAC_BITS);
 
@@ -376,7 +442,7 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 	const struct mix_params *params = MARS_JOB_USER_DATA(job);
 	struct mix_state *state = env->in;
 	vec_float4 *out = env->out;
-	vec_float4 *f = env->scratch;
+	vec_float4 *f = (vec_float4 *)env->scratch + 1;	/* f[-1] for the frame before */
 	vec_float4 *t = f + MIX_FRAMES_MAX / 2;
 	uint32_t start = spu_read_decrementer(), v, m;
 
@@ -390,7 +456,8 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 		if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED)) != MIX_VS_ON)
 			continue;
 
-		mix_voice(vs, params->seg[v], env->in, f, t, out);
+		mix_voice(vs, params->seg[v], env->in, f, t, out,
+			  !(state->global.flags & MIX_G_LINEAR));
 	}
 
 	finish(out, &state->global);

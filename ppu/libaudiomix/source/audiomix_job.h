@@ -50,11 +50,12 @@
 
 /*
  * One voice, 64 bytes: addresses are effective addresses of the sample data. A looping voice has
- * no next buffer, and its pos stays before loop_end.
+ * no next buffer, and its pos stays before loop_end. The frame before pos is kept here as the
+ * job converted it, as the cubic resampler needs it and its buffer may be gone.
  */
 struct mix_voice_state {
-	uint32_t flags;			/* MIX_VS_* */
-	uint32_t format;		/* MIX_FMT_* */
+	uint16_t flags;			/* MIX_VS_* */
+	uint16_t format;		/* MIX_FMT_* */
 	uint32_t pos;			/* next frame of the current buffer */
 	uint32_t end;			/* end of the current buffer */
 	uint32_t next_start;	/* the buffer after it, 0 when there is none */
@@ -68,11 +69,13 @@ struct mix_voice_state {
 	float tgt_r;
 	uint32_t loop_start;	/* MIX_VS_LOOP: the frames of the current buffer that repeat */
 	uint32_t loop_end;
-	uint32_t pad;
+	float prev_l;			/* the frame before pos, 0 before the voice's first */
+	float prev_r;
 } __attribute__((aligned(16)));
 
 /* mix_global.flags */
 #define MIX_G_LIMIT				0x0001	/* limit the mix to -1..1 softly, not by clamping it */
+#define MIX_G_LINEAR			0x0002	/* resample by linear interpolation, not cubic */
 
 /* what is not of one voice: the master volume, the limiter, and what the job measured */
 struct mix_global {
@@ -120,20 +123,21 @@ struct mix_params {
 /*
  * Input entries: the voice state and up to two segments for each voice. A segment is a whole
  * number of 16-byte lines around the frames, so up to 16 bytes larger than they are. At
- * MIX_MAX_STEP a block reads 3 * 256 frames and one more to interpolate: 3080 bytes of 16-bit
+ * MIX_MAX_STEP a block reads 3 * 256 frames and two more to interpolate: 3084 bytes of 16-bit
  * stereo, and with a segment of each buffer at most two lines more.
  */
 #define MIX_IN_MAX			(1 + 2 * MIX_VOICES)
 #define MIX_MAX_STEP			(3 * MIX_FRAC_ONE)	/* 144 kHz */
-#define MIX_SEG_BYTES_MAX		((3 * MIX_BLOCK_SAMPLES + 2) * 4 + 32)
+#define MIX_SEG_BYTES_MAX		((3 * MIX_BLOCK_SAMPLES + 3) * 4 + 32)
 
 /*
- * The job's scratch: a voice's frames as float pairs (L, R), and the head of its next buffer or
- * its loop before it joins them. A block reads at most 770 frames; converting 16 bytes at a time
- * writes up to 15 frames past them, and the resampler reads up to 5 past.
+ * The job's scratch: one vector whose upper half is the frame before a voice's frames, then its
+ * frames as float pairs (L, R), and the head of its next buffer or its loop before it joins them.
+ * A block reads at most 771 frames; converting 16 bytes at a time writes up to 15 frames past
+ * them, and the resampler reads up to 5 past.
  */
 #define MIX_FRAMES_MAX			800
-#define MIX_SCRATCH_BYTES		(2 * MIX_FRAMES_MAX * 2 * sizeof(float))
+#define MIX_SCRATCH_BYTES		(16 + 2 * MIX_FRAMES_MAX * 2 * sizeof(float))
 
 /* 48 header bytes, 33 entries of 8 and the params: 448 bytes */
 MARS_JOB_TYPE(mix_job, 512);
@@ -166,11 +170,12 @@ static inline struct mix_seg mix_add_seg(struct mix_inputs *in, uint32_t ea,
 
 /*
  * The frames a voice needs in a block of which it plays the last samples: those its resampler
- * steps over and one more to interpolate with, and one more, as frac rounds down.
+ * steps over, two more to interpolate with, and one more, as frac rounds down. The frame before
+ * the first is in the voice state.
  */
 static inline uint32_t mix_need(const struct mix_voice_state *vs, uint32_t samples)
 {
-	return ((vs->frac + vs->step * samples) >> MIX_FRAC_BITS) + 2;
+	return ((vs->frac + vs->step * samples) >> MIX_FRAC_BITS) + 3;
 }
 
 /* where the frames of the current buffer end that the voice plays before it goes on */

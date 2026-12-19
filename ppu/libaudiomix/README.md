@@ -18,7 +18,10 @@ each it submits one **mix job** (`spu/source/mix.c`):
 
 The host works out which frames those are (`mix_plan()`), so the job does no DMA of its own.
 For each voice it converts the frames to float pairs in its scratch, with one SPU shuffle per
-output vector for any format and alignment, then resamples them two output frames per vector.
+output vector for any format and alignment, then resamples them two output frames per vector,
+by cubic (Catmull-Rom) interpolation or, if set, linear. Cubic interpolation needs the frame
+before the voice's position, which the voice state keeps from the block before, as the buffer
+it came from may already be refilled.
 The place of each output frame is worked out from the start of the block, so no frame waits for
 the one before. At 48 kHz from a whole frame it adds the frames as they are. A loop shorter than
 the block needs is loaded once and joined on after itself as often as it takes. It mixes into
@@ -43,12 +46,13 @@ the thread owns the voice state. It applies what the user's calls asked for, whi
 a request table under a mutex, and runs the voices' callbacks.
 
 An SPU is busy for one job per 5.3 ms, and is free for other workloads of the MARS context in
-between. Measured on a PS3, a job takes about 5 us, plus about 6.5 us per voice at 44.1 kHz and
-12 us at 144 kHz: 16 voices at 44.1 kHz take 110 us, 2% of a block, and at 144 kHz 250 us at
-most. That is the job's own time. The DMA around it adds little: the module loads the inputs,
-16 KB for 16 voices at 44.1 kHz, in about 3 us, and 50 KB at 144 kHz in at most 8.5 us; small
-inputs cost about 0.1 us per entry of the list. The put of the 2 KB block takes 0.2 us. (The
-loads were timed by a measuring build that repeats the module's list once more in the job.)
+between. Measured on a PS3, a job takes about 5 us, plus per voice at 44.1 kHz about 6.8 us with
+cubic interpolation and 5.6 us with linear: 16 voices at 44.1 kHz take 113 us with cubic, 2% of a
+block, and 95 us with linear. At 144 kHz 16 voices take 208 us, 251 us at most, with cubic, and
+190 us with linear. That is the job's own time. The DMA around it adds little: the module loads
+the inputs, 16 KB for 16 voices at 44.1 kHz, in about 3 us, and 50 KB at 144 kHz in at most 8.5
+us; small inputs cost about 0.1 us per entry of the list. The put of the 2 KB block takes 0.2 us.
+(The loads were timed by a measuring build that repeats the module's list once more in the job.)
 
 ## API
 
@@ -67,6 +71,7 @@ loads were timed by a measuring build that repeats the module's list once more i
 | `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named; a new volume slides in over one block |
 | `audioMixSetMasterVolume(volume)` | the volume of the whole mix, 0 to 255 |
 | `audioMixSetLimiter(on)` | the limiter on (from the start) or off, when the mix is clamped |
+| `audioMixSetInterpolation(mode)` | `AUDIOMIX_INTERP_CUBIC` (from the start) or `AUDIOMIX_INTERP_LINEAR`, for every voice |
 | `audioMixUnderruns()` | blocks the port played before libaudiomix had mixed them |
 | `audioMixGetStats(stats, reset)` | the mix jobs' own SPU time: count, last, average and longest, in ns |
 
@@ -87,8 +92,8 @@ buffer queued.
   could click.
 - Looping is set by `audioMixSetVoiceLoop()` on any part of a buffer. ps3soundlib had
   `VOICE_INFINITE`, which nothing set.
-- Resampling is linear interpolation with a 16.16 step, the same at every rate. ps3soundlib
-  interpolated only below 48 kHz, and in its own way.
+- Resampling is cubic (Catmull-Rom) or linear interpolation with a 16.16 step, the same at
+  every rate. ps3soundlib interpolated only below 48 kHz, and in its own way.
 - Voice 16 is refused: ps3soundlib checked `voice > MAX_SND_VOICES` and wrote past its array.
 
 ## Limits

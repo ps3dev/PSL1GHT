@@ -7,7 +7,8 @@
  * audiomix: 16 voices mixed into the audio port, one MARS job per block of 256 samples.
  *
  * A voice plays a buffer of 8- or 16-bit PCM, mono or stereo, at any rate from AUDIOMIX_FREQ_MIN
- * to AUDIOMIX_FREQ_MAX, resampled to 48 kHz. 16-bit samples are big-endian, as the PPU keeps them.
+ * to AUDIOMIX_FREQ_MAX, resampled to 48 kHz by cubic interpolation, or by linear interpolation
+ * when audioMixSetInterpolation() says so. 16-bit samples are big-endian, as the PPU keeps them.
  * Sample data must lie in main memory and stay there, unchanged, until the voice has played it:
  * the mix job reads it by DMA as the voice gets to it.
  *
@@ -45,6 +46,10 @@
 #define AUDIOMIX_FMT_STEREO_8BIT	1
 #define AUDIOMIX_FMT_MONO_16BIT		2
 #define AUDIOMIX_FMT_STEREO_16BIT	3
+
+/* audioMixSetInterpolation() */
+#define AUDIOMIX_INTERP_LINEAR		0
+#define AUDIOMIX_INTERP_CUBIC		1
 
 /* audioMixVoiceStatus() */
 #define AUDIOMIX_VOICE_UNUSED		0
@@ -120,6 +125,13 @@ s32 audioMixSetMasterVolume(s32 volume);
  * limiter is on from the start.
  */
 s32 audioMixSetLimiter(s32 on);
+
+/*
+ * How every voice is resampled: AUDIOMIX_INTERP_CUBIC (Catmull-Rom, from the start), cleaner
+ * where a sound is played far from its own rate, or AUDIOMIX_INTERP_LINEAR, which takes the SPU
+ * less time. At 48 kHz both play the samples as they are.
+ */
+s32 audioMixSetInterpolation(s32 mode);
 
 /*
  * AUDIOMIX_VOICE_UNUSED, AUDIOMIX_VOICE_PLAYING or AUDIOMIX_VOICE_PAUSED, as of the last block

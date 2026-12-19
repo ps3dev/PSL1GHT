@@ -176,20 +176,28 @@ struct load {
 	s32 freq;
 	s32 loop_end;			/* frames looped from the start, 0: the whole buffer */
 	s32 limiter;
+	s32 interp;				/* AUDIOMIX_INTERP_* */
 };
 
+#define CUBIC	AUDIOMIX_INTERP_CUBIC
+#define LINEAR	AUDIOMIX_INTERP_LINEAR
+
 static const struct load loads[] = {
-	{ "no voice", 0, 0, 0, 0, 1 },
-	{ "1 voice, stereo 16-bit, 48 kHz", 1, AUDIOMIX_FMT_STEREO_16BIT, 48000, 0, 1 },
-	{ "1 voice, stereo 16-bit, 44.1 kHz", 1, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1 },
-	{ "16 voices, stereo 16-bit, 48 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 48000, 0, 1 },
-	{ "16 voices, stereo 16-bit, 44.1 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1 },
-	{ "16 voices, stereo 16-bit, 44.1 kHz, no limiter", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 0 },
-	{ "16 voices, mono 16-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_16BIT, 22050, 0, 1 },
-	{ "16 voices, mono 8-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_8BIT, 22050, 0, 1 },
-	{ "16 voices, stereo 16-bit, 144 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1 },
+	{ "no voice", 0, 0, 0, 0, 1, CUBIC },
+	{ "1 voice, stereo 16-bit, 48 kHz", 1, AUDIOMIX_FMT_STEREO_16BIT, 48000, 0, 1, CUBIC },
+	{ "1 voice, stereo 16-bit, 44.1 kHz", 1, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1, CUBIC },
+	{ "16 voices, stereo 16-bit, 44.1 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1, CUBIC },
+	{ "16 voices, stereo 16-bit, 44.1 kHz, linear", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1,
+	  LINEAR },
+	{ "16 voices, stereo 16-bit, 44.1 kHz, no limiter", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 0,
+	  CUBIC },
+	{ "16 voices, mono 16-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_16BIT, 22050, 0, 1, CUBIC },
+	{ "16 voices, mono 8-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_8BIT, 22050, 0, 1, CUBIC },
+	{ "16 voices, stereo 16-bit, 144 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1, CUBIC },
+	{ "16 voices, stereo 16-bit, 144 kHz, linear", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1,
+	  LINEAR },
 	{ "16 voices, mono 16-bit, 44.1 kHz, loops of 37 frames", 16, AUDIOMIX_FMT_MONO_16BIT,
-	  44100, 37, 1 },
+	  44100, 37, 1, CUBIC },
 };
 
 /* each load for 600 ms: the mix job's time on the SPU, against the 5333 us of a block */
@@ -203,6 +211,7 @@ static void time_jobs(void)
 		const struct load *l = &loads[i];
 
 		audioMixSetLimiter(l->limiter);
+		audioMixSetInterpolation(l->interp);
 		for (v = 0; v < l->voices; v++) {
 			const void *data = l->format == AUDIOMIX_FMT_STEREO_16BIT ? (const void *)chime :
 					   l->format == AUDIOMIX_FMT_MONO_16BIT ? (const void *)tone :
@@ -226,6 +235,7 @@ static void time_jobs(void)
 		wait_voices(0xffff, 1000);
 	}
 	audioMixSetLimiter(1);
+	audioMixSetInterpolation(AUDIOMIX_INTERP_CUBIC);
 }
 
 int main(int argc, char *argv[])

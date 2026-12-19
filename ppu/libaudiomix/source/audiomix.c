@@ -72,6 +72,7 @@ static struct mix_voice_state shadow[MIX_VOICES];
 static struct voice_host host[MIX_VOICES];
 static float master;			/* the master volume of the calls */
 static u32 limiter;
+static u32 linear;				/* AUDIOMIX_INTERP_LINEAR */
 static struct mix_job job;
 
 static audioPortConfig config __attribute__((aligned(128)));
@@ -155,6 +156,7 @@ static void apply_requests(void)
 				vs->next_start = vs->next_end = 0;
 				vs->frac = 0;
 				vs->delay = 0;
+				vs->prev_l = vs->prev_r = 0.0f;
 			}
 		}
 
@@ -213,7 +215,7 @@ static void build_job(u32 slot)
 	struct mix_params params;
 
 	state.global.master_tgt = master;
-	state.global.flags = limiter ? MIX_G_LIMIT : 0;
+	state.global.flags = (limiter ? MIX_G_LIMIT : 0) | (linear ? MIX_G_LINEAR : 0);
 
 	mix_plan(&state, ea32(&state), &in, &params);
 	params.mix_ea = config.audioDataStart + slot * MIX_BLOCK_BYTES;
@@ -372,6 +374,7 @@ s32 audioMixInitMars(struct mars_context *ctx)
 	memset(host, 0, sizeof(host));
 	master = 1.0f;
 	limiter = 1;
+	linear = 0;
 	state.global.master = state.global.master_tgt = master;
 	state.global.gain = 1.0f;
 	in_flight = 0;
@@ -696,6 +699,17 @@ s32 audioMixSetLimiter(s32 on)
 
 	lock();
 	limiter = on != 0;
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetInterpolation(s32 mode)
+{
+	if (!inited || (mode != AUDIOMIX_INTERP_LINEAR && mode != AUDIOMIX_INTERP_CUBIC))
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	linear = mode == AUDIOMIX_INTERP_LINEAR;
 	unlock();
 	return AUDIOMIX_OK;
 }
