@@ -11,3 +11,11 @@ paf_view_find = _ZN3paf4View4FindEPKc
 # github.com/Fancy2209/Cell-Headers); it hashes to the NID ArtemisPS3 and
 # psdevwiki list for this function, 0x23AFB290.
 paf_plugin_get_interface = _ZNK3paf4View12GetInterfaceEi
+#
+# paf::View::GetTexture(const char *name) const: the view's texture called
+# name (a paf::SurfaceRCPtr, returned through a hidden first argument), for
+# example system_plugin's "tex_notification_caution".  Name from
+# VirtualShell_PS3's paf.hpp (MIT,
+# https://github.com/TheRouletteBoi/VirtualShell_PS3); it hashes to the NID
+# VirtualShell lists, 0x3A8454FC.
+paf_view_get_texture = _ZNK3paf4View10GetTextureEPKc

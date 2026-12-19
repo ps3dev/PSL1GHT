@@ -230,12 +230,17 @@ thread running until the plugin is stopped.
 
 `ppu/sprx/libvsh` is built from short per-library lists (`<lib>/<lib>.nids`):
 `stdc` (the XMB's C library, 53 functions), `allocator` (its heap), `paf`,
-`vshmain` and `vshtask`.
+`vshmain`, `vshtask` and `vshcommon`.
 
 - NIDs of named functions are computed from the names (`prxgen nid`),
-  including C++ names such as `paf::View::Find`. The two XMB functions whose
-  export names are unknown (the notification and the game process id) carry
+  including C++ names such as `paf::View::Find`. The XMB functions whose
+  export names are unknown (the notifications and the game process id) carry
   explicit NIDs, each with a comment citing its source.
+- A notification with an icon other than the default one: look the texture
+  up with `paf_view_get_texture` (for example system_plugin's
+  `tex_notification_caution`, or `tex_notification_trophy_gold`), then call
+  `vshNotifyIcon(texture, utf16_text)`.  Its export takes 12 arguments, so
+  its stub is the `va` kind that copies the stack arguments.
 - Every NID was cross-checked against RPCS3's XMB (firmware 4.92), which
   exports all of them, and against the names in PS3GhidraScripts' `nids.txt`
   (as included in [Cell-Headers](https://github.com/Fancy2209/Cell-Headers)).

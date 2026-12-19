@@ -21,7 +21,7 @@ endif
 
 include	$(PSL1GHT)/ppu_rules
 
-VSHLIBS		:=	stdc allocator paf vshmain vshtask
+VSHLIBS		:=	stdc allocator paf vshmain vshtask vshcommon
 BUILD		:=	build
 COMMON		:=	$(CURDIR)/../common
 INC			:=	-I$(CURDIR)/../../include $(LIBPSL1GHT_INC)
