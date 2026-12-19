@@ -1,0 +1,9 @@
+# XMB common helpers ("vshcommon").  Export names unknown; NIDs and arguments
+# from VirtualShell_PS3's vshcommon.hpp (MIT,
+# https://github.com/TheRouletteBoi/VirtualShell_PS3).
+#
+# Show a notification with a given icon (a texture from
+# paf_view_get_texture).  vshtask_notify makes the same call with
+# system_plugin's "tex_notification_info".  12 arguments: the 9th to 12th
+# are on the stack, so the stub that copies them (va).
+vshcommon_notify_texture 0xA20E43DB va 12

@@ -2,3 +2,4 @@
    NIDs without a comment are computed from the name. */
 EXPORT(paf_view_find, 0xf21655f3);  /* _ZN3paf4View4FindEPKc */
 EXPORT(paf_plugin_get_interface, 0x23afb290);  /* _ZNK3paf4View12GetInterfaceEi */
+EXPORT(paf_view_get_texture, 0x3a8454fc);  /* _ZNK3paf4View10GetTextureEPKc */
