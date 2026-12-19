@@ -185,7 +185,7 @@ static void apply_requests(void)
 				vs->delay = 0;
 				vs->prev_l = vs->prev_r = 0.0f;
 				vs->sub = 0;
-				vs->hist1 = vs->hist2 = 0;
+				vs->hist1 = vs->hist2 = vs->hist1_r = vs->hist2_r = 0;
 			}
 		}
 
@@ -598,7 +598,7 @@ static inline int buffer_valid(const void *data, s32 size, u32 fmt)
 	if ((ea >> 32) || ((ea + size) >> 32))
 		return 0;
 	if (fmt & MIX_FMT_ADPCM)
-		return !(ea & 15) && size >= MIX_ADPCM_BLOCK_BYTES;
+		return !(ea & 15) && (u32)size >= MIX_ADPCM_UNIT(fmt);
 	if ((fmt & MIX_FMT_16BIT) && (ea & 1))
 		return 0;
 	return (u32)size >= MIX_FRAME_BYTES(fmt);
@@ -608,7 +608,7 @@ static inline int buffer_valid(const void *data, s32 size, u32 fmt)
 static inline u32 whole_bytes(u32 fmt, s32 size)
 {
 	if (fmt & MIX_FMT_ADPCM)
-		return (u32)size & ~(MIX_ADPCM_BLOCK_BYTES - 1);
+		return (u32)size / MIX_ADPCM_UNIT(fmt) * MIX_ADPCM_UNIT(fmt);
 	return (u32)size / MIX_FRAME_BYTES(fmt) * MIX_FRAME_BYTES(fmt);
 }
 
@@ -616,7 +616,7 @@ static inline u32 whole_bytes(u32 fmt, s32 size)
 static inline u32 frame_ea(u32 fmt, u32 ea, u32 k)
 {
 	if (fmt & MIX_FMT_ADPCM)
-		return ea + k / MIX_ADPCM_BLOCK_FRAMES * MIX_ADPCM_BLOCK_BYTES;
+		return ea + k / MIX_ADPCM_BLOCK_FRAMES * MIX_ADPCM_UNIT(fmt);
 	return ea + k * MIX_FRAME_BYTES(fmt);
 }
 
@@ -628,7 +628,7 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 
 	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
 		return AUDIOMIX_ERROR_INVALID;
-	if (format < AUDIOMIX_FMT_MONO_8BIT || format > AUDIOMIX_FMT_ADPCM)
+	if (format < AUDIOMIX_FMT_MONO_8BIT || format > AUDIOMIX_FMT_ADPCM_STEREO)
 		return AUDIOMIX_ERROR_INVALID;
 	if (!buffer_valid(data, size, fmt))
 		return AUDIOMIX_ERROR_INVALID;
@@ -962,10 +962,8 @@ s32 audioMixVoicePosition(s32 voice)
 		ret = AUDIOMIX_ERROR_INVALID;
 	else if ((host[voice].req & REQ_SET) || vs->pos < start)
 		ret = 0;		/* not started, or gone on from a buffer the shadow does not show yet */
-	else if (vs->format & MIX_FMT_ADPCM)
-		ret = (s32)((vs->pos - start) / MIX_ADPCM_BLOCK_BYTES * MIX_ADPCM_BLOCK_FRAMES + vs->sub);
 	else
-		ret = (s32)((vs->pos - start) / MIX_FRAME_BYTES(vs->format));
+		ret = (s32)mix_frame_of(vs, start);
 	unlock();
 	return ret;
 }

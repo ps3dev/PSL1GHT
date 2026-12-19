@@ -158,7 +158,8 @@ static const vec_uchar16 nib_pat[7] = {
 
 /*
  * frames samples of PS-ADPCM from sample sub of the block at src on into d from sample at on,
- * the decoder going on from *h1 and *h2, its last two samples, which it leaves there. As the PS1
+ * the blocks stride bytes apart, the decoder going on from *h1 and *h2, its last two samples,
+ * which it leaves there. As the PS1
  * and PS2 decode it: filters 5 to 7 add nothing, shifts 13 to 15 work as 9, and every sample is
  * clamped to 16 bits.
  *
@@ -172,7 +173,7 @@ static const vec_uchar16 nib_pat[7] = {
  * branches per sample where the SPU's hint covers one.
  */
 __attribute__((optimize("O2")))
-static void decode(vec_int4 *d, uint32_t at, const uint8_t *src, uint32_t sub,
+static void decode(vec_int4 *d, uint32_t at, const uint8_t *src, uint32_t stride, uint32_t sub,
 		   uint32_t frames, int32_t *h1, int32_t *h2)
 {
 	const vec_int4 hi = spu_splats(32767), lo = spu_splats(-32768);
@@ -218,24 +219,27 @@ static void decode(vec_int4 *d, uint32_t at, const uint8_t *src, uint32_t sub,
 		} while (++i < sub + n);
 		frames -= n;
 		sub = 0;
-		src += MIX_ADPCM_BLOCK_BYTES;
+		src += stride;
 	}
 	*h1 = spu_extract(s1, 0);
 	*h2 = spu_extract(s2, 0);
 }
 
-/* frames samples of d, as float pairs of equal values into f: writes up to 3 frames more */
-static void int_pairs(vec_float4 *f, const vec_int4 *d, uint32_t frames)
+/*
+ * frames samples of dl and dr, L and R, as float pairs into f: writes up to 3 frames more. Mono
+ * passes the same samples as both.
+ */
+static void int_pairs(vec_float4 *f, const vec_int4 *dl, const vec_int4 *dr, uint32_t frames)
 {
-	static const vec_uchar16 lo2 = { 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7 };
-	static const vec_uchar16 hi2 = { 8, 9, 10, 11, 8, 9, 10, 11, 12, 13, 14, 15, 12, 13, 14, 15 };
+	static const vec_uchar16 lo2 = { 0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23 };
+	static const vec_uchar16 hi2 = { 8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31 };
 	uint32_t j;
 
 	for (j = 0; j < (frames + 3) >> 2; j++) {
-		vec_float4 v = spu_convtf(d[j], 15);	/* / 32768 */
+		vec_float4 l = spu_convtf(dl[j], 15), r = spu_convtf(dr[j], 15);	/* / 32768 */
 
-		f[2 * j] = spu_shuffle(v, v, lo2);
-		f[2 * j + 1] = spu_shuffle(v, v, hi2);
+		f[2 * j] = spu_shuffle(l, r, lo2);
+		f[2 * j + 1] = spu_shuffle(l, r, hi2);
 	}
 }
 
@@ -475,27 +479,39 @@ static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, con
 
 		/*
 		 * The frame before the voice's first, frame -1, the upper half of f[-1]; for PS-ADPCM
-		 * the decoder's sample before that as frame -2, its lower half.
+		 * the decoder's samples before that as frame -2, its lower half: in mono hist2 as both.
 		 */
-		f[-1] = spu_insert(vs->prev_r, spu_insert(vs->prev_l,
-				   spu_splats((float)vs->hist2 * (1.0f / 32768.0f)), 2), 3);
+		f[-1] = spu_insert(vs->prev_r, spu_insert(vs->prev_l, spu_insert(
+				   (float)((vs->format & MIX_FMT_STEREO) ? vs->hist2_r : vs->hist2) *
+				   (1.0f / 32768.0f),
+				   spu_splats((float)vs->hist2 * (1.0f / 32768.0f)), 1), 2), 3);
 
 		if (vs->format & MIX_FMT_ADPCM) {
-			int32_t h1 = vs->hist1, h2 = vs->hist2;
+			int32_t h1 = vs->hist1, h2 = vs->hist2, h1r = vs->hist1_r, h2r = vs->hist2_r;
 			uint32_t need = mix_need(vs, MIX_BLOCK_SAMPLES - d), m;
+			uint32_t stereo = vs->format & MIX_FMT_STEREO, unit = MIX_ADPCM_UNIT(vs->format);
 
-			/* decoded into t, the scratch of the next buffer's frames, then as pairs into f */
-			vec_int4 *dec = (vec_int4 *)t;
+			/*
+			 * Decoded into t, the scratch of the next buffer's frames, L into its first half
+			 * and R into its second, then as pairs into f.
+			 */
+			vec_int4 *dl = (vec_int4 *)t, *dr = stereo ? dl + MIX_FRAMES_MAX / 4 : dl;
 
-			decode(dec, 0, in + seg[0].off, vs->sub, n0, &h1, &h2);
+			decode(dl, 0, in + seg[0].off, unit, vs->sub, n0, &h1, &h2);
+			if (stereo)
+				decode(dr, 0, in + seg[0].off + MIX_ADPCM_BLOCK_BYTES, unit, vs->sub, n0,
+				       &h1r, &h2r);
 			while (n1) {
 				m = need - avail < n1 ? need - avail : n1;
-				decode(dec, avail, in + seg[1].off, 0, m, &h1, &h2);
+				decode(dl, avail, in + seg[1].off, unit, 0, m, &h1, &h2);
+				if (stereo)
+					decode(dr, avail, in + seg[1].off + MIX_ADPCM_BLOCK_BYTES, unit, 0, m,
+					       &h1r, &h2r);
 				avail += m;
 				if (!(vs->flags & MIX_VS_LOOP) || avail >= need)
 					break;
 			}
-			int_pairs(f, dec, avail);
+			int_pairs(f, dl, dr, avail);
 		} else {
 			convert(f, in + seg[0].off, n0, vs->format);
 		}
@@ -534,9 +550,12 @@ static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, con
 			vs->prev_r = spu_extract(last, (j & 1) * 2 + 1);
 			/* the decoder's last two samples there: frames k - 1 and k - 2, as decoded */
 			if (vs->format & MIX_FMT_ADPCM) {
+				vec_float4 before = f[(j - 1) >> 1];
+
 				vs->hist1 = (int32_t)(vs->prev_l * 32768.0f);
-				vs->hist2 = (int32_t)(spu_extract(f[(j - 1) >> 1], ((j - 1) & 1) * 2) *
-						      32768.0f);
+				vs->hist2 = (int32_t)(spu_extract(before, ((j - 1) & 1) * 2) * 32768.0f);
+				vs->hist1_r = (int32_t)(vs->prev_r * 32768.0f);
+				vs->hist2_r = (int32_t)(spu_extract(before, ((j - 1) & 1) * 2 + 1) * 32768.0f);
 			}
 		}
 	}

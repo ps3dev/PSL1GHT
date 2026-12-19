@@ -29,7 +29,9 @@ PS-ADPCM, as in VAG files, the job decodes in place of the conversion, frame by 
 sample depends on the two before it, so the voice state keeps the decoder's last two samples and
 the voice's frame within its 28-frame block. The decoder goes on across a buffer's end into the
 next buffer, and across a loop's end into its start, as the PS1 and PS2 do; a short loop is
-decoded once more for each time round, as each time starts from other samples.
+decoded once more for each time round, as each time starts from other samples. Stereo PS-ADPCM
+comes in units of 32 bytes, a block of L, then one of R: the job decodes L into one half of its
+scratch and R into the other, each with its own two samples kept, then pairs them.
 
 For every format, the job mixes into its 2 KB output, which it puts straight into the port's ring
 slot, and puts the state back, advanced by one block.
@@ -58,7 +60,8 @@ between. Measured on a PS3, a job takes about 5 us, plus per voice at 44.1 kHz a
 cubic interpolation and 5.7 us with linear: 16 voices at 44.1 kHz take 116 us with cubic, 2% of a
 block, and 97 us with linear. At 144 kHz 16 voices take 212 us, 255 us at most, with cubic, and
 192 us with linear. 16 voices of PS-ADPCM take 104 us at 22.05 kHz, 10 us more than 16-bit mono,
-and 133 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. A low-pass adds about
+and 133 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. 16 voices of stereo
+PS-ADPCM take 189 us at 44.1 kHz, 72 us more than 16-bit stereo. A low-pass adds about
 2.1 us a voice: 16 filtered voices at 44.1 kHz take 151 us. That is the job's own time.
 The DMA around it adds little: the module loads the inputs, 16 KB for 16 voices at 44.1 kHz, in
 about 3 us, and 50 KB at 144 kHz in at most 8.5 us; small inputs cost about 0.1 us per entry of
@@ -77,6 +80,8 @@ repeats the module's list once more in the job.)
 | `audioMixSetVoice(voice, format, freq, delay, data, size, vol_l, vol_r, cb)` | plays a buffer on a voice; with a callback the voice streams |
 | `audioMixQueueBuffer(voice, data, size)` | the buffer a streaming voice plays after the current one, gapless; call it from the callback |
 | `audioMixVagInfo(vag, size, info)` | reads a VAG file in memory: its PS-ADPCM, rate and name, and the size and loop its blocks' flags give |
+| `audioMixVagInterleave(info, buf, buf_size, out)` | copies a stereo VAG interleaved in chunks larger than a block, such as a "VAGi", into `buf` interleaved by block |
+| `audioMixSetVoiceVagInfo(voice, info, delay, vol_l, vol_r)` | plays what `audioMixVagInfo()` or `audioMixVagInterleave()` found, looped where its flags say |
 | `audioMixSetVoiceVag(voice, vag, size, delay, vol_l, vol_r)` | plays a VAG file on a voice, looped where its flags say |
 | `audioMixSetVoiceLoop(voice, loop_start, loop_end)` | loops frames `loop_start` to `loop_end - 1` of a voice's buffer (`loop_end` 0: to its end); `loop_start` below 0 ends the loop, and the voice plays out the rest of its buffer |
 | `audioMixStopVoice(voice)` | fades the voice out over one block; the voice is free at once |
@@ -95,8 +100,9 @@ repeats the module's list once more in the job.)
 | `audioMixGetStats(stats, reset)` | the mix jobs' own SPU time: count, last, average and longest, in ns |
 
 Formats are `AUDIOMIX_FMT_MONO_8BIT`, `AUDIOMIX_FMT_STEREO_8BIT`, `AUDIOMIX_FMT_MONO_16BIT`,
-`AUDIOMIX_FMT_STEREO_16BIT` and `AUDIOMIX_FMT_ADPCM`, mono PS-ADPCM (a VAG file's data after its
-48-byte header), at about a quarter of the size of 16-bit mono; rates from `AUDIOMIX_FREQ_MIN` to `AUDIOMIX_FREQ_MAX` (144 kHz);
+`AUDIOMIX_FMT_STEREO_16BIT`, `AUDIOMIX_FMT_ADPCM`, mono PS-ADPCM (a VAG file's data after its
+48-byte header), at about a quarter of the size of 16-bit mono, and `AUDIOMIX_FMT_ADPCM_STEREO`,
+stereo PS-ADPCM interleaved by block, as Vita and PS4 VAG files hold it; rates from `AUDIOMIX_FREQ_MIN` to `AUDIOMIX_FREQ_MAX` (144 kHz);
 volumes from 0 to 255. Calls return `AUDIOMIX_OK`, `AUDIOMIX_BUSY` or a negative `AUDIOMIX_ERROR_*`.
 
 The callback runs on libaudiomix's thread before each block for as long as its voice has no next
@@ -129,13 +135,18 @@ buffer queued.
 - Only a voice without a callback loops. Ending a loop takes effect from the next block on,
   at most 5.3 ms later.
 - A voice stopped and then set again before its fade was mixed is cut, not faded.
-- PS-ADPCM is mono only. Its data must be 16-byte aligned, a buffer is cut to whole 16-byte
-  blocks, and a loop starts and ends at a block's first frame, a multiple of 28. The flags in the
+- PS-ADPCM data must be 16-byte aligned, a buffer is cut to whole 16-byte blocks (32-byte units
+  in stereo), and a loop starts and ends at a block's first frame, a multiple of 28. The flags in the
   blocks, for loops and ends, are not read by the mix job: `audioMixVagInfo()` and
   `audioMixSetVoiceVag()` turn them into the size to play and a loop. A block with the end flag
   ends the sound; with the repeat flag too it loops back to the last block flagged as a loop's
   start, or to the sound's start. A silent block that loops onto itself, as encoders end a sound,
-  ends it before that block. Stereo ("VAGi") files are refused.
+  ends it before that block, in stereo where it is silent in both channels. `audioMixVagInfo()`
+  reads mono "VAGp" files, stereo "VAGp" files of version 0x20001 or 0x30000 (Vita, PS4) with 2
+  channels at byte 30, and "VAGi" files, stereo in chunks of the size at byte 8. Stereo
+  interleaved in larger chunks than a block, as in "VAGi" files, plays only once
+  `audioMixVagInterleave()` has copied it into a buffer interleaved by block. Other stereo VAG
+  layouts, which games define each in their own way, are not recognised: their files read as mono.
 
 ## Layout
 
@@ -180,6 +191,8 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
   hear the difference;
 - the tone again, encoded to PS-ADPCM by the sample, with the data and the loops audiomix refuses
   for it, then from a VAG file whose flags loop it;
+- the chime encoded to stereo PS-ADPCM, played as data, from a Vita VAG, and from a VAGi
+  re-interleaved by block;
 - voices' positions against the clock, in one buffer, a loop, PS-ADPCM and streamed chunks, and
   two voices set 30 ms apart under `audioMixHold()`, which start together;
 - the chime and the tone in two groups: the chime's group fades out while the tone plays on, then

@@ -44,7 +44,7 @@
 /* mix_voice_state.format: as AUDIOMIX_FMT_* in audiomix.h */
 #define MIX_FMT_STEREO			0x1
 #define MIX_FMT_16BIT			0x2
-#define MIX_FMT_ADPCM			0x4		/* mono PS-ADPCM, neither of the others */
+#define MIX_FMT_ADPCM			0x4		/* PS-ADPCM, not 16-bit; with MIX_FMT_STEREO, stereo */
 
 /* bytes of one frame of a PCM format */
 #define MIX_FRAME_BYTES(fmt)	((((fmt) & MIX_FMT_16BIT) ? 2 : 1) * (((fmt) & MIX_FMT_STEREO) ? 2 : 1))
@@ -57,6 +57,8 @@
  */
 #define MIX_ADPCM_BLOCK_BYTES	16
 #define MIX_ADPCM_BLOCK_FRAMES	28
+/* the bytes of 28 frames: a block, or in stereo a block of L, then one of R */
+#define MIX_ADPCM_UNIT(fmt)		(MIX_ADPCM_BLOCK_BYTES << ((fmt) & MIX_FMT_STEREO))
 
 /*
  * One voice, 112 bytes: addresses are effective addresses of the sample data. A looping voice has
@@ -91,7 +93,8 @@ struct mix_voice_state {
 	float filt_tgt;			/* the k the block slides to */
 	float filt_y1[2];		/* the low-pass's two stages' last outputs, L and R */
 	float filt_y2[2];
-	uint32_t pad[2];
+	int32_t hist1_r;		/* MIX_FMT_ADPCM in stereo: hist1 and hist2 of R; those above are L's */
+	int32_t hist2_r;
 } __attribute__((aligned(16)));
 
 /*
@@ -158,7 +161,7 @@ struct mix_seg {
 static inline uint32_t mix_frames(uint32_t fmt, uint32_t ea, uint32_t sub, uint32_t end)
 {
 	if (fmt & MIX_FMT_ADPCM)
-		return (end - ea) / MIX_ADPCM_BLOCK_BYTES * MIX_ADPCM_BLOCK_FRAMES - sub;
+		return (end - ea) / MIX_ADPCM_UNIT(fmt) * MIX_ADPCM_BLOCK_FRAMES - sub;
 	return (end - ea) / MIX_FRAME_BYTES(fmt);
 }
 
@@ -167,7 +170,7 @@ static inline uint32_t mix_bytes(uint32_t fmt, uint32_t sub, uint32_t frames)
 {
 	if (fmt & MIX_FMT_ADPCM)
 		return (sub + frames + MIX_ADPCM_BLOCK_FRAMES - 1) / MIX_ADPCM_BLOCK_FRAMES *
-		       MIX_ADPCM_BLOCK_BYTES;
+		       MIX_ADPCM_UNIT(fmt);
 	return frames * MIX_FRAME_BYTES(fmt);
 }
 
@@ -175,7 +178,7 @@ static inline uint32_t mix_bytes(uint32_t fmt, uint32_t sub, uint32_t frames)
 static inline void mix_seek(struct mix_voice_state *vs, uint32_t ea, uint32_t k)
 {
 	if (vs->format & MIX_FMT_ADPCM) {
-		vs->pos = ea + k / MIX_ADPCM_BLOCK_FRAMES * MIX_ADPCM_BLOCK_BYTES;
+		vs->pos = ea + k / MIX_ADPCM_BLOCK_FRAMES * MIX_ADPCM_UNIT(vs->format);
 		vs->sub = k % MIX_ADPCM_BLOCK_FRAMES;
 	} else {
 		vs->pos = ea + k * MIX_FRAME_BYTES(vs->format);
@@ -258,7 +261,7 @@ static inline uint32_t mix_pass_end(const struct mix_voice_state *vs)
 static inline uint32_t mix_frame_of(const struct mix_voice_state *vs, uint32_t start)
 {
 	if (vs->format & MIX_FMT_ADPCM)
-		return (vs->pos - start) / MIX_ADPCM_BLOCK_BYTES * MIX_ADPCM_BLOCK_FRAMES + vs->sub;
+		return (vs->pos - start) / MIX_ADPCM_UNIT(vs->format) * MIX_ADPCM_BLOCK_FRAMES + vs->sub;
 	return (vs->pos - start) / MIX_FRAME_BYTES(vs->format);
 }
 

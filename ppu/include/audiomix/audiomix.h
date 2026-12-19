@@ -57,6 +57,13 @@
  */
 #define AUDIOMIX_FMT_ADPCM			4
 
+/*
+ * Stereo PS-ADPCM, interleaved by block: 32 bytes for 28 frames, a block of L, then one of R, as
+ * in Vita and PS4 VAG files. Otherwise as AUDIOMIX_FMT_ADPCM: a buffer is whole 32-byte units.
+ * audioMixVagInterleave() turns files interleaved in larger chunks into this.
+ */
+#define AUDIOMIX_FMT_ADPCM_STEREO	5
+
 /* audioMixSetInterpolation() */
 #define AUDIOMIX_INTERP_LINEAR		0
 #define AUDIOMIX_INTERP_CUBIC		1
@@ -90,11 +97,14 @@ typedef struct _audiomix_stats {
 
 /* what audioMixVagInfo() finds in a VAG file */
 typedef struct _audiomix_vag {
-	const void *data;		/* its PS-ADPCM, after the 48-byte header */
-	s32 size;				/* bytes of it to play: up to the block flagged as the end */
+	const void *data;		/* its PS-ADPCM, after the header */
+	s32 size;				/* bytes of it to play, of all its channels: up to the block flagged as the end */
 	s32 freq;				/* its sample rate */
 	s32 loop_start;			/* the frames its flags loop, for audioMixSetVoiceLoop(), */
 	s32 loop_end;			/* or loop_start -1 where it does not loop */
+	s32 channels;			/* 1 or 2 */
+	s32 interleave;			/* bytes of one channel before the next's: 16, or a larger chunk */
+	s32 format;				/* AUDIOMIX_FMT_ADPCM or AUDIOMIX_FMT_ADPCM_STEREO */
 	char name[17];			/* the name in its header, terminated */
 } audioMixVag;
 
@@ -141,17 +151,35 @@ s32 audioMixSetVoiceFreq(s32 voice, s32 freq);
 s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end);
 
 /*
- * Reads a VAG file of size bytes in memory: mono PS-ADPCM ("VAGp") at a rate audiomix plays.
- * The loop and end flags in its blocks, which the mix job does not read, give the size to play
- * and the loop. A silent block that loops onto itself, as encoders end a sound, ends it. Needs no
- * audioMixInit(). AUDIOMIX_ERROR_INVALID for anything else, such as stereo "VAGi" files.
+ * Reads a VAG file of size bytes in memory, at a rate audiomix plays:
+ *  - "VAGp", mono PS-ADPCM after a 48-byte header; or, of version 0x20001 or 0x30000 (Vita,
+ *    PS4), stereo where byte 30 says 2 channels, interleaved by block;
+ *  - "VAGi", stereo after a 2048-byte header, interleaved in chunks of the size at byte 8.
+ * The loop and end flags in its blocks (of L in stereo), which the mix job does not read, give
+ * the size to play and the loop. A silent block that loops onto itself, as encoders end a sound,
+ * ends it. Needs no audioMixInit(). AUDIOMIX_ERROR_INVALID for anything else.
  */
 s32 audioMixVagInfo(const void *vag, s32 size, audioMixVag *info);
 
 /*
- * Plays a VAG file on a voice, as audioMixSetVoice() with what audioMixVagInfo() finds, and
- * loops it where its flags say. The file must be 16-byte aligned, and stay in memory while the
- * voice plays it.
+ * Copies the stereo PS-ADPCM that info describes, interleaved in chunks larger than a block,
+ * into buf interleaved by block, as AUDIOMIX_FMT_ADPCM_STEREO plays it, and describes that in
+ * *out, which may be info. buf must be 16-byte aligned and hold info->size bytes.
+ * AUDIOMIX_ERROR_INVALID where it is not stereo, or buf is too small.
+ */
+s32 audioMixVagInterleave(const audioMixVag *info, void *buf, s32 buf_size, audioMixVag *out);
+
+/*
+ * Plays what audioMixVagInfo() or audioMixVagInterleave() found on a voice, as
+ * audioMixSetVoice() does, and loops it where its flags say. AUDIOMIX_ERROR_INVALID for stereo
+ * interleaved in larger chunks than a block: audioMixVagInterleave() it first.
+ */
+s32 audioMixSetVoiceVagInfo(s32 voice, const audioMixVag *info, s32 delay, s32 volume_l,
+			    s32 volume_r);
+
+/*
+ * Plays a VAG file on a voice: audioMixVagInfo(), then audioMixSetVoiceVagInfo(). The file must
+ * be 16-byte aligned, and stay in memory while the voice plays it.
  */
 s32 audioMixSetVoiceVag(s32 voice, const void *vag, s32 size, s32 delay, s32 volume_l,
 			s32 volume_r);

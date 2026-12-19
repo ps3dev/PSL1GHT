@@ -3,11 +3,12 @@
  * through a voice's callback, and a resampled mono tone beside it; a looped tone, faded by the
  * master volume; a voice paused, resumed and stopped; eight chimes at once, too loud, first
  * through the limiter and then clipped without it; the tone from PS-ADPCM, then from a VAG file
- * that loops it by its flags; voices' positions against the clock, two voices started together
- * under audioMixHold(), a group faded out with its voices, marker callbacks, and a voice's
- * low-pass filter swept. Last it times the mix jobs on the SPU under loads from none to 16 voices
- * at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a sine tone of a
- * whole number of periods, so that it loops smoothly, which is also encoded to PS-ADPCM.
+ * that loops it by its flags; the chime from stereo PS-ADPCM, from a Vita VAG and from a VAGi
+ * re-interleaved; voices' positions against the clock, two voices started together under
+ * audioMixHold(), a group faded out with its voices, marker callbacks, and a voice's low-pass
+ * filter swept. Last it times the mix jobs on the SPU under loads from none to 16 voices at 144
+ * kHz. The sounds are made here: a chime of three notes in stereo, and a sine tone of a whole
+ * number of periods, so that it loops smoothly, which is also encoded to PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -38,18 +39,28 @@ static u8 tone_adpcm[ADPCM_BLOCKS * 16] __attribute__((aligned(128)));
 /* the same as a VAG file, its flags looping it whole */
 static u8 tone_vag[48 + ADPCM_BLOCKS * 16] __attribute__((aligned(128)));
 
+/* the chime as stereo PS-ADPCM interleaved by block, as a Vita VAG of it, and as a VAGi */
+#define CHIME_UNITS		((CHIME_FRAMES + 27) / 28)
+#define CHIME_ADPCM		(CHIME_UNITS * 32)
+#define VAGI_CHUNK		0x800
+#define VAGI_BYTES		(2048 + (CHIME_UNITS * 16 + VAGI_CHUNK - 1) / VAGI_CHUNK * VAGI_CHUNK * 2)
+static u8 chime_adpcm[CHIME_ADPCM] __attribute__((aligned(128)));
+static u8 chime_vag[48 + CHIME_ADPCM] __attribute__((aligned(128)));
+static u8 chime_vagi[VAGI_BYTES] __attribute__((aligned(128)));
+static u8 chime_conv[CHIME_ADPCM] __attribute__((aligned(128)));
+
 /*
- * PS-ADPCM of frames samples of src into dst, in blocks of 28. Per block it tries every filter
- * and shift and keeps the one with the least error, each sample worked out as the decoder will,
- * so that the errors do not add up.
+ * PS-ADPCM of frames samples of src, every src_step-th, into dst in blocks of 28, dst_step bytes
+ * apart. Per block it tries every filter and shift and keeps the one with the least error, each
+ * sample worked out as the decoder will, so that the errors do not add up.
  */
-static void encode_adpcm(u8 *dst, const s16 *src, u32 frames)
+static void encode_adpcm(u8 *dst, u32 dst_step, const s16 *src, u32 src_step, u32 frames)
 {
 	static const s32 f0[5] = { 0, 60, 115, 98, 122 }, f1[5] = { 0, 0, -52, -55, -60 };
 	s32 h1 = 0, h2 = 0;
 	u32 b, i;
 
-	for (b = 0; b * 28 < frames; b++, dst += 16) {
+	for (b = 0; b * 28 < frames; b++, dst += dst_step) {
 		s64 best_err = -1;
 		u32 filter, shift;
 
@@ -62,7 +73,7 @@ static void encode_adpcm(u8 *dst, const s16 *src, u32 frames)
 				memset(blk, 0, sizeof(blk));
 				blk[0] = (u8)(filter << 4 | shift);
 				for (i = 0; i < 28; i++) {
-					s32 x = src[(b * 28 + i) % frames];
+					s32 x = src[(b * 28 + i) % frames * src_step];
 					s32 pred = (s1 * f0[filter] + s2 * f1[filter] + 32) >> 6;
 					/* the nibble whose step, 4096 >> shift, comes nearest x - pred */
 					s32 nib = (s32)lrintf((float)(x - pred) * (float)(1 << shift) / 4096.0f);
@@ -456,6 +467,82 @@ static void make_vag(void)
 }
 
 /* the tone as a VAG file: read, then played looping by its own flags for twice its length */
+/*
+ * chime_adpcm as a Vita VAG, interleaved by block (version 0x20001, 2 channels at byte 30, the
+ * size of both), and as a VAGi interleaved in chunks of VAGI_CHUNK (the size of each)
+ */
+static void make_stereo_vags(void)
+{
+	u32 bytes = CHIME_ADPCM, ch = CHIME_UNITS * 16, b, c;
+
+	memset(chime_vag, 0, 48);
+	memcpy(chime_vag, "VAGp", 4);
+	chime_vag[5] = 2; chime_vag[7] = 1;	/* 0x20001 */
+	chime_vag[12] = bytes >> 24; chime_vag[13] = bytes >> 16; chime_vag[14] = bytes >> 8;
+	chime_vag[15] = bytes;
+	chime_vag[18] = AUDIOMIX_FREQ_48000 >> 8; chime_vag[19] = AUDIOMIX_FREQ_48000 & 255;
+	chime_vag[30] = 2;
+	memcpy(chime_vag + 32, "chime", 5);
+	memcpy(chime_vag + 48, chime_adpcm, bytes);
+
+	memset(chime_vagi, 0, sizeof(chime_vagi));
+	memcpy(chime_vagi, "VAGi", 4);
+	chime_vagi[8] = VAGI_CHUNK & 255; chime_vagi[9] = VAGI_CHUNK >> 8;	/* little-endian */
+	chime_vagi[12] = ch >> 24; chime_vagi[13] = ch >> 16; chime_vagi[14] = ch >> 8; chime_vagi[15] = ch;
+	chime_vagi[18] = AUDIOMIX_FREQ_48000 >> 8; chime_vagi[19] = AUDIOMIX_FREQ_48000 & 255;
+	memcpy(chime_vagi + 32, "chime", 5);
+	for (b = 0; b < CHIME_UNITS; b++)
+		for (c = 0; c < 2; c++)
+			memcpy(chime_vagi + 2048 + b * 16 / VAGI_CHUNK * VAGI_CHUNK * 2 + c * VAGI_CHUNK +
+			       b * 16 % VAGI_CHUNK, chime_adpcm + 32 * b + 16 * c, 16);
+}
+
+/* the chime from stereo PS-ADPCM: as data, from a Vita VAG, from a VAGi re-interleaved */
+static void test_adpcm_stereo(void)
+{
+	u32 sound_ms = CHIME_UNITS * 28 * 1000 / AUDIOMIX_FREQ_48000;
+	audioMixVag info, conv;
+	u64 t0;
+	s32 ms;
+
+	check("stereo PS-ADPCM of half a unit refused",
+	      audioMixSetVoice(4, AUDIOMIX_FMT_ADPCM_STEREO, AUDIOMIX_FREQ_48000, 0, chime_adpcm, 16,
+			       128, 128, NULL) == AUDIOMIX_ERROR_INVALID);
+	t0 = sysGetSystemTime();
+	audioMixSetVoice(4, AUDIOMIX_FMT_ADPCM_STEREO, AUDIOMIX_FREQ_48000, 0, chime_adpcm,
+			 CHIME_ADPCM, 255, 255, NULL);
+	usleep(100 * 1000);
+	check_position("position of stereo PS-ADPCM", 4, AUDIOMIX_FREQ_48000, CHIME_UNITS * 28);
+	/* from its start, the position check's time and all */
+	ms = wait_voices(1 << 4, sound_ms * 2 + 500);
+	if (ms >= 0)
+		ms = (s32)((sysGetSystemTime() - t0) / 1000);
+	report("the chime from stereo PS-ADPCM", ms, sound_ms);
+
+	check("Vita VAG read: stereo, by block",
+	      audioMixVagInfo(chime_vag, sizeof(chime_vag), &info) == AUDIOMIX_OK &&
+	      info.channels == 2 && info.interleave == 16 &&
+	      info.format == AUDIOMIX_FMT_ADPCM_STEREO && info.size == CHIME_ADPCM &&
+	      info.freq == AUDIOMIX_FREQ_48000 && !strcmp(info.name, "chime") && info.loop_start < 0);
+	check("Vita VAG played", audioMixSetVoiceVag(4, chime_vag, sizeof(chime_vag), 0, 255, 255) ==
+	      AUDIOMIX_OK);
+	ms = wait_voices(1 << 4, sound_ms * 2 + 500);
+	report("the chime from a Vita VAG", ms, sound_ms);
+
+	check("VAGi read: stereo, in chunks of 2 KB",
+	      audioMixVagInfo(chime_vagi, sizeof(chime_vagi), &info) == AUDIOMIX_OK &&
+	      info.channels == 2 && info.interleave == VAGI_CHUNK && info.size == CHIME_ADPCM);
+	check("VAGi not played as it is",
+	      audioMixSetVoiceVagInfo(4, &info, 0, 255, 255) == AUDIOMIX_ERROR_INVALID);
+	check("VAGi re-interleaved by block, as the data",
+	      audioMixVagInterleave(&info, chime_conv, sizeof(chime_conv), &conv) == AUDIOMIX_OK &&
+	      conv.interleave == 16 && conv.size == CHIME_ADPCM &&
+	      !memcmp(chime_conv, chime_adpcm, CHIME_ADPCM));
+	check("VAGi played", audioMixSetVoiceVagInfo(4, &conv, 0, 255, 255) == AUDIOMIX_OK);
+	ms = wait_voices(1 << 4, sound_ms * 2 + 500);
+	report("the chime from a VAGi", ms, sound_ms);
+}
+
 static void test_vag(void)
 {
 	u32 tone_ms = ADPCM_BLOCKS * 28 * 1000 / TONE_FREQ;
@@ -590,6 +677,7 @@ static const struct load loads[] = {
 	{ "16 voices, mono 8-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_8BIT, 22050, 0, 1, CUBIC },
 	{ "16 voices, PS-ADPCM, 22.05 kHz", 16, AUDIOMIX_FMT_ADPCM, 22050, 0, 1, CUBIC },
 	{ "16 voices, PS-ADPCM, 44.1 kHz", 16, AUDIOMIX_FMT_ADPCM, 44100, 0, 1, CUBIC },
+	{ "16 voices, stereo PS-ADPCM, 44.1 kHz", 16, AUDIOMIX_FMT_ADPCM_STEREO, 44100, 0, 1, CUBIC },
 	{ "16 voices, stereo 16-bit, 44.1 kHz, low-pass", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1,
 	  CUBIC, 2000 },
 	{ "16 voices, stereo 16-bit, 144 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1, CUBIC },
@@ -615,10 +703,12 @@ static void time_jobs(void)
 			const void *data = l->format == AUDIOMIX_FMT_STEREO_16BIT ? (const void *)chime :
 					   l->format == AUDIOMIX_FMT_MONO_16BIT ? (const void *)tone :
 					   l->format == AUDIOMIX_FMT_ADPCM ? (const void *)tone_adpcm :
+					   l->format == AUDIOMIX_FMT_ADPCM_STEREO ? (const void *)chime_adpcm :
 					   (const void *)tone8;
 			s32 size = l->format == AUDIOMIX_FMT_STEREO_16BIT ? (s32)CHIME_BYTES :
 				   l->format == AUDIOMIX_FMT_MONO_16BIT ? (s32)sizeof(tone) :
 				   l->format == AUDIOMIX_FMT_ADPCM ? (s32)sizeof(tone_adpcm) :
+				   l->format == AUDIOMIX_FMT_ADPCM_STEREO ? (s32)CHIME_ADPCM :
 				   (s32)sizeof(tone8);
 
 			/* apart in rate, so that the voices do not all step alike */
@@ -655,8 +745,11 @@ int main(int argc, char *argv[])
 		tone[i] = (s16)(sinf(2.0f * (float)M_PI * TONE_HZ * i / TONE_FREQ) * 8000.0f);
 		tone8[i] = (s8)(tone[i] >> 8);
 	}
-	encode_adpcm(tone_adpcm, tone, TONE_FREQ);
+	encode_adpcm(tone_adpcm, 16, tone, 1, TONE_FREQ);
 	make_vag();
+	encode_adpcm(chime_adpcm, 32, chime, 2, CHIME_FRAMES);
+	encode_adpcm(chime_adpcm + 16, 32, chime + 1, 2, CHIME_FRAMES);
+	make_stereo_vags();
 
 	if (audioMixInit() != AUDIOMIX_OK) {
 		printf("  FAIL audioMixInit\n");
@@ -687,6 +780,7 @@ int main(int argc, char *argv[])
 	test_loud();
 	test_adpcm();
 	test_vag();
+	test_adpcm_stereo();
 	test_position();
 	test_hold();
 	test_groups();
