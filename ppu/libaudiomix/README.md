@@ -13,16 +13,30 @@ each it submits one **mix job** (`spu/source/mix.c`):
 
 | Job input | What it is |
 |---|---|
-| entry 0 | the voice state of all 16 voices, 1 KB (`struct mix_voice_state` in `source/audiomix_job.h`) |
-| then, per playing voice | the sample frames the block steps over, and one more to interpolate with: the tail of the voice's buffer and the head of its next one, as up to 2 entries |
+| entry 0 | the state of all 16 voices and the master volume and limiter, 1 KB (`struct mix_state` in `source/audiomix_job.h`) |
+| then, per playing voice | the sample frames the block steps over, and one more to interpolate with: the tail of the voice's buffer and the head of its next one, or of its loop, as up to 2 entries |
 
 The host works out which frames those are (`mix_plan()`), so the job does no DMA of its own.
 For each voice it converts the frames to float pairs in its scratch, with one SPU shuffle per
 output vector for any format and alignment, then resamples them two output frames per vector.
 The place of each output frame is worked out from the start of the block, so no frame waits for
-the one before. At 48 kHz from a whole frame it adds the frames as they are. It mixes into its
-2 KB output, which it puts straight into the port's ring slot, and puts the voice state back,
+the one before. At 48 kHz from a whole frame it adds the frames as they are. A loop shorter than
+the block needs is loaded once and joined on after itself as often as it takes. It mixes into
+its 2 KB output, which it puts straight into the port's ring slot, and puts the state back,
 advanced by one block.
+
+Volumes slide linearly over a block, from where the block before left them, so a change of
+volume does not click. Stopping and pausing a voice fade it out over its last block, and
+resuming fades it back in. After the voices, the job applies the master volume, which slides
+the same way, and limits the mix:
+
+- The **limiter** takes a gain from the block's peak. Where the peak needs a lower gain, the
+  gain drops within the first quarter of the block; otherwise it recovers a tenth of the way
+  to 1 per block, about 50 ms.
+- Above 0.9 a soft knee bends the samples towards 1 without reaching it. It is as steep as the
+  samples below 0.9 where it starts, so it does not clip what the gain let through.
+- Below 0.9, with nothing too loud, the limiter leaves the mix exactly as it is.
+- Without the limiter, the mix is clamped to -1..1.
 
 Only one mix job is in flight: each takes the voice state the one before left. Between two jobs
 the thread owns the voice state. It applies what the user's calls asked for, which they leave in
@@ -42,7 +56,12 @@ between.
 | `audioMixEnd()` | stops everything and frees it |
 | `audioMixSetVoice(voice, format, freq, delay, data, size, vol_l, vol_r, cb)` | plays a buffer on a voice; with a callback the voice streams |
 | `audioMixQueueBuffer(voice, data, size)` | the buffer a streaming voice plays after the current one, gapless; call it from the callback |
-| `audioMixStopVoice`, `audioMixPauseVoice`, `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named |
+| `audioMixSetVoiceLoop(voice, loop_start, loop_end)` | loops frames `loop_start` to `loop_end - 1` of a voice's buffer (`loop_end` 0: to its end); `loop_start` below 0 ends the loop, and the voice plays out the rest of its buffer |
+| `audioMixStopVoice(voice)` | fades the voice out over one block; the voice is free at once |
+| `audioMixPauseVoice(voice, pause)` | fades the voice out and holds it, or fades it back in |
+| `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named; a new volume slides in over one block |
+| `audioMixSetMasterVolume(volume)` | the volume of the whole mix, 0 to 255 |
+| `audioMixSetLimiter(on)` | the limiter on (from the start) or off, when the mix is clamped |
 | `audioMixUnderruns()` | blocks the port played before libaudiomix had mixed them |
 
 Formats are `AUDIOMIX_FMT_MONO_8BIT`, `AUDIOMIX_FMT_STEREO_8BIT`, `AUDIOMIX_FMT_MONO_16BIT` and
@@ -56,8 +75,12 @@ buffer queued.
 
 - The names: `snd*` became `audioMix*`, `SND_*` and `VOICE_*` became `AUDIOMIX_*`, `soundlib.h`
   became `<audiomix/audiomix.h>`.
-- Mixing is plain addition, clamped to -1..1. ps3soundlib mixed with a non-linear formula whose
-  result depended on the order of the voices.
+- Mixing is plain addition, then limited (or clamped) as a whole. ps3soundlib mixed with a
+  non-linear formula whose result depended on the order of the voices.
+- Volume changes, stops and pauses fade over a block. In ps3soundlib they were instant, and
+  could click.
+- Looping is set by `audioMixSetVoiceLoop()` on any part of a buffer. ps3soundlib had
+  `VOICE_INFINITE`, which nothing set.
 - Resampling is linear interpolation with a 16.16 step, the same at every rate. ps3soundlib
   interpolated only below 48 kHz, and in its own way.
 - Voice 16 is refused: ps3soundlib checked `voice > MAX_SND_VOICES` and wrote past its array.
@@ -68,7 +91,10 @@ buffer queued.
   16-bit data must be 2-byte aligned. 16-bit samples are big-endian.
 - A buffer of a streaming voice should hold at least one block's worth of frames: 256 at 48 kHz,
   768 at 144 kHz. A block reads from the current and the next buffer only, so a shorter buffer
-  leaves silence where the one after it would go.
+  leaves silence where the one after it would go. A loop has no such limit: one frame is enough.
+- Only a voice without a callback loops. Ending a loop takes effect from the next block on,
+  at most 5.3 ms later.
+- A voice stopped and then set again before its fade was mixed is cut, not faded.
 
 ## Layout
 
@@ -103,11 +129,13 @@ in that order. The mix job is inside the library, so a program has no SPU file o
 build.
 
 The sample, `samples/audio/audiomixtest`, builds against the installed library like PSL1GHT's
-other samples. It makes its own sounds: it plays a stereo chime of three notes, then the same
-chime streamed in 8 KB chunks through a callback beside a 440 Hz tone at 24 kHz. It prints how
-long each took and how many blocks underran.
+other samples. It makes its own sounds, a stereo chime of three notes and a 440 Hz tone at
+24 kHz, and plays through:
 
-## Not done yet
+- the chime, then the same chime streamed in 8 KB chunks through a callback beside the tone;
+- the tone looped and faded out by the master volume, then let go to play out;
+- a looped chord paused, resumed and stopped;
+- eight chimes at once, far too loud: first through the limiter, then clipped without it, to
+  hear the difference.
 
-- Run on hardware.
-- Looping voices (ps3soundlib's `VOICE_INFINITE`, which nothing set).
+It prints ok or FAIL for each check, and how many blocks underran.

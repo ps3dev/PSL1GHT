@@ -13,7 +13,13 @@
  *
  * A voice with a callback plays one buffer after the other without a gap: the callback runs on
  * audiomix's thread as long as the voice has no next buffer, and gives it one with
- * audioMixQueueBuffer(). When it gives none, the voice ends with its current buffer.
+ * audioMixQueueBuffer(). When it gives none, the voice ends with its current buffer. A voice
+ * without one can loop a part of its buffer instead, with audioMixSetVoiceLoop().
+ *
+ * Changes of volume slide over one block of the audio port (5.3 ms) so that they do not click,
+ * and stopping or pausing a voice fades it out over one block. The mix goes through a limiter
+ * that keeps it below full scale without clipping: it turns the mix down where it gets too loud,
+ * and bends the loudest samples softly.
  */
 
 #define AUDIOMIX_VOICES				16
@@ -76,10 +82,33 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 /* gives a voice the buffer it plays after the current one: AUDIOMIX_BUSY if it has one already */
 s32 audioMixQueueBuffer(s32 voice, const void *data, s32 size);
 
+/* fades the voice out over one block, and frees it: audioMixSetVoice() may use it at once */
 s32 audioMixStopVoice(s32 voice);
+
+/* fades the voice out over one block and holds it there, or with pause 0 fades it back in */
 s32 audioMixPauseVoice(s32 voice, s32 pause);
+
 s32 audioMixSetVoiceVolume(s32 voice, s32 volume_l, s32 volume_r);
 s32 audioMixSetVoiceFreq(s32 voice, s32 freq);
+
+/*
+ * Loops frames loop_start to loop_end - 1 of the buffer the voice plays: once the voice gets to
+ * loop_end it goes on from loop_start, until it is stopped or the loop ends. A loop_end of 0 is
+ * the end of the buffer. A loop_start below 0 ends the loop: the voice plays on to the end of
+ * its buffer. Only for a voice without a callback, and the loop must start before its end and
+ * lie in the buffer; a voice past loop_end when the loop starts does not loop. Called right
+ * after audioMixSetVoice(), the voice starts with its loop.
+ */
+s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end);
+
+/* the volume of the whole mix, from AUDIOMIX_VOL_MIN to AUDIOMIX_VOL_MAX, the start's */
+s32 audioMixSetMasterVolume(s32 volume);
+
+/*
+ * With on 0, the mix is clamped to full scale instead of limited: what is too loud clips. The
+ * limiter is on from the start.
+ */
+s32 audioMixSetLimiter(s32 on);
 
 /*
  * AUDIOMIX_VOICE_UNUSED, AUDIOMIX_VOICE_PLAYING or AUDIOMIX_VOICE_PAUSED, as of the last block

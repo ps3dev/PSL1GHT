@@ -7,10 +7,11 @@
  *
  * One mix job makes one block of the audio port: MIX_BLOCK_SAMPLES stereo float samples. Its
  * inputs are the voice state, then for each playing voice the sample frames the block needs, in
- * up to two segments: the tail of the voice's current buffer and the head of its next one. The
- * host works out which frames those are, so the job does no DMA of its own. Its output is the
- * mixed block, put straight into the audio port's ring, and the voice state, advanced by one
- * block and put back where it came from.
+ * up to two segments: the tail of the voice's current buffer and the head of its next one, or of
+ * its loop, which the job repeats for as long as the block needs. The host works out which frames
+ * those are, so the job does no DMA of its own. Its output is the mixed block, put straight into
+ * the audio port's ring, and the voice state, advanced by one block and put back where it came
+ * from.
  *
  * The host touches the voice state only while no mix job runs: it waits for one job before it
  * makes the next.
@@ -36,6 +37,9 @@
 #define MIX_VS_DOUBLEBUFFER		0x0004	/* the voice asks for buffers through its callback */
 #define MIX_VS_SWAPPED			0x0008	/* set by the job: the voice went on to its next buffer */
 #define MIX_VS_ENDED			0x0010	/* set by the job: the voice ran out of samples */
+#define MIX_VS_LOOP				0x0020	/* past loop_end the voice goes on from loop_start */
+#define MIX_VS_STOPPING			0x0040	/* the voice fades out in the block, then stops */
+#define MIX_VS_PAUSING			0x0080	/* the voice fades out in the block, then pauses */
 
 /* mix_voice_state.format: as AUDIOMIX_FMT_* in audiomix.h */
 #define MIX_FMT_STEREO			0x1
@@ -44,7 +48,10 @@
 /* bytes of one frame of a format */
 #define MIX_FRAME_BYTES(fmt)	((((fmt) & MIX_FMT_16BIT) ? 2 : 1) * (((fmt) & MIX_FMT_STEREO) ? 2 : 1))
 
-/* one voice, 64 bytes: addresses are effective addresses of the sample data */
+/*
+ * One voice, 64 bytes: addresses are effective addresses of the sample data. A looping voice has
+ * no next buffer, and its pos stays before loop_end.
+ */
 struct mix_voice_state {
 	uint32_t flags;			/* MIX_VS_* */
 	uint32_t format;		/* MIX_FMT_* */
@@ -55,12 +62,42 @@ struct mix_voice_state {
 	uint32_t frac;			/* place between the frame at pos and the next, of MIX_FRAC_ONE */
 	uint32_t step;			/* frames a sample moves on, 16.16: freq * MIX_FRAC_ONE / MIX_RATE */
 	uint32_t delay;			/* samples of silence before the voice starts */
-	float vol_l;			/* 0 to 1 */
+	float vol_l;			/* 0 to 1, at the start of the block */
 	float vol_r;
-	uint32_t pad[5];
+	float tgt_l;			/* the volume the block slides to, from vol_l and vol_r */
+	float tgt_r;
+	uint32_t loop_start;	/* MIX_VS_LOOP: the frames of the current buffer that repeat */
+	uint32_t loop_end;
+	uint32_t pad;
 } __attribute__((aligned(16)));
 
-#define MIX_STATE_BYTES			(MIX_VOICES * sizeof(struct mix_voice_state))
+/* mix_global.flags */
+#define MIX_G_LIMIT				0x0001	/* limit the mix to -1..1 softly, not by clamping it */
+
+/* what is not of one voice: the master volume and the limiter */
+struct mix_global {
+	float master;			/* the master volume at the start of the block, 0 to 1 */
+	float master_tgt;		/* the master volume the block slides to */
+	float gain;				/* the limiter's gain at the start of the block, up to 1 */
+	uint32_t flags;			/* MIX_G_* */
+} __attribute__((aligned(16)));
+
+/*
+ * The limiter: a gain from each block's peak, down within the first quarter of the block where
+ * the peak needs it, back up by MIX_LIMIT_RELEASE of the way to 1 per block (about 50 ms), then a
+ * curve that leaves samples up to MIX_LIMIT_KNEE as they are and bends the rest below 1.
+ */
+#define MIX_LIMIT_CEIL			1.0f
+#define MIX_LIMIT_RELEASE		0.1f
+#define MIX_LIMIT_KNEE			0.9f
+
+/* the state of all voices: the job's first input, which it puts back */
+struct mix_state {
+	struct mix_voice_state voice[MIX_VOICES];
+	struct mix_global global;
+} __attribute__((aligned(16)));
+
+#define MIX_STATE_BYTES			(sizeof(struct mix_state))
 
 /*
  * Frames the job reads from one segment, at a byte offset into the job's input buffer. An
@@ -74,7 +111,7 @@ struct mix_seg {
 /* the job's own data in its descriptor */
 struct mix_params {
 	uint32_t mix_ea;		/* the audio port block to fill, MIX_BLOCK_BYTES */
-	uint32_t state_ea;		/* where the voice state goes back to, MIX_STATE_BYTES */
+	uint32_t state_ea;		/* where the state goes back to, MIX_STATE_BYTES */
 	struct mix_seg seg[MIX_VOICES][2];
 } __attribute__((aligned(8)));
 
@@ -89,9 +126,9 @@ struct mix_params {
 #define MIX_SEG_BYTES_MAX		((3 * MIX_BLOCK_SAMPLES + 2) * 4 + 32)
 
 /*
- * The job's scratch: a voice's frames as float pairs (L, R), and the head of its next buffer
- * before it joins them. A block reads at most 770 frames; converting 16 bytes at a time writes up
- * to 15 frames past them, and the resampler reads up to 5 past.
+ * The job's scratch: a voice's frames as float pairs (L, R), and the head of its next buffer or
+ * its loop before it joins them. A block reads at most 770 frames; converting 16 bytes at a time
+ * writes up to 15 frames past them, and the resampler reads up to 5 past.
  */
 #define MIX_FRAMES_MAX			800
 #define MIX_SCRATCH_BYTES		(2 * MIX_FRAMES_MAX * 2 * sizeof(float))
@@ -126,11 +163,27 @@ static inline struct mix_seg mix_add_seg(struct mix_inputs *in, uint32_t ea,
 }
 
 /*
- * The inputs of the mix job of the next block: the voice state at state_ea, then for each
- * playing voice the frames its resampler steps over in the block and one more to interpolate
- * with, from its current buffer and, past its end, its next one. Fills the segments of params.
+ * The frames a voice needs in a block of which it plays the last samples: those its resampler
+ * steps over and one more to interpolate with, and one more, as frac rounds down.
  */
-static inline void mix_plan(const struct mix_voice_state *state, uint32_t state_ea,
+static inline uint32_t mix_need(const struct mix_voice_state *vs, uint32_t samples)
+{
+	return ((vs->frac + vs->step * samples) >> MIX_FRAC_BITS) + 2;
+}
+
+/* where the frames of the current buffer end that the voice plays before it goes on */
+static inline uint32_t mix_pass_end(const struct mix_voice_state *vs)
+{
+	return (vs->flags & MIX_VS_LOOP) ? vs->loop_end : vs->end;
+}
+
+/*
+ * The inputs of the mix job of the next block: the state at state_ea, then for each playing
+ * voice the frames it needs (mix_need) from its current buffer and, past its end, its next one,
+ * or past its loop's end, as much of the loop as the block needs, or all of it, which the job
+ * repeats. Fills the segments of params.
+ */
+static inline void mix_plan(const struct mix_state *state, uint32_t state_ea,
 				struct mix_inputs *in, struct mix_params *params)
 {
 	uint32_t v;
@@ -141,8 +194,8 @@ static inline void mix_plan(const struct mix_voice_state *state, uint32_t state_
 	in->size = MIX_STATE_BYTES;
 
 	for (v = 0; v < MIX_VOICES; v++) {
-		const struct mix_voice_state *vs = &state[v];
-		uint32_t samples, need, fs, left, n0, n1;
+		const struct mix_voice_state *vs = &state->voice[v];
+		uint32_t need, fs, left, n0, n1;
 
 		params->seg[v][0].off = params->seg[v][0].frames = 0;
 		params->seg[v][1].off = params->seg[v][1].frames = 0;
@@ -152,15 +205,19 @@ static inline void mix_plan(const struct mix_voice_state *state, uint32_t state_
 		if (vs->delay >= MIX_BLOCK_SAMPLES)
 			continue;
 
-		samples = MIX_BLOCK_SAMPLES - vs->delay;
-		need = ((vs->frac + vs->step * samples) >> MIX_FRAC_BITS) + 2;
+		need = mix_need(vs, MIX_BLOCK_SAMPLES - vs->delay);
 
 		fs = MIX_FRAME_BYTES(vs->format);
-		left = (vs->end - vs->pos) / fs;
+		left = (mix_pass_end(vs) - vs->pos) / fs;
 		n0 = need < left ? need : left;
 		params->seg[v][0] = mix_add_seg(in, vs->pos, n0, fs);
 
-		if (need > n0 && vs->next_start) {
+		if (need > n0 && (vs->flags & MIX_VS_LOOP)) {
+			n1 = (vs->loop_end - vs->loop_start) / fs;
+			if (n1 > need - n0)
+				n1 = need - n0;
+			params->seg[v][1] = mix_add_seg(in, vs->loop_start, n1, fs);
+		} else if (need > n0 && vs->next_start) {
 			n1 = (vs->next_end - vs->next_start) / fs;
 			if (n1 > need - n0)
 				n1 = need - n0;

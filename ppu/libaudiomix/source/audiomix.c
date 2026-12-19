@@ -7,8 +7,11 @@
  * one before left: the thread waits for it before it makes the next. Between two jobs the thread
  * owns the voice state: it applies what the user's calls asked for and runs the voices' callbacks.
  *
- * The user's calls never touch the voice state: they leave requests in host[], under snd_lock,
- * and read shadow[], the voice state as of the last block.
+ * The user's calls never touch the state: they leave requests in host[], master and limiter,
+ * under snd_lock, and read shadow[], the voice state as of the last block.
+ *
+ * Volumes slide over a block, so that no change of one clicks: a voice's to the volume its last
+ * call set, and the master volume. Stopping or pausing a voice fades it out over one block first.
  */
 
 #include <stdio.h>
@@ -44,6 +47,7 @@ extern const unsigned int audiomix_job_elf_size;
 #define REQ_PAUSE			0x08
 #define REQ_VOLUME			0x10
 #define REQ_FREQ			0x20
+#define REQ_LOOP			0x40
 
 struct voice_host {
 	u32 req;					/* REQ_* */
@@ -55,12 +59,18 @@ struct voice_host {
 	float vol_l;				/* REQ_VOLUME */
 	float vol_r;
 	u32 step;					/* REQ_FREQ */
-	audioMixCallback cb;				/* of the voice as it plays: audiomix's thread only */
+	u32 loop_start;				/* REQ_LOOP: loop_end 0 ends the loop */
+	u32 loop_end;
+	u32 buf_start;				/* the buffer of audioMixSetVoice(), for its loop */
+	u32 buf_end;
+	audioMixCallback cb;		/* of the voice as it plays: audiomix's thread only */
 };
 
-static struct mix_voice_state state[MIX_VOICES] __attribute__((aligned(128)));
+static struct mix_state state __attribute__((aligned(128)));
 static struct mix_voice_state shadow[MIX_VOICES];
 static struct voice_host host[MIX_VOICES];
+static float master;			/* the master volume of the calls */
+static u32 limiter;
 static struct mix_job job;
 
 static audioPortConfig config __attribute__((aligned(128)));
@@ -105,13 +115,18 @@ static void apply_requests(void)
 
 	for (v = 0; v < MIX_VOICES; v++) {
 		struct voice_host *h = &host[v];
-		struct mix_voice_state *vs = &state[v];
+		struct mix_voice_state *vs = &state.voice[v];
 		u32 req = h->req;
 
 		h->req = 0;
 
 		if (req & REQ_STOP) {
-			vs->flags = 0;
+			/* one more block, in which it fades out: without a callback or a next buffer */
+			if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED)) == MIX_VS_ON)
+				vs->flags = (vs->flags & ~(MIX_VS_DOUBLEBUFFER | MIX_VS_PAUSING)) |
+					    MIX_VS_STOPPING;
+			else
+				vs->flags = 0;
 			vs->next_start = vs->next_end = 0;
 			h->cb = NULL;
 		}
@@ -137,19 +152,36 @@ static void apply_requests(void)
 		}
 
 		if (req & REQ_PAUSE) {
-			if (h->pause)
+			if (!h->pause) {
+				/* from the volume the pause faded it to: 0, or where it was if it had no block */
+				vs->flags &= ~(MIX_VS_PAUSED | MIX_VS_PAUSING);
+			} else if (req & REQ_SET) {
+				/* not heard yet: paused at once, to fade in when it goes on */
 				vs->flags |= MIX_VS_PAUSED;
-			else
-				vs->flags &= ~MIX_VS_PAUSED;
+				vs->vol_l = vs->vol_r = 0.0f;
+			} else if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED | MIX_VS_STOPPING)) == MIX_VS_ON) {
+				vs->flags |= MIX_VS_PAUSING;
+			}
 		}
 
 		if (req & REQ_VOLUME) {
-			vs->vol_l = h->vol_l;
-			vs->vol_r = h->vol_r;
+			vs->tgt_l = h->vol_l;
+			vs->tgt_r = h->vol_r;
 		}
 
 		if (req & REQ_FREQ)
 			vs->step = h->step;
+
+		if ((req & REQ_LOOP) && (vs->flags & MIX_VS_ON) && !(vs->flags & MIX_VS_DOUBLEBUFFER)) {
+			/* a voice already past the loop's end plays on to its end */
+			if (h->loop_end && vs->pos < h->loop_end) {
+				vs->flags |= MIX_VS_LOOP;
+				vs->loop_start = h->loop_start;
+				vs->loop_end = h->loop_end;
+			} else {
+				vs->flags &= ~MIX_VS_LOOP;
+			}
+		}
 	}
 }
 
@@ -159,7 +191,7 @@ static void run_callbacks(void)
 	u32 v;
 
 	for (v = 0; v < MIX_VOICES; v++) {
-		const struct mix_voice_state *vs = &state[v];
+		const struct mix_voice_state *vs = &state.voice[v];
 
 		if ((vs->flags & (MIX_VS_ON | MIX_VS_DOUBLEBUFFER)) == (MIX_VS_ON | MIX_VS_DOUBLEBUFFER) &&
 		    !vs->next_start && !(host[v].req & REQ_QUEUE) && host[v].cb)
@@ -173,9 +205,12 @@ static void build_job(u32 slot)
 	struct mix_inputs in;
 	struct mix_params params;
 
-	mix_plan(state, ea32(state), &in, &params);
+	state.global.master_tgt = master;
+	state.global.flags = limiter ? MIX_G_LIMIT : 0;
+
+	mix_plan(&state, ea32(&state), &in, &params);
 	params.mix_ea = config.audioDataStart + slot * MIX_BLOCK_BYTES;
-	params.state_ea = ea32(state);
+	params.state_ea = ea32(&state);
 
 	memset(&job, 0, sizeof(job));
 	job.header.program_ea = program;
@@ -214,7 +249,7 @@ static void mix_block(u32 slot)
 
 	lock();
 	apply_requests();
-	memcpy(shadow, state, sizeof(shadow));
+	memcpy(shadow, state.voice, sizeof(shadow));
 	build_job(slot);
 	ret = mars_jq_submit(&jq, (const struct mars_job *)&job, 0, fence, 0);
 	if (ret == MARS_SUCCESS)
@@ -317,9 +352,13 @@ s32 audioMixInitMars(struct mars_context *ctx)
 		return AUDIOMIX_ERROR_INVALID;
 
 	mars = ctx;
-	memset(state, 0, sizeof(state));
+	memset(&state, 0, sizeof(state));
 	memset(shadow, 0, sizeof(shadow));
 	memset(host, 0, sizeof(host));
+	master = 1.0f;
+	limiter = 1;
+	state.global.master = state.global.master_tgt = master;
+	state.global.gain = 1.0f;
 	in_flight = 0;
 	underruns = 0;
 
@@ -444,7 +483,7 @@ static inline int voice_active(s32 voice)
 		return 1;
 	if (req & REQ_STOP)
 		return 0;
-	return (shadow[voice].flags & MIX_VS_ON) != 0;
+	return (shadow[voice].flags & (MIX_VS_ON | MIX_VS_STOPPING)) == MIX_VS_ON;
 }
 
 /* whether data of size bytes can be a buffer of a voice of format fmt */
@@ -489,9 +528,11 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	set->end = set->pos + (size / fs) * fs;
 	set->step = freq_step(freq);
 	set->delay = (u32)delay * (MIX_RATE / 1000);
-	set->vol_l = volume(volume_l);
-	set->vol_r = volume(volume_r);
+	set->vol_l = set->tgt_l = volume(volume_l);
+	set->vol_r = set->tgt_r = volume(volume_r);
 	host[voice].set_cb = cb;
+	host[voice].buf_start = set->pos;
+	host[voice].buf_end = set->end;
 
 	host[voice].req = REQ_SET;
 	unlock();
@@ -578,6 +619,70 @@ s32 audioMixSetVoiceFreq(s32 voice, s32 freq)
 	return AUDIOMIX_OK;
 }
 
+s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end)
+{
+	struct voice_host *h;
+	struct mix_voice_state *vs;
+	u32 fs, frames, start = 0, end = 0;
+	s32 ret = AUDIOMIX_OK;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	h = &host[voice];
+	vs = (h->req & REQ_SET) ? &h->set : &shadow[voice];
+	fs = MIX_FRAME_BYTES(vs->format);
+	frames = (h->buf_end - h->buf_start) / fs;
+	if (loop_start >= 0 && loop_end <= 0)
+		loop_end = (s32)frames;
+
+	if (!voice_active(voice) || (vs->flags & MIX_VS_DOUBLEBUFFER))
+		ret = AUDIOMIX_ERROR_INVALID;
+	else if (loop_start >= 0 && (loop_start >= loop_end || (u32)loop_end > frames))
+		ret = AUDIOMIX_ERROR_INVALID;
+	else {
+		if (loop_start >= 0) {
+			start = h->buf_start + (u32)loop_start * fs;
+			end = h->buf_start + (u32)loop_end * fs;
+		}
+		if (h->req & REQ_SET) {
+			/* it has not started: it starts with the loop */
+			h->set.flags = end ? (h->set.flags | MIX_VS_LOOP) : (h->set.flags & ~MIX_VS_LOOP);
+			h->set.loop_start = start;
+			h->set.loop_end = end;
+		} else {
+			h->loop_start = start;
+			h->loop_end = end;
+			h->req |= REQ_LOOP;
+		}
+	}
+	unlock();
+	return ret;
+}
+
+s32 audioMixSetMasterVolume(s32 vol)
+{
+	if (!inited)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	master = volume(vol);
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetLimiter(s32 on)
+{
+	if (!inited)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	limiter = on != 0;
+	unlock();
+	return AUDIOMIX_OK;
+}
+
 s32 audioMixVoiceStatus(s32 voice)
 {
 	s32 ret;
@@ -593,8 +698,10 @@ s32 audioMixVoiceStatus(s32 voice)
 		flags = (host[voice].req & REQ_SET) ? host[voice].set.flags : shadow[voice].flags;
 		if (host[voice].req & REQ_PAUSE)
 			ret = host[voice].pause ? AUDIOMIX_VOICE_PAUSED : AUDIOMIX_VOICE_PLAYING;
+		else if (flags & (MIX_VS_PAUSED | MIX_VS_PAUSING))
+			ret = AUDIOMIX_VOICE_PAUSED;
 		else
-			ret = (flags & MIX_VS_PAUSED) ? AUDIOMIX_VOICE_PAUSED : AUDIOMIX_VOICE_PLAYING;
+			ret = AUDIOMIX_VOICE_PLAYING;
 	}
 	unlock();
 	return ret;
