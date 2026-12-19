@@ -107,24 +107,38 @@ INLINE vec_float4 ramp_at(uint32_t m)
 
 #define RAMP_STEP	(2.0f / MIX_BLOCK_SAMPLES)
 
-/* frames of format fmt from src on, as float pairs into dst: writes up to 15 frames more */
+/*
+ * frames of format fmt from src on, as float pairs into dst: writes up to 15 frames more. Each 16
+ * bytes from src on are a window over two lines of the input; the last window takes its second
+ * line only where the frames reach into it, as there may be none: past the job's inputs.
+ */
 static void convert(vec_float4 *dst, const uint8_t *src, uint32_t frames, uint32_t fmt)
 {
 	const vec_uchar16 *q = (const vec_uchar16 *)((uintptr_t)src & ~(uintptr_t)15);
-	vec_ushort8 off = spu_splats((unsigned short)(((uintptr_t)src & 15) * 0x101));
+	uint32_t bytes = frames * MIX_FRAME_BYTES(fmt), skew = (uintptr_t)src & 15;
+	vec_ushort8 off = spu_splats((unsigned short)(skew * 0x101));
 	uint32_t n = conv_vecs[fmt], c, j;
-	vec_uchar16 pat[8];
+	vec_uchar16 pat[8], q0, q1;
+
+	if (!bytes)
+		return;
 
 	/* the window's offset, added to every byte: none carries, as none passes 0x8f */
 	for (j = 0; j < n; j++)
 		pat[j] = (vec_uchar16)spu_add((vec_ushort8)conv_pat[fmt][j], off);
 
-	for (c = (frames * MIX_FRAME_BYTES(fmt) + 15) / 16; c; c--, q++) {
-		vec_uchar16 q0 = q[0], q1 = q[1];
-
+	for (c = (bytes + 15) / 16 - 1; c; c--, q++) {
+		q0 = q[0];
+		q1 = q[1];
 		for (j = 0; j < n; j++)
 			*dst++ = spu_convtf((vec_int4)spu_shuffle(q0, q1, pat[j]), 31);
 	}
+
+	/* the last window: its frames end in its first line where skew + what is left fits */
+	q0 = q[0];
+	q1 = skew + ((bytes - 1) & 15) + 1 > 16 ? q[1] : q0;
+	for (j = 0; j < n; j++)
+		*dst++ = spu_convtf((vec_int4)spu_shuffle(q0, q1, pat[j]), 31);
 }
 
 /* PS-ADPCM's filters: a sample adds (f0 * the last + f1 * the one before) / 64 */
