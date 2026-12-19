@@ -157,6 +157,8 @@ static void apply_requests(void)
 				vs->frac = 0;
 				vs->delay = 0;
 				vs->prev_l = vs->prev_r = 0.0f;
+				vs->sub = 0;
+				vs->hist1 = vs->hist2 = 0;
 			}
 		}
 
@@ -515,19 +517,38 @@ static inline int buffer_valid(const void *data, s32 size, u32 fmt)
 		return 0;
 	if ((ea >> 32) || ((ea + size) >> 32))
 		return 0;
+	if (fmt & MIX_FMT_ADPCM)
+		return !(ea & 15) && size >= MIX_ADPCM_BLOCK_BYTES;
 	if ((fmt & MIX_FMT_16BIT) && (ea & 1))
 		return 0;
 	return (u32)size >= MIX_FRAME_BYTES(fmt);
+}
+
+/* the bytes of whole frames, or of PS-ADPCM whole blocks, of size bytes */
+static inline u32 whole_bytes(u32 fmt, s32 size)
+{
+	if (fmt & MIX_FMT_ADPCM)
+		return (u32)size & ~(MIX_ADPCM_BLOCK_BYTES - 1);
+	return (u32)size / MIX_FRAME_BYTES(fmt) * MIX_FRAME_BYTES(fmt);
+}
+
+/* where frame k of a buffer at ea starts: for PS-ADPCM only at a block's first frame */
+static inline u32 frame_ea(u32 fmt, u32 ea, u32 k)
+{
+	if (fmt & MIX_FMT_ADPCM)
+		return ea + k / MIX_ADPCM_BLOCK_FRAMES * MIX_ADPCM_BLOCK_BYTES;
+	return ea + k * MIX_FRAME_BYTES(fmt);
 }
 
 s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *data, s32 size,
 		s32 volume_l, s32 volume_r, audioMixCallback cb)
 {
 	struct mix_voice_state *set;
-	u32 fmt = format & 3;
-	u32 fs = MIX_FRAME_BYTES(fmt);
+	u32 fmt = (u32)format;
 
 	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
+	if (format < AUDIOMIX_FMT_MONO_8BIT || format > AUDIOMIX_FMT_ADPCM)
 		return AUDIOMIX_ERROR_INVALID;
 	if (!buffer_valid(data, size, fmt))
 		return AUDIOMIX_ERROR_INVALID;
@@ -545,7 +566,7 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	set->flags = MIX_VS_ON | (cb ? MIX_VS_DOUBLEBUFFER : 0);
 	set->format = fmt;
 	set->pos = ea32(data);
-	set->end = set->pos + (size / fs) * fs;
+	set->end = set->pos + whole_bytes(fmt, size);
 	set->step = freq_step(freq);
 	set->delay = (u32)delay * (MIX_RATE / 1000);
 	set->vol_l = set->tgt_l = volume(volume_l);
@@ -563,7 +584,7 @@ s32 audioMixQueueBuffer(s32 voice, const void *data, s32 size)
 {
 	struct voice_host *h;
 	const struct mix_voice_state *vs;
-	u32 fmt, fs;
+	u32 fmt;
 	s32 ret = AUDIOMIX_OK;
 
 	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
@@ -574,7 +595,6 @@ s32 audioMixQueueBuffer(s32 voice, const void *data, s32 size)
 	/* the voice as it will be once the requests are applied */
 	vs = (h->req & REQ_SET) ? &h->set : &shadow[voice];
 	fmt = vs->format;
-	fs = MIX_FRAME_BYTES(fmt);
 
 	if (!buffer_valid(data, size, fmt))
 		ret = AUDIOMIX_ERROR_INVALID;
@@ -584,7 +604,7 @@ s32 audioMixQueueBuffer(s32 voice, const void *data, s32 size)
 		ret = AUDIOMIX_BUSY;
 	else {
 		h->queue_start = ea32(data);
-		h->queue_end = h->queue_start + (size / fs) * fs;
+		h->queue_end = h->queue_start + whole_bytes(fmt, size);
 		h->req |= REQ_QUEUE;
 	}
 	unlock();
@@ -643,7 +663,7 @@ s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end)
 {
 	struct voice_host *h;
 	struct mix_voice_state *vs;
-	u32 fs, frames, start = 0, end = 0;
+	u32 fmt, frames, start = 0, end = 0;
 	s32 ret = AUDIOMIX_OK;
 
 	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
@@ -652,8 +672,8 @@ s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end)
 	lock();
 	h = &host[voice];
 	vs = (h->req & REQ_SET) ? &h->set : &shadow[voice];
-	fs = MIX_FRAME_BYTES(vs->format);
-	frames = (h->buf_end - h->buf_start) / fs;
+	fmt = vs->format;
+	frames = mix_frames(fmt, h->buf_start, 0, h->buf_end);
 	if (loop_start >= 0 && loop_end <= 0)
 		loop_end = (s32)frames;
 
@@ -661,10 +681,13 @@ s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end)
 		ret = AUDIOMIX_ERROR_INVALID;
 	else if (loop_start >= 0 && (loop_start >= loop_end || (u32)loop_end > frames))
 		ret = AUDIOMIX_ERROR_INVALID;
+	else if (loop_start >= 0 && (fmt & MIX_FMT_ADPCM) &&
+		 ((u32)loop_start % MIX_ADPCM_BLOCK_FRAMES || (u32)loop_end % MIX_ADPCM_BLOCK_FRAMES))
+		ret = AUDIOMIX_ERROR_INVALID;
 	else {
 		if (loop_start >= 0) {
-			start = h->buf_start + (u32)loop_start * fs;
-			end = h->buf_start + (u32)loop_end * fs;
+			start = frame_ea(fmt, h->buf_start, (u32)loop_start);
+			end = frame_ea(fmt, h->buf_start, (u32)loop_end);
 		}
 		if (h->req & REQ_SET) {
 			/* it has not started: it starts with the loop */

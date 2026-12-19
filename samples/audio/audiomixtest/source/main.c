@@ -1,10 +1,11 @@
 /*
  * Plays through what audiomix does: one buffer on a voice, the same sound streamed in chunks
  * through a voice's callback, and a resampled mono tone beside it; a looped tone, faded by the
- * master volume; a voice paused, resumed and stopped; and eight chimes at once, too loud, first
- * through the limiter and then clipped without it. Last it times the mix jobs on the SPU under
- * loads from none to 16 voices at 144 kHz. The sounds are made here: a chime of three notes in
- * stereo, and a sine tone of a whole number of periods, so that it loops smoothly.
+ * master volume; a voice paused, resumed and stopped; eight chimes at once, too loud, first
+ * through the limiter and then clipped without it; and the tone from PS-ADPCM. Last it times the
+ * mix jobs on the SPU under loads from none to 16 voices at 144 kHz. The sounds are made here: a
+ * chime of three notes in stereo, and a sine tone of a whole number of periods, so that it loops
+ * smoothly, which is also encoded to PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -26,6 +27,69 @@
 static s16 chime[CHIME_FRAMES * 2] __attribute__((aligned(128)));	/* 1.2 s of stereo at 48 kHz */
 static s16 tone[TONE_FREQ] __attribute__((aligned(128)));	/* 1 s of mono at TONE_FREQ */
 static s8 tone8[TONE_FREQ] __attribute__((aligned(128)));	/* the same in 8 bits */
+
+/* the tone in PS-ADPCM: whole blocks, the last few frames from the tone's start again */
+#define ADPCM_BLOCKS	((TONE_FREQ + 27) / 28)
+static u8 tone_adpcm[ADPCM_BLOCKS * 16] __attribute__((aligned(128)));
+
+/*
+ * PS-ADPCM of frames samples of src into dst, in blocks of 28. Per block it tries every filter
+ * and shift and keeps the one with the least error, each sample worked out as the decoder will,
+ * so that the errors do not add up.
+ */
+static void encode_adpcm(u8 *dst, const s16 *src, u32 frames)
+{
+	static const s32 f0[5] = { 0, 60, 115, 98, 122 }, f1[5] = { 0, 0, -52, -55, -60 };
+	s32 h1 = 0, h2 = 0;
+	u32 b, i;
+
+	for (b = 0; b * 28 < frames; b++, dst += 16) {
+		s64 best_err = -1;
+		u32 filter, shift;
+
+		for (filter = 0; filter < 5; filter++) {
+			for (shift = 0; shift <= 12; shift++) {
+				u8 blk[16];
+				s32 s1 = h1, s2 = h2;
+				s64 err = 0;
+
+				memset(blk, 0, sizeof(blk));
+				blk[0] = (u8)(filter << 4 | shift);
+				for (i = 0; i < 28; i++) {
+					s32 x = src[(b * 28 + i) % frames];
+					s32 pred = (s1 * f0[filter] + s2 * f1[filter] + 32) >> 6;
+					/* the nibble whose step, 4096 >> shift, comes nearest x - pred */
+					s32 nib = (s32)lrintf((float)(x - pred) * (float)(1 << shift) / 4096.0f);
+					s32 v;
+
+					nib = nib < -8 ? -8 : nib > 7 ? 7 : nib;
+					v = ((nib << 12) >> shift) + pred;
+					v = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+					err += (s64)(x - v) * (x - v);
+					blk[2 + i / 2] |= (u8)((nib & 15) << ((i & 1) * 4));
+					s2 = s1;
+					s1 = v;
+				}
+				if (best_err < 0 || err < best_err) {
+					best_err = err;
+					memcpy(dst, blk, 16);
+				}
+			}
+		}
+
+		/* the decoder's last two samples after the block kept */
+		filter = dst[0] >> 4;
+		shift = dst[0] & 15;
+		for (i = 0; i < 28; i++) {
+			s32 nib = (s32)((u32)((dst[2 + i / 2] >> ((i & 1) * 4)) & 15) << 28) >> 28;
+			s32 v = ((nib << 12) >> shift) + ((h1 * f0[filter] + h2 * f1[filter] + 32) >> 6);
+
+			v = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+			h2 = h1;
+			h1 = v;
+		}
+	}
+}
 
 /* a C major chord that dies away, its notes spread from left to right */
 static void make_chime(void)
@@ -99,6 +163,23 @@ static void report(const char *what, s32 ms, u32 expect_ms)
 static void check(const char *what, int ok)
 {
 	printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
+}
+
+/* the tone from PS-ADPCM, and what audiomix does not take of it */
+static void test_adpcm(void)
+{
+	u32 tone_ms = ADPCM_BLOCKS * 28 * 1000 / TONE_FREQ;
+	s32 ms;
+
+	check("PS-ADPCM not 16-byte aligned refused",
+	      audioMixSetVoice(4, AUDIOMIX_FMT_ADPCM, TONE_FREQ, 0, tone_adpcm + 8,
+			       sizeof(tone_adpcm) - 16, 128, 128, NULL) == AUDIOMIX_ERROR_INVALID);
+	audioMixSetVoice(4, AUDIOMIX_FMT_ADPCM, TONE_FREQ, 0, tone_adpcm, sizeof(tone_adpcm),
+			 128, 128, NULL);
+	check("PS-ADPCM loop off a block's start refused",
+	      audioMixSetVoiceLoop(4, 10, 280) == AUDIOMIX_ERROR_INVALID);
+	ms = wait_voices(1 << 4, tone_ms * 2 + 500);
+	report("the tone from PS-ADPCM", ms, tone_ms);
 }
 
 /* the tone, looped, for 2 s, of which the last faded out by the master volume, then let go */
@@ -193,6 +274,8 @@ static const struct load loads[] = {
 	  CUBIC },
 	{ "16 voices, mono 16-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_16BIT, 22050, 0, 1, CUBIC },
 	{ "16 voices, mono 8-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_8BIT, 22050, 0, 1, CUBIC },
+	{ "16 voices, PS-ADPCM, 22.05 kHz", 16, AUDIOMIX_FMT_ADPCM, 22050, 0, 1, CUBIC },
+	{ "16 voices, PS-ADPCM, 44.1 kHz", 16, AUDIOMIX_FMT_ADPCM, 44100, 0, 1, CUBIC },
 	{ "16 voices, stereo 16-bit, 144 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1, CUBIC },
 	{ "16 voices, stereo 16-bit, 144 kHz, linear", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1,
 	  LINEAR },
@@ -215,9 +298,12 @@ static void time_jobs(void)
 		for (v = 0; v < l->voices; v++) {
 			const void *data = l->format == AUDIOMIX_FMT_STEREO_16BIT ? (const void *)chime :
 					   l->format == AUDIOMIX_FMT_MONO_16BIT ? (const void *)tone :
+					   l->format == AUDIOMIX_FMT_ADPCM ? (const void *)tone_adpcm :
 					   (const void *)tone8;
 			s32 size = l->format == AUDIOMIX_FMT_STEREO_16BIT ? (s32)CHIME_BYTES :
-				   l->format == AUDIOMIX_FMT_MONO_16BIT ? (s32)sizeof(tone) : (s32)sizeof(tone8);
+				   l->format == AUDIOMIX_FMT_MONO_16BIT ? (s32)sizeof(tone) :
+				   l->format == AUDIOMIX_FMT_ADPCM ? (s32)sizeof(tone_adpcm) :
+				   (s32)sizeof(tone8);
 
 			/* apart in rate, so that the voices do not all step alike */
 			audioMixSetVoice(v, l->format, l->freq - 7 * v, 0, data, size, 12, 12, NULL);
@@ -251,6 +337,7 @@ int main(int argc, char *argv[])
 		tone[i] = (s16)(sinf(2.0f * (float)M_PI * TONE_HZ * i / TONE_FREQ) * 8000.0f);
 		tone8[i] = (s8)(tone[i] >> 8);
 	}
+	encode_adpcm(tone_adpcm, tone, TONE_FREQ);
 
 	if (audioMixInit() != AUDIOMIX_OK) {
 		printf("  FAIL audioMixInit\n");
@@ -279,6 +366,7 @@ int main(int argc, char *argv[])
 	test_loop();
 	test_pause_stop();
 	test_loud();
+	test_adpcm();
 	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());

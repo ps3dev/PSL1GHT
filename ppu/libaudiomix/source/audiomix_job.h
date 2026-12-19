@@ -44,14 +44,25 @@
 /* mix_voice_state.format: as AUDIOMIX_FMT_* in audiomix.h */
 #define MIX_FMT_STEREO			0x1
 #define MIX_FMT_16BIT			0x2
+#define MIX_FMT_ADPCM			0x4		/* mono PS-ADPCM, neither of the others */
 
-/* bytes of one frame of a format */
+/* bytes of one frame of a PCM format */
 #define MIX_FRAME_BYTES(fmt)	((((fmt) & MIX_FMT_16BIT) ? 2 : 1) * (((fmt) & MIX_FMT_STEREO) ? 2 : 1))
 
 /*
- * One voice, 64 bytes: addresses are effective addresses of the sample data. A looping voice has
+ * PS-ADPCM, as in VAG files: blocks of 16 bytes, each of 28 frames. Byte 0 holds the block's
+ * filter in its upper and its shift in its lower 4 bits, byte 1 flags this mixer does not read,
+ * then two 4-bit samples a byte, the lower first. Each sample depends on the two before it, so a
+ * voice decodes its frames in order, the decoder's last two samples kept in its state.
+ */
+#define MIX_ADPCM_BLOCK_BYTES	16
+#define MIX_ADPCM_BLOCK_FRAMES	28
+
+/*
+ * One voice, 80 bytes: addresses are effective addresses of the sample data. A looping voice has
  * no next buffer, and its pos stays before loop_end. The frame before pos is kept here as the
- * job converted it, as the cubic resampler needs it and its buffer may be gone.
+ * job converted it, as the cubic resampler needs it and its buffer may be gone. A PS-ADPCM voice
+ * is at frame sub of the block at pos.
  */
 struct mix_voice_state {
 	uint16_t flags;			/* MIX_VS_* */
@@ -71,6 +82,10 @@ struct mix_voice_state {
 	uint32_t loop_end;
 	float prev_l;			/* the frame before pos, 0 before the voice's first */
 	float prev_r;
+	uint32_t sub;			/* MIX_FMT_ADPCM: the frame of the block at pos, 0 to 27 */
+	int32_t hist1;			/* MIX_FMT_ADPCM: the decoder's last sample before the voice's place */
+	int32_t hist2;			/* and the one before it */
+	uint32_t pad;
 } __attribute__((aligned(16)));
 
 /* mix_global.flags */
@@ -113,6 +128,35 @@ struct mix_seg {
 	uint16_t frames;
 };
 
+/* frames from frame sub of what lies at ea up to end, of format fmt */
+static inline uint32_t mix_frames(uint32_t fmt, uint32_t ea, uint32_t sub, uint32_t end)
+{
+	if (fmt & MIX_FMT_ADPCM)
+		return (end - ea) / MIX_ADPCM_BLOCK_BYTES * MIX_ADPCM_BLOCK_FRAMES - sub;
+	return (end - ea) / MIX_FRAME_BYTES(fmt);
+}
+
+/* bytes from what lies at ea on that hold frames frames from frame sub of it */
+static inline uint32_t mix_bytes(uint32_t fmt, uint32_t sub, uint32_t frames)
+{
+	if (fmt & MIX_FMT_ADPCM)
+		return (sub + frames + MIX_ADPCM_BLOCK_FRAMES - 1) / MIX_ADPCM_BLOCK_FRAMES *
+		       MIX_ADPCM_BLOCK_BYTES;
+	return frames * MIX_FRAME_BYTES(fmt);
+}
+
+/* puts the voice at frame k of what lies at ea */
+static inline void mix_seek(struct mix_voice_state *vs, uint32_t ea, uint32_t k)
+{
+	if (vs->format & MIX_FMT_ADPCM) {
+		vs->pos = ea + k / MIX_ADPCM_BLOCK_FRAMES * MIX_ADPCM_BLOCK_BYTES;
+		vs->sub = k % MIX_ADPCM_BLOCK_FRAMES;
+	} else {
+		vs->pos = ea + k * MIX_FRAME_BYTES(vs->format);
+		vs->sub = 0;
+	}
+}
+
 /* the job's own data in its descriptor */
 struct mix_params {
 	uint32_t mix_ea;		/* the audio port block to fill, MIX_BLOCK_BYTES */
@@ -131,8 +175,9 @@ struct mix_params {
 #define MIX_SEG_BYTES_MAX		((3 * MIX_BLOCK_SAMPLES + 3) * 4 + 32)
 
 /*
- * The job's scratch: one vector whose upper half is the frame before a voice's frames, then its
- * frames as float pairs (L, R), and the head of its next buffer or its loop before it joins them.
+ * The job's scratch: one vector whose upper half is the frame before a voice's frames (its lower
+ * half, for PS-ADPCM, the decoder's sample before that), then its frames as float pairs (L, R),
+ * and the head of its next buffer or its loop before it joins them.
  * A block reads at most 771 frames; converting 16 bytes at a time writes up to 15 frames past
  * them, and the resampler reads up to 5 past.
  */
@@ -149,17 +194,16 @@ struct mix_inputs {
 	uint32_t size;		/* bytes of the inputs together: the job's in_size */
 };
 
-/* frames from ea on as one more input entry, in whole 16-byte lines */
-static inline struct mix_seg mix_add_seg(struct mix_inputs *in, uint32_t ea,
-						 uint32_t frames, uint32_t frame_bytes)
+/* frames frames in bytes bytes from ea on as one more input entry, in whole 16-byte lines */
+static inline struct mix_seg mix_add_seg(struct mix_inputs *in, uint32_t ea, uint32_t bytes,
+					 uint32_t frames)
 {
 	struct mix_seg seg = { 0, 0 };
-	uint32_t bytes;
 
 	if (!frames)
 		return seg;
 
-	bytes = ((ea & 15) + frames * frame_bytes + 15) & ~15u;
+	bytes = ((ea & 15) + bytes + 15) & ~15u;
 	seg.off = in->size + (ea & 15);
 	seg.frames = frames;
 
@@ -202,7 +246,7 @@ static inline void mix_plan(const struct mix_state *state, uint32_t state_ea,
 
 	for (v = 0; v < MIX_VOICES; v++) {
 		const struct mix_voice_state *vs = &state->voice[v];
-		uint32_t need, fs, left, n0, n1;
+		uint32_t need, fmt, left, n0, n1;
 
 		params->seg[v][0].off = params->seg[v][0].frames = 0;
 		params->seg[v][1].off = params->seg[v][1].frames = 0;
@@ -214,21 +258,21 @@ static inline void mix_plan(const struct mix_state *state, uint32_t state_ea,
 
 		need = mix_need(vs, MIX_BLOCK_SAMPLES - vs->delay);
 
-		fs = MIX_FRAME_BYTES(vs->format);
-		left = (mix_pass_end(vs) - vs->pos) / fs;
+		fmt = vs->format;
+		left = mix_frames(fmt, vs->pos, vs->sub, mix_pass_end(vs));
 		n0 = need < left ? need : left;
-		params->seg[v][0] = mix_add_seg(in, vs->pos, n0, fs);
+		params->seg[v][0] = mix_add_seg(in, vs->pos, mix_bytes(fmt, vs->sub, n0), n0);
 
 		if (need > n0 && (vs->flags & MIX_VS_LOOP)) {
-			n1 = (vs->loop_end - vs->loop_start) / fs;
+			n1 = mix_frames(fmt, vs->loop_start, 0, vs->loop_end);
 			if (n1 > need - n0)
 				n1 = need - n0;
-			params->seg[v][1] = mix_add_seg(in, vs->loop_start, n1, fs);
+			params->seg[v][1] = mix_add_seg(in, vs->loop_start, mix_bytes(fmt, 0, n1), n1);
 		} else if (need > n0 && vs->next_start) {
-			n1 = (vs->next_end - vs->next_start) / fs;
+			n1 = mix_frames(fmt, vs->next_start, 0, vs->next_end);
 			if (n1 > need - n0)
 				n1 = need - n0;
-			params->seg[v][1] = mix_add_seg(in, vs->next_start, n1, fs);
+			params->seg[v][1] = mix_add_seg(in, vs->next_start, mix_bytes(fmt, 0, n1), n1);
 		}
 	}
 }

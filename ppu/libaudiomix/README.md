@@ -13,20 +13,26 @@ each it submits one **mix job** (`spu/source/mix.c`):
 
 | Job input | What it is |
 |---|---|
-| entry 0 | the state of all 16 voices and the master volume and limiter, 1 KB (`struct mix_state` in `source/audiomix_job.h`) |
-| then, per playing voice | the sample frames the block steps over, and one more to interpolate with: the tail of the voice's buffer and the head of its next one, or of its loop, as up to 2 entries |
+| entry 0 | the state of all 16 voices and the master volume and limiter, 1.3 KB (`struct mix_state` in `source/audiomix_job.h`) |
+| then, per playing voice | the sample frames the block steps over, and those to interpolate with: the tail of the voice's buffer and the head of its next one, or of its loop, as up to 2 entries; for PS-ADPCM the whole 16-byte blocks that hold them |
 
 The host works out which frames those are (`mix_plan()`), so the job does no DMA of its own.
 For each voice it converts the frames to float pairs in its scratch, with one SPU shuffle per
 output vector for any format and alignment, then resamples them two output frames per vector,
 by cubic (Catmull-Rom) interpolation or, if set, linear. Cubic interpolation needs the frame
 before the voice's position, which the voice state keeps from the block before, as the buffer
-it came from may already be refilled.
-The place of each output frame is worked out from the start of the block, so no frame waits for
+it came from may already be refilled. The place of each output frame is worked out from the start of the block, so no frame waits for
 the one before. At 48 kHz from a whole frame it adds the frames as they are. A loop shorter than
-the block needs is loaded once and joined on after itself as often as it takes. It mixes into
-its 2 KB output, which it puts straight into the port's ring slot, and puts the state back,
-advanced by one block.
+the block needs is loaded once and joined on after itself as often as it takes.
+
+PS-ADPCM, as in VAG files, the job decodes in place of the conversion, frame by frame: each
+sample depends on the two before it, so the voice state keeps the decoder's last two samples and
+the voice's frame within its 28-frame block. The decoder goes on across a buffer's end into the
+next buffer, and across a loop's end into its start, as the PS1 and PS2 do; a short loop is
+decoded once more for each time round, as each time starts from other samples.
+
+For every format, the job mixes into its 2 KB output, which it puts straight into the port's ring
+slot, and puts the state back, advanced by one block.
 
 Volumes slide linearly over a block, from where the block before left them, so a change of
 volume does not click. Stopping and pausing a voice fade it out over its last block, and
@@ -49,10 +55,12 @@ An SPU is busy for one job per 5.3 ms, and is free for other workloads of the MA
 between. Measured on a PS3, a job takes about 5 us, plus per voice at 44.1 kHz about 6.8 us with
 cubic interpolation and 5.6 us with linear: 16 voices at 44.1 kHz take 113 us with cubic, 2% of a
 block, and 95 us with linear. At 144 kHz 16 voices take 208 us, 251 us at most, with cubic, and
-190 us with linear. That is the job's own time. The DMA around it adds little: the module loads
-the inputs, 16 KB for 16 voices at 44.1 kHz, in about 3 us, and 50 KB at 144 kHz in at most 8.5
-us; small inputs cost about 0.1 us per entry of the list. The put of the 2 KB block takes 0.2 us.
-(The loads were timed by a measuring build that repeats the module's list once more in the job.)
+190 us with linear. 16 voices of PS-ADPCM take 101 us at 22.05 kHz, 10 us more than 16-bit mono,
+and 131 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. That is the job's own time.
+The DMA around it adds little: the module loads the inputs, 16 KB for 16 voices at 44.1 kHz, in
+about 3 us, and 50 KB at 144 kHz in at most 8.5 us; small inputs cost about 0.1 us per entry of
+the list. The put of the 2 KB block takes 0.2 us. (The loads were timed by a measuring build that
+repeats the module's list once more in the job.)
 
 ## API
 
@@ -75,8 +83,9 @@ us; small inputs cost about 0.1 us per entry of the list. The put of the 2 KB bl
 | `audioMixUnderruns()` | blocks the port played before libaudiomix had mixed them |
 | `audioMixGetStats(stats, reset)` | the mix jobs' own SPU time: count, last, average and longest, in ns |
 
-Formats are `AUDIOMIX_FMT_MONO_8BIT`, `AUDIOMIX_FMT_STEREO_8BIT`, `AUDIOMIX_FMT_MONO_16BIT` and
-`AUDIOMIX_FMT_STEREO_16BIT`; rates from `AUDIOMIX_FREQ_MIN` to `AUDIOMIX_FREQ_MAX` (144 kHz);
+Formats are `AUDIOMIX_FMT_MONO_8BIT`, `AUDIOMIX_FMT_STEREO_8BIT`, `AUDIOMIX_FMT_MONO_16BIT`,
+`AUDIOMIX_FMT_STEREO_16BIT` and `AUDIOMIX_FMT_ADPCM`, mono PS-ADPCM (a VAG file's data after its
+48-byte header), at about a quarter of the size of 16-bit mono; rates from `AUDIOMIX_FREQ_MIN` to `AUDIOMIX_FREQ_MAX` (144 kHz);
 volumes from 0 to 255. Calls return `AUDIOMIX_OK`, `AUDIOMIX_BUSY` or a negative `AUDIOMIX_ERROR_*`.
 
 The callback runs on libaudiomix's thread before each block for as long as its voice has no next
@@ -94,6 +103,7 @@ buffer queued.
   `VOICE_INFINITE`, which nothing set.
 - Resampling is cubic (Catmull-Rom) or linear interpolation with a 16.16 step, the same at
   every rate. ps3soundlib interpolated only below 48 kHz, and in its own way.
+- PS-ADPCM plays as it is, decoded on the SPU. ps3soundlib played PCM only.
 - Voice 16 is refused: ps3soundlib checked `voice > MAX_SND_VOICES` and wrote past its array.
 
 ## Limits
@@ -106,6 +116,9 @@ buffer queued.
 - Only a voice without a callback loops. Ending a loop takes effect from the next block on,
   at most 5.3 ms later.
 - A voice stopped and then set again before its fade was mixed is cut, not faded.
+- PS-ADPCM is mono only. Its data must be 16-byte aligned, a buffer is cut to whole 16-byte
+  blocks, and a loop starts and ends at a block's first frame, a multiple of 28. The flags in the
+  blocks, for loops and ends, are not read: loops are set by `audioMixSetVoiceLoop()`.
 
 ## Layout
 
@@ -147,7 +160,9 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - the tone looped and faded out by the master volume, then let go to play out;
 - a looped chord paused, resumed and stopped;
 - eight chimes at once, far too loud: first through the limiter, then clipped without it, to
-  hear the difference.
+  hear the difference;
+- the tone again, encoded to PS-ADPCM by the sample, with the data and the loops audiomix refuses
+  for it.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
 under loads from no voice to 16 voices at 144 kHz.

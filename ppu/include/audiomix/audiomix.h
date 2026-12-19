@@ -6,9 +6,10 @@
 /*
  * audiomix: 16 voices mixed into the audio port, one MARS job per block of 256 samples.
  *
- * A voice plays a buffer of 8- or 16-bit PCM, mono or stereo, at any rate from AUDIOMIX_FREQ_MIN
- * to AUDIOMIX_FREQ_MAX, resampled to 48 kHz by cubic interpolation, or by linear interpolation
- * when audioMixSetInterpolation() says so. 16-bit samples are big-endian, as the PPU keeps them.
+ * A voice plays a buffer of 8- or 16-bit PCM, mono or stereo, or of mono PS-ADPCM as in VAG
+ * files, at any rate from AUDIOMIX_FREQ_MIN to AUDIOMIX_FREQ_MAX, resampled to 48 kHz by cubic
+ * interpolation, or by linear interpolation when audioMixSetInterpolation() says so. 16-bit
+ * samples are big-endian, as the PPU keeps them.
  * Sample data must lie in main memory and stay there, unchanged, until the voice has played it:
  * the mix job reads it by DMA as the voice gets to it.
  *
@@ -46,6 +47,14 @@
 #define AUDIOMIX_FMT_STEREO_8BIT	1
 #define AUDIOMIX_FMT_MONO_16BIT		2
 #define AUDIOMIX_FMT_STEREO_16BIT	3
+
+/*
+ * Mono PS-ADPCM, the data of a VAG file after its 48-byte header: blocks of 16 bytes, 28 frames
+ * each, decoded as the PS1 and PS2 do; the flags of a block are not read, loops are set with
+ * audioMixSetVoiceLoop(). The data must be 16-byte aligned, a buffer whole blocks, and a loop must
+ * start and end at a block's first frame, a multiple of 28.
+ */
+#define AUDIOMIX_FMT_ADPCM			4
 
 /* audioMixSetInterpolation() */
 #define AUDIOMIX_INTERP_LINEAR		0
