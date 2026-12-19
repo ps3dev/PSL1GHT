@@ -1,9 +1,8 @@
 # libaudiomix
 
 A mixer of 16 voices into the PS3's audio port, where the mixing runs on an SPU: one short
-libspumars job per block of the audio port. It began as a port of the old ps3soundlib
-(`xp_data_save/ps3dev/source/ps3soundlib`), which ran a raw SPU that polled the audio port in an
-endless loop.
+libspumars job per block of the audio port. It began as a port of the old ps3soundlib, which
+ran a raw SPU that polled the audio port in an endless loop.
 
 ## How it works
 
