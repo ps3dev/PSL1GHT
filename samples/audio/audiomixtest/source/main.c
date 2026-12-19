@@ -1247,9 +1247,12 @@ static void test_surround(s32 speakers)
 		for (c = 0; c < 8; c++)
 			if (c != a && c != b && tap_peak[c] > other)
 				other = tap_peak[c];
-		snprintf(line, sizeof(line), "%s: channels %u and %u at %.4f and %.4f of %.4f, the others "
-			 "at %.4f", i ? "turned round, ahead" : "10 behind", a, b, tap_peak[a], tap_peak[b],
-			 want, other);
+		if (i)
+			snprintf(line, sizeof(line), "turned round, ahead: channel %u at %.4f of %.4f, the "
+				 "others at %.4f", a, tap_peak[a], want, other);
+		else
+			snprintf(line, sizeof(line), "10 behind: channels %u and %u at %.4f and %.4f of %.4f, "
+				 "the others at %.4f", a, b, tap_peak[a], tap_peak[b], want, other);
 		check(line, tap_peak[a] > want * 0.97f && tap_peak[a] < want * 1.03f &&
 		      tap_peak[b] > want * 0.97f && tap_peak[b] < want * 1.03f && other < 1.0e-4f);
 	}
