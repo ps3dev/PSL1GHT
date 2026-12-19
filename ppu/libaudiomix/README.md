@@ -7,13 +7,14 @@ endless loop.
 
 ## How it works
 
-The audio port plays a ring of 8 blocks of 256 stereo float samples, 5.3 ms each. libaudiomix's
+The audio port plays a ring of 8 blocks of 256 frames of float samples, stereo or, for 5.1 and
+7.1, 8 channels, 5.3 ms each. libaudiomix's
 thread wakes on the port's notify event and keeps the 2 blocks after the one playing mixed. For
 each it submits one **mix job** (`spu/source/mix.c`):
 
 | Job input | What it is |
 |---|---|
-| entry 0 | the state of all 16 voices and the master volume and limiter, 1.3 KB (`struct mix_state` in `source/audiomix_job.h`) |
+| entry 0 | the state of all 16 voices and the master volume and limiter, 2.1 KB, or 4.1 KB with the pans of a surround mix (`struct mix_state` in `source/audiomix_job.h`) |
 | then, per playing voice | the sample frames the block steps over, and those to interpolate with: the tail of the voice's buffer and the head of its next one, or of its loop, as up to 2 entries; for PS-ADPCM the whole 16-byte blocks that hold them |
 
 The host works out which frames those are (`mix_plan()`), so the job does no DMA of its own.
@@ -42,7 +43,17 @@ reads is one piece. The window of each line comes in as one more input entry, an
 the 256 samples it wrote back into both copies. The voices' sends add into a stereo bus, whose L
 feeds the even lines and R the odd ones; the even lines come out on L and the odd ones on R.
 
-For every format, the job mixes into its 2 KB output, which it puts straight into the port's ring
+For 5.1 and 7.1 the job resamples a voice as for stereo, with its volume and low-pass, and takes
+its send there, then pans its L and R into the 8 channels, L, R, C, LFE, Ls, Rs, Lb, Rb, with a
+gain for each, 16 in all, that slides over the block as volumes do. The host works the gains out
+from the angle and spread `audioMixSetVoicePan()` was given: each of the voice's two channels sits
+between the two speakers nearest it on a ring, C at 0 degrees, R at 30, Rs at 110 (5.1) or 90
+(7.1), Rb at 150 (7.1), and the left side mirrored, at constant power between them. The reverb's
+lines come out on the front pair two each, and on the surround pair the other four, or in 7.1
+two on the sides and two on the backs. Nothing goes to LFE. In stereo the same call pans by the
+voice's volumes.
+
+For every format, the job mixes into its 2 KB output, 8 KB for surround, which it puts straight into the port's ring
 slot, and puts the state back, advanced by one block.
 
 Volumes slide linearly over a block, from where the block before left them, so a change of
@@ -65,14 +76,16 @@ the thread owns the voice state. It applies what the user's calls asked for, whi
 a request table under a mutex, and runs the voices' callbacks.
 
 An SPU is busy for one job per 5.3 ms, and is free for other workloads of the MARS context in
-between. Measured on a PS3, a job takes about 5 us, plus per voice at 44.1 kHz about 7.0 us with
-cubic interpolation and 5.8 us with linear: 16 voices at 44.1 kHz take 117 us with cubic, 2% of a
-block, and 98 us with linear. At 144 kHz 16 voices take 213 us, 257 us at most, with cubic, and
-193 us with linear. 16 voices of PS-ADPCM take 105 us at 22.05 kHz, 11 us more than 16-bit mono,
-and 135 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. 16 voices of stereo
-PS-ADPCM take 178 us at 44.1 kHz, 61 us more than 16-bit stereo. A low-pass adds about 2.2 us a
-voice: 16 filtered voices at 44.1 kHz take 152 us. The reverb takes 3.2 us a block, and each
-voice that sends to it about 1.4 us more: 16 at 44.1 kHz take 141 us. That is the job's own time.
+between. Measured on a PS3, a job takes about 4 us, plus per voice at 44.1 kHz about 7.0 us with
+cubic interpolation and 5.8 us with linear: 16 voices at 44.1 kHz take 116 us with cubic, 2% of a
+block, and 96 us with linear. At 144 kHz 16 voices take 211 us, 254 us at most, with cubic, and
+192 us with linear. 16 voices of PS-ADPCM take 104 us at 22.05 kHz, 11 us more than 16-bit mono,
+and 133 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. 16 voices of stereo
+PS-ADPCM take 188 us at 44.1 kHz, 72 us more than 16-bit stereo. A low-pass adds about 1.6 us a
+voice: 16 filtered voices at 44.1 kHz take 141 us. The reverb takes 3.9 us a block, and each
+voice that sends to it about 1.3 us more: 16 at 44.1 kHz take 140 us. A surround mix adds about
+9 us a block and 1 us a voice: 16 voices at 44.1 kHz take 140 us, with a low-pass 173 us, with
+reverb sends 165 us. That is the job's own time.
 The DMA around it adds little: the module loads the inputs, 16 KB for 16 voices at 44.1 kHz, in
 about 3 us, and 50 KB at 144 kHz in at most 8.5 us; small inputs cost about 0.1 us per entry of
 the list. The put of the 2 KB block takes 0.2 us. (The loads were timed by a measuring build that
@@ -86,6 +99,7 @@ repeats the module's list once more in the job.)
 |---|---|
 | `audioMixInit()` | starts libaudiomix in a MARS context of its own, on one SPU |
 | `audioMixInitMars(mars)` | starts it in the caller's MARS context, beside its tasks and job queues |
+| `audioMixSetSpeakers(speakers)` | mixes for `AUDIOMIX_SPEAKERS_STEREO`, `_5_1` or `_7_1` from the next init on; 5.1 and 7.1 open an 8-channel port |
 | `audioMixEnd()` | stops everything and frees it |
 | `audioMixSetVoice(voice, format, freq, delay, data, size, vol_l, vol_r, cb)` | plays a buffer on a voice; with a callback the voice streams |
 | `audioMixQueueBuffer(voice, data, size)` | the buffer a streaming voice plays after the current one, gapless; call it from the callback |
@@ -101,7 +115,8 @@ repeats the module's list once more in the job.)
 | `audioMixSetVoiceFilter(voice, cutoff)` | a low-pass at `cutoff` Hz (-6 dB there, 12 dB an octave above, no resonance), sliding as volumes do; 0 takes it off, as does `audioMixSetVoice()` |
 | `audioMixSetReverb(level, room, damping)` | the reverb, each 0 to 255: how loud it comes back (0: off), how long it rings (0.3 to 8 s), how fast its highs die away; allocates its 128 KB on first use |
 | `audioMixSetVoiceReverb(voice, send)` | how much of a voice goes to the reverb, 0 to 255, after its volume, group and low-pass; slides as volumes do; `audioMixSetVoice()` sets it to 0 |
-| `audioMixSetTap(cb, arg)` | runs `cb(samples, frames, number, arg)` with each block once it is mixed, 11 to 16 ms before it is heard: 256 stereo float frames after the master volume and limiter, as the port plays them, valid during the call; for recording, metering or showing the output |
+| `audioMixSetVoicePan(voice, angle, spread)` | places a voice around the listener: angle in degrees, 0 ahead, 90 to the right, 180 behind; its L at `angle - spread / 2` and its R at `angle + spread / 2`; unplaced, or at 0 and 60, it plays from the front L and R; in stereo it pans by the side of the angle; slides as volumes do; `audioMixSetVoice()` resets it |
+| `audioMixSetTap(cb, arg)` | runs `cb(samples, frames, channels, number, arg)` with each block once it is mixed, 11 to 16 ms before it is heard: 256 float frames of 2 or 8 channels after the master volume and limiter, as the port plays them, valid during the call; for recording, metering or showing the output |
 | `audioMixSetVoiceMarker(voice, frame, cb)` | runs `cb(voice, frame)` each time the voice passes a frame of its buffer: once, each time round a loop, in each streamed buffer; on audiomix's thread, 11 to 16 ms before the frame is heard |
 | `audioMixHold()`, `audioMixRelease()` | hold back the calls between them, then apply them in the same block: voices set in between start together, to the sample |
 | `audioMixSetGroupVolume(group, volume)` | the volume of one of 4 groups of voices, such as music, effects and speech; a voice is heard at its volume times its group's |
@@ -216,7 +231,11 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - the chime dry, then in a large room with its tail ringing on, and the tone sent to the reverb
   more and more, then in a small bright room, then with the reverb turned off;
 - the output tap: its blocks counted against the clock, silence where nothing plays, and the
-  tone on L alone measured by its peak on each side.
+  tone on L alone measured by its peak on each side;
+- with the speakers set to 7.1, then 5.1: the tone walked round the speakers, each named as it
+  plays and measured on its channel alone, then turned round the listener in 4 s; the chime
+  unplaced on the front pair alone, then placed behind in a large room, its tail on every
+  speaker but C and LFE.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
-under loads from no voice to 16 voices at 144 kHz.
+under loads from no voice to 16 voices at 144 kHz, and for surround under some of them.

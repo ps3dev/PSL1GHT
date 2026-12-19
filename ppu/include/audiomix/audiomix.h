@@ -25,6 +25,14 @@
  */
 
 #define AUDIOMIX_VOICES				16
+
+/*
+ * The speakers audiomix mixes for: AUDIOMIX_SPEAKERS_STEREO, or 8 channels of the audio port,
+ * L, R, C, LFE, Ls, Rs, Lb, Rb, of which 5.1 leaves Lb and Rb silent. Nothing goes to LFE.
+ */
+#define AUDIOMIX_SPEAKERS_STEREO	2
+#define AUDIOMIX_SPEAKERS_5_1		6
+#define AUDIOMIX_SPEAKERS_7_1		8
 #define AUDIOMIX_GROUPS				4		/* of voices, each with a volume: audioMixSetGroupVolume() */
 
 #define AUDIOMIX_FREQ_MIN			1
@@ -82,11 +90,12 @@ struct mars_context;
 typedef void (*audioMixCallback)(s32 voice);
 
 /*
- * What audioMixSetTap() gets of each block mixed: frames stereo frames as float pairs, L then R,
- * -1 to 1, after the master volume and the limiter, as the audio port plays them; number counts
- * the blocks mixed since audioMixInit(), from 0.
+ * What audioMixSetTap() gets of each block mixed: frames frames of channels floats, 2 (L, R) or 8
+ * as AUDIOMIX_SPEAKERS_* has them, -1 to 1, after the master volume and the limiter, as the audio
+ * port plays them; number counts the blocks mixed since audioMixInit(), from 0.
  */
-typedef void (*audioMixTapCallback)(const float *samples, u32 frames, u64 number, void *arg);
+typedef void (*audioMixTapCallback)(const float *samples, u32 frames, u32 channels, u64 number,
+				    void *arg);
 
 /* what runs when a voice passes its marker: the voice, and the frame its marker is at */
 typedef void (*audioMixMarkerCallback)(s32 voice, s32 frame);
@@ -114,6 +123,14 @@ typedef struct _audiomix_vag {
 	s32 format;				/* AUDIOMIX_FMT_ADPCM or AUDIOMIX_FMT_ADPCM_STEREO */
 	char name[17];			/* the name in its header, terminated */
 } audioMixVag;
+
+/*
+ * The speakers to mix for, AUDIOMIX_SPEAKERS_*, from the next audioMixInit() on: stereo until
+ * this is called. 5.1 and 7.1 open an 8-channel audio port, which the system folds down to what
+ * the PS3's sound output has; voices play from the front L and R until audioMixSetVoicePan()
+ * places them. A surround mix costs about 9 us more a block, and 1 us more a voice.
+ */
+s32 audioMixSetSpeakers(s32 speakers);
 
 /* starts audiomix in a MARS context of its own, on one SPU */
 s32 audioMixInit(void);
@@ -259,6 +276,17 @@ s32 audioMixSetReverb(s32 level, s32 room, s32 damping);
  * call before the voice starts starts it sending.
  */
 s32 audioMixSetVoiceReverb(s32 voice, s32 send);
+
+/*
+ * Places a voice around the listener: angle in degrees, 0 ahead, 90 to the right, -90 or 270 to
+ * the left, 180 behind; its L at angle - spread / 2 and its R at angle + spread / 2, spread 0 to
+ * 360, each between the two speakers nearest it, at constant power. Without a call, or with
+ * angle 0 and spread 60, it plays from the front L and R as in stereo. In stereo, a mono voice
+ * pans from left to right by the side of the angle, a stereo one shifts its balance, and spread
+ * does nothing. Changes slide over 5 ms. The pan belongs to the sound: audioMixSetVoice() resets
+ * it, and a call before the voice starts places it from its start.
+ */
+s32 audioMixSetVoicePan(s32 voice, s32 angle, s32 spread);
 
 /*
  * Runs cb each time the voice passes frame of the buffer it plays: once for one buffer, each

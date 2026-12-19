@@ -6,10 +6,10 @@
  * that loops it by its flags; the chime from stereo PS-ADPCM, from a Vita VAG and from a VAGi
  * re-interleaved; voices' positions against the clock, two voices started together under
  * audioMixHold(), a group faded out with its voices, marker callbacks, a voice's low-pass filter
- * swept, the reverb, and the output tap. Last it times the mix jobs on the SPU under loads from
- * none to 16 voices at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a
- * sine tone of a whole number of periods, so that it loops smoothly, which is also encoded to
- * PS-ADPCM.
+ * swept, the reverb, the output tap, and in 7.1 and 5.1, with sounds placed round the listener.
+ * Last it times the mix jobs on the SPU under loads from none to 16 voices at 144 kHz. The sounds
+ * are made here: a chime of three notes in stereo, and a sine tone of a whole number of periods,
+ * so that it loops smoothly, which is also encoded to PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -383,31 +383,40 @@ static void test_reverb(void)
 }
 
 /* the output tap: the blocks it got, whether their numbers ran on, and their peaks */
-static volatile u32 tap_count, tap_gaps, tap_bad;
+static volatile u32 tap_count, tap_gaps, tap_bad, tap_channels;
 static volatile u64 tap_last;
-static volatile float tap_peak_l, tap_peak_r;
+static volatile float tap_peak[8];
+#define tap_peak_l tap_peak[0]
+#define tap_peak_r tap_peak[1]
 static u32 tap_tag;
 
-static void tap(const float *samples, u32 frames, u64 number, void *arg)
+static void tap(const float *samples, u32 frames, u32 channels, u64 number, void *arg)
 {
 	u32 i;
 
-	if (frames != 256 || arg != &tap_tag)
+	if (frames != 256 || arg != &tap_tag || channels != tap_channels)
 		tap_bad++;
 	if (tap_count && number != tap_last + 1)
 		tap_gaps++;
 	tap_last = number;
-	for (i = 0; i < 2 * frames; i++) {
+	for (i = 0; i < channels * frames; i++) {
 		float x = samples[i], a = x < 0.0f ? -x : x;
+		u32 c = i % channels;
 
 		if (!(a <= 1.0f))
 			tap_bad++;
-		else if (i & 1)
-			tap_peak_r = a > tap_peak_r ? a : tap_peak_r;
-		else
-			tap_peak_l = a > tap_peak_l ? a : tap_peak_l;
+		else if (c < 8 && a > tap_peak[c])
+			tap_peak[c] = a;
 	}
 	tap_count++;
+}
+
+static void clear_peaks(void)
+{
+	u32 c;
+
+	for (c = 0; c < 8; c++)
+		tap_peak[c] = 0.0f;
 }
 
 /*
@@ -421,6 +430,7 @@ static void test_tap(void)
 	u32 n;
 
 	tap_count = tap_gaps = tap_bad = 0;
+	tap_channels = 2;
 	check("tap set", audioMixSetTap(tap, &tap_tag) == AUDIOMIX_OK);
 	usleep(1000 * 1000);
 	n = tap_count;
@@ -804,14 +814,24 @@ static const struct load loads[] = {
 	  44100, 37, 1, CUBIC },
 };
 
+static const struct load loads_surround[] = {
+	{ "no voice", 0, 0, 0, 0, 1, CUBIC },
+	{ "16 voices, stereo 16-bit, 44.1 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1, CUBIC },
+	{ "16 voices, mono 16-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_16BIT, 22050, 0, 1, CUBIC },
+	{ "16 voices, stereo 16-bit, 44.1 kHz, low-pass", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1,
+	  CUBIC, 2000 },
+	{ "16 voices, stereo 16-bit, 44.1 kHz, reverb sends", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0,
+	  1, CUBIC, 0, 128 },
+};
+
 /* each load for 600 ms: the mix job's time on the SPU, against the 5333 us of a block */
-static void time_jobs(void)
+static void time_jobs(const struct load *loads, u32 n, s32 pan)
 {
 	audioMixStats st;
 	u32 i, v;
 
 	printf("  ..   SPU time of a mix job, average and longest:\n");
-	for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
+	for (i = 0; i < n; i++) {
 		const struct load *l = &loads[i];
 
 		audioMixSetLimiter(l->limiter);
@@ -836,6 +856,8 @@ static void time_jobs(void)
 				audioMixSetVoiceFilter(v, l->cutoff);
 			if (l->send)
 				audioMixSetVoiceReverb(v, l->send);
+			if (pan)
+				audioMixSetVoicePan(v, (s32)v * 360 / 16, 60);
 		}
 		usleep(50 * 1000);
 		audioMixGetStats(&st, 1);
@@ -851,6 +873,124 @@ static void time_jobs(void)
 	audioMixSetLimiter(1);
 	audioMixSetInterpolation(AUDIOMIX_INTERP_CUBIC);
 	audioMixSetReverb(0, 0, 0);
+}
+
+/*
+ * Surround, audiomix started anew for speakers: the tone walked round them, one speaker at a
+ * time, each checked through the tap to be on its channel alone; then turned round the listener
+ * in 4 s; the chime unplaced on the front L and R alone; the chime in the reverb, which rings on
+ * every channel but C and LFE (in 5.1, and the back pair).
+ */
+struct spot {
+	s32 angle;
+	u32 ch;
+	const char *name;
+};
+
+static const struct spot spots_7_1[] = {
+	{ 0, 2, "centre" }, { 30, 1, "front right" }, { 90, 5, "right side" },
+	{ 150, 7, "right back" }, { 210, 6, "left back" }, { 270, 4, "left side" },
+	{ 330, 0, "front left" },
+};
+
+static const struct spot spots_5_1[] = {
+	{ 0, 2, "centre" }, { 30, 1, "front right" }, { 110, 5, "right surround" },
+	{ 250, 4, "left surround" }, { 330, 0, "front left" },
+};
+
+static void test_surround(s32 speakers)
+{
+	const char *name = speakers == AUDIOMIX_SPEAKERS_7_1 ? "7.1" : "5.1";
+	const struct spot *spots = speakers == AUDIOMIX_SPEAKERS_7_1 ? spots_7_1 : spots_5_1;
+	u32 n = speakers == AUDIOMIX_SPEAKERS_7_1 ? 7 : 5;
+	u32 chime_ms = CHIME_BYTES / 4 * 1000 / AUDIOMIX_FREQ_48000;
+	char line[128];
+	u32 i, c, ok;
+
+	printf("  ..   audiomix again, in %s\n", name);
+	ok = audioMixSetSpeakers(speakers) == AUDIOMIX_OK && audioMixInit() == AUDIOMIX_OK;
+	snprintf(line, sizeof(line), "started in %s", name);
+	check(line, ok);
+	if (!ok)
+		return;
+	tap_count = tap_gaps = tap_bad = 0;
+	tap_channels = 8;
+	check("tap set, 8 channels", audioMixSetTap(tap, &tap_tag) == AUDIOMIX_OK);
+
+	/* the tone at full volume, both its channels at one speaker: 2 * 8000 / 32768 there */
+	audioMixSetVoice(0, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 255, 255, NULL);
+	audioMixSetVoiceLoop(0, 0, 0);
+	for (i = 0; i < n; i++) {
+		float other = 0.0f;
+
+		audioMixSetVoicePan(0, spots[i].angle, 0);
+		usleep(100 * 1000);
+		clear_peaks();
+		usleep(800 * 1000);
+		for (c = 0; c < 8; c++)
+			if (c != spots[i].ch && tap_peak[c] > other)
+				other = tap_peak[c];
+		snprintf(line, sizeof(line), "the tone at %d degrees, %s: channel %u peaks at %.4f of "
+			 "0.4883, the others at %.4f", spots[i].angle, spots[i].name, spots[i].ch,
+			 tap_peak[spots[i].ch], other);
+		check(line, tap_peak[spots[i].ch] > 0.48f && tap_peak[spots[i].ch] < 0.50f &&
+		      other == 0.0f);
+	}
+
+	printf("  ..   the tone turned round the listener in 4 s, from the centre to the right\n");
+	clear_peaks();
+	for (i = 0; i <= 72; i++) {
+		audioMixSetVoicePan(0, (s32)i * 5, 0);
+		usleep(55 * 1000);
+	}
+	for (c = 0, ok = 1; c < 8; c++)
+		ok = ok && (c == 3 || (speakers == AUDIOMIX_SPEAKERS_5_1 && c >= 6) ?
+			    tap_peak[c] == 0.0f : tap_peak[c] > 0.3f);
+	check("it went through every speaker, and nothing to LFE", ok);
+	audioMixStopVoice(0);
+	wait_voices(1 << 0, 500);
+	/* the tap of the block the tone faded out in runs after the voice is seen to end */
+	usleep(50 * 1000);
+
+	printf("  ..   the chime, not placed: front left and right\n");
+	clear_peaks();
+	audioMixSetVoice(0, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+			 CHIME_BYTES, 255, 255, NULL);
+	wait_voices(1 << 0, chime_ms * 2 + 500);
+	for (c = 2, ok = tap_peak[0] > 0.1f && tap_peak[1] > 0.1f; c < 8; c++)
+		ok = ok && tap_peak[c] == 0.0f;
+	snprintf(line, sizeof(line), "on channels 0 and 1 alone: L %.4f R %.4f C %.4f LFE %.4f "
+		 "Ls %.4f Rs %.4f Lb %.4f Rb %.4f", tap_peak[0], tap_peak[1], tap_peak[2], tap_peak[3],
+		 tap_peak[4], tap_peak[5], tap_peak[6], tap_peak[7]);
+	check(line, ok);
+
+	printf("  ..   the chime behind, in a large room\n");
+	audioMixSetReverb(160, 200, 80);
+	usleep(100 * 1000);
+	audioMixSetVoice(0, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+			 CHIME_BYTES, 255, 255, NULL);
+	audioMixSetVoicePan(0, 180, 90);
+	audioMixSetVoiceReverb(0, 255);
+	wait_voices(1 << 0, chime_ms * 2 + 500);
+	clear_peaks();
+	usleep(1000 * 1000);
+	for (c = 0, ok = 1; c < 8; c++)
+		ok = ok && ((c == 2 || c == 3 || (speakers == AUDIOMIX_SPEAKERS_5_1 && c >= 6)) ?
+			    tap_peak[c] == 0.0f : tap_peak[c] > 0.0005f);
+	snprintf(line, sizeof(line), "its tail on L %.4f R %.4f Ls %.4f Rs %.4f Lb %.4f Rb %.4f, "
+		 "none on C or LFE", tap_peak[0], tap_peak[1], tap_peak[4], tap_peak[5], tap_peak[6],
+		 tap_peak[7]);
+	check(line, ok);
+	audioMixSetReverb(0, 0, 0);
+	usleep(100 * 1000);
+
+	check("tap: blocks without a gap, 8 channels each", !tap_gaps && !tap_bad && tap_count > 500);
+	audioMixSetTap(NULL, NULL);
+
+	time_jobs(loads_surround, sizeof(loads_surround) / sizeof(loads_surround[0]), 1);
+	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());
+	audioMixEnd();
+	audioMixSetSpeakers(AUDIOMIX_SPEAKERS_STEREO);
 }
 
 int main(int argc, char *argv[])
@@ -909,11 +1049,15 @@ int main(int argc, char *argv[])
 	test_filter();
 	test_reverb();
 	test_tap();
-	time_jobs();
+	time_jobs(loads, sizeof(loads) / sizeof(loads[0]), 0);
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());
 
 	audioMixEnd();
+
+	check("speakers out of range refused", audioMixSetSpeakers(4) == AUDIOMIX_ERROR_INVALID);
+	test_surround(AUDIOMIX_SPEAKERS_7_1);
+	test_surround(AUDIOMIX_SPEAKERS_5_1);
 	printf("audiomix: end\n");
 	return 0;
 }

@@ -62,6 +62,7 @@ extern const unsigned int audiomix_job_elf_size;
 #define REQ_GROUP			0x80
 #define REQ_FILTER			0x100
 #define REQ_SEND			0x200
+#define REQ_PAN				0x400
 
 struct voice_host {
 	u32 req;					/* REQ_* */
@@ -70,8 +71,13 @@ struct voice_host {
 	u32 queue_start;			/* REQ_QUEUE */
 	u32 queue_end;
 	u32 pause;					/* REQ_PAUSE */
-	float vol_l;				/* REQ_VOLUME */
+	float vol_l;				/* REQ_VOLUME: the calls' volume, times the pan's in stereo */
 	float vol_r;
+	float user_l;				/* the volume of the calls, before the pan's */
+	float user_r;
+	float pan_l;				/* in stereo, the pan's volume of L and R, 1 for none */
+	float pan_r;
+	float pan[16];				/* REQ_PAN, in surround: the voice's mix_pan, gl and gr */
 	u32 step;					/* REQ_FREQ */
 	u32 loop_start;				/* REQ_LOOP: loop_end 0 ends the loop */
 	u32 loop_end;
@@ -101,6 +107,8 @@ static float rev_g[MIX_REV_LINES];
 static float rev_damp;
 static float group_vol[MIX_GROUPS];	/* the groups' volumes of the calls */
 static u32 limiter;
+static u32 speakers = AUDIOMIX_SPEAKERS_STEREO;	/* of audioMixSetSpeakers(), for the next init */
+static u32 out_flags;			/* MIX_G_SURROUND and MIX_G_BACK, from the speakers at init */
 static u32 linear;				/* AUDIOMIX_INTERP_LINEAR */
 static struct mix_job job;
 
@@ -186,6 +194,9 @@ static void apply_requests(void)
 			*vs = h->set;
 			h->cb = h->set_cb;
 			h->cur_start = vs->pos;
+			/* it starts where it is placed */
+			memcpy(state.pan[v].gl, h->pan, sizeof(h->pan));
+			memcpy(state.pan[v].gl_tgt, h->pan, sizeof(h->pan));
 		}
 
 		if (req & REQ_QUEUE) {
@@ -240,6 +251,10 @@ static void apply_requests(void)
 		if (req & REQ_SEND)
 			vs->send_tgt = h->send;
 
+		/* the job slides the pan to it over the block */
+		if (req & REQ_PAN)
+			memcpy(state.pan[v].gl_tgt, h->pan, sizeof(h->pan));
+
 		if ((req & REQ_LOOP) && (vs->flags & MIX_VS_ON) && !(vs->flags & MIX_VS_DOUBLEBUFFER)) {
 			/* a voice already past the loop's end plays on to its end */
 			if (h->loop_end && vs->pos < h->loop_end) {
@@ -286,7 +301,7 @@ static void build_job(u32 slot)
 
 	state.global.master_tgt = master;
 	memcpy(state.groups.tgt, group_vol, sizeof(group_vol));
-	state.global.flags = (limiter ? MIX_G_LIMIT : 0) | (linear ? MIX_G_LINEAR : 0);
+	state.global.flags = (limiter ? MIX_G_LIMIT : 0) | (linear ? MIX_G_LINEAR : 0) | out_flags;
 
 	/*
 	 * The reverb runs while it is on, and for one block more after it was turned off, to slide
@@ -309,7 +324,7 @@ static void build_job(u32 slot)
 	}
 
 	mix_plan(&state, ea32(&state), &in, &params);
-	params.mix_ea = config.audioDataStart + slot * MIX_BLOCK_BYTES;
+	params.mix_ea = config.audioDataStart + slot * MIX_OUT_BYTES(out_flags);
 	params.state_ea = ea32(&state);
 
 	memset(&job, 0, sizeof(job));
@@ -318,7 +333,7 @@ static void build_job(u32 slot)
 	job.header.dma_ea_high = 0;
 	job.header.num_in = in.num;
 	job.header.in_size = in.size;
-	job.header.out_size = MIX_BLOCK_BYTES;
+	job.header.out_size = MIX_OUT_BYTES(out_flags);
 	job.header.scratch_size = MIX_SCRATCH_BYTES;
 
 	memcpy(MARS_JOB_DMA(&job), in.dma, in.num * sizeof(in.dma[0]));
@@ -374,9 +389,9 @@ static void run_tap(void)
 {
 	if (tap_now) {
 		const float *block = (const float *)(u64)(config.audioDataStart +
-							  tap_slot * MIX_BLOCK_BYTES);
+							  tap_slot * MIX_OUT_BYTES(out_flags));
 
-		tap_now(block, MIX_BLOCK_SAMPLES, tap_blocks, tap_now_arg);
+		tap_now(block, MIX_BLOCK_SAMPLES, MIX_CHANNELS(out_flags), tap_blocks, tap_now_arg);
 		tap_now = NULL;
 	}
 	tap_blocks++;
@@ -462,7 +477,7 @@ static s32 audio_open(void)
 	if (audioInit() < 0)
 		return AUDIOMIX_ERROR;
 
-	params.numChannels = AUDIO_PORT_2CH;
+	params.numChannels = (out_flags & MIX_G_SURROUND) ? AUDIO_PORT_8CH : AUDIO_PORT_2CH;
 	params.numBlocks = AUDIO_BLOCK_8;
 	params.attrib = AUDIO_PORT_INITLEVEL;
 	params.level = 1.0f;
@@ -476,7 +491,8 @@ static s32 audio_open(void)
 		goto destroy;
 	sysEventQueueDrain(snd_queue);
 
-	if (audioGetPortConfig(port_num, &config) < 0 || config.channelCount != 2)
+	if (audioGetPortConfig(port_num, &config) < 0 ||
+	    config.channelCount != MIX_CHANNELS(out_flags))
 		goto remove;
 
 	return AUDIOMIX_OK;
@@ -524,6 +540,8 @@ s32 audioMixInitMars(struct mars_context *ctx)
 	tap_cb = tap_now = NULL;
 	tap_busy = 0;
 	tap_blocks = 0;
+	out_flags = speakers == AUDIOMIX_SPEAKERS_7_1 ? MIX_G_SURROUND | MIX_G_BACK :
+		    speakers == AUDIOMIX_SPEAKERS_5_1 ? MIX_G_SURROUND : 0;
 	master = 1.0f;
 	limiter = 1;
 	linear = 0;
@@ -695,6 +713,53 @@ static inline u32 frame_ea(u32 fmt, u32 ea, u32 k)
 	return ea + k * MIX_FRAME_BYTES(fmt);
 }
 
+/*
+ * The speakers round the listener, by angle, and their channels: in 5.1 the surround pair at
+ * 110 degrees, in 7.1 at the sides, with the back pair at 150.
+ */
+struct speaker {
+	float angle;
+	u32 ch;
+};
+
+static const struct speaker ring_5_1[] = { { 0, 2 }, { 30, 1 }, { 110, 5 }, { 250, 4 }, { 330, 0 } };
+static const struct speaker ring_7_1[] = {
+	{ 0, 2 }, { 30, 1 }, { 90, 5 }, { 150, 7 }, { 210, 6 }, { 270, 4 }, { 330, 0 }
+};
+
+/* gains for a sound at angle into g, 8 channels: between the two speakers on either side of it */
+static void place(float *g, float angle)
+{
+	const struct speaker *ring = (out_flags & MIX_G_BACK) ? ring_7_1 : ring_5_1;
+	u32 n = (out_flags & MIX_G_BACK) ? 7 : 5, i;
+	float a = fmodf(angle, 360.0f);
+
+	if (a < 0.0f)
+		a += 360.0f;
+	for (i = 0; i < n; i++) {
+		const struct speaker *s1 = &ring[i], *s2 = &ring[(i + 1) % n];
+		float a2 = i + 1 < n ? s2->angle : 360.0f;
+
+		if (a >= s1->angle && a < a2) {
+			float t = (a - s1->angle) / (a2 - s1->angle) * (float)M_PI_2;
+
+			g[s1->ch] = cosf(t);
+			g[s2->ch] = sinf(t);
+			return;
+		}
+	}
+}
+
+/* a voice's pan undone: L to L and R to R */
+static void unpanned(struct voice_host *h)
+{
+	memset(h->pan, 0, sizeof(h->pan));
+	h->pan[0] = 1.0f;
+	h->pan[8 + 1] = 1.0f;
+	h->pan_l = h->pan_r = 1.0f;
+	h->req &= ~REQ_PAN;
+}
+
 s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *data, s32 size,
 		s32 volume_l, s32 volume_r, audioMixCallback cb)
 {
@@ -724,9 +789,10 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	set->end = set->pos + whole_bytes(fmt, size);
 	set->step = freq_step(freq);
 	set->delay = (u32)delay * (MIX_RATE / 1000);
-	set->vol_l = set->tgt_l = volume(volume_l);
-	set->vol_r = set->tgt_r = volume(volume_r);
+	set->vol_l = set->tgt_l = host[voice].user_l = volume(volume_l);
+	set->vol_r = set->tgt_r = host[voice].user_r = volume(volume_r);
 	set->group = set->group_from = host[voice].group;
+	unpanned(&host[voice]);
 	host[voice].set_cb = cb;
 	host[voice].marker = -1;
 	host[voice].filt_k = 0.0f;
@@ -800,8 +866,10 @@ s32 audioMixSetVoiceVolume(s32 voice, s32 volume_l, s32 volume_r)
 		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
-	host[voice].vol_l = volume(volume_l);
-	host[voice].vol_r = volume(volume_r);
+	host[voice].user_l = volume(volume_l);
+	host[voice].user_r = volume(volume_r);
+	host[voice].vol_l = host[voice].user_l * host[voice].pan_l;
+	host[voice].vol_r = host[voice].user_r * host[voice].pan_r;
 	host[voice].req |= REQ_VOLUME;
 	unlock();
 	return AUDIOMIX_OK;
@@ -970,6 +1038,62 @@ s32 audioMixSetReverb(s32 level, s32 room, s32 damping)
 		rev_g[i] = powf(10.0f, -3.0f * delay[i] / (t60 * MIX_RATE)) / sqrtf(MIX_REV_LINES);
 	rev_damp = 0.45f * (float)damping / 255.0f;
 	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetVoicePan(s32 voice, s32 angle, s32 spread)
+{
+	struct voice_host *h;
+	float pan[16];
+	float pl = 1.0f, pr = 1.0f;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES || spread < 0 || spread > 360)
+		return AUDIOMIX_ERROR_INVALID;
+
+	memset(pan, 0, sizeof(pan));
+	if (out_flags & MIX_G_SURROUND) {
+		place(pan, (float)angle - 0.5f * (float)spread);
+		place(pan + 8, (float)angle + 0.5f * (float)spread);
+	} else {
+		/* the side it is on: behind is as in front, -90 to 90 from left to right */
+		float a = fmodf((float)angle, 360.0f), phi;
+
+		if (a >= 180.0f)
+			a -= 360.0f;
+		else if (a < -180.0f)
+			a += 360.0f;
+		if (a > 90.0f)
+			a = 180.0f - a;
+		else if (a < -90.0f)
+			a = -180.0f - a;
+		phi = (a / 90.0f + 1.0f) * (float)M_PI_4;
+		pl = (float)M_SQRT2 * cosf(phi);
+		pr = (float)M_SQRT2 * sinf(phi);
+	}
+
+	lock();
+	h = &host[voice];
+	memcpy(h->pan, pan, sizeof(pan));
+	h->pan_l = pl;
+	h->pan_r = pr;
+	h->vol_l = h->user_l * pl;
+	h->vol_r = h->user_r * pr;
+	if (h->req & REQ_SET) {
+		/* not started: it starts there */
+		h->set.vol_l = h->set.tgt_l = h->vol_l;
+		h->set.vol_r = h->set.tgt_r = h->vol_r;
+	} else {
+		h->req |= REQ_VOLUME | REQ_PAN;
+	}
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetSpeakers(s32 n)
+{
+	if (n != AUDIOMIX_SPEAKERS_STEREO && n != AUDIOMIX_SPEAKERS_5_1 && n != AUDIOMIX_SPEAKERS_7_1)
+		return AUDIOMIX_ERROR_INVALID;
+	speakers = (u32)n;
 	return AUDIOMIX_OK;
 }
 

@@ -5,7 +5,8 @@
  * What the PPU side of audiomix and the mix job share: the voice state in main memory and the
  * mix job's descriptor.
  *
- * One mix job makes one block of the audio port: MIX_BLOCK_SAMPLES stereo float samples. Its
+ * One mix job makes one block of the audio port: MIX_BLOCK_SAMPLES frames of float samples, stereo
+ * or, with MIX_G_SURROUND, of 8 channels. Its
  * inputs are the voice state, then for each playing voice the sample frames the block needs, in
  * up to two segments: the tail of the voice's current buffer and the head of its next one, or of
  * its loop, which the job repeats for as long as the block needs. The host works out which frames
@@ -110,6 +111,15 @@ struct mix_voice_state {
 /* mix_global.flags */
 #define MIX_G_LIMIT				0x0001	/* limit the mix to -1..1 softly, not by clamping it */
 #define MIX_G_LINEAR			0x0002	/* resample by linear interpolation, not cubic */
+#define MIX_G_SURROUND			0x0004	/* 8 channels out, each voice through its mix_pan */
+#define MIX_G_BACK				0x0008	/* MIX_G_SURROUND: 7.1, the reverb into the back pair too */
+
+/*
+ * The channels of a frame out: L, R, or with MIX_G_SURROUND, as the audio port's 8 channels are:
+ * L, R, C, LFE, then the surround pair, and in 7.1 the back pair.
+ */
+#define MIX_CHANNELS(gflags)	(((gflags) & MIX_G_SURROUND) ? 8 : 2)
+#define MIX_OUT_BYTES(gflags)	(MIX_BLOCK_SAMPLES * MIX_CHANNELS(gflags) * sizeof(float))
 
 /* what is not of one voice: the master volume, the limiter, and what the job measured */
 struct mix_global {
@@ -185,15 +195,34 @@ static inline uint32_t mix_rev_window(const struct mix_reverb *rv, uint32_t i)
 	return rv->ea + i * MIX_REV_LINE_BYTES + (rv->pos + MIX_REV_RING - delay[i] - 4) * 4;
 }
 
-/* the state of all voices: the job's first input, which it puts back */
+/*
+ * In surround, where each voice goes: its block, after its volumes and low-pass, (L, R) frame by
+ * frame, adds L times gl and R times gr to the 8 channels out. Each slides over the block, frame
+ * m with (m + 1) / 256 of the way from its value to its target. The reverb's send takes the voice
+ * as it was before.
+ */
+struct mix_pan {
+	float gl[8];
+	float gr[8];
+	float gl_tgt[8];
+	float gr_tgt[8];
+} __attribute__((aligned(16)));
+
+/*
+ * The state of all voices: the job's first input, which it puts back. The voices' pans come last,
+ * and only in surround: MIX_STATE_BYTES_OF the state's flags.
+ */
 struct mix_state {
 	struct mix_voice_state voice[MIX_VOICES];
 	struct mix_global global;
 	struct mix_groups groups;
 	struct mix_reverb reverb;
+	struct mix_pan pan[MIX_VOICES];
 } __attribute__((aligned(16)));
 
 #define MIX_STATE_BYTES			(sizeof(struct mix_state))
+#define MIX_STATE_BYTES_OF(gflags) \
+	(((gflags) & MIX_G_SURROUND) ? MIX_STATE_BYTES : __builtin_offsetof(struct mix_state, pan))
 
 /*
  * Frames the job reads from one segment, at a byte offset into the job's input buffer. An
@@ -261,7 +290,7 @@ struct mix_params {
 #define MIX_FRAMES_MAX			800
 #define MIX_SCRATCH_BYTES		(16 + 2 * MIX_FRAMES_MAX * 2 * sizeof(float) + MIX_REV_SCRATCH)
 
-/* after them, the reverb's bus: a block */
+/* after them, the reverb's bus: a block of stereo */
 #define MIX_REV_SCRATCH			MIX_BLOCK_BYTES
 
 /* 48 header bytes, 41 entries of 8 and the params: 512 bytes */
@@ -369,8 +398,8 @@ static inline void mix_plan(const struct mix_state *state, uint32_t state_ea,
 
 	in->num = 0;
 	in->size = 0;
-	mars_job_dma_set(&in->dma[in->num++], MIX_STATE_BYTES, state_ea);
-	in->size = MIX_STATE_BYTES;
+	in->size = MIX_STATE_BYTES_OF(state->global.flags);
+	mars_job_dma_set(&in->dma[in->num++], in->size, state_ea);
 
 	if (state->reverb.ea)
 		for (v = 0; v < MIX_REV_LINES; v++) {
