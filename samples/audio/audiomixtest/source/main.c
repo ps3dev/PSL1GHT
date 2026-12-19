@@ -2,14 +2,16 @@
  * Plays through what audiomix does: one buffer on a voice, the same sound streamed in chunks
  * through a voice's callback, and a resampled mono tone beside it; a looped tone, faded by the
  * master volume; a voice paused, resumed and stopped; eight chimes at once, too loud, first
- * through the limiter and then clipped without it; and the tone from PS-ADPCM, then from a VAG
- * file that loops it by its flags. Last it times the mix jobs on the SPU under loads from none to
+ * through the limiter and then clipped without it; the tone from PS-ADPCM, then from a VAG
+ * file that loops it by its flags; voices' positions against the clock, and two voices started
+ * together under audioMixHold(). Last it times the mix jobs on the SPU under loads from none to
  * 16 voices at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a sine
  * tone of a whole number of periods, so that it loops smoothly, which is also encoded to
  * PS-ADPCM.
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
@@ -167,6 +169,118 @@ static void report(const char *what, s32 ms, u32 expect_ms)
 static void check(const char *what, int ok)
 {
 	printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
+}
+
+/* frames of a voice at rate freq that us microseconds take */
+static s32 frames_in(u64 us, s32 freq)
+{
+	return (s32)(us * (u64)freq / 1000000);
+}
+
+/*
+ * A voice's position against the clock: between two reads it moves on as many frames as the time
+ * between them takes, give or take the blocks it is counted in (256 frames at 48 kHz, of which
+ * 128 at 24 kHz) and the scheduling of the reads.
+ */
+static void check_position(const char *what, s32 voice, s32 freq, s32 frames)
+{
+	u64 t0, t1;
+	s32 p0, p1, want;
+	char line[96];
+
+	t0 = sysGetSystemTime();
+	p0 = audioMixVoicePosition(voice);
+	usleep(300 * 1000);
+	t1 = sysGetSystemTime();
+	p1 = audioMixVoicePosition(voice);
+	want = frames_in(t1 - t0, freq);
+	snprintf(line, sizeof(line), "%s: on %d frames in %u ms, %d by the clock", what, p1 - p0,
+		 (u32)((t1 - t0) / 1000), want);
+	check(line, p0 > 0 && p1 < frames && p1 > p0 && abs(p1 - p0 - want) < freq / 100 + 256);
+}
+
+/* positions of a voice: one buffer, PS-ADPCM, a loop past its buffer's end, and streamed chunks */
+static void test_position(void)
+{
+	s32 i, p, max = 0, moved = 0, last = -1, ok = 1;
+
+	check("no position for a voice not playing", audioMixVoicePosition(6) ==
+	      AUDIOMIX_ERROR_INVALID);
+
+	audioMixSetVoice(6, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	usleep(100 * 1000);
+	check_position("position", 6, TONE_FREQ, TONE_FREQ);
+	audioMixSetVoiceLoop(6, 0, 0);
+	usleep(900 * 1000);
+	check_position("position in a loop, past the buffer's end", 6, TONE_FREQ, TONE_FREQ);
+	audioMixStopVoice(6);
+
+	audioMixSetVoice(6, AUDIOMIX_FMT_ADPCM, TONE_FREQ, 0, tone_adpcm, sizeof(tone_adpcm), 64, 64,
+			 NULL);
+	usleep(100 * 1000);
+	check_position("position of PS-ADPCM", 6, TONE_FREQ, ADPCM_BLOCKS * 28);
+	audioMixStopVoice(6);
+	wait_voices(1 << 6, 500);
+
+	/* streamed: counted in the chunk it plays, each CHUNK_BYTES / 4 frames */
+	stream_pos = CHUNK_BYTES;
+	stream_chunks = 1;
+	audioMixSetVoice(1, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+			 CHUNK_BYTES, 64, 64, stream_cb);
+	for (i = 0; i < 100; i++) {
+		p = audioMixVoicePosition(1);
+		if (p < 0)
+			break;
+		if (p >= CHUNK_BYTES / 4)
+			ok = 0;
+		if (p != last)
+			moved++;
+		if (p > max)
+			max = p;
+		last = p;
+		usleep(7 * 1000);
+	}
+	check("position in the chunk a voice streams", ok && moved > 50 && max > CHUNK_BYTES / 4 / 2);
+	audioMixStopVoice(1);
+	wait_voices(1 << 1, 500);
+}
+
+/*
+ * Two voices set under audioMixHold(), 30 ms apart: they start together, so their positions are
+ * the same. Without the hold the first would be 720 frames ahead.
+ */
+static void test_hold(void)
+{
+	s32 p6 = 0, p7 = 0, again, i;
+
+	audioMixHold();
+	audioMixSetVoice(6, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	usleep(30 * 1000);
+	check("held: set, not started", audioMixVoicePosition(6) == 0 &&
+	      audioMixVoiceStatus(6) == AUDIOMIX_VOICE_PLAYING);
+	audioMixSetVoice(7, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	audioMixRelease();
+
+	usleep(200 * 1000);
+	/* both read between the same two blocks: the first read again, unchanged */
+	for (i = 0; i < 10; i++) {
+		p6 = audioMixVoicePosition(6);
+		p7 = audioMixVoicePosition(7);
+		again = audioMixVoicePosition(6);
+		if (again == p6)
+			break;
+	}
+	{
+		char line[80];
+
+		snprintf(line, sizeof(line), "two voices held, then started together: at %d and %d",
+			 p6, p7);
+		check(line, p6 > 0 && p6 == p7);
+	}
+	check("release without a hold refused", audioMixRelease() == AUDIOMIX_ERROR_INVALID);
+	audioMixStopVoice(6);
+	audioMixStopVoice(7);
+	wait_voices((1 << 6) | (1 << 7), 500);
 }
 
 /* tone_adpcm as a VAG file: its header, and flags that loop it from its first block to its last */
@@ -412,6 +526,8 @@ int main(int argc, char *argv[])
 	test_loud();
 	test_adpcm();
 	test_vag();
+	test_position();
+	test_hold();
 	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());

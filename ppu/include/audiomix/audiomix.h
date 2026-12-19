@@ -174,6 +174,23 @@ s32 audioMixSetInterpolation(s32 mode);
  */
 s32 audioMixVoiceStatus(s32 voice);
 
+/*
+ * The frame a voice has got to in the buffer it plays: of its audioMixSetVoice() buffer, or of
+ * the one a streaming voice plays now, counted from its start; within its loop once it loops. 0
+ * before it starts. As of the last block mixed, which is heard 2 to 3 blocks (11 to 16 ms)
+ * later. AUDIOMIX_ERROR_INVALID for a voice that is not playing or paused.
+ */
+s32 audioMixVoicePosition(s32 voice);
+
+/*
+ * Holds back what the calls ask for until audioMixRelease(), so that it all takes effect in the
+ * same block: voices set between the two start together, to the sample, with the same delay.
+ * Mixing goes on meanwhile; the calls return at once. Hold briefly: what a streaming voice's
+ * callback queues waits too. Holds nest: each audioMixHold() needs its audioMixRelease().
+ */
+s32 audioMixHold(void);
+s32 audioMixRelease(void);
+
 /* blocks the audio port played that audiomix had not mixed in time */
 u32 audioMixUnderruns(void);
 

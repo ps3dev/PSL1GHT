@@ -79,6 +79,8 @@ repeats the module's list once more in the job.)
 | `audioMixStopVoice(voice)` | fades the voice out over one block; the voice is free at once |
 | `audioMixPauseVoice(voice, pause)` | fades the voice out and holds it, or fades it back in |
 | `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named; a new volume slides in over one block |
+| `audioMixVoicePosition(voice)` | the frame the voice has got to in the buffer it plays (a streaming voice's current one), as of the last block mixed, which is heard 11 to 16 ms later |
+| `audioMixHold()`, `audioMixRelease()` | hold back the calls between them, then apply them in the same block: voices set in between start together, to the sample |
 | `audioMixSetMasterVolume(volume)` | the volume of the whole mix, 0 to 255 |
 | `audioMixSetLimiter(on)` | the limiter on (from the start) or off, when the mix is clamped |
 | `audioMixSetInterpolation(mode)` | `AUDIOMIX_INTERP_CUBIC` (from the start) or `AUDIOMIX_INTERP_LINEAR`, for every voice |
@@ -115,6 +117,8 @@ buffer queued.
 - A buffer of a streaming voice should hold at least one block's worth of frames: 256 at 48 kHz,
   768 at 144 kHz. A block reads from the current and the next buffer only, so a shorter buffer
   leaves silence where the one after it would go. A loop has no such limit: one frame is enough.
+- While `audioMixHold()` holds the calls, a streaming voice's callback cannot queue its next
+  buffer either: a hold should last less than what is left of the buffers it plays.
 - Only a voice without a callback loops. Ending a loop takes effect from the next block on,
   at most 5.3 ms later.
 - A voice stopped and then set again before its fade was mixed is cut, not faded.
@@ -168,7 +172,9 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - eight chimes at once, far too loud: first through the limiter, then clipped without it, to
   hear the difference;
 - the tone again, encoded to PS-ADPCM by the sample, with the data and the loops audiomix refuses
-  for it, then from a VAG file whose flags loop it.
+  for it, then from a VAG file whose flags loop it;
+- voices' positions against the clock, in one buffer, a loop, PS-ADPCM and streamed chunks, and
+  two voices set 30 ms apart under `audioMixHold()`, which start together.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
 under loads from no voice to 16 voices at 144 kHz.

@@ -8,7 +8,9 @@
  * owns the voice state: it applies what the user's calls asked for and runs the voices' callbacks.
  *
  * The user's calls never touch the state: they leave requests in host[], master and limiter,
- * under snd_lock, and read shadow[], the voice state as of the last block.
+ * under snd_lock, and read shadow[], the voice state as of the last block. While audioMixHold()
+ * holds them, the thread mixes on but leaves the requests, so that those made in the meantime
+ * take effect together, in the same block.
  *
  * Volumes slide over a block, so that no change of one clicks: a voice's to the volume its last
  * call set, and the master volume. Stopping or pausing a voice fades it out over one block first.
@@ -65,6 +67,11 @@ struct voice_host {
 	u32 buf_start;				/* the buffer of audioMixSetVoice(), for its loop */
 	u32 buf_end;
 	audioMixCallback cb;		/* of the voice as it plays: audiomix's thread only */
+
+	/* where the buffer the voice plays starts, for its position: the thread's, under snd_lock */
+	u32 cur_start;				/* in the state */
+	u32 next_start;				/* of the buffer queued after it in the state */
+	u32 shadow_start;			/* cur_start as of shadow[] */
 };
 
 static struct mix_state state __attribute__((aligned(128)));
@@ -94,6 +101,7 @@ static u32 inited;
 static u32 in_flight;
 static u32 next_slot;
 static volatile u32 underruns;
+static u32 held;				/* audioMixHold() calls not released: requests wait */
 
 /* the mix jobs' own times, in decrementer ticks: under snd_lock */
 static u32 stat_jobs;
@@ -142,16 +150,19 @@ static void apply_requests(void)
 		if (req & REQ_SET) {
 			*vs = h->set;
 			h->cb = h->set_cb;
+			h->cur_start = vs->pos;
 		}
 
 		if (req & REQ_QUEUE) {
 			if (vs->flags & MIX_VS_ON) {
 				vs->next_start = h->queue_start;
 				vs->next_end = h->queue_end;
+				h->next_start = h->queue_start;
 			} else if (vs->flags & MIX_VS_DOUBLEBUFFER) {
 				/* it ran out before the buffer came: it goes on from the new one */
 				vs->flags = MIX_VS_ON | MIX_VS_DOUBLEBUFFER;
 				vs->pos = h->queue_start;
+				h->cur_start = h->queue_start;
 				vs->end = h->queue_end;
 				vs->next_start = vs->next_end = 0;
 				vs->frac = 0;
@@ -239,6 +250,8 @@ static void build_job(u32 slot)
 /* waits for the job in flight: the voice state is the thread's again */
 static void finish_job(void)
 {
+	u32 v;
+
 	if (!in_flight)
 		return;
 
@@ -246,6 +259,11 @@ static void finish_job(void)
 	in_flight = 0;
 
 	lock();
+	/* a voice that went on to its next buffer in the block plays that one now */
+	for (v = 0; v < MIX_VOICES; v++)
+		if (state.voice[v].flags & MIX_VS_SWAPPED)
+			host[v].cur_start = host[v].next_start;
+
 	stat_jobs++;
 	stat_last = state.global.ticks;
 	stat_sum += stat_last;
@@ -257,18 +275,23 @@ static void finish_job(void)
 static void mix_block(u32 slot)
 {
 	int ret;
+	u32 v;
 
 	finish_job();
 
 	lock();
-	apply_requests();
+	if (!held)
+		apply_requests();
 	unlock();
 
 	run_callbacks();
 
 	lock();
-	apply_requests();
+	if (!held)
+		apply_requests();
 	memcpy(shadow, state.voice, sizeof(shadow));
+	for (v = 0; v < MIX_VOICES; v++)
+		host[v].shadow_start = host[v].cur_start;
 	build_job(slot);
 	ret = mars_jq_submit(&jq, (const struct mars_job *)&job, 0, fence, 0);
 	if (ret == MARS_SUCCESS)
@@ -374,6 +397,7 @@ s32 audioMixInitMars(struct mars_context *ctx)
 	memset(&state, 0, sizeof(state));
 	memset(shadow, 0, sizeof(shadow));
 	memset(host, 0, sizeof(host));
+	held = 0;
 	master = 1.0f;
 	limiter = 1;
 	linear = 0;
@@ -787,4 +811,55 @@ s32 audioMixGetStats(audioMixStats *stats, s32 reset)
 u32 audioMixUnderruns(void)
 {
 	return underruns;
+}
+
+s32 audioMixVoicePosition(s32 voice)
+{
+	const struct mix_voice_state *vs;
+	u32 start;
+	s32 ret;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	vs = &shadow[voice];
+	start = host[voice].shadow_start;
+	if (!voice_active(voice))
+		ret = AUDIOMIX_ERROR_INVALID;
+	else if ((host[voice].req & REQ_SET) || vs->pos < start)
+		ret = 0;		/* not started, or gone on from a buffer the shadow does not show yet */
+	else if (vs->format & MIX_FMT_ADPCM)
+		ret = (s32)((vs->pos - start) / MIX_ADPCM_BLOCK_BYTES * MIX_ADPCM_BLOCK_FRAMES + vs->sub);
+	else
+		ret = (s32)((vs->pos - start) / MIX_FRAME_BYTES(vs->format));
+	unlock();
+	return ret;
+}
+
+s32 audioMixHold(void)
+{
+	if (!inited)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	held++;
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixRelease(void)
+{
+	s32 ret = AUDIOMIX_OK;
+
+	if (!inited)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	if (held)
+		held--;
+	else
+		ret = AUDIOMIX_ERROR_INVALID;
+	unlock();
+	return ret;
 }
