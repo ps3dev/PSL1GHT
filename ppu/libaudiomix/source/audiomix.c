@@ -16,8 +16,10 @@
  * call set, and the master volume. Stopping or pausing a voice fades it out over one block first.
  */
 
+#include <malloc.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <sys/event_queue.h>
@@ -58,6 +60,7 @@ extern const unsigned int audiomix_job_elf_size;
 #define REQ_LOOP			0x40
 #define REQ_GROUP			0x80
 #define REQ_FILTER			0x100
+#define REQ_SEND			0x200
 
 struct voice_host {
 	u32 req;					/* REQ_* */
@@ -73,6 +76,7 @@ struct voice_host {
 	u32 loop_end;
 	u32 group;					/* the voice's group, kept from one audioMixSetVoice() to the next */
 	float filt_k;				/* its low-pass's k, 0 for none: see audiomix_job.h */
+	float send;					/* what of it goes to the reverb, 0 to 1 */
 	u32 buf_start;				/* the buffer of audioMixSetVoice(), for its loop */
 	u32 buf_end;
 	audioMixCallback cb;		/* of the voice as it plays: audiomix's thread only */
@@ -90,6 +94,10 @@ static struct mix_state state __attribute__((aligned(128)));
 static struct mix_voice_state shadow[MIX_VOICES];
 static struct voice_host host[MIX_VOICES];
 static float master;			/* the master volume of the calls */
+static void *rev_mem;			/* the reverb's lines, MIX_REV_BYTES, from its first use on */
+static float rev_wet;			/* the reverb's level of the calls, 0: off */
+static float rev_g[MIX_REV_LINES];
+static float rev_damp;
 static float group_vol[MIX_GROUPS];	/* the groups' volumes of the calls */
 static u32 limiter;
 static u32 linear;				/* AUDIOMIX_INTERP_LINEAR */
@@ -218,6 +226,9 @@ static void apply_requests(void)
 		if (req & REQ_FILTER)
 			vs->filt_tgt = h->filt_k;
 
+		if (req & REQ_SEND)
+			vs->send_tgt = h->send;
+
 		if ((req & REQ_LOOP) && (vs->flags & MIX_VS_ON) && !(vs->flags & MIX_VS_DOUBLEBUFFER)) {
 			/* a voice already past the loop's end plays on to its end */
 			if (h->loop_end && vs->pos < h->loop_end) {
@@ -265,6 +276,26 @@ static void build_job(u32 slot)
 	state.global.master_tgt = master;
 	memcpy(state.groups.tgt, group_vol, sizeof(group_vol));
 	state.global.flags = (limiter ? MIX_G_LIMIT : 0) | (linear ? MIX_G_LINEAR : 0);
+
+	/*
+	 * The reverb runs while it is on, and for one block more after it was turned off, to slide
+	 * its level to 0. Turned on from off, its lines start silent.
+	 */
+	if (rev_wet > 0.0f || state.reverb.wet > 0.0f) {
+		struct mix_reverb *rv = &state.reverb;
+
+		if (!rv->ea) {
+			memset(rev_mem, 0, MIX_REV_BYTES);
+			rv->ea = ea32(rev_mem);
+			rv->pos = 0;
+			rv->wet = 0.0f;
+		}
+		rv->wet_tgt = rev_wet;
+		memcpy(rv->g, rev_g, sizeof(rev_g));
+		rv->damp = rev_damp;
+	} else {
+		state.reverb.ea = 0;
+	}
 
 	mix_plan(&state, ea32(&state), &in, &params);
 	params.mix_ea = config.audioDataStart + slot * MIX_BLOCK_BYTES;
@@ -554,6 +585,9 @@ s32 audioMixEnd(void)
 		mars_own = NULL;
 	}
 	mars = NULL;
+	free(rev_mem);
+	rev_mem = NULL;
+	rev_wet = 0.0f;
 	inited = 0;
 	return AUDIOMIX_OK;
 }
@@ -655,7 +689,8 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	host[voice].set_cb = cb;
 	host[voice].marker = -1;
 	host[voice].filt_k = 0.0f;
-	host[voice].req &= ~REQ_FILTER;
+	host[voice].send = 0.0f;
+	host[voice].req &= ~(REQ_FILTER | REQ_SEND);
 	host[voice].buf_start = set->pos;
 	host[voice].buf_end = set->end;
 
@@ -857,6 +892,60 @@ s32 audioMixSetVoiceGroup(s32 voice, s32 group)
 		h->set.group = h->set.group_from = (u16)group;	/* not started: it starts in it */
 	else if (voice_active(voice))
 		h->req |= REQ_GROUP;
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetReverb(s32 level, s32 room, s32 damping)
+{
+	static const u16 delay[MIX_REV_LINES] = MIX_REV_DELAYS;
+	float t60;
+	void *mem = NULL;
+	u32 i;
+
+	if (!inited || level < 0 || level > 255 || room < 0 || room > 255 || damping < 0 ||
+	    damping > 255)
+		return AUDIOMIX_ERROR_INVALID;
+
+	/* the lines, once: kept until audioMixEnd() */
+	if (level && !rev_mem) {
+		mem = memalign(128, MIX_REV_BYTES);
+		if (!mem)
+			return AUDIOMIX_ERROR;
+	}
+
+	/* decay to -60 dB in 0.3 s at room 0, 8 s at 255, evenly on a log scale */
+	t60 = 0.3f * powf(8.0f / 0.3f, (float)room / 255.0f);
+
+	lock();
+	if (mem) {
+		if (rev_mem)
+			free(mem);
+		else
+			rev_mem = mem;
+	}
+	rev_wet = volume(level);
+	for (i = 0; i < MIX_REV_LINES; i++)
+		rev_g[i] = powf(10.0f, -3.0f * delay[i] / (t60 * MIX_RATE)) / sqrtf(MIX_REV_LINES);
+	rev_damp = 0.45f * (float)damping / 255.0f;
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetVoiceReverb(s32 voice, s32 send)
+{
+	struct voice_host *h;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES || send < 0 || send > 255)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	h = &host[voice];
+	h->send = volume(send);
+	if (h->req & REQ_SET)
+		h->set.send = h->set.send_tgt = h->send;	/* not started: it starts sending */
+	else
+		h->req |= REQ_SEND;
 	unlock();
 	return AUDIOMIX_OK;
 }

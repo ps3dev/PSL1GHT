@@ -238,6 +238,22 @@ s32 audioMixVoicePosition(s32 voice);
 s32 audioMixSetVoiceFilter(s32 voice, s32 cutoff);
 
 /*
+ * The reverb: an echoing room the voices send to, its output mixed in before the master volume.
+ * level, 0 to 255, is how loud it comes back: 0 turns it off, after fading its output out over a
+ * block, and then it costs nothing. room, 0 to 255, is how long it rings: down 60 dB in 0.3 s at
+ * 0 to 8 s at 255. damping, 0 to 255, is how much faster its highs die away. The first call with
+ * a level allocates its 128 KB, kept until audioMixEnd(): AUDIOMIX_ERROR where that fails.
+ */
+s32 audioMixSetReverb(s32 level, s32 room, s32 damping);
+
+/*
+ * How much of a voice goes to the reverb, 0 to 255, after its volume, group and low-pass;
+ * changes slide over 5 ms. The send belongs to the sound: audioMixSetVoice() sets it to 0, and a
+ * call before the voice starts starts it sending.
+ */
+s32 audioMixSetVoiceReverb(s32 voice, s32 send);
+
+/*
  * Runs cb each time the voice passes frame of the buffer it plays: once for one buffer, each
  * time round for a frame in its loop, in each buffer for a streaming voice. One marker a voice;
  * a new one replaces it, a frame below 0 or no cb removes it, and audioMixSetVoice() clears it.

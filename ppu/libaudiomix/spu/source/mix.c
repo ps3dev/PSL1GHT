@@ -408,7 +408,7 @@ static void advance(struct mix_voice_state *vs, uint32_t k)
  * and R. At -O2, which unrolls the loop: -Os leaves each pair of frames a loop of its own.
  */
 __attribute__((optimize("O2")))
-static void lowpass(vec_float4 *o, const vec_float4 *in, struct mix_voice_state *vs)
+static void lowpass(vec_float4 *o, vec_float4 *in, struct mix_voice_state *vs)
 {
 	vec_float4 one = spu_splats(1.0f), two = spu_splats(2.0f);
 	vec_float4 k0 = spu_splats(vs->filt_k);
@@ -433,7 +433,9 @@ static void lowpass(vec_float4 *o, const vec_float4 *in, struct mix_voice_state 
 		ya = y2;
 		y1 = spu_madd(kb, y1, spu_mul(ab, xb));
 		y2 = spu_madd(kb, y2, spu_mul(ab, y1));
-		o[j] = spu_add(o[j], spu_shuffle(ya, y2, lo_lo));
+		ya = spu_shuffle(ya, y2, lo_lo);
+		o[j] = spu_add(o[j], ya);
+		in[j] = ya;	/* for the reverb's send: a store, cheaper than a branch around it */
 
 		na = spu_add(na, two);
 		nb = spu_add(nb, two);
@@ -445,13 +447,117 @@ static void lowpass(vec_float4 *o, const vec_float4 *in, struct mix_voice_state 
 	vs->filt_y2[1] = spu_extract(y2, 1);
 }
 
+/*
+ * The voice's block in t into the reverb's bus, times its send from s0 to s1 over the block, and,
+ * with dry, into the mix in o as it is.
+ */
+__attribute__((optimize("O2")))
+static void add_send(vec_float4 *o, vec_float4 *bus, const vec_float4 *t, float s0, float s1,
+		     uint32_t dry)
+{
+	vec_float4 k_step = spu_splats(RAMP_STEP), k = ramp_at(0);
+	vec_float4 v0 = spu_splats(s0), dv = spu_splats(s1 - s0);
+	uint32_t j;
+
+	for (j = 0; j < MIX_BLOCK_BYTES / 16; j++) {
+		vec_float4 x = t[j];
+
+		if (dry)
+			o[j] = spu_add(o[j], x);
+		bus[j] = spu_madd(x, spu_madd(dv, k, v0), bus[j]);
+		k = spu_add(k, k_step);
+	}
+}
+
+/*
+ * The reverb over the bus, into the mix in o, as audiomix_job.h describes it. win holds each
+ * line's window, MIX_REV_WINDOW bytes apart: the 4 samples before the block's, then its 256.
+ * Four samples at a time: their 256 new samples of each line go over the front of its window,
+ * where they are done with, and from there back into both copies of the line.
+ */
+__attribute__((optimize("O2")))
+static void reverb(vec_float4 *o, const vec_float4 *bus, uint8_t *win, struct mix_reverb *rv,
+		   uint32_t tag)
+{
+	static const vec_uchar16 prev_pat = { 12, 13, 14, 15, 16, 17, 18, 19,
+					      20, 21, 22, 23, 24, 25, 26, 27 };
+	static const vec_uchar16 even = { 0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27 };
+	static const vec_uchar16 odd = { 4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31 };
+	static const vec_uchar16 lo_pairs = { 0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23 };
+	static const vec_uchar16 hi_pairs = { 8, 9, 10, 11, 24, 25, 26, 27,
+					      12, 13, 14, 15, 28, 29, 30, 31 };
+	vec_float4 *w[MIX_REV_LINES], g[MIX_REV_LINES];
+	vec_float4 damp = spu_splats(rv->damp);
+	/* the output's level, a quarter of wet, at samples 1 to 4 of 256 on */
+	vec_float4 wet0 = spu_splats(rv->wet * 0.25f);
+	vec_float4 dwet = spu_splats((rv->wet_tgt - rv->wet) * 0.25f);
+	vec_float4 k_step = spu_splats(4.0f / 256);
+	vec_float4 k = spu_insert(4.0f / 256, spu_insert(3.0f / 256, spu_insert(2.0f / 256,
+				  spu_splats(1.0f / 256), 1), 2), 3);
+	uint32_t i, j;
+
+	for (i = 0; i < MIX_REV_LINES; i++) {
+		w[i] = (vec_float4 *)(win + i * MIX_REV_WINDOW);
+		g[i] = spu_splats(rv->g[i]);
+	}
+
+	for (j = 0; j < MIX_BLOCK_SAMPLES / 4; j++) {
+		vec_float4 z[MIX_REV_LINES], a[MIX_REV_LINES], b[MIX_REV_LINES];
+		vec_float4 l4 = spu_shuffle(bus[2 * j], bus[2 * j + 1], even);
+		vec_float4 r4 = spu_shuffle(bus[2 * j], bus[2 * j + 1], odd);
+		vec_float4 ol, or_, lvl;
+
+		for (i = 0; i < MIX_REV_LINES; i++) {
+			vec_float4 cur = w[i][j + 1], prev = spu_shuffle(w[i][j], cur, prev_pat);
+
+			z[i] = spu_madd(damp, spu_sub(prev, cur), cur);
+		}
+
+		/* Hadamard: three rounds of sums and differences */
+		for (i = 0; i < MIX_REV_LINES; i += 2) {
+			a[i] = spu_add(z[i], z[i + 1]);
+			a[i + 1] = spu_sub(z[i], z[i + 1]);
+		}
+		for (i = 0; i < MIX_REV_LINES; i += 4) {
+			b[i] = spu_add(a[i], a[i + 2]);
+			b[i + 1] = spu_add(a[i + 1], a[i + 3]);
+			b[i + 2] = spu_sub(a[i], a[i + 2]);
+			b[i + 3] = spu_sub(a[i + 1], a[i + 3]);
+		}
+		for (i = 0; i < MIX_REV_LINES / 2; i++) {
+			a[i] = spu_add(b[i], b[i + 4]);
+			a[i + 4] = spu_sub(b[i], b[i + 4]);
+		}
+
+		/* window vector j is done with: the line's new samples go there */
+		for (i = 0; i < MIX_REV_LINES; i++)
+			w[i][j] = spu_madd(g[i], a[i], (i & 1) ? r4 : l4);
+
+		lvl = spu_madd(dwet, k, wet0);
+		ol = spu_mul(spu_add(spu_add(z[0], z[2]), spu_add(z[4], z[6])), lvl);
+		or_ = spu_mul(spu_add(spu_add(z[1], z[3]), spu_add(z[5], z[7])), lvl);
+		o[2 * j] = spu_add(o[2 * j], spu_shuffle(ol, or_, lo_pairs));
+		o[2 * j + 1] = spu_add(o[2 * j + 1], spu_shuffle(ol, or_, hi_pairs));
+		k = spu_add(k, k_step);
+	}
+
+	for (i = 0; i < MIX_REV_LINES; i++) {
+		uint32_t ea = rv->ea + i * MIX_REV_LINE_BYTES + rv->pos * 4;
+
+		mfc_put(w[i], ea, MIX_BLOCK_SAMPLES * 4, tag, 0, 0);
+		mfc_put(w[i], ea + MIX_REV_RING * 4, MIX_BLOCK_SAMPLES * 4, tag, 0, 0);
+	}
+	rv->pos = (rv->pos + MIX_BLOCK_SAMPLES) & (MIX_REV_RING - 1);
+	rv->wet = rv->wet_tgt;
+}
+
 INLINE vec_float4 pair_of(float l, float r)
 {
 	return spu_insert(r, spu_insert(r, spu_splats(l), 1), 3);
 }
 
 static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, const uint8_t *in,
-		      vec_float4 *f, vec_float4 *t, vec_float4 *out, uint32_t cubic,
+		      vec_float4 *f, vec_float4 *t, vec_float4 *out, vec_float4 *bus, uint32_t cubic,
 		      const struct mix_groups *groups)
 {
 	uint32_t n0 = seg[0].frames, n1 = seg[1].frames, avail = n0;
@@ -529,14 +635,24 @@ static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, con
 		pad = (float *)f + 2 * avail;
 		pad[0] = pad[1] = pad[2] = pad[3] = pad[4] = pad[5] = pad[6] = pad[7] = 0.0f;
 
-		/* a filtered voice on its own first, in t, which its frames are done with */
-		if (vs->filt_k != 0.0f || vs->filt_tgt != 0.0f) {
+		/*
+		 * A filtered voice, or one with a send to the reverb, on its own first, in t, which its
+		 * frames are done with
+		 */
+		uint32_t filtered = vs->filt_k != 0.0f || vs->filt_tgt != 0.0f;
+		uint32_t sends = bus && (vs->send != 0.0f || vs->send_tgt != 0.0f);
+
+		if (filtered || sends) {
 			vec_float4 zero = spu_splats(0.0f);
 
 			for (m = 0; m < MIX_BLOCK_BYTES / 16; m += 4)
 				t[m] = t[m + 1] = t[m + 2] = t[m + 3] = zero;
 			resample(t, f, avail, d, vs->frac, vs->step, vol, dvol, cubic);
-			lowpass(out, t, vs);
+			if (filtered)
+				lowpass(out, t, vs);
+			/* a fade is in t already */
+			if (sends)
+				add_send(out, bus, t, vs->send, vs->send_tgt, !filtered);
 		} else {
 			resample(out, f, avail, d, vs->frac, vs->step, vol, dvol, cubic);
 		}
@@ -573,6 +689,7 @@ done:
 	vs->vol_r = tgt_r;
 	vs->group_from = vs->group;
 	vs->filt_k = vs->filt_tgt;
+	vs->send = vs->send_tgt;
 	if (vs->flags & MIX_VS_STOPPING)
 		vs->flags = (vs->flags & ~(MIX_VS_ON | MIX_VS_STOPPING)) | MIX_VS_ENDED;
 	if (vs->flags & MIX_VS_PAUSING)
@@ -665,10 +782,14 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 	vec_float4 *out = env->out;
 	vec_float4 *f = (vec_float4 *)env->scratch + 1;	/* f[-1] for the frame before */
 	vec_float4 *t = f + MIX_FRAMES_MAX / 2;
+	vec_float4 *bus = state->reverb.ea ? t + MIX_FRAMES_MAX / 2 : 0;
 	uint32_t start = spu_read_decrementer(), v, m;
 
 	for (m = 0; m < MIX_BLOCK_BYTES / 16; m++)
 		out[m] = spu_splats(0.0f);
+	if (bus)
+		for (m = 0; m < MIX_BLOCK_BYTES / 16; m++)
+			bus[m] = spu_splats(0.0f);
 
 	for (v = 0; v < MIX_VOICES; v++) {
 		struct mix_voice_state *vs = &state->voice[v];
@@ -677,9 +798,13 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 		if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED)) != MIX_VS_ON)
 			continue;
 
-		mix_voice(vs, params->seg[v], env->in, f, t, out,
+		mix_voice(vs, params->seg[v], env->in, f, t, out, bus,
 			  !(state->global.flags & MIX_G_LINEAR), &state->groups);
 	}
+
+	/* the reverb's windows follow the state */
+	if (bus)
+		reverb(out, bus, (uint8_t *)env->in + MIX_STATE_BYTES, &state->reverb, env->dma_tag);
 
 	/* the next block starts where the groups' volumes got to */
 	for (m = 0; m < MIX_GROUPS; m++)

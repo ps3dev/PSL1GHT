@@ -33,6 +33,15 @@ decoded once more for each time round, as each time starts from other samples. S
 comes in units of 32 bytes, a block of L, then one of R: the job decodes L into one half of its
 scratch and R into the other, each with its own two samples kept, then pairs them.
 
+The reverb is a feedback delay network: 8 delay lines of 25 to 37 ms at 48 kHz, mixed into
+each other through a Hadamard matrix, each with a gain from the decay time and a 2-tap filter
+that damps the highs. Every delay is longer than a block, so a block reads only what earlier
+blocks wrote, and nothing within a block waits for the sample before: it runs on 4 samples at a
+time. The lines live in main memory, each written twice in a row so that the window a block
+reads is one piece. The window of each line comes in as one more input entry, and the job puts
+the 256 samples it wrote back into both copies. The voices' sends add into a stereo bus, whose L
+feeds the even lines and R the odd ones; the even lines come out on L and the odd ones on R.
+
 For every format, the job mixes into its 2 KB output, which it puts straight into the port's ring
 slot, and puts the state back, advanced by one block.
 
@@ -57,12 +66,13 @@ a request table under a mutex, and runs the voices' callbacks.
 
 An SPU is busy for one job per 5.3 ms, and is free for other workloads of the MARS context in
 between. Measured on a PS3, a job takes about 5 us, plus per voice at 44.1 kHz about 7.0 us with
-cubic interpolation and 5.7 us with linear: 16 voices at 44.1 kHz take 116 us with cubic, 2% of a
-block, and 97 us with linear. At 144 kHz 16 voices take 212 us, 255 us at most, with cubic, and
-192 us with linear. 16 voices of PS-ADPCM take 104 us at 22.05 kHz, 10 us more than 16-bit mono,
-and 133 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. 16 voices of stereo
-PS-ADPCM take 189 us at 44.1 kHz, 72 us more than 16-bit stereo. A low-pass adds about
-2.1 us a voice: 16 filtered voices at 44.1 kHz take 151 us. That is the job's own time.
+cubic interpolation and 5.8 us with linear: 16 voices at 44.1 kHz take 117 us with cubic, 2% of a
+block, and 98 us with linear. At 144 kHz 16 voices take 213 us, 257 us at most, with cubic, and
+193 us with linear. 16 voices of PS-ADPCM take 105 us at 22.05 kHz, 11 us more than 16-bit mono,
+and 135 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. 16 voices of stereo
+PS-ADPCM take 178 us at 44.1 kHz, 61 us more than 16-bit stereo. A low-pass adds about 2.2 us a
+voice: 16 filtered voices at 44.1 kHz take 152 us. The reverb takes 3.2 us a block, and each
+voice that sends to it about 1.4 us more: 16 at 44.1 kHz take 141 us. That is the job's own time.
 The DMA around it adds little: the module loads the inputs, 16 KB for 16 voices at 44.1 kHz, in
 about 3 us, and 50 KB at 144 kHz in at most 8.5 us; small inputs cost about 0.1 us per entry of
 the list. The put of the 2 KB block takes 0.2 us. (The loads were timed by a measuring build that
@@ -89,6 +99,8 @@ repeats the module's list once more in the job.)
 | `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named; a new volume slides in over one block |
 | `audioMixVoicePosition(voice)` | the frame the voice has got to in the buffer it plays (a streaming voice's current one), as of the last block mixed, which is heard 11 to 16 ms later |
 | `audioMixSetVoiceFilter(voice, cutoff)` | a low-pass at `cutoff` Hz (-6 dB there, 12 dB an octave above, no resonance), sliding as volumes do; 0 takes it off, as does `audioMixSetVoice()` |
+| `audioMixSetReverb(level, room, damping)` | the reverb, each 0 to 255: how loud it comes back (0: off), how long it rings (0.3 to 8 s), how fast its highs die away; allocates its 128 KB on first use |
+| `audioMixSetVoiceReverb(voice, send)` | how much of a voice goes to the reverb, 0 to 255, after its volume, group and low-pass; slides as volumes do; `audioMixSetVoice()` sets it to 0 |
 | `audioMixSetVoiceMarker(voice, frame, cb)` | runs `cb(voice, frame)` each time the voice passes a frame of its buffer: once, each time round a loop, in each streamed buffer; on audiomix's thread, 11 to 16 ms before the frame is heard |
 | `audioMixHold()`, `audioMixRelease()` | hold back the calls between them, then apply them in the same block: voices set in between start together, to the sample |
 | `audioMixSetGroupVolume(group, volume)` | the volume of one of 4 groups of voices, such as music, effects and speech; a voice is heard at its volume times its group's |
@@ -199,7 +211,9 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
   the tone moves into the silent group;
 - markers: half way through the tone, each time round its loop, and in each streamed chunk;
 - the chime through a low-pass swept from 400 Hz to 16 kHz and back, and the tone filtered at
-  200 Hz while it plays.
+  200 Hz while it plays;
+- the chime dry, then in a large room with its tail ringing on, and the tone sent to the reverb
+  more and more, then in a small bright room, then with the reverb turned off.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
 under loads from no voice to 16 voices at 144 kHz.

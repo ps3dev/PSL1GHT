@@ -61,7 +61,7 @@
 #define MIX_ADPCM_UNIT(fmt)		(MIX_ADPCM_BLOCK_BYTES << ((fmt) & MIX_FMT_STEREO))
 
 /*
- * One voice, 112 bytes: addresses are effective addresses of the sample data. A looping voice has
+ * One voice, 128 bytes: addresses are effective addresses of the sample data. A looping voice has
  * no next buffer, and its pos stays before loop_end. The frame before pos is kept here as the
  * job converted it, as the cubic resampler needs it and its buffer may be gone. A PS-ADPCM voice
  * is at frame sub of the block at pos.
@@ -95,6 +95,9 @@ struct mix_voice_state {
 	float filt_y2[2];
 	int32_t hist1_r;		/* MIX_FMT_ADPCM in stereo: hist1 and hist2 of R; those above are L's */
 	int32_t hist2_r;
+	float send;				/* what of it goes to the reverb at the start of the block, 0 to 1 */
+	float send_tgt;			/* what the block slides to */
+	uint32_t pad[2];
 } __attribute__((aligned(16)));
 
 /*
@@ -139,11 +142,55 @@ struct mix_groups {
 	float tgt[MIX_GROUPS];	/* the volume the block slides to */
 } __attribute__((aligned(16)));
 
+/*
+ * The reverb: a feedback delay network of MIX_REV_LINES lines at 48 kHz, of MIX_REV_DELAYS
+ * samples, all longer than a block, so that a block reads only what blocks before it wrote. For
+ * each sample n of the block, of each line i:
+ *
+ *   d_i = what line i holds from D_i samples back
+ *   z_i = d_i + damp (d_i[n - 1] - d_i), damping the highs, with damp 0 to 0.45
+ *   line i takes in_i + g_i h_i, h the Hadamard transform of z, in_i the reverb bus, L into the
+ *   even lines and R into the odd ones; g_i its feedback gain over sqrt(8), from the decay time
+ *   L gets wet / 4 times the even z_i, R the odd ones, wet sliding over the block
+ *
+ * The bus is the voices after their volumes, groups and low-pass, each times its send. A line is
+ * MIX_REV_RING samples, held twice in a row, so that the 4 samples before and 256 samples from
+ * D_i back are one piece: an input entry of MIX_REV_WINDOW bytes. The job puts back the 256
+ * samples it wrote into each line, into both copies, from the front of the line's window, which
+ * it writes them over as it goes: results go back from the job's inputs, as its scratch may be
+ * the next job's before the DMA is done.
+ */
+#define MIX_REV_LINES			8
+#define MIX_REV_RING			2048
+#define MIX_REV_LINE_BYTES		(2 * MIX_REV_RING * 4)
+#define MIX_REV_BYTES			(MIX_REV_LINES * MIX_REV_LINE_BYTES)
+#define MIX_REV_WINDOW			((4 + MIX_BLOCK_SAMPLES) * 4)
+#define MIX_REV_DELAYS			{ 1228, 1324, 1388, 1468, 1556, 1636, 1684, 1756 }
+
+struct mix_reverb {
+	uint32_t ea;			/* the lines, MIX_REV_BYTES: 0 while the reverb is off */
+	uint32_t pos;			/* where in each line the block writes: a multiple of 256 */
+	float wet;				/* its level at the start of the block */
+	float wet_tgt;			/* the level the block slides to */
+	float g[MIX_REV_LINES];	/* each line's feedback gain, over sqrt(8) */
+	float damp;
+	uint32_t pad[3];
+} __attribute__((aligned(16)));
+
+/* where line i's window for the block that writes at pos starts */
+static inline uint32_t mix_rev_window(const struct mix_reverb *rv, uint32_t i)
+{
+	static const uint16_t delay[MIX_REV_LINES] = MIX_REV_DELAYS;
+
+	return rv->ea + i * MIX_REV_LINE_BYTES + (rv->pos + MIX_REV_RING - delay[i] - 4) * 4;
+}
+
 /* the state of all voices: the job's first input, which it puts back */
 struct mix_state {
 	struct mix_voice_state voice[MIX_VOICES];
 	struct mix_global global;
 	struct mix_groups groups;
+	struct mix_reverb reverb;
 } __attribute__((aligned(16)));
 
 #define MIX_STATE_BYTES			(sizeof(struct mix_state))
@@ -194,12 +241,13 @@ struct mix_params {
 } __attribute__((aligned(8)));
 
 /*
- * Input entries: the voice state and up to two segments for each voice. A segment is a whole
+ * Input entries: the voice state, the reverb's windows while it is on, right after it, and up to
+ * two segments for each voice. A segment is a whole
  * number of 16-byte lines around the frames, so up to 16 bytes larger than they are. At
  * MIX_MAX_STEP a block reads 3 * 256 frames and two more to interpolate: 3084 bytes of 16-bit
  * stereo, and with a segment of each buffer at most two lines more.
  */
-#define MIX_IN_MAX			(1 + 2 * MIX_VOICES)
+#define MIX_IN_MAX			(1 + MIX_REV_LINES + 2 * MIX_VOICES)
 #define MIX_MAX_STEP			(3 * MIX_FRAC_ONE)	/* 144 kHz */
 #define MIX_SEG_BYTES_MAX		((3 * MIX_BLOCK_SAMPLES + 3) * 4 + 32)
 
@@ -211,10 +259,19 @@ struct mix_params {
  * them, and the resampler reads up to 5 past.
  */
 #define MIX_FRAMES_MAX			800
-#define MIX_SCRATCH_BYTES		(16 + 2 * MIX_FRAMES_MAX * 2 * sizeof(float))
+#define MIX_SCRATCH_BYTES		(16 + 2 * MIX_FRAMES_MAX * 2 * sizeof(float) + MIX_REV_SCRATCH)
 
-/* 48 header bytes, 33 entries of 8 and the params: 448 bytes */
+/* after them, the reverb's bus: a block */
+#define MIX_REV_SCRATCH			MIX_BLOCK_BYTES
+
+/* 48 header bytes, 41 entries of 8 and the params: 512 bytes */
 MARS_JOB_TYPE(mix_job, 512);
+
+/* the descriptor holds them all, and a segment's 16-bit offset reaches the end of the inputs */
+typedef char mix_job_fits[(MARS_JOB_HEADER_SIZE + MIX_IN_MAX * 8 + sizeof(struct mix_params) <=
+			   sizeof(struct mix_job)) ? 1 : -1];
+typedef char mix_inputs_fit[(MIX_STATE_BYTES + MIX_REV_LINES * MIX_REV_WINDOW +
+			     MIX_VOICES * MIX_SEG_BYTES_MAX <= 0x10000) ? 1 : -1];
 
 /* the input entries of a mix job in the making */
 struct mix_inputs {
@@ -314,6 +371,13 @@ static inline void mix_plan(const struct mix_state *state, uint32_t state_ea,
 	in->size = 0;
 	mars_job_dma_set(&in->dma[in->num++], MIX_STATE_BYTES, state_ea);
 	in->size = MIX_STATE_BYTES;
+
+	if (state->reverb.ea)
+		for (v = 0; v < MIX_REV_LINES; v++) {
+			mars_job_dma_set(&in->dma[in->num++], MIX_REV_WINDOW,
+					 mix_rev_window(&state->reverb, v));
+			in->size += MIX_REV_WINDOW;
+		}
 
 	for (v = 0; v < MIX_VOICES; v++) {
 		const struct mix_voice_state *vs = &state->voice[v];

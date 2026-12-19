@@ -5,10 +5,10 @@
  * through the limiter and then clipped without it; the tone from PS-ADPCM, then from a VAG file
  * that loops it by its flags; the chime from stereo PS-ADPCM, from a Vita VAG and from a VAGi
  * re-interleaved; voices' positions against the clock, two voices started together under
- * audioMixHold(), a group faded out with its voices, marker callbacks, and a voice's low-pass
- * filter swept. Last it times the mix jobs on the SPU under loads from none to 16 voices at 144
- * kHz. The sounds are made here: a chime of three notes in stereo, and a sine tone of a whole
- * number of periods, so that it loops smoothly, which is also encoded to PS-ADPCM.
+ * audioMixHold(), a group faded out with its voices, marker callbacks, a voice's low-pass filter
+ * swept, and the reverb. Last it times the mix jobs on the SPU under loads from none to 16 voices
+ * at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a sine tone of a
+ * whole number of periods, so that it loops smoothly, which is also encoded to PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -335,6 +335,52 @@ static void test_filter(void)
 	wait_voices(1 << 10, 500);
 }
 
+/*
+ * The reverb: the chime dry, then in a large room, ringing on after it; the tone sent to it more
+ * and more, then the room made small and bright, then the reverb turned off.
+ */
+static void test_reverb(void)
+{
+	u32 chime_ms = CHIME_BYTES / 4 * 1000 / AUDIOMIX_FREQ_48000;
+	s32 i, ms, ok;
+
+	check("reverb settings out of range refused",
+	      audioMixSetReverb(256, 0, 0) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetReverb(0, -1, 0) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetReverb(0, 0, 256) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoiceReverb(AUDIOMIX_VOICES, 100) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoiceReverb(11, 256) == AUDIOMIX_ERROR_INVALID);
+
+	printf("  ..   the chime dry, then in a large room\n");
+	audioMixSetVoice(11, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+			 CHIME_BYTES, 160, 160, NULL);
+	wait_voices(1 << 11, chime_ms * 2 + 500);
+	usleep(300 * 1000);
+	ok = audioMixSetReverb(160, 200, 80) == AUDIOMIX_OK;
+	audioMixSetVoice(11, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+			 CHIME_BYTES, 160, 160, NULL);
+	ok = ok && audioMixSetVoiceReverb(11, 255) == AUDIOMIX_OK;
+	ms = wait_voices(1 << 11, chime_ms * 2 + 500);
+	check("the reverb on, the chime sent to it, played to its end", ok && ms >= 0);
+	printf("  ..   its tail rings on\n");
+	usleep(2500 * 1000);
+
+	printf("  ..   the tone sent more and more, then a small bright room, then the reverb off\n");
+	audioMixSetVoice(11, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	audioMixSetVoiceLoop(11, 0, 0);
+	for (i = 0, ok = 1; i <= 255 && ok; i += 5) {
+		ok = audioMixSetVoiceReverb(11, i) == AUDIOMIX_OK;
+		usleep(20 * 1000);
+	}
+	ok = ok && audioMixSetReverb(160, 30, 0) == AUDIOMIX_OK;
+	usleep(800 * 1000);
+	ok = ok && audioMixSetReverb(0, 30, 0) == AUDIOMIX_OK;
+	usleep(500 * 1000);
+	check("a playing voice's send slid, the room changed, the reverb turned off", ok);
+	audioMixStopVoice(11);
+	wait_voices(1 << 11, 500);
+}
+
 /* marker callbacks: how often they ran, when, and the frame they gave */
 static volatile u32 marks;
 static volatile u64 mark_at[8];
@@ -659,6 +705,7 @@ struct load {
 	s32 limiter;
 	s32 interp;				/* AUDIOMIX_INTERP_* */
 	s32 cutoff;				/* each voice's low-pass, 0: none */
+	s32 send;				/* each voice's send to the reverb, which is on: 0, off */
 };
 
 #define CUBIC	AUDIOMIX_INTERP_CUBIC
@@ -680,6 +727,9 @@ static const struct load loads[] = {
 	{ "16 voices, stereo PS-ADPCM, 44.1 kHz", 16, AUDIOMIX_FMT_ADPCM_STEREO, 44100, 0, 1, CUBIC },
 	{ "16 voices, stereo 16-bit, 44.1 kHz, low-pass", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1,
 	  CUBIC, 2000 },
+	{ "no voice, reverb on", 0, 0, 0, 0, 1, CUBIC, 0, 255 },
+	{ "16 voices, stereo 16-bit, 44.1 kHz, reverb sends", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0,
+	  1, CUBIC, 0, 128 },
 	{ "16 voices, stereo 16-bit, 144 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1, CUBIC },
 	{ "16 voices, stereo 16-bit, 144 kHz, linear", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1,
 	  LINEAR },
@@ -699,6 +749,7 @@ static void time_jobs(void)
 
 		audioMixSetLimiter(l->limiter);
 		audioMixSetInterpolation(l->interp);
+		audioMixSetReverb(l->send ? 128 : 0, 128, 64);
 		for (v = 0; v < l->voices; v++) {
 			const void *data = l->format == AUDIOMIX_FMT_STEREO_16BIT ? (const void *)chime :
 					   l->format == AUDIOMIX_FMT_MONO_16BIT ? (const void *)tone :
@@ -716,6 +767,8 @@ static void time_jobs(void)
 			audioMixSetVoiceLoop(v, 0, l->loop_end);
 			if (l->cutoff)
 				audioMixSetVoiceFilter(v, l->cutoff);
+			if (l->send)
+				audioMixSetVoiceReverb(v, l->send);
 		}
 		usleep(50 * 1000);
 		audioMixGetStats(&st, 1);
@@ -730,6 +783,7 @@ static void time_jobs(void)
 	}
 	audioMixSetLimiter(1);
 	audioMixSetInterpolation(AUDIOMIX_INTERP_CUBIC);
+	audioMixSetReverb(0, 0, 0);
 }
 
 int main(int argc, char *argv[])
@@ -786,6 +840,7 @@ int main(int argc, char *argv[])
 	test_groups();
 	test_markers();
 	test_filter();
+	test_reverb();
 	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());
