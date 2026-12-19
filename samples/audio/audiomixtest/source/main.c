@@ -4,10 +4,10 @@
  * master volume; a voice paused, resumed and stopped; eight chimes at once, too loud, first
  * through the limiter and then clipped without it; the tone from PS-ADPCM, then from a VAG file
  * that loops it by its flags; voices' positions against the clock, two voices started together
- * under audioMixHold(), a group faded out with its voices, and marker callbacks. Last it times
- * the mix jobs on the SPU under loads from none to 16 voices at 144 kHz. The sounds are made
- * here: a chime of three notes in stereo, and a sine tone of a whole number of periods, so that
- * it loops smoothly, which is also encoded to PS-ADPCM.
+ * under audioMixHold(), a group faded out with its voices, marker callbacks, and a voice's
+ * low-pass filter swept. Last it times the mix jobs on the SPU under loads from none to 16 voices
+ * at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a sine tone of a
+ * whole number of periods, so that it loops smoothly, which is also encoded to PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -283,6 +283,47 @@ static void test_hold(void)
 	wait_voices((1 << 6) | (1 << 7), 500);
 }
 
+/*
+ * The low-pass: the chime, filtered from its start at 400 Hz, then opened up to 16 kHz and closed
+ * down again while it plays, and last taken off; a tone filtered while it plays.
+ */
+static void test_filter(void)
+{
+	s32 i, ok = 1;
+
+	check("a cutoff out of range refused",
+	      audioMixSetVoiceFilter(10, -1) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoiceFilter(10, 24001) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoiceFilter(AUDIOMIX_VOICES, 1000) == AUDIOMIX_ERROR_INVALID);
+
+	printf("  ..   the chime muffled, opening up, closing, then unfiltered\n");
+	audioMixSetVoice(10, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+			 CHIME_BYTES, 200, 200, NULL);
+	ok = audioMixSetVoiceFilter(10, 400) == AUDIOMIX_OK;
+	usleep(300 * 1000);
+	for (i = 400; i <= 16000 && ok; i = i * 9 / 8) {
+		ok = audioMixSetVoiceFilter(10, i) == AUDIOMIX_OK;
+		usleep(12 * 1000);
+	}
+	for (i = 16000; i >= 400 && ok; i = i * 8 / 9) {
+		ok = audioMixSetVoiceFilter(10, i) == AUDIOMIX_OK;
+		usleep(12 * 1000);
+	}
+	ok = ok && audioMixSetVoiceFilter(10, 0) == AUDIOMIX_OK;
+	check("a voice's cutoff set and slid", ok);
+	wait_voices(1 << 10, 3000);
+	check("the filtered chime played to its end", audioMixVoiceStatus(10) == AUDIOMIX_VOICE_UNUSED);
+
+	printf("  ..   the tone, then filtered at 200 Hz\n");
+	audioMixSetVoice(10, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	audioMixSetVoiceLoop(10, 0, 0);
+	usleep(500 * 1000);
+	check("a playing voice filtered", audioMixSetVoiceFilter(10, 200) == AUDIOMIX_OK);
+	usleep(500 * 1000);
+	audioMixStopVoice(10);
+	wait_voices(1 << 10, 500);
+}
+
 /* marker callbacks: how often they ran, when, and the frame they gave */
 static volatile u32 marks;
 static volatile u64 mark_at[8];
@@ -530,6 +571,7 @@ struct load {
 	s32 loop_end;			/* frames looped from the start, 0: the whole buffer */
 	s32 limiter;
 	s32 interp;				/* AUDIOMIX_INTERP_* */
+	s32 cutoff;				/* each voice's low-pass, 0: none */
 };
 
 #define CUBIC	AUDIOMIX_INTERP_CUBIC
@@ -548,6 +590,8 @@ static const struct load loads[] = {
 	{ "16 voices, mono 8-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_8BIT, 22050, 0, 1, CUBIC },
 	{ "16 voices, PS-ADPCM, 22.05 kHz", 16, AUDIOMIX_FMT_ADPCM, 22050, 0, 1, CUBIC },
 	{ "16 voices, PS-ADPCM, 44.1 kHz", 16, AUDIOMIX_FMT_ADPCM, 44100, 0, 1, CUBIC },
+	{ "16 voices, stereo 16-bit, 44.1 kHz, low-pass", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1,
+	  CUBIC, 2000 },
 	{ "16 voices, stereo 16-bit, 144 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1, CUBIC },
 	{ "16 voices, stereo 16-bit, 144 kHz, linear", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1,
 	  LINEAR },
@@ -580,6 +624,8 @@ static void time_jobs(void)
 			/* apart in rate, so that the voices do not all step alike */
 			audioMixSetVoice(v, l->format, l->freq - 7 * v, 0, data, size, 12, 12, NULL);
 			audioMixSetVoiceLoop(v, 0, l->loop_end);
+			if (l->cutoff)
+				audioMixSetVoiceFilter(v, l->cutoff);
 		}
 		usleep(50 * 1000);
 		audioMixGetStats(&st, 1);
@@ -645,6 +691,7 @@ int main(int argc, char *argv[])
 	test_hold();
 	test_groups();
 	test_markers();
+	test_filter();
 	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());

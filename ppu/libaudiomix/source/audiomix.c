@@ -16,6 +16,7 @@
  * call set, and the master volume. Stopping or pausing a voice fades it out over one block first.
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -56,6 +57,7 @@ extern const unsigned int audiomix_job_elf_size;
 #define REQ_FREQ			0x20
 #define REQ_LOOP			0x40
 #define REQ_GROUP			0x80
+#define REQ_FILTER			0x100
 
 struct voice_host {
 	u32 req;					/* REQ_* */
@@ -70,6 +72,7 @@ struct voice_host {
 	u32 loop_start;				/* REQ_LOOP: loop_end 0 ends the loop */
 	u32 loop_end;
 	u32 group;					/* the voice's group, kept from one audioMixSetVoice() to the next */
+	float filt_k;				/* its low-pass's k, 0 for none: see audiomix_job.h */
 	u32 buf_start;				/* the buffer of audioMixSetVoice(), for its loop */
 	u32 buf_end;
 	audioMixCallback cb;		/* of the voice as it plays: audiomix's thread only */
@@ -210,6 +213,10 @@ static void apply_requests(void)
 		/* the job slides it from its volume in the group it was in to that in this one */
 		if (req & REQ_GROUP)
 			vs->group = h->group;
+
+		/* the job slides the low-pass to it over the block */
+		if (req & REQ_FILTER)
+			vs->filt_tgt = h->filt_k;
 
 		if ((req & REQ_LOOP) && (vs->flags & MIX_VS_ON) && !(vs->flags & MIX_VS_DOUBLEBUFFER)) {
 			/* a voice already past the loop's end plays on to its end */
@@ -647,6 +654,8 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	set->group = set->group_from = host[voice].group;
 	host[voice].set_cb = cb;
 	host[voice].marker = -1;
+	host[voice].filt_k = 0.0f;
+	host[voice].req &= ~REQ_FILTER;
 	host[voice].buf_start = set->pos;
 	host[voice].buf_end = set->end;
 
@@ -777,6 +786,29 @@ s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end)
 	}
 	unlock();
 	return ret;
+}
+
+s32 audioMixSetVoiceFilter(s32 voice, s32 cutoff)
+{
+	struct voice_host *h;
+	float k;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES || cutoff < 0 ||
+	    cutoff > AUDIOMIX_FREQ_48000 / 2)
+		return AUDIOMIX_ERROR_INVALID;
+
+	/* y = (1 - k) x + k y, at 48 kHz: k 0 for none */
+	k = cutoff ? expf(-2.0f * (float)M_PI * (float)cutoff / (float)AUDIOMIX_FREQ_48000) : 0.0f;
+
+	lock();
+	h = &host[voice];
+	h->filt_k = k;
+	if (h->req & REQ_SET)
+		h->set.filt_k = h->set.filt_tgt = k;	/* not started: it starts filtered */
+	else
+		h->req |= REQ_FILTER;
+	unlock();
+	return AUDIOMIX_OK;
 }
 
 s32 audioMixSetVoiceMarker(s32 voice, s32 frame, audioMixMarkerCallback cb)

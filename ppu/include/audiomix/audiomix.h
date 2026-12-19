@@ -201,6 +201,15 @@ s32 audioMixVoiceStatus(s32 voice);
 s32 audioMixVoicePosition(s32 voice);
 
 /*
+ * Puts the voice through a low-pass filter: cutoff in Hz, -6 dB there and 12 dB less each octave
+ * above, without resonance; 0 takes it off. Changes slide over 5 ms, as volumes do. The filter
+ * belongs to the sound: audioMixSetVoice() takes it off, and a call before the voice starts
+ * starts it filtered. A filtered voice costs about 2 us more a block on the SPU.
+ * AUDIOMIX_ERROR_INVALID for a cutoff below 0 or above 24000.
+ */
+s32 audioMixSetVoiceFilter(s32 voice, s32 cutoff);
+
+/*
  * Runs cb each time the voice passes frame of the buffer it plays: once for one buffer, each
  * time round for a frame in its loop, in each buffer for a streaming voice. One marker a voice;
  * a new one replaces it, a frame below 0 or no cb removes it, and audioMixSetVoice() clears it.

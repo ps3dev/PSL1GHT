@@ -397,6 +397,50 @@ static void advance(struct mix_voice_state *vs, uint32_t k)
 }
 
 /* (l, r, l, r) */
+/*
+ * The voice's block in v through its low-pass, added to the mix in o: frame m with k from filt_k
+ * to filt_tgt, (m + 1) / 256 of the way. Each stage is y = a x + k y, a = 1 - k: only k y waits
+ * for the sample before, and the two stages and L and R run side by side. Lanes 0 and 1 hold L
+ * and R. At -O2, which unrolls the loop: -Os leaves each pair of frames a loop of its own.
+ */
+__attribute__((optimize("O2")))
+static void lowpass(vec_float4 *o, const vec_float4 *in, struct mix_voice_state *vs)
+{
+	vec_float4 one = spu_splats(1.0f), two = spu_splats(2.0f);
+	vec_float4 k0 = spu_splats(vs->filt_k);
+	vec_float4 dk = spu_splats((vs->filt_tgt - vs->filt_k) * (1.0f / MIX_BLOCK_SAMPLES));
+	vec_float4 na = spu_splats(1.0f), nb = spu_splats(2.0f);
+	vec_float4 y1, y2;
+	uint32_t j;
+
+	/* turned on from none: no samples before to go on from */
+	if (vs->filt_k == 0.0f)
+		vs->filt_y1[0] = vs->filt_y1[1] = vs->filt_y2[0] = vs->filt_y2[1] = 0.0f;
+	y1 = spu_insert(vs->filt_y1[1], spu_promote(vs->filt_y1[0], 0), 1);
+	y2 = spu_insert(vs->filt_y2[1], spu_promote(vs->filt_y2[0], 0), 1);
+
+	for (j = 0; j < MIX_BLOCK_BYTES / 16; j++) {
+		vec_float4 v = in[j], xb = spu_rlqwbyte(v, 8), ya;
+		vec_float4 ka = spu_madd(dk, na, k0), kb = spu_madd(dk, nb, k0);
+		vec_float4 aa = spu_sub(one, ka), ab = spu_sub(one, kb);
+
+		y1 = spu_madd(ka, y1, spu_mul(aa, v));
+		y2 = spu_madd(ka, y2, spu_mul(aa, y1));
+		ya = y2;
+		y1 = spu_madd(kb, y1, spu_mul(ab, xb));
+		y2 = spu_madd(kb, y2, spu_mul(ab, y1));
+		o[j] = spu_add(o[j], spu_shuffle(ya, y2, lo_lo));
+
+		na = spu_add(na, two);
+		nb = spu_add(nb, two);
+	}
+
+	vs->filt_y1[0] = spu_extract(y1, 0);
+	vs->filt_y1[1] = spu_extract(y1, 1);
+	vs->filt_y2[0] = spu_extract(y2, 0);
+	vs->filt_y2[1] = spu_extract(y2, 1);
+}
+
 INLINE vec_float4 pair_of(float l, float r)
 {
 	return spu_insert(r, spu_insert(r, spu_splats(l), 1), 3);
@@ -412,7 +456,7 @@ static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, con
 	/* its group's volume, from that of the group it was in to that of the one it is in */
 	float g0 = groups->vol[vs->group_from & (MIX_GROUPS - 1)];
 	float g1 = groups->tgt[vs->group & (MIX_GROUPS - 1)];
-	uint32_t d, end;
+	uint32_t d, end, m;
 
 	if (vs->delay >= MIX_BLOCK_SAMPLES) {
 		vs->delay -= MIX_BLOCK_SAMPLES;
@@ -469,7 +513,17 @@ static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, con
 		pad = (float *)f + 2 * avail;
 		pad[0] = pad[1] = pad[2] = pad[3] = pad[4] = pad[5] = pad[6] = pad[7] = 0.0f;
 
-		resample(out, f, avail, d, vs->frac, vs->step, vol, dvol, cubic);
+		/* a filtered voice on its own first, in t, which its frames are done with */
+		if (vs->filt_k != 0.0f || vs->filt_tgt != 0.0f) {
+			vec_float4 zero = spu_splats(0.0f);
+
+			for (m = 0; m < MIX_BLOCK_BYTES / 16; m += 4)
+				t[m] = t[m + 1] = t[m + 2] = t[m + 3] = zero;
+			resample(t, f, avail, d, vs->frac, vs->step, vol, dvol, cubic);
+			lowpass(out, t, vs);
+		} else {
+			resample(out, f, avail, d, vs->frac, vs->step, vol, dvol, cubic);
+		}
 
 		/* the frame before where the voice goes on, if it does */
 		if (k <= avail) {
@@ -499,6 +553,7 @@ done:
 	vs->vol_l = tgt_l;
 	vs->vol_r = tgt_r;
 	vs->group_from = vs->group;
+	vs->filt_k = vs->filt_tgt;
 	if (vs->flags & MIX_VS_STOPPING)
 		vs->flags = (vs->flags & ~(MIX_VS_ON | MIX_VS_STOPPING)) | MIX_VS_ENDED;
 	if (vs->flags & MIX_VS_PAUSING)

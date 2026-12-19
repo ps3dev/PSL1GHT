@@ -59,7 +59,7 @@
 #define MIX_ADPCM_BLOCK_FRAMES	28
 
 /*
- * One voice, 80 bytes: addresses are effective addresses of the sample data. A looping voice has
+ * One voice, 112 bytes: addresses are effective addresses of the sample data. A looping voice has
  * no next buffer, and its pos stays before loop_end. The frame before pos is kept here as the
  * job converted it, as the cubic resampler needs it and its buffer may be gone. A PS-ADPCM voice
  * is at frame sub of the block at pos.
@@ -87,7 +87,19 @@ struct mix_voice_state {
 	int32_t hist2;			/* and the one before it */
 	uint16_t group;			/* its group, 0 to MIX_GROUPS - 1, whose volume it slides to */
 	uint16_t group_from;	/* its group at the start of the block, whose volume it slides from */
+	float filt_k;			/* its low-pass at the start of the block: k, 0 for none; see below */
+	float filt_tgt;			/* the k the block slides to */
+	float filt_y1[2];		/* the low-pass's two stages' last outputs, L and R */
+	float filt_y2[2];
+	uint32_t pad[2];
 } __attribute__((aligned(16)));
+
+/*
+ * The low-pass of a voice: two one-pole stages, y = (1 - k) x + k y, on its samples at 48 kHz,
+ * with k = exp(-2 pi cutoff / 48000): -6 dB at the cutoff, then 12 dB less per octave. k slides
+ * over the block from filt_k to filt_tgt; k 0 passes the samples as they are, so a voice with
+ * both 0 is not filtered, and turning the filter on or off slides.
+ */
 
 /* mix_global.flags */
 #define MIX_G_LIMIT				0x0001	/* limit the mix to -1..1 softly, not by clamping it */

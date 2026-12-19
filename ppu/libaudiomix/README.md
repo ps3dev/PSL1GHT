@@ -54,11 +54,12 @@ the thread owns the voice state. It applies what the user's calls asked for, whi
 a request table under a mutex, and runs the voices' callbacks.
 
 An SPU is busy for one job per 5.3 ms, and is free for other workloads of the MARS context in
-between. Measured on a PS3, a job takes about 5 us, plus per voice at 44.1 kHz about 6.8 us with
-cubic interpolation and 5.6 us with linear: 16 voices at 44.1 kHz take 113 us with cubic, 2% of a
-block, and 95 us with linear. At 144 kHz 16 voices take 208 us, 251 us at most, with cubic, and
-190 us with linear. 16 voices of PS-ADPCM take 101 us at 22.05 kHz, 10 us more than 16-bit mono,
-and 131 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. That is the job's own time.
+between. Measured on a PS3, a job takes about 5 us, plus per voice at 44.1 kHz about 7.0 us with
+cubic interpolation and 5.7 us with linear: 16 voices at 44.1 kHz take 116 us with cubic, 2% of a
+block, and 97 us with linear. At 144 kHz 16 voices take 212 us, 255 us at most, with cubic, and
+192 us with linear. 16 voices of PS-ADPCM take 104 us at 22.05 kHz, 10 us more than 16-bit mono,
+and 133 us at 44.1 kHz: decoding costs about 20 to 30 cycles a sample. A low-pass adds about
+2.1 us a voice: 16 filtered voices at 44.1 kHz take 151 us. That is the job's own time.
 The DMA around it adds little: the module loads the inputs, 16 KB for 16 voices at 44.1 kHz, in
 about 3 us, and 50 KB at 144 kHz in at most 8.5 us; small inputs cost about 0.1 us per entry of
 the list. The put of the 2 KB block takes 0.2 us. (The loads were timed by a measuring build that
@@ -82,6 +83,7 @@ repeats the module's list once more in the job.)
 | `audioMixPauseVoice(voice, pause)` | fades the voice out and holds it, or fades it back in |
 | `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named; a new volume slides in over one block |
 | `audioMixVoicePosition(voice)` | the frame the voice has got to in the buffer it plays (a streaming voice's current one), as of the last block mixed, which is heard 11 to 16 ms later |
+| `audioMixSetVoiceFilter(voice, cutoff)` | a low-pass at `cutoff` Hz (-6 dB there, 12 dB an octave above, no resonance), sliding as volumes do; 0 takes it off, as does `audioMixSetVoice()` |
 | `audioMixSetVoiceMarker(voice, frame, cb)` | runs `cb(voice, frame)` each time the voice passes a frame of its buffer: once, each time round a loop, in each streamed buffer; on audiomix's thread, 11 to 16 ms before the frame is heard |
 | `audioMixHold()`, `audioMixRelease()` | hold back the calls between them, then apply them in the same block: voices set in between start together, to the sample |
 | `audioMixSetGroupVolume(group, volume)` | the volume of one of 4 groups of voices, such as music, effects and speech; a voice is heard at its volume times its group's |
@@ -182,7 +184,9 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
   two voices set 30 ms apart under `audioMixHold()`, which start together;
 - the chime and the tone in two groups: the chime's group fades out while the tone plays on, then
   the tone moves into the silent group;
-- markers: half way through the tone, each time round its loop, and in each streamed chunk.
+- markers: half way through the tone, each time round its loop, and in each streamed chunk;
+- the chime through a low-pass swept from 400 Hz to 16 kHz and back, and the tone filtered at
+  200 Hz while it plays.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
 under loads from no voice to 16 voices at 144 kHz.
