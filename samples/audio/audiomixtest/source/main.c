@@ -2,10 +2,11 @@
  * Plays through what audiomix does: one buffer on a voice, the same sound streamed in chunks
  * through a voice's callback, and a resampled mono tone beside it; a looped tone, faded by the
  * master volume; a voice paused, resumed and stopped; eight chimes at once, too loud, first
- * through the limiter and then clipped without it; and the tone from PS-ADPCM. Last it times the
- * mix jobs on the SPU under loads from none to 16 voices at 144 kHz. The sounds are made here: a
- * chime of three notes in stereo, and a sine tone of a whole number of periods, so that it loops
- * smoothly, which is also encoded to PS-ADPCM.
+ * through the limiter and then clipped without it; and the tone from PS-ADPCM, then from a VAG
+ * file that loops it by its flags. Last it times the mix jobs on the SPU under loads from none to
+ * 16 voices at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a sine
+ * tone of a whole number of periods, so that it loops smoothly, which is also encoded to
+ * PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -31,6 +32,9 @@ static s8 tone8[TONE_FREQ] __attribute__((aligned(128)));	/* the same in 8 bits 
 /* the tone in PS-ADPCM: whole blocks, the last few frames from the tone's start again */
 #define ADPCM_BLOCKS	((TONE_FREQ + 27) / 28)
 static u8 tone_adpcm[ADPCM_BLOCKS * 16] __attribute__((aligned(128)));
+
+/* the same as a VAG file, its flags looping it whole */
+static u8 tone_vag[48 + ADPCM_BLOCKS * 16] __attribute__((aligned(128)));
 
 /*
  * PS-ADPCM of frames samples of src into dst, in blocks of 28. Per block it tries every filter
@@ -163,6 +167,45 @@ static void report(const char *what, s32 ms, u32 expect_ms)
 static void check(const char *what, int ok)
 {
 	printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
+}
+
+/* tone_adpcm as a VAG file: its header, and flags that loop it from its first block to its last */
+static void make_vag(void)
+{
+	u32 bytes = sizeof(tone_adpcm);
+
+	memset(tone_vag, 0, 48);
+	memcpy(tone_vag, "VAGp", 4);
+	tone_vag[7] = 0x20;			/* version */
+	tone_vag[12] = bytes >> 24; tone_vag[13] = bytes >> 16; tone_vag[14] = bytes >> 8; tone_vag[15] = bytes;
+	tone_vag[17] = TONE_FREQ >> 16; tone_vag[18] = TONE_FREQ >> 8; tone_vag[19] = TONE_FREQ & 255;
+	memcpy(tone_vag + 32, "tone", 4);
+	memcpy(tone_vag + 48, tone_adpcm, bytes);
+	tone_vag[48 + 1] = 4;							/* the loop's start */
+	tone_vag[48 + bytes - 16 + 1] = 3;				/* its end, going back */
+}
+
+/* the tone as a VAG file: read, then played looping by its own flags for twice its length */
+static void test_vag(void)
+{
+	u32 tone_ms = ADPCM_BLOCKS * 28 * 1000 / TONE_FREQ;
+	audioMixVag info;
+	s32 ms;
+
+	check("VAG read: its rate, name, size and loop",
+	      audioMixVagInfo(tone_vag, sizeof(tone_vag), &info) == AUDIOMIX_OK &&
+	      info.freq == TONE_FREQ && !strcmp(info.name, "tone") &&
+	      info.size == (s32)sizeof(tone_adpcm) && info.loop_start == 0 &&
+	      info.loop_end == ADPCM_BLOCKS * 28);
+	check("not a VAG refused", audioMixVagInfo(tone_adpcm, sizeof(tone_adpcm), &info) ==
+	      AUDIOMIX_ERROR_INVALID);
+	check("VAG played", audioMixSetVoiceVag(5, tone_vag, sizeof(tone_vag), 0, 128, 128) ==
+	      AUDIOMIX_OK);
+	usleep(tone_ms * 2 * 1000);
+	check("VAG loops by its flags", audioMixVoiceStatus(5) == AUDIOMIX_VOICE_PLAYING);
+	audioMixStopVoice(5);
+	ms = wait_voices(1 << 5, 500);
+	check("VAG stopped", ms >= 0);
 }
 
 /* the tone from PS-ADPCM, and what audiomix does not take of it */
@@ -338,6 +381,7 @@ int main(int argc, char *argv[])
 		tone8[i] = (s8)(tone[i] >> 8);
 	}
 	encode_adpcm(tone_adpcm, tone, TONE_FREQ);
+	make_vag();
 
 	if (audioMixInit() != AUDIOMIX_OK) {
 		printf("  FAIL audioMixInit\n");
@@ -367,6 +411,7 @@ int main(int argc, char *argv[])
 	test_pause_stop();
 	test_loud();
 	test_adpcm();
+	test_vag();
 	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());

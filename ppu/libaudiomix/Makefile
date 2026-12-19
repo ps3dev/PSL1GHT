@@ -35,7 +35,7 @@ export VPATH	:=	$(CURDIR)/source
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
 # the mix job first: audiomix.c finds it by symbol
-export OFILES	:=	audiomix_job.o audiomix.o
+export OFILES	:=	audiomix_job.o audiomix.o vag.o
 
 export INCLUDE	:=	-I$(CURDIR)/source \
 					-I$(CURDIR)/../../common/libspumars/include/common \

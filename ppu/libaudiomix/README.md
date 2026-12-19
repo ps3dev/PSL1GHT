@@ -73,6 +73,8 @@ repeats the module's list once more in the job.)
 | `audioMixEnd()` | stops everything and frees it |
 | `audioMixSetVoice(voice, format, freq, delay, data, size, vol_l, vol_r, cb)` | plays a buffer on a voice; with a callback the voice streams |
 | `audioMixQueueBuffer(voice, data, size)` | the buffer a streaming voice plays after the current one, gapless; call it from the callback |
+| `audioMixVagInfo(vag, size, info)` | reads a VAG file in memory: its PS-ADPCM, rate and name, and the size and loop its blocks' flags give |
+| `audioMixSetVoiceVag(voice, vag, size, delay, vol_l, vol_r)` | plays a VAG file on a voice, looped where its flags say |
 | `audioMixSetVoiceLoop(voice, loop_start, loop_end)` | loops frames `loop_start` to `loop_end - 1` of a voice's buffer (`loop_end` 0: to its end); `loop_start` below 0 ends the loop, and the voice plays out the rest of its buffer |
 | `audioMixStopVoice(voice)` | fades the voice out over one block; the voice is free at once |
 | `audioMixPauseVoice(voice, pause)` | fades the voice out and holds it, or fades it back in |
@@ -118,14 +120,18 @@ buffer queued.
 - A voice stopped and then set again before its fade was mixed is cut, not faded.
 - PS-ADPCM is mono only. Its data must be 16-byte aligned, a buffer is cut to whole 16-byte
   blocks, and a loop starts and ends at a block's first frame, a multiple of 28. The flags in the
-  blocks, for loops and ends, are not read: loops are set by `audioMixSetVoiceLoop()`.
+  blocks, for loops and ends, are not read by the mix job: `audioMixVagInfo()` and
+  `audioMixSetVoiceVag()` turn them into the size to play and a loop. A block with the end flag
+  ends the sound; with the repeat flag too it loops back to the last block flagged as a loop's
+  start, or to the sound's start. A silent block that loops onto itself, as encoders end a sound,
+  ends it before that block. Stereo ("VAGi") files are refused.
 
 ## Layout
 
 | Path | What it holds |
 |---|---|
 | `../include/audiomix/audiomix.h` | the API, the one header a program needs (in `ppu/include`) |
-| `source/` | the library: `audiomix.c`, and `audiomix_job.h`, which it shares with the mix job |
+| `source/` | the library: `audiomix.c`, `vag.c`, and `audiomix_job.h`, which it shares with the mix job |
 | `spu/` | the mix job; built into the library as `audiomix_job.bin` |
 | `lib/libaudiomix.a` | the library, once built |
 
@@ -162,7 +168,7 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - eight chimes at once, far too loud: first through the limiter, then clipped without it, to
   hear the difference;
 - the tone again, encoded to PS-ADPCM by the sample, with the data and the loops audiomix refuses
-  for it.
+  for it, then from a VAG file whose flags loop it.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
 under loads from no voice to 16 voices at 144 kHz.

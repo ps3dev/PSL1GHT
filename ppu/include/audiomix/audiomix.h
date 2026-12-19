@@ -84,6 +84,16 @@ typedef struct _audiomix_stats {
 	u32 max_ns;
 } audioMixStats;
 
+/* what audioMixVagInfo() finds in a VAG file */
+typedef struct _audiomix_vag {
+	const void *data;		/* its PS-ADPCM, after the 48-byte header */
+	s32 size;				/* bytes of it to play: up to the block flagged as the end */
+	s32 freq;				/* its sample rate */
+	s32 loop_start;			/* the frames its flags loop, for audioMixSetVoiceLoop(), */
+	s32 loop_end;			/* or loop_start -1 where it does not loop */
+	char name[17];			/* the name in its header, terminated */
+} audioMixVag;
+
 /* starts audiomix in a MARS context of its own, on one SPU */
 s32 audioMixInit(void);
 
@@ -125,6 +135,22 @@ s32 audioMixSetVoiceFreq(s32 voice, s32 freq);
  * after audioMixSetVoice(), the voice starts with its loop.
  */
 s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end);
+
+/*
+ * Reads a VAG file of size bytes in memory: mono PS-ADPCM ("VAGp") at a rate audiomix plays.
+ * The loop and end flags in its blocks, which the mix job does not read, give the size to play
+ * and the loop. A silent block that loops onto itself, as encoders end a sound, ends it. Needs no
+ * audioMixInit(). AUDIOMIX_ERROR_INVALID for anything else, such as stereo "VAGi" files.
+ */
+s32 audioMixVagInfo(const void *vag, s32 size, audioMixVag *info);
+
+/*
+ * Plays a VAG file on a voice, as audioMixSetVoice() with what audioMixVagInfo() finds, and
+ * loops it where its flags say. The file must be 16-byte aligned, and stay in memory while the
+ * voice plays it.
+ */
+s32 audioMixSetVoiceVag(s32 voice, const void *vag, s32 size, s32 delay, s32 volume_l,
+			s32 volume_r);
 
 /* the volume of the whole mix, from AUDIOMIX_VOL_MIN to AUDIOMIX_VOL_MAX, the start's */
 s32 audioMixSetMasterVolume(s32 volume);
