@@ -101,6 +101,7 @@ repeats the module's list once more in the job.)
 | `audioMixSetVoiceFilter(voice, cutoff)` | a low-pass at `cutoff` Hz (-6 dB there, 12 dB an octave above, no resonance), sliding as volumes do; 0 takes it off, as does `audioMixSetVoice()` |
 | `audioMixSetReverb(level, room, damping)` | the reverb, each 0 to 255: how loud it comes back (0: off), how long it rings (0.3 to 8 s), how fast its highs die away; allocates its 128 KB on first use |
 | `audioMixSetVoiceReverb(voice, send)` | how much of a voice goes to the reverb, 0 to 255, after its volume, group and low-pass; slides as volumes do; `audioMixSetVoice()` sets it to 0 |
+| `audioMixSetTap(cb, arg)` | runs `cb(samples, frames, number, arg)` with each block once it is mixed, 11 to 16 ms before it is heard: 256 stereo float frames after the master volume and limiter, as the port plays them, valid during the call; for recording, metering or showing the output |
 | `audioMixSetVoiceMarker(voice, frame, cb)` | runs `cb(voice, frame)` each time the voice passes a frame of its buffer: once, each time round a loop, in each streamed buffer; on audiomix's thread, 11 to 16 ms before the frame is heard |
 | `audioMixHold()`, `audioMixRelease()` | hold back the calls between them, then apply them in the same block: voices set in between start together, to the sample |
 | `audioMixSetGroupVolume(group, volume)` | the volume of one of 4 groups of voices, such as music, effects and speech; a voice is heard at its volume times its group's |
@@ -213,7 +214,9 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - the chime through a low-pass swept from 400 Hz to 16 kHz and back, and the tone filtered at
   200 Hz while it plays;
 - the chime dry, then in a large room with its tail ringing on, and the tone sent to the reverb
-  more and more, then in a small bright room, then with the reverb turned off.
+  more and more, then in a small bright room, then with the reverb turned off;
+- the output tap: its blocks counted against the clock, silence where nothing plays, and the
+  tone on L alone measured by its peak on each side.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
 under loads from no voice to 16 voices at 144 kHz.

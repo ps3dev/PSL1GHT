@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <sys/event_queue.h>
 #include <sys/mutex.h>
@@ -120,12 +121,22 @@ static sys_ppu_thread_t thread_id;
 static volatile u32 running;
 static u32 inited;
 static u32 in_flight;
+static u32 in_flight_slot;		/* the port's block the job in flight mixes */
 static u32 next_slot;
 static volatile u32 underruns;
 static u32 held;				/* audioMixHold() calls not released: requests wait */
 static u32 markers_passed;		/* voices whose marker the last job passed: their callbacks run */
 static s32 marker_frame[MIX_VOICES];
 static audioMixMarkerCallback marker_cb[MIX_VOICES];
+
+/* the output tap: the calls set it under snd_lock, the thread takes it under the lock */
+static audioMixTapCallback tap_cb;
+static void *tap_arg;
+static u64 tap_blocks;			/* blocks mixed since audioMixInit() */
+static volatile u32 tap_busy;	/* the thread runs a tap it took */
+static audioMixTapCallback tap_now;
+static void *tap_now_arg;
+static u32 tap_slot;
 
 /* the mix jobs' own times, in decrementer ticks: under snd_lock */
 static u32 stat_jobs;
@@ -344,6 +355,12 @@ static void finish_job(void)
 			h->cur_start = h->next_start;
 	}
 
+	/* the block the job mixed, for the tap, which runs after, without the lock */
+	tap_now = tap_cb;
+	tap_now_arg = tap_arg;
+	tap_slot = in_flight_slot;
+	tap_busy = tap_now != NULL;
+
 	stat_jobs++;
 	stat_last = state.global.ticks;
 	stat_sum += stat_last;
@@ -352,12 +369,29 @@ static void finish_job(void)
 	unlock();
 }
 
+/* the tap that finish_job() took, with the block the job mixed: audiomix's thread, no lock */
+static void run_tap(void)
+{
+	if (tap_now) {
+		const float *block = (const float *)(u64)(config.audioDataStart +
+							  tap_slot * MIX_BLOCK_BYTES);
+
+		tap_now(block, MIX_BLOCK_SAMPLES, tap_blocks, tap_now_arg);
+		tap_now = NULL;
+	}
+	tap_blocks++;
+	tap_busy = 0;
+}
+
 static void mix_block(u32 slot)
 {
 	int ret;
 	u32 v;
 
-	finish_job();
+	if (in_flight) {
+		finish_job();
+		run_tap();
+	}
 	run_markers();
 
 	lock();
@@ -375,8 +409,10 @@ static void mix_block(u32 slot)
 		host[v].shadow_start = host[v].cur_start;
 	build_job(slot);
 	ret = mars_jq_submit(&jq, (const struct mars_job *)&job, 0, fence, 0);
-	if (ret == MARS_SUCCESS)
+	if (ret == MARS_SUCCESS) {
 		in_flight = 1;
+		in_flight_slot = slot;
+	}
 	else
 		printf("audiomix: mars_jq_submit returned %d\n", ret);
 	unlock();
@@ -414,6 +450,8 @@ static void audio_thread(void *arg)
 	}
 
 	finish_job();
+	tap_now = NULL;
+	tap_busy = 0;
 	sysThreadExit(0);
 }
 
@@ -483,6 +521,9 @@ s32 audioMixInitMars(struct mars_context *ctx)
 		host[i].marker = -1;
 	held = 0;
 	markers_passed = 0;
+	tap_cb = tap_now = NULL;
+	tap_busy = 0;
+	tap_blocks = 0;
 	master = 1.0f;
 	limiter = 1;
 	linear = 0;
@@ -947,6 +988,26 @@ s32 audioMixSetVoiceReverb(s32 voice, s32 send)
 	else
 		h->req |= REQ_SEND;
 	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetTap(audioMixTapCallback cb, void *arg)
+{
+	sys_ppu_thread_t self;
+
+	if (!inited)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	tap_cb = cb;
+	tap_arg = arg;
+	unlock();
+
+	/* a tap the thread took before is done with once this returns, but from within a tap */
+	sysThreadGetId(&self);
+	if (self != thread_id)
+		while (tap_busy)
+			usleep(1000);
 	return AUDIOMIX_OK;
 }
 

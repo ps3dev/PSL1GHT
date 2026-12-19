@@ -81,6 +81,13 @@ struct mars_context;
 
 typedef void (*audioMixCallback)(s32 voice);
 
+/*
+ * What audioMixSetTap() gets of each block mixed: frames stereo frames as float pairs, L then R,
+ * -1 to 1, after the master volume and the limiter, as the audio port plays them; number counts
+ * the blocks mixed since audioMixInit(), from 0.
+ */
+typedef void (*audioMixTapCallback)(const float *samples, u32 frames, u64 number, void *arg);
+
 /* what runs when a voice passes its marker: the voice, and the frame its marker is at */
 typedef void (*audioMixMarkerCallback)(s32 voice, s32 frame);
 
@@ -261,6 +268,15 @@ s32 audioMixSetVoiceReverb(s32 voice, s32 send);
  * it is heard, and may call audiomix. AUDIOMIX_ERROR_INVALID for a voice not playing or paused.
  */
 s32 audioMixSetVoiceMarker(s32 voice, s32 frame, audioMixMarkerCallback cb);
+
+/*
+ * Taps the output: cb gets each block once it is mixed, 11 to 16 ms before it is heard, for
+ * recording, metering or showing it. It runs on audiomix's thread, without its lock, so it may
+ * call audiomix, and should return within a block, 5.3 ms. samples lie in the port's ring and
+ * are valid only during the call: copy what is kept. NULL removes it. Once this returns, a tap
+ * replaced is no longer running, unless it is called from within that tap.
+ */
+s32 audioMixSetTap(audioMixTapCallback cb, void *arg);
 
 /*
  * Holds back what the calls ask for until audioMixRelease(), so that it all takes effect in the

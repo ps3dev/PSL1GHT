@@ -6,9 +6,10 @@
  * that loops it by its flags; the chime from stereo PS-ADPCM, from a Vita VAG and from a VAGi
  * re-interleaved; voices' positions against the clock, two voices started together under
  * audioMixHold(), a group faded out with its voices, marker callbacks, a voice's low-pass filter
- * swept, and the reverb. Last it times the mix jobs on the SPU under loads from none to 16 voices
- * at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a sine tone of a
- * whole number of periods, so that it loops smoothly, which is also encoded to PS-ADPCM.
+ * swept, the reverb, and the output tap. Last it times the mix jobs on the SPU under loads from
+ * none to 16 voices at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a
+ * sine tone of a whole number of periods, so that it loops smoothly, which is also encoded to
+ * PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -379,6 +380,72 @@ static void test_reverb(void)
 	check("a playing voice's send slid, the room changed, the reverb turned off", ok);
 	audioMixStopVoice(11);
 	wait_voices(1 << 11, 500);
+}
+
+/* the output tap: the blocks it got, whether their numbers ran on, and their peaks */
+static volatile u32 tap_count, tap_gaps, tap_bad;
+static volatile u64 tap_last;
+static volatile float tap_peak_l, tap_peak_r;
+static u32 tap_tag;
+
+static void tap(const float *samples, u32 frames, u64 number, void *arg)
+{
+	u32 i;
+
+	if (frames != 256 || arg != &tap_tag)
+		tap_bad++;
+	if (tap_count && number != tap_last + 1)
+		tap_gaps++;
+	tap_last = number;
+	for (i = 0; i < 2 * frames; i++) {
+		float x = samples[i], a = x < 0.0f ? -x : x;
+
+		if (!(a <= 1.0f))
+			tap_bad++;
+		else if (i & 1)
+			tap_peak_r = a > tap_peak_r ? a : tap_peak_r;
+		else
+			tap_peak_l = a > tap_peak_l ? a : tap_peak_l;
+	}
+	tap_count++;
+}
+
+/*
+ * The output tap: a block every 5.3 ms, numbered without a gap; silence with no voice playing;
+ * the tone at full volume on L alone peaks at 8000 / 32768 there and is 0 on R; removed, it gets
+ * no more.
+ */
+static void test_tap(void)
+{
+	char line[96];
+	u32 n;
+
+	tap_count = tap_gaps = tap_bad = 0;
+	check("tap set", audioMixSetTap(tap, &tap_tag) == AUDIOMIX_OK);
+	usleep(1000 * 1000);
+	n = tap_count;
+	snprintf(line, sizeof(line), "tap: %u blocks in 1 s, %u gaps in their numbers", n, tap_gaps);
+	check(line, n >= 180 && n <= 195 && !tap_gaps && !tap_bad);
+
+	tap_peak_l = tap_peak_r = 0.0f;
+	usleep(200 * 1000);
+	check("tap: silence with no voice playing", tap_peak_l == 0.0f && tap_peak_r == 0.0f);
+
+	audioMixSetVoice(12, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 255, 0, NULL);
+	audioMixSetVoiceLoop(12, 0, 0);
+	usleep(100 * 1000);
+	tap_peak_l = tap_peak_r = 0.0f;
+	usleep(300 * 1000);
+	snprintf(line, sizeof(line), "tap: the tone on L alone peaks at %.4f there, %.4f on R, of 0.2441",
+		 tap_peak_l, tap_peak_r);
+	check(line, tap_peak_l > 0.235f && tap_peak_l < 0.255f && tap_peak_r == 0.0f && !tap_bad);
+	audioMixStopVoice(12);
+	wait_voices(1 << 12, 500);
+
+	check("tap removed", audioMixSetTap(NULL, NULL) == AUDIOMIX_OK);
+	n = tap_count;
+	usleep(100 * 1000);
+	check("tap: no block after it was removed", tap_count == n);
 }
 
 /* marker callbacks: how often they ran, when, and the frame they gave */
@@ -841,6 +908,7 @@ int main(int argc, char *argv[])
 	test_markers();
 	test_filter();
 	test_reverb();
+	test_tap();
 	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());
