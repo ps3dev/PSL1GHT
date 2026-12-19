@@ -6,7 +6,8 @@
  * that loops it by its flags; the chime from stereo PS-ADPCM, from a Vita VAG and from a VAGi
  * re-interleaved; voices' positions against the clock, two voices started together under
  * audioMixHold(), a group faded out with its voices, marker callbacks, a voice's low-pass filter
- * swept, the reverb, the output tap, and in 7.1 and 5.1, with sounds placed round the listener.
+ * swept, the reverb, the output tap, volume envelopes, and in 7.1 and 5.1, with sounds placed
+ * round the listener.
  * Last it times the mix jobs on the SPU under loads from none to 16 voices at 144 kHz. The sounds
  * are made here: a chime of three notes in stereo, and a sine tone of a whole number of periods,
  * so that it loops smoothly, which is also encoded to PS-ADPCM.
@@ -390,8 +391,8 @@ static volatile float tap_peak[8];
 #define tap_peak_r tap_peak[1]
 static u32 tap_tag;
 
-/* while tap_rec: each block's peak on channel 0, and that of its last 64 frames */
-#define TAP_REC_MAX	64
+/* while tap_rec: each block's peak on channel 0, and that of its last 64 frames, up to 1.37 s */
+#define TAP_REC_MAX	256
 static volatile u32 tap_rec, tap_rec_n;
 static float tap_rec_peak[TAP_REC_MAX], tap_rec_tail[TAP_REC_MAX];
 
@@ -781,6 +782,108 @@ static void test_loop(void)
 }
 
 /* a looped chord paused, resumed and stopped: each change fades over a block, without a click */
+/* the highest of the recorded blocks' peaks from a to b */
+static float rec_peak(u32 a, u32 b)
+{
+	float p = 0.0f;
+
+	for (; a <= b && a < tap_rec_n; a++)
+		if (tap_rec_peak[a] > p)
+			p = tap_rec_peak[a];
+	return p;
+}
+
+/*
+ * Volume envelopes, measured through the tap block by block: the tone at full volume on L,
+ * 0.2441, rises from silence in 100 ms, decays in 200 ms to half, holds, and once released falls
+ * 10 times lower each 100 ms, then stops: its release of 300 ms is from full to -60 dB, so from
+ * half, 6 dB down, it takes 270 ms. A pluck with a sustain of 0
+ * stops by itself; a release without a release time stops at once.
+ */
+static void test_envelope(void)
+{
+	char line[160];
+	u32 i, first = 0, last = 0, found = 0;
+	float att, sus_lo = 1.0f, sus_hi = 0.0f, r1, r2;
+	s32 ms;
+
+	check("envelope settings out of range refused",
+	      audioMixSetVoiceEnvelope(12, -1, 0, 255, 0) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoiceEnvelope(12, 0, AUDIOMIX_ENV_TIME_MAX + 1, 255, 0) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoiceEnvelope(12, 0, 0, 256, 0) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoiceEnvelope(AUDIOMIX_VOICES, 0, 0, 255, 0) == AUDIOMIX_ERROR_INVALID);
+
+	tap_count = tap_gaps = tap_bad = 0;
+	tap_channels = 2;
+	audioMixSetTap(tap, &tap_tag);
+
+	printf("  ..   the tone through an envelope: up in 100 ms, down to half in 200 ms, held, released\n");
+	audioMixSetVoiceEnvelope(12, 100, 200, 128, 300);
+	tap_rec_n = 0;
+	tap_rec = 1;
+	audioMixSetVoice(12, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 255, 0, NULL);
+	audioMixSetVoiceLoop(12, 0, 0);
+	usleep(700 * 1000);
+	audioMixReleaseVoice(12);
+	ms = wait_voices(1 << 12, 1000);
+	usleep(50 * 1000);
+	tap_rec = 0;
+
+	for (i = 0; i < tap_rec_n; i++)
+		if (tap_rec_peak[i] > 0.0f) {
+			if (!found)
+				first = i;
+			found = 1;
+			last = i;
+		}
+	att = rec_peak(first + 16, first + 19);
+	for (i = first + 80; found && i <= first + 110; i++) {
+		if (tap_rec_peak[i] < sus_lo)
+			sus_lo = tap_rec_peak[i];
+		if (tap_rec_peak[i] > sus_hi)
+			sus_hi = tap_rec_peak[i];
+	}
+	snprintf(line, sizeof(line), "attack: from %.4f in its first block to %.4f after 100 ms", 
+		 found ? tap_rec_peak[first] : 0.0f, att);
+	check(line, found && tap_rec_peak[first] < 0.02f && att > 0.22f);
+	snprintf(line, sizeof(line), "sustain: %.4f to %.4f, of 0.1225", sus_lo, sus_hi);
+	check(line, found && sus_lo > 0.118f && sus_hi < 0.127f);
+	r1 = found && last >= 38 ? tap_rec_peak[last - 38] : 0.0f;
+	r2 = found && last >= 19 ? tap_rec_peak[last - 19] : 0.0f;
+	snprintf(line, sizeof(line), "release: %.4f, 100 ms on %.4f, stopped %d ms after the call, "
+		 "of 270, %u ms after the start", r1, r2, ms, (last - first) * 16 / 3);
+	check(line, found && r2 > 0.0f && r1 / r2 > 5.0f && r1 / r2 < 20.0f && ms >= 250 && ms <= 310 &&
+	      last - first >= 180 && last - first <= 198 && !tap_bad);
+
+	printf("  ..   a chord of three plucks, each decaying to silence in 400 ms\n");
+	for (i = 0; i < 3; i++) {
+		static const s32 num[3] = { 4, 5, 6 };
+
+		audioMixSetVoiceEnvelope(12 + i, 5, 400, 0, 0);
+		audioMixSetVoice(12 + i, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ * num[i] / 4, 0, tone,
+				 sizeof(tone), 160, 160, NULL);
+		audioMixSetVoiceLoop(12 + i, 0, 0);
+		usleep(150 * 1000);
+	}
+	ms = wait_voices(7 << 12, 1000);
+	snprintf(line, sizeof(line), "plucks with a sustain of 0 stopped by themselves, the last %d ms "
+		 "after its start", ms + 150);
+	check(line, ms >= 0 && ms + 150 >= 380 && ms + 150 <= 480);
+
+	audioMixSetVoiceEnvelope(12, 0, 0, 255, 0);
+	audioMixSetVoice(12, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 128, 128, NULL);
+	audioMixSetVoiceLoop(12, 0, 0);
+	usleep(100 * 1000);
+	audioMixReleaseVoice(12);
+	ms = wait_voices(1 << 12, 500);
+	snprintf(line, sizeof(line), "released without a release time: stopped in %d ms", ms);
+	check(line, ms >= 0 && ms <= 30);
+
+	for (i = 0; i < 3; i++)
+		audioMixSetVoiceEnvelope(12 + i, 0, 0, 255, 0);
+	audioMixSetTap(NULL, NULL);
+}
+
 static void test_pause_stop(void)
 {
 	audioMixSetVoice(4, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
@@ -1099,6 +1202,7 @@ int main(int argc, char *argv[])
 	test_filter();
 	test_reverb();
 	test_tap();
+	test_envelope();
 	time_jobs(loads, sizeof(loads) / sizeof(loads[0]), 0);
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());

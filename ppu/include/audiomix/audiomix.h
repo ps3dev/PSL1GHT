@@ -40,6 +40,7 @@
 #define AUDIOMIX_FREQ_44100			44100
 #define AUDIOMIX_FREQ_48000			48000	/* the audio port's rate */
 
+#define AUDIOMIX_ENV_TIME_MAX		60000		/* ms, of an envelope's attack, decay and release */
 #define AUDIOMIX_DELAY_MAX			86400000	/* ms, a day: longer delays are cut to it */
 
 #define AUDIOMIX_VOL_MIN			0
@@ -297,6 +298,30 @@ s32 audioMixSetVoiceReverb(s32 voice, s32 send);
  * it, and a call before the voice starts places it from its start.
  */
 s32 audioMixSetVoicePan(s32 voice, s32 angle, s32 spread);
+
+/*
+ * Gives a voice a volume envelope, which multiplies its volume: from silence it rises in attack
+ * ms to full, falls in decay ms to sustain, 0 to 255, and holds there until
+ * audioMixReleaseVoice(), from which it falls in release ms to silence and the voice stops. The
+ * rise is linear; decay and release fall exponentially: the decay time is that from full to
+ * within -60 dB of the sustain, the release time that from full to -60 dB, so a release from a
+ * lower level takes less, from half 270 ms of 300. A sustain of 0
+ * stops the voice once it decayed. Times are 0 to AUDIOMIX_ENV_TIME_MAX ms; the levels move
+ * once a block, 5.3 ms, and slide in between, so an attack shorter than that takes a block.
+ * attack 0, sustain 255 and release 0, as at the start, is none.
+ *
+ * The envelope belongs to the voice, not the sound: it is kept for the sounds set on that voice
+ * later, each from its attack. A call while a sound plays changes its decay, sustain and release
+ * from there on.
+ */
+s32 audioMixSetVoiceEnvelope(s32 voice, s32 attack, s32 decay, s32 sustain, s32 release);
+
+/*
+ * Releases a voice, as a note's key is let go: its envelope falls from where it is to silence
+ * in its release time, and the voice stops. It plays on meanwhile, its loop included. Without a
+ * release time it stops as audioMixStopVoice() does. Not to be confused with audioMixRelease().
+ */
+s32 audioMixReleaseVoice(s32 voice);
 
 /*
  * Runs cb each time the voice passes frame of the buffer it plays: once for one buffer, each

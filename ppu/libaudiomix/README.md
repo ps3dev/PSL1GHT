@@ -60,7 +60,10 @@ Volumes slide linearly over a block, from where the block before left them, so a
 volume does not click. A voice belongs to one of 4 groups, each with a volume of its own: its
 slide goes from its volume times its group's at the block's start to its target times its
 group's target, so a change of group volume, or a move to another group, slides too. Stopping
-and pausing a voice fade it out over its last block, and resuming fades it back in. After the
+and pausing a voice fade it out over its last block, and resuming fades it back in. A voice's
+volume envelope is the thread's: before each job it moves each envelope on by the frames its
+voice plays in the block and sets the volume the voice slides to, so an envelope costs the SPU
+nothing, and its levels move once a block, 5.3 ms, sliding in between. After the
 voices, the job applies the master volume, which slides the same way, and limits the mix:
 
 - The **limiter** takes a gain from the block's peak. Where the peak needs a lower gain, the
@@ -116,6 +119,8 @@ repeats the module's list once more in the job.)
 | `audioMixSetReverb(level, room, damping)` | the reverb, each 0 to 255: how loud it comes back (0: off), how long it rings (0.3 to 8 s), how fast its highs die away; allocates its 128 KB on first use |
 | `audioMixSetVoiceReverb(voice, send)` | how much of a voice goes to the reverb, 0 to 255, after its volume, group and low-pass; slides as volumes do; `audioMixSetVoice()` sets it to 0 |
 | `audioMixSetVoicePan(voice, angle, spread)` | places a voice around the listener: angle in degrees, 0 ahead, 90 to the right, 180 behind; its L at `angle - spread / 2` and its R at `angle + spread / 2`; unplaced, or at 0 and 60, it plays from the front L and R; in stereo it pans by the side of the angle; slides as volumes do; `audioMixSetVoice()` resets it |
+| `audioMixSetVoiceEnvelope(voice, attack, decay, sustain, release)` | a volume envelope: up from silence in `attack` ms, down to `sustain` (0 to 255) in `decay` ms, held until released, then down to silence in `release` ms and stopped; decay and release are exponential, their times from full to -60 dB, so a release from a lower level takes less; a sustain of 0 stops the voice once it decayed; kept for the sounds set on the voice later; 0, 0, 255, 0 is none |
+| `audioMixReleaseVoice(voice)` | lets a voice's envelope go into its release, as a note's key is let go; without a release time, a stop |
 | `audioMixSetTap(cb, arg)` | runs `cb(samples, frames, channels, number, arg)` with each block once it is mixed, 11 to 16 ms before it is heard: 256 float frames of 2 or 8 channels after the master volume and limiter, as the port plays them, valid during the call; for recording, metering or showing the output |
 | `audioMixSetVoiceMarker(voice, frame, cb)` | runs `cb(voice, frame)` each time the voice passes a frame of its buffer: once, each time round a loop, in each streamed buffer; on audiomix's thread, 11 to 16 ms before the frame is heard |
 | `audioMixHold()`, `audioMixRelease()` | hold back the calls between them, then apply them in the same block: voices set in between start together, to the sample |
@@ -233,6 +238,9 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - the output tap: its blocks counted against the clock, silence where nothing plays, and the
   tone on L alone measured by its peak on each side, then stopped and set again at once, fading
   out before the new sound starts;
+- the tone through a volume envelope, measured block by block through the tap as it rises,
+  decays, holds and is released, then a chord of three plucks that decay to silence and stop by
+  themselves;
 - with the speakers set to 7.1, then 5.1: the tone walked round the speakers, each named as it
   plays and measured on its channel alone, then turned round the listener in 4 s; the chime
   unplaced on the front pair alone, then placed behind in a large room, its tail on every
