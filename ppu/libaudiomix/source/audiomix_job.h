@@ -74,12 +74,14 @@ struct mix_voice_state {
 /* mix_global.flags */
 #define MIX_G_LIMIT				0x0001	/* limit the mix to -1..1 softly, not by clamping it */
 
-/* what is not of one voice: the master volume and the limiter */
+/* what is not of one voice: the master volume, the limiter, and what the job measured */
 struct mix_global {
 	float master;			/* the master volume at the start of the block, 0 to 1 */
 	float master_tgt;		/* the master volume the block slides to */
 	float gain;				/* the limiter's gain at the start of the block, up to 1 */
 	uint32_t flags;			/* MIX_G_* */
+	uint32_t ticks;			/* set by the job: its own time, in decrementer ticks */
+	uint32_t pad[3];
 } __attribute__((aligned(16)));
 
 /*

@@ -59,6 +59,17 @@ struct mars_context;
 
 typedef void (*audioMixCallback)(s32 voice);
 
+/*
+ * The time the SPU spends on the mix jobs: each job's own, from its start to its output, without
+ * the DMA of its inputs before it. A block of the audio port lasts 5333 us.
+ */
+typedef struct _audiomix_stats {
+	u32 jobs;				/* mix jobs run */
+	u32 last_ns;			/* the last one's time */
+	u32 avg_ns;
+	u32 max_ns;
+} audioMixStats;
+
 /* starts audiomix in a MARS context of its own, on one SPU */
 s32 audioMixInit(void);
 
@@ -118,6 +129,9 @@ s32 audioMixVoiceStatus(s32 voice);
 
 /* blocks the audio port played that audiomix had not mixed in time */
 u32 audioMixUnderruns(void);
+
+/* the jobs' times since the start, or since the last call with reset not 0, which starts anew */
+s32 audioMixGetStats(audioMixStats *stats, s32 reset);
 
 #ifdef __cplusplus
 	}

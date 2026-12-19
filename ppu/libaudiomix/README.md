@@ -43,7 +43,9 @@ the thread owns the voice state. It applies what the user's calls asked for, whi
 a request table under a mutex, and runs the voices' callbacks.
 
 An SPU is busy for one job per 5.3 ms, and is free for other workloads of the MARS context in
-between.
+between. Measured on a PS3, a job takes about 5 us, plus about 6.5 us per voice at 44.1 kHz and
+12 us at 144 kHz: 16 voices at 44.1 kHz take 110 us, 2% of a block, and at 144 kHz 250 us at
+most. That is the job's own time, without the DMA of its inputs.
 
 ## API
 
@@ -63,6 +65,7 @@ between.
 | `audioMixSetMasterVolume(volume)` | the volume of the whole mix, 0 to 255 |
 | `audioMixSetLimiter(on)` | the limiter on (from the start) or off, when the mix is clamped |
 | `audioMixUnderruns()` | blocks the port played before libaudiomix had mixed them |
+| `audioMixGetStats(stats, reset)` | the mix jobs' own SPU time: count, last, average and longest, in ns |
 
 Formats are `AUDIOMIX_FMT_MONO_8BIT`, `AUDIOMIX_FMT_STEREO_8BIT`, `AUDIOMIX_FMT_MONO_16BIT` and
 `AUDIOMIX_FMT_STEREO_16BIT`; rates from `AUDIOMIX_FREQ_MIN` to `AUDIOMIX_FREQ_MAX` (144 kHz);
@@ -138,4 +141,5 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - eight chimes at once, far too loud: first through the limiter, then clipped without it, to
   hear the difference.
 
-It prints ok or FAIL for each check, and how many blocks underran.
+It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
+under loads from no voice to 16 voices at 144 kHz.

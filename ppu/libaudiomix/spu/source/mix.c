@@ -18,7 +18,8 @@
  * Then it applies the master volume, which slides the same way, and limits the mix to -1..1:
  * softly with the limiter (see audiomix_job.h), else by clamping it. It puts the mix into the
  * audio port's ring and the advanced state back to main memory, both on env->dma_tag: the module
- * waits for them, the job need not.
+ * waits for them, the job need not. With the state goes the time the job took, from its start to
+ * its puts, in decrementer ticks: the time of the module's DMA before and after it is not in it.
  */
 
 #include <stdint.h>
@@ -377,7 +378,7 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 	vec_float4 *out = env->out;
 	vec_float4 *f = env->scratch;
 	vec_float4 *t = f + MIX_FRAMES_MAX / 2;
-	uint32_t v, m;
+	uint32_t start = spu_read_decrementer(), v, m;
 
 	for (m = 0; m < MIX_BLOCK_BYTES / 16; m++)
 		out[m] = spu_splats(0.0f);
@@ -393,6 +394,9 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 	}
 
 	finish(out, &state->global);
+
+	/* the decrementer counts down */
+	state->global.ticks = start - spu_read_decrementer();
 
 	mfc_put(out, params->mix_ea, MIX_BLOCK_BYTES, env->dma_tag, 0, 0);
 	mfc_put(state, params->state_ea, MIX_STATE_BYTES, env->dma_tag, 0, 0);

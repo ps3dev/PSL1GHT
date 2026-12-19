@@ -20,6 +20,7 @@
 #include <sys/event_queue.h>
 #include <sys/mutex.h>
 #include <sys/spu.h>
+#include <sys/systime.h>
 #include <sys/thread.h>
 
 #include <audio/audio.h>
@@ -92,6 +93,12 @@ static u32 inited;
 static u32 in_flight;
 static u32 next_slot;
 static volatile u32 underruns;
+
+/* the mix jobs' own times, in decrementer ticks: under snd_lock */
+static u32 stat_jobs;
+static u32 stat_last;
+static u32 stat_max;
+static u64 stat_sum;
 
 static inline u32 ea32(const void *p)
 {
@@ -233,6 +240,14 @@ static void finish_job(void)
 
 	mars_jq_fence_wait(fence);
 	in_flight = 0;
+
+	lock();
+	stat_jobs++;
+	stat_last = state.global.ticks;
+	stat_sum += stat_last;
+	if (stat_last > stat_max)
+		stat_max = stat_last;
+	unlock();
 }
 
 static void mix_block(u32 slot)
@@ -361,6 +376,8 @@ s32 audioMixInitMars(struct mars_context *ctx)
 	state.global.gain = 1.0f;
 	in_flight = 0;
 	underruns = 0;
+	stat_jobs = stat_last = stat_max = 0;
+	stat_sum = 0;
 
 	sysMutexAttrInitialize(attr);
 	if (sysMutexCreate(&snd_lock, &attr) != 0)
@@ -705,6 +722,29 @@ s32 audioMixVoiceStatus(s32 voice)
 	}
 	unlock();
 	return ret;
+}
+
+static inline u32 ticks_ns(u64 ticks)
+{
+	return (u32)(ticks * 1000000000ULL / sysGetTimebaseFrequency());
+}
+
+s32 audioMixGetStats(audioMixStats *stats, s32 reset)
+{
+	if (!inited || !stats)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	stats->jobs = stat_jobs;
+	stats->last_ns = ticks_ns(stat_last);
+	stats->avg_ns = stat_jobs ? ticks_ns(stat_sum / stat_jobs) : 0;
+	stats->max_ns = ticks_ns(stat_max);
+	if (reset) {
+		stat_jobs = stat_last = stat_max = 0;
+		stat_sum = 0;
+	}
+	unlock();
+	return AUDIOMIX_OK;
 }
 
 u32 audioMixUnderruns(void)

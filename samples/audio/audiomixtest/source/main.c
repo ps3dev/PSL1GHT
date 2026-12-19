@@ -2,8 +2,9 @@
  * Plays through what audiomix does: one buffer on a voice, the same sound streamed in chunks
  * through a voice's callback, and a resampled mono tone beside it; a looped tone, faded by the
  * master volume; a voice paused, resumed and stopped; and eight chimes at once, too loud, first
- * through the limiter and then clipped without it. The sounds are made here: a chime of three
- * notes in stereo, and a sine tone of a whole number of periods, so that it loops smoothly.
+ * through the limiter and then clipped without it. Last it times the mix jobs on the SPU under
+ * loads from none to 16 voices at 144 kHz. The sounds are made here: a chime of three notes in
+ * stereo, and a sine tone of a whole number of periods, so that it loops smoothly.
  */
 
 #include <stdio.h>
@@ -24,6 +25,7 @@
 
 static s16 chime[CHIME_FRAMES * 2] __attribute__((aligned(128)));	/* 1.2 s of stereo at 48 kHz */
 static s16 tone[TONE_FREQ] __attribute__((aligned(128)));	/* 1 s of mono at TONE_FREQ */
+static s8 tone8[TONE_FREQ] __attribute__((aligned(128)));	/* the same in 8 bits */
 
 /* a C major chord that dies away, its notes spread from left to right */
 static void make_chime(void)
@@ -166,6 +168,66 @@ static void test_loud(void)
 	audioMixSetLimiter(1);
 }
 
+/* a load for the SPU: voices playing in a loop, quietly */
+struct load {
+	const char *what;
+	u32 voices;
+	s32 format;
+	s32 freq;
+	s32 loop_end;			/* frames looped from the start, 0: the whole buffer */
+	s32 limiter;
+};
+
+static const struct load loads[] = {
+	{ "no voice", 0, 0, 0, 0, 1 },
+	{ "1 voice, stereo 16-bit, 48 kHz", 1, AUDIOMIX_FMT_STEREO_16BIT, 48000, 0, 1 },
+	{ "1 voice, stereo 16-bit, 44.1 kHz", 1, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1 },
+	{ "16 voices, stereo 16-bit, 48 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 48000, 0, 1 },
+	{ "16 voices, stereo 16-bit, 44.1 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 1 },
+	{ "16 voices, stereo 16-bit, 44.1 kHz, no limiter", 16, AUDIOMIX_FMT_STEREO_16BIT, 44100, 0, 0 },
+	{ "16 voices, mono 16-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_16BIT, 22050, 0, 1 },
+	{ "16 voices, mono 8-bit, 22.05 kHz", 16, AUDIOMIX_FMT_MONO_8BIT, 22050, 0, 1 },
+	{ "16 voices, stereo 16-bit, 144 kHz", 16, AUDIOMIX_FMT_STEREO_16BIT, 144000, 0, 1 },
+	{ "16 voices, mono 16-bit, 44.1 kHz, loops of 37 frames", 16, AUDIOMIX_FMT_MONO_16BIT,
+	  44100, 37, 1 },
+};
+
+/* each load for 600 ms: the mix job's time on the SPU, against the 5333 us of a block */
+static void time_jobs(void)
+{
+	audioMixStats st;
+	u32 i, v;
+
+	printf("  ..   SPU time of a mix job, average and longest:\n");
+	for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
+		const struct load *l = &loads[i];
+
+		audioMixSetLimiter(l->limiter);
+		for (v = 0; v < l->voices; v++) {
+			const void *data = l->format == AUDIOMIX_FMT_STEREO_16BIT ? (const void *)chime :
+					   l->format == AUDIOMIX_FMT_MONO_16BIT ? (const void *)tone :
+					   (const void *)tone8;
+			s32 size = l->format == AUDIOMIX_FMT_STEREO_16BIT ? (s32)CHIME_BYTES :
+				   l->format == AUDIOMIX_FMT_MONO_16BIT ? (s32)sizeof(tone) : (s32)sizeof(tone8);
+
+			/* apart in rate, so that the voices do not all step alike */
+			audioMixSetVoice(v, l->format, l->freq - 7 * v, 0, data, size, 12, 12, NULL);
+			audioMixSetVoiceLoop(v, 0, l->loop_end);
+		}
+		usleep(50 * 1000);
+		audioMixGetStats(&st, 1);
+		usleep(600 * 1000);
+		audioMixGetStats(&st, 0);
+		printf("       %-52s %5u.%u us %5u.%u us  %4.1f%% of a block\n", l->what,
+		       st.avg_ns / 1000, st.avg_ns / 100 % 10, st.max_ns / 1000, st.max_ns / 100 % 10,
+		       st.max_ns / 53333.3f);
+		for (v = 0; v < l->voices; v++)
+			audioMixStopVoice(v);
+		wait_voices(0xffff, 1000);
+	}
+	audioMixSetLimiter(1);
+}
+
 int main(int argc, char *argv[])
 {
 	u32 sound_ms = CHIME_BYTES / 4 * 1000 / 48000;
@@ -175,8 +237,10 @@ int main(int argc, char *argv[])
 	printf("audiomix: start\n");
 
 	make_chime();
-	for (i = 0; i < TONE_FREQ; i++)
+	for (i = 0; i < TONE_FREQ; i++) {
 		tone[i] = (s16)(sinf(2.0f * (float)M_PI * TONE_HZ * i / TONE_FREQ) * 8000.0f);
+		tone8[i] = (s8)(tone[i] >> 8);
+	}
 
 	if (audioMixInit() != AUDIOMIX_OK) {
 		printf("  FAIL audioMixInit\n");
@@ -205,6 +269,7 @@ int main(int argc, char *argv[])
 	test_loop();
 	test_pause_stop();
 	test_loud();
+	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());
 
