@@ -50,7 +50,7 @@ typedef struct sys_mutex_attr
 	- \ref SYS_MUTEX_ATTR_NOT_RECURSIVE
 	*/
 	u32 attr_recursive;
-	/*! \brief Sharing policy (only known value for it is \ref SYS_MUTEX_ATTR_PSHARED) */
+	/*! \brief Sharing policy (only known value for it is \ref SYS_MUTEX_ATTR_NOT_PSHARED) */
 	u32 attr_pshared;
 	/*! \brief Adaptive setting.
 

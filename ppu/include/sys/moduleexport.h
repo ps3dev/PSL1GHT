@@ -15,29 +15,31 @@
  int mylib_stop(size_t args, void *argp)  { ... return SYS_PRX_STOP_OK; }
  \endcode
 
- SYS_MODULE_INFO(name, attribute, major, minor)
-     Records the module name, attributes word and version in the non-loaded
-     section ".psl1ght.module_identity".  `prxgen build' copies them into the
-     module-info block, so --name/--version/--attributes are not needed; if
-     both are given they must agree.  `name' is an identifier of at most
-     SYS_MODULE_NAME_LEN characters.  `attribute', `major' and `minor' must be
-     integer literals (they are emitted through the assembler).  Use it once
-     per module.
+ \par SYS_MODULE_INFO(name, attribute, major, minor)
+ Records the module name, attributes word and version in the non-loaded
+ section <tt>.psl1ght.module_identity</tt>. <tt>prxgen build</tt> copies them
+ into the module-info block, so <tt>--name</tt>/<tt>--version</tt>/<tt>--attributes</tt>
+ are not needed; if both are given they must agree. \c name is an identifier
+ of at most SYS_MODULE_NAME_LEN characters. \c attribute, \c major and
+ \c minor must be integer literals (they are emitted through the assembler).
+ Use it once per module.
 
- SYS_MODULE_START(fn) / SYS_MODULE_STOP(fn)
-     Make `fn' the module's module_start / module_stop: an alias overriding
-     the crt's weak defaults.  `fn' must be defined in the same translation
-     unit and take (size_t args, void *argp).  In C++ declare it extern "C".
-     Defining module_start / module_stop directly is equivalent.
+ \par SYS_MODULE_START(fn) / SYS_MODULE_STOP(fn)
+ Make \c fn the module's module_start / module_stop: an alias overriding the
+ crt's weak defaults. \c fn must be defined in the same translation unit and
+ take <tt>(size_t args, void *argp)</tt>. In C++ declare it <tt>extern "C"</tt>.
+ Defining module_start / module_stop directly is equivalent.
 
- SYS_MODULE_HEAP_SIZE(bytes)
-     Size of the module's malloc heap when it uses newlib (default 256 KB,
-     rounded up to 64 KB).  It is allocated on the first malloc and freed
-     when the module stops.  Use it once per module, at file scope.
+ \par SYS_MODULE_HEAP_SIZE(bytes)
+ Size of the module's malloc heap when it uses newlib (default 256 KB,
+ rounded up to 64 KB). It is allocated on the first malloc and freed when the
+ module stops. Use it once per module, at file scope.
 
- SYS_MODULE_EXIT(fn), SYS_MODULE_STOP_LEVEL(level)
-     Not supported: using them fails to compile rather than producing a
-     module that silently ignores them.
+ \par SYS_MODULE_EXIT(fn), SYS_MODULE_STOP_LEVEL(level)
+ Not supported: using them fails to compile rather than producing a module
+ that silently ignores them.
+
+ \sa \ref PRX.md "Building PRX modules"
 */
 
 #ifndef __SYS_MODULEEXPORT_H__

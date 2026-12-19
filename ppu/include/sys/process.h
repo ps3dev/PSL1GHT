@@ -138,7 +138,7 @@ typedef struct _sys_process_param
 } sys_process_param_t;
 
 
-/*! \brief get process id 
+/* Get the IDs of the process's objects of one type (disabled).
  * \param object
  * \param buf
  * \param size
@@ -152,7 +152,8 @@ s32 sysProcessGetId(u32 object, u32 *buf, size_t size, size_t *set_size)
 }
 */
 
-/*! \brief get process id
+/*! \brief Get the process ID of the calling process.
+ \return The process ID.
  */
 LV2_SYSCALL sysProcessGetPid(void)
 {

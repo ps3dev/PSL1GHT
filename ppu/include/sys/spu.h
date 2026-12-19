@@ -410,7 +410,7 @@ LV2_SYSCALL sysSpuRawGetIntMask(sys_raw_spu_t spu,u32 classid,u64 *mask)
  The raw SPU identifier.
  \param classid
  The interrupt class identifier.
- \param mask
+ \param stat
  The new interrupt status register value.
  \return
  zero if no error occured, nonzero otherwise.
@@ -426,7 +426,7 @@ LV2_SYSCALL sysSpuRawSetIntStat(sys_raw_spu_t spu, u32 classid, u64 stat)
  The raw SPU identifier.
  \param classid
  The interrupt class identifier.
- \param mask
+ \param stat
  Pointer to the returned interrupt status register value.
  \return
  zero if no error occured, nonzero otherwise.
@@ -571,7 +571,7 @@ LV2_SYSCALL sysSpuThreadSetArguments(sys_spu_thread_t thread, sysSpuThreadArgume
  The exit status is the value the SPU program used as an argument to spu_thread_exit.
  \param thread
  Thread identifier.
- \param arguments
+ \param status
  Pointer to the returned exit status.
  \return
  zero if no error occured, nonzero otherwise.
@@ -863,6 +863,8 @@ LV2_SYSCALL sysSpuThreadGroupYield(sys_spu_group_t group)
 
  \param group
  SPU thread group identifier.
+ \param value
+ Exit status reported for the group to \ref sysSpuThreadGroupJoin.
  \return
  zero if no error occured, nonzero otherwise.
 */

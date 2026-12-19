@@ -107,12 +107,15 @@ contains information about the SDK and allows you to ask it questions. This can
 provide a start for basic questions; the source code and public headers remain the
 authority.
 
-The public headers contain Doxygen documentation for many APIs. Generate it with:
+The public headers contain Doxygen documentation for many APIs, published at
+[ps3dev.github.io/PSL1GHT](https://ps3dev.github.io/PSL1GHT/) by CI on every push
+to `master`. CI also fails pull requests that cause Doxygen warnings; to check a
+header change locally, build the HTML into `docs/` with:
 ```sh
 make doc
 ```
 
-Doxygen must be installed. 
+Doxygen must be installed (the published reference uses Doxygen 1.18).
 
 ## Current Status
 

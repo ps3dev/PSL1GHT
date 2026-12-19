@@ -63,8 +63,12 @@ static inline void __vsh_plugin_thread_main(void *arg)
 }
 
 /*! \brief Start \p entry on a new joinable thread.
+ \param t Thread state, kept until vshPluginThreadStop returns.
+ \param entry Function the thread runs; it should return once
+ vshPluginShouldStop(t) is true.
  \param priority Thread priority (0 highest .. 3071 lowest; 1000 is typical).
  \param stack Stack size in bytes (for example 0x4000).
+ \param name Thread name.
  \return 0, or the error from sysThreadCreate. */
 static inline s32 vshPluginThreadStart(vsh_plugin_thread *t, void (*entry)(vsh_plugin_thread *t),
 				       s32 priority, u64 stack, const char *name)

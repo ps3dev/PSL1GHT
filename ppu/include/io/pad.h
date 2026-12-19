@@ -170,9 +170,9 @@ typedef struct _pad_data
             unsigned int SENSOR_G : 16;
 
             /* BD remote information */
-            unsigned int BTN_BDLEN : 16;    /*! \brief BD remote len information */
+            unsigned int BTN_BDLEN : 16;    /*!< \brief BD remote len information */
             /*! 0x0000 - 0xffff */
-            unsigned int BTN_BDCODE : 16;   /*! \brief BD remote code information see ioPadBdCode for values */
+            unsigned int BTN_BDCODE : 16;   /*!< \brief BD remote code information see ioPadBdCode for values */
 
             /*! \brief reserved */
             u8 reserved[76];
@@ -423,7 +423,7 @@ u32 ioPadSetActDirect(u32 port, padActParam* actParam);
 
 /*! \brief Insert pad data into virtual pad.
     \param handle The registered handle for the virtual pad.
-    \param padData Pointer to the pad data value.
+    \param data Pointer to the pad data value.
     \return zero if no error occured, nonzero otherwise.
     \todo to be confirmed.
 */

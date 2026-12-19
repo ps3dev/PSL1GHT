@@ -126,8 +126,7 @@ s32 sysDbgSetStacksizePPUExceptionHandler(size_t stacksize);
 
 /*! \brief Get the list of SPU thread group ids.
 \param group_ids Pointer to storage for the SPU thread group ids.
-\param[in] num_ids Pointer to the number of available elements in \p group_ids array.
-\param[out] num_ids Number of SPU thread group ids stored into the array.
+\param[in,out] num_ids On input, the number of available elements in \p group_ids array; on output, the number of SPU thread group ids stored into it.
 \param num_all_ids Pointer to storage for the total number of SPU thread groups.
 \return zero if no error occured, nonzero otherwise.
 */
@@ -135,8 +134,7 @@ s32 sysDbgGetSPUThreadGroupIds(u32 *group_ids,u64 *num_ids,u64 *num_all_ids);
 
 /*! \brief Get the list of PPU thread ids.
 \param ids Pointer to storage for the PPU thread ids.
-\param[in] num_ids Pointer to the number of available elements in \p ids array.
-\param[out] num_ids Number of PPU thread ids stored into the array.
+\param[in,out] num_ids On input, the number of available elements in \p ids array; on output, the number of PPU thread ids stored into it.
 \param num_all_ids Pointer to storage for the total number of PPU threads.
 \return zero if no error occured, nonzero otherwise.
 */
@@ -145,8 +143,7 @@ s32 sysDbgGetPPUThreadIds(sys_ppu_thread_t *ids,u64 *num_ids,u64 *num_all_ids);
 /*! \brief Get the list of SPU thread ids in a SPU thread group.
 \param group_id SPU thread group id.
 \param thread_ids Pointer to storage for the SPU thread ids.
-\param[in] num_ids Pointer to the number of available elements in \p thread_ids array.
-\param[out] num_ids Number of SPU thread ids stored into the array.
+\param[in,out] num_ids On input, the number of available elements in \p thread_ids array; on output, the number of SPU thread ids stored into it.
 \param num_all_ids Pointer to storage for the total number of SPU threads in the
 group.
 \return zero if no error occured, nonzero otherwise.

@@ -132,8 +132,8 @@ s32 sysSpuPrintfAttachGroup(sys_spu_group_t group);
 s32 sysSpuPrintfDetachGroup(sys_spu_group_t group);
 
 /*! \brief Enable Spu printf service in the specified SPU thread.
- \param group
- SPU thread  ID to be attached
+ \param thread
+ SPU thread ID to be attached
  \return
  zero if no error occured, nonzero otherwise.
 */
@@ -141,14 +141,13 @@ s32 sysSpuPrintfAttachThread(sys_spu_thread_t thread);
 
 /*! \brief Disable Spu printf service in the specified SPU thread.
  \param thread
- SPU thread  ID to be detatached
+ SPU thread ID to be detached
  \return
  zero if no error occured, nonzero otherwise.
 */
 s32 sysSpuPrintfDetachThread(sys_spu_thread_t thread);
 
 /*! \brief Terminate Spu printf service
- \param none
  \return
  zero if no error occured, nonzero otherwise.
 */

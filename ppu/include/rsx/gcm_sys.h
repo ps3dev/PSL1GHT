@@ -821,7 +821,7 @@ typedef struct _gcmSurface
 	/*! \brief Offset from the base address of the color buffer.
 
 	When using multiple render targets, set as many addresses as the number of color buffers specified in <i>colorTarget</i>.
-	Use \ref rsxAddressToOffset to convert the effective addresses into offset values when specifying the buffer offset. <i>colorOffset</i> should be aligned on a 64 bytes boundery.
+	Use rsxAddressToOffset() (or \ref gcmAddressToOffset, which it wraps) to convert the effective addresses into offset values when specifying the buffer offset. <i>colorOffset</i> should be aligned on a 64 bytes boundery.
 	*/
 	u32 colorOffset[GCM_MAX_MRT_COUNT];
 
@@ -853,7 +853,7 @@ typedef struct _gcmSurface
 
 	/*! \brief Offset from the base address of the depth buffer.
 
-	As in <i>colorOffset</i> use \ref rsxAddressToOffset to convert effective addresses into offset values. <i>depthOffset</i> should be aligned on a 64 bytes boundery.
+	As in <i>colorOffset</i> use rsxAddressToOffset() (or \ref gcmAddressToOffset) to convert effective addresses into offset values. <i>depthOffset</i> should be aligned on a 64 bytes boundery.
 	*/
 	u32 depthOffset;
 
@@ -888,9 +888,9 @@ typedef struct _gcmTexture
 	- \ref GCM_TEXTURE_FORMAT_R5G6B5
 	- \ref GCM_TEXTURE_FORMAT_A8R8G8B8
 	- \ref GCM_TEXTURE_FORMAT_DXT1
-	- \ref GCM_TEXTURE_FORMAT_DXT3
-	- \ref GCM_TEXTURE_FORMAT_DXT5
-	- \ref GCM_TEXTURE_FORMAT_A8L8
+	- \ref GCM_TEXTURE_FORMAT_DXT23
+	- \ref GCM_TEXTURE_FORMAT_DXT45
+	- or any other GCM_TEXTURE_FORMAT_* format value
 	*/
 	u8 format;
 
@@ -1045,8 +1045,8 @@ typedef struct _gcmTransferScale
 	u8 origin;
 
 	/*! \brief Sampling for scaled blits. Possible values:
-	 - \ref GCM_TRANSFER_INTERPOLATOR_NEAREST: no interpolation
-	 - \ref GCM_TRANSFER_INTERPOLATOR_LINEAR: bilinear interpolation
+	 - \ref GCM_TRANSFER_INTERPOLATOR_NEAREST : no interpolation
+	 - \ref GCM_TRANSFER_INTERPOLATOR_LINEAR : bilinear interpolation
 	*/
 	u8 interp;
 
