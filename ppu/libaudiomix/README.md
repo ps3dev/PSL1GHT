@@ -45,7 +45,10 @@ a request table under a mutex, and runs the voices' callbacks.
 An SPU is busy for one job per 5.3 ms, and is free for other workloads of the MARS context in
 between. Measured on a PS3, a job takes about 5 us, plus about 6.5 us per voice at 44.1 kHz and
 12 us at 144 kHz: 16 voices at 44.1 kHz take 110 us, 2% of a block, and at 144 kHz 250 us at
-most. That is the job's own time, without the DMA of its inputs.
+most. That is the job's own time. The DMA around it adds little: the module loads the inputs,
+16 KB for 16 voices at 44.1 kHz, in about 3 us, and 50 KB at 144 kHz in at most 8.5 us; small
+inputs cost about 0.1 us per entry of the list. The put of the 2 KB block takes 0.2 us. (The
+loads were timed by a measuring build that repeats the module's list once more in the job.)
 
 ## API
 
