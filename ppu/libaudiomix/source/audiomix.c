@@ -170,12 +170,32 @@ static void unlock(void)
 /* the requests of the user's calls, into the voice state: audiomix's thread, snd_lock held */
 static void apply_requests(void)
 {
-	u32 v;
+	u32 v, wait = 0;
+
+	/*
+	 * A voice set while its sound still plays, after audioMixStopVoice(), fades that sound out
+	 * in this block, and starts the new one in the next. The other voices set now wait with
+	 * it, so that those set under audioMixHold() still start together.
+	 */
+	for (v = 0; v < MIX_VOICES; v++)
+		if ((host[v].req & REQ_SET) && (state.voice[v].flags & (MIX_VS_ON | MIX_VS_PAUSED)) == MIX_VS_ON)
+			wait = 1;
 
 	for (v = 0; v < MIX_VOICES; v++) {
 		struct voice_host *h = &host[v];
 		struct mix_voice_state *vs = &state.voice[v];
 		u32 req = h->req;
+
+		if (wait && (req & REQ_SET)) {
+			/* the requests stay for the next block; the sound playing stops, as asked */
+			if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED | MIX_VS_STOPPING)) == MIX_VS_ON) {
+				vs->flags = (vs->flags & ~(MIX_VS_DOUBLEBUFFER | MIX_VS_PAUSING)) |
+					    MIX_VS_STOPPING;
+				vs->next_start = vs->next_end = 0;
+			}
+			h->cb = NULL;
+			continue;
+		}
 
 		h->req = 0;
 
@@ -360,7 +380,8 @@ static void finish_job(void)
 	for (v = 0; v < MIX_VOICES; v++) {
 		struct voice_host *h = &host[v];
 
-		if (h->marker >= 0 && h->marker_cb &&
+		/* not for a sound set that waits for the one before to fade out */
+		if (h->marker >= 0 && h->marker_cb && !(h->req & REQ_SET) &&
 		    mix_passes(&shadow[v], h->shadow_start, (u32)h->marker)) {
 			markers_passed |= 1u << v;
 			marker_frame[v] = h->marker;
@@ -774,6 +795,8 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 		return AUDIOMIX_ERROR_INVALID;
 	if (delay < 0)
 		delay = 0;
+	if (delay > AUDIOMIX_DELAY_MAX)
+		delay = AUDIOMIX_DELAY_MAX;
 
 	lock();
 	if (voice_active(voice)) {

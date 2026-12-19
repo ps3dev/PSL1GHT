@@ -40,6 +40,8 @@
 #define AUDIOMIX_FREQ_44100			44100
 #define AUDIOMIX_FREQ_48000			48000	/* the audio port's rate */
 
+#define AUDIOMIX_DELAY_MAX			86400000	/* ms, a day: longer delays are cut to it */
+
 #define AUDIOMIX_VOL_MIN			0
 #define AUDIOMIX_VOL_MID			127
 #define AUDIOMIX_VOL_MAX			255
@@ -132,7 +134,11 @@ typedef struct _audiomix_vag {
  */
 s32 audioMixSetSpeakers(s32 speakers);
 
-/* starts audiomix in a MARS context of its own, on one SPU */
+/*
+ * Starts audiomix in a MARS context of its own, on one SPU. It calls sysSpuInitialize(6, 0)
+ * first, which fails harmlessly if the program did already; a program that wants other values
+ * calls it before audioMixInit(), as a call after fails.
+ */
 s32 audioMixInit(void);
 
 /*
@@ -147,7 +153,7 @@ s32 audioMixEnd(void);
 
 /*
  * Plays data, size bytes in format AUDIOMIX_FMT_*, on voice from 0 to AUDIOMIX_VOICES - 1, after
- * delay ms of silence. AUDIOMIX_BUSY while the voice plays.
+ * delay ms of silence, up to AUDIOMIX_DELAY_MAX. AUDIOMIX_BUSY while the voice plays.
  */
 s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *data, s32 size,
 		   s32 volume_l, s32 volume_r, audioMixCallback cb);
@@ -155,7 +161,11 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 /* gives a voice the buffer it plays after the current one: AUDIOMIX_BUSY if it has one already */
 s32 audioMixQueueBuffer(s32 voice, const void *data, s32 size);
 
-/* fades the voice out over one block, and frees it: audioMixSetVoice() may use it at once */
+/*
+ * Fades the voice out over one block, and frees it: audioMixSetVoice() may use it at once. Then
+ * the new sound starts a block later, once the old one has faded out, and so do the other voices
+ * set in the same block, so that those set under audioMixHold() still start together.
+ */
 s32 audioMixStopVoice(s32 voice);
 
 /* fades the voice out over one block and holds it there, or with pause 0 fades it back in */

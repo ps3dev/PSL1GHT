@@ -271,14 +271,14 @@ struct mix_params {
 
 /*
  * Input entries: the voice state, the reverb's windows while it is on, right after it, and up to
- * two segments for each voice. A segment is a whole
- * number of 16-byte lines around the frames, so up to 16 bytes larger than they are. At
- * MIX_MAX_STEP a block reads 3 * 256 frames and two more to interpolate: 3084 bytes of 16-bit
- * stereo, and with a segment of each buffer at most two lines more.
+ * two segments for each voice. A segment is a whole number of 16-byte lines around the frames:
+ * of 4-byte frames, up to 24 bytes more than they are, 12 before them and 12 after. At
+ * MIX_MAX_STEP a block reads 3 * 256 frames and 3 more (mix_need): 3084 bytes of 16-bit
+ * stereo, and with a segment of each buffer at most 48 more.
  */
 #define MIX_IN_MAX			(1 + MIX_REV_LINES + 2 * MIX_VOICES)
 #define MIX_MAX_STEP			(3 * MIX_FRAC_ONE)	/* 144 kHz */
-#define MIX_SEG_BYTES_MAX		((3 * MIX_BLOCK_SAMPLES + 3) * 4 + 32)
+#define MIX_SEG_BYTES_MAX		((3 * MIX_BLOCK_SAMPLES + 3) * 4 + 48)
 
 /*
  * The job's scratch: one vector whose upper half is the frame before a voice's frames (its lower

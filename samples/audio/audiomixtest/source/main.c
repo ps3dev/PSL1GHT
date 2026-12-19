@@ -390,6 +390,11 @@ static volatile float tap_peak[8];
 #define tap_peak_r tap_peak[1]
 static u32 tap_tag;
 
+/* while tap_rec: each block's peak on channel 0, and that of its last 64 frames */
+#define TAP_REC_MAX	64
+static volatile u32 tap_rec, tap_rec_n;
+static float tap_rec_peak[TAP_REC_MAX], tap_rec_tail[TAP_REC_MAX];
+
 static void tap(const float *samples, u32 frames, u32 channels, u64 number, void *arg)
 {
 	u32 i;
@@ -407,6 +412,21 @@ static void tap(const float *samples, u32 frames, u32 channels, u64 number, void
 			tap_bad++;
 		else if (c < 8 && a > tap_peak[c])
 			tap_peak[c] = a;
+	}
+	if (tap_rec && tap_rec_n < TAP_REC_MAX) {
+		float peak = 0.0f, tail = 0.0f;
+
+		for (i = 0; i < frames; i++) {
+			float x = samples[i * channels], a = x < 0.0f ? -x : x;
+
+			if (a > peak)
+				peak = a;
+			if (i >= frames - 64 && a > tail)
+				tail = a;
+		}
+		tap_rec_peak[tap_rec_n] = peak;
+		tap_rec_tail[tap_rec_n] = tail;
+		tap_rec_n++;
 	}
 	tap_count++;
 }
@@ -426,8 +446,9 @@ static void clear_peaks(void)
  */
 static void test_tap(void)
 {
-	char line[96];
+	char line[128];
 	u32 n;
+	s32 set;
 
 	tap_count = tap_gaps = tap_bad = 0;
 	tap_channels = 2;
@@ -449,6 +470,35 @@ static void test_tap(void)
 	snprintf(line, sizeof(line), "tap: the tone on L alone peaks at %.4f there, %.4f on R, of 0.2441",
 		 tap_peak_l, tap_peak_r);
 	check(line, tap_peak_l > 0.235f && tap_peak_l < 0.255f && tap_peak_r == 0.0f && !tap_bad);
+
+	/*
+	 * Stopped and set again at once, to the tone after 100 ms: the tone fades out over its last
+	 * block, to a quarter or less in that block's last 64 frames, before the new sound starts.
+	 */
+	tap_rec_n = 0;
+	tap_rec = 1;
+	usleep(20 * 1000);
+	audioMixStopVoice(12);
+	set = audioMixSetVoice(12, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 100, tone, sizeof(tone) / 4,
+				   255, 0, NULL);
+	usleep(250 * 1000);
+	tap_rec = 0;
+	{
+		u32 i, n = tap_rec_n, gap = 0, again = 0;
+
+		for (i = 1; i < n && !gap; i++)
+			if (tap_rec_peak[i] == 0.0f && tap_rec_peak[i - 1] > 0.0f)
+				gap = i;
+		for (i = gap; gap && i < n && !again; i++)
+			if (tap_rec_peak[i] > 0.0f)
+				again = i;
+		snprintf(line, sizeof(line), "stopped and set again: the tone's last block from %.4f to %.4f, "
+			 "%u ms of silence, then the new sound",
+			 gap ? tap_rec_peak[gap - 1] : 0.0f, gap ? tap_rec_tail[gap - 1] : 0.0f,
+			 again ? (again - gap) * 16 / 3 : 0);
+		check(line, set == AUDIOMIX_OK && gap && again && tap_rec_peak[gap - 1] > 0.15f &&
+		      tap_rec_tail[gap - 1] < 0.07f);
+	}
 	audioMixStopVoice(12);
 	wait_voices(1 << 12, 500);
 

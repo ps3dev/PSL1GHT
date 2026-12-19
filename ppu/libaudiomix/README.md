@@ -97,18 +97,18 @@ repeats the module's list once more in the job.)
 
 | Call | What it does |
 |---|---|
-| `audioMixInit()` | starts libaudiomix in a MARS context of its own, on one SPU |
+| `audioMixInit()` | starts libaudiomix in a MARS context of its own, on one SPU; calls `sysSpuInitialize(6, 0)` first, so a program that wants other values calls it before |
 | `audioMixInitMars(mars)` | starts it in the caller's MARS context, beside its tasks and job queues |
 | `audioMixSetSpeakers(speakers)` | mixes for `AUDIOMIX_SPEAKERS_STEREO`, `_5_1` or `_7_1` from the next init on; 5.1 and 7.1 open an 8-channel port |
 | `audioMixEnd()` | stops everything and frees it |
-| `audioMixSetVoice(voice, format, freq, delay, data, size, vol_l, vol_r, cb)` | plays a buffer on a voice; with a callback the voice streams |
+| `audioMixSetVoice(voice, format, freq, delay, data, size, vol_l, vol_r, cb)` | plays a buffer on a voice after `delay` ms, up to a day; with a callback the voice streams |
 | `audioMixQueueBuffer(voice, data, size)` | the buffer a streaming voice plays after the current one, gapless; call it from the callback |
 | `audioMixVagInfo(vag, size, info)` | reads a VAG file in memory: its PS-ADPCM, rate and name, and the size and loop its blocks' flags give |
 | `audioMixVagInterleave(info, buf, buf_size, out)` | copies a stereo VAG interleaved in chunks larger than a block, such as a "VAGi", into `buf` interleaved by block |
 | `audioMixSetVoiceVagInfo(voice, info, delay, vol_l, vol_r)` | plays what `audioMixVagInfo()` or `audioMixVagInterleave()` found, looped where its flags say |
 | `audioMixSetVoiceVag(voice, vag, size, delay, vol_l, vol_r)` | plays a VAG file on a voice, looped where its flags say |
 | `audioMixSetVoiceLoop(voice, loop_start, loop_end)` | loops frames `loop_start` to `loop_end - 1` of a voice's buffer (`loop_end` 0: to its end); `loop_start` below 0 ends the loop, and the voice plays out the rest of its buffer |
-| `audioMixStopVoice(voice)` | fades the voice out over one block; the voice is free at once |
+| `audioMixStopVoice(voice)` | fades the voice out over one block; the voice is free at once, and a sound set on it starts once the fade is over, a block later |
 | `audioMixPauseVoice(voice, pause)` | fades the voice out and holds it, or fades it back in |
 | `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named; a new volume slides in over one block |
 | `audioMixVoicePosition(voice)` | the frame the voice has got to in the buffer it plays (a streaming voice's current one), as of the last block mixed, which is heard 11 to 16 ms later |
@@ -231,7 +231,8 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - the chime dry, then in a large room with its tail ringing on, and the tone sent to the reverb
   more and more, then in a small bright room, then with the reverb turned off;
 - the output tap: its blocks counted against the clock, silence where nothing plays, and the
-  tone on L alone measured by its peak on each side;
+  tone on L alone measured by its peak on each side, then stopped and set again at once, fading
+  out before the new sound starts;
 - with the speakers set to 7.1, then 5.1: the tone walked round the speakers, each named as it
   plays and measured on its channel alone, then turned round the listener in 4 s; the chime
   unplaced on the front pair alone, then placed behind in a large room, its tail on every
