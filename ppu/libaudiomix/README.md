@@ -82,6 +82,7 @@ repeats the module's list once more in the job.)
 | `audioMixPauseVoice(voice, pause)` | fades the voice out and holds it, or fades it back in |
 | `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named; a new volume slides in over one block |
 | `audioMixVoicePosition(voice)` | the frame the voice has got to in the buffer it plays (a streaming voice's current one), as of the last block mixed, which is heard 11 to 16 ms later |
+| `audioMixSetVoiceMarker(voice, frame, cb)` | runs `cb(voice, frame)` each time the voice passes a frame of its buffer: once, each time round a loop, in each streamed buffer; on audiomix's thread, 11 to 16 ms before the frame is heard |
 | `audioMixHold()`, `audioMixRelease()` | hold back the calls between them, then apply them in the same block: voices set in between start together, to the sample |
 | `audioMixSetGroupVolume(group, volume)` | the volume of one of 4 groups of voices, such as music, effects and speech; a voice is heard at its volume times its group's |
 | `audioMixSetVoiceGroup(voice, group)` | puts a voice in a group (all start in group 0); kept for the voices set on that number later; a playing voice slides to its volume in the new group |
@@ -180,7 +181,8 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - voices' positions against the clock, in one buffer, a loop, PS-ADPCM and streamed chunks, and
   two voices set 30 ms apart under `audioMixHold()`, which start together;
 - the chime and the tone in two groups: the chime's group fades out while the tone plays on, then
-  the tone moves into the silent group.
+  the tone moves into the silent group;
+- markers: half way through the tone, each time round its loop, and in each streamed chunk.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
 under loads from no voice to 16 voices at 144 kHz.

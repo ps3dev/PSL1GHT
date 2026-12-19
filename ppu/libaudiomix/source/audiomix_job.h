@@ -242,6 +242,48 @@ static inline uint32_t mix_pass_end(const struct mix_voice_state *vs)
 	return (vs->flags & MIX_VS_LOOP) ? vs->loop_end : vs->end;
 }
 
+/* the frame of its current buffer, which starts at start, that the voice is at */
+static inline uint32_t mix_frame_of(const struct mix_voice_state *vs, uint32_t start)
+{
+	if (vs->format & MIX_FMT_ADPCM)
+		return (vs->pos - start) / MIX_ADPCM_BLOCK_BYTES * MIX_ADPCM_BLOCK_FRAMES + vs->sub;
+	return (vs->pos - start) / MIX_FRAME_BYTES(vs->format);
+}
+
+/*
+ * Whether the block whose job starts from this state moves the voice past frame marker of a
+ * buffer: of its current one, which starts at start, or, where it goes on into its next one, of
+ * that. The block moves it on as many frames as the job does, from where it is: up to the end of
+ * its frames, then round its loop, as often as it goes round, or on into its next buffer.
+ */
+static inline int mix_passes(const struct mix_voice_state *vs, uint32_t start, uint32_t marker)
+{
+	uint32_t fmt = vs->format, k, p0, pe, r, ls, n;
+
+	if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED)) != MIX_VS_ON || vs->delay >= MIX_BLOCK_SAMPLES)
+		return 0;
+
+	k = (vs->frac + vs->step * (MIX_BLOCK_SAMPLES - vs->delay)) >> MIX_FRAC_BITS;
+	p0 = mix_frame_of(vs, start);
+	pe = p0 + mix_frames(fmt, vs->pos, vs->sub, mix_pass_end(vs));
+	if (p0 + k <= pe)
+		return marker >= p0 && marker < p0 + k;
+	if (marker >= p0 && marker < pe)
+		return 1;
+
+	r = p0 + k - pe;		/* the frames it moves on past pe */
+	if (vs->flags & MIX_VS_LOOP) {
+		/* the first r frames of the loop, or all of it where it goes round once or more */
+		ls = mix_frames(fmt, start, 0, vs->loop_start);
+		return marker >= ls && marker < pe && marker - ls < r;
+	}
+	if (vs->next_start) {
+		n = mix_frames(fmt, vs->next_start, 0, vs->next_end);
+		return marker < r && marker < n;
+	}
+	return 0;
+}
+
 /*
  * The inputs of the mix job of the next block: the state at state_ea, then for each playing
  * voice the frames it needs (mix_need) from its current buffer and, past its end, its next one,

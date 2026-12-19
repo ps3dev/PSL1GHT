@@ -74,6 +74,9 @@ struct mars_context;
 
 typedef void (*audioMixCallback)(s32 voice);
 
+/* what runs when a voice passes its marker: the voice, and the frame its marker is at */
+typedef void (*audioMixMarkerCallback)(s32 voice, s32 frame);
+
 /*
  * The time the SPU spends on the mix jobs: each job's own, from its start to its output, without
  * the DMA of its inputs before it. A block of the audio port lasts 5333 us.
@@ -196,6 +199,15 @@ s32 audioMixVoiceStatus(s32 voice);
  * later. AUDIOMIX_ERROR_INVALID for a voice that is not playing or paused.
  */
 s32 audioMixVoicePosition(s32 voice);
+
+/*
+ * Runs cb each time the voice passes frame of the buffer it plays: once for one buffer, each
+ * time round for a frame in its loop, in each buffer for a streaming voice. One marker a voice;
+ * a new one replaces it, a frame below 0 or no cb removes it, and audioMixSetVoice() clears it.
+ * cb runs on audiomix's thread once the block that passes the frame is mixed, 11 to 16 ms before
+ * it is heard, and may call audiomix. AUDIOMIX_ERROR_INVALID for a voice not playing or paused.
+ */
+s32 audioMixSetVoiceMarker(s32 voice, s32 frame, audioMixMarkerCallback cb);
 
 /*
  * Holds back what the calls ask for until audioMixRelease(), so that it all takes effect in the

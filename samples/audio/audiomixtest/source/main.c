@@ -4,10 +4,10 @@
  * master volume; a voice paused, resumed and stopped; eight chimes at once, too loud, first
  * through the limiter and then clipped without it; the tone from PS-ADPCM, then from a VAG file
  * that loops it by its flags; voices' positions against the clock, two voices started together
- * under audioMixHold(), and a group faded out with its voices. Last it times the mix jobs on the
- * SPU under loads from none to 16 voices at 144 kHz. The sounds are made here: a chime of three
- * notes in stereo, and a sine tone of a whole number of periods, so that it loops smoothly, which
- * is also encoded to PS-ADPCM.
+ * under audioMixHold(), a group faded out with its voices, and marker callbacks. Last it times
+ * the mix jobs on the SPU under loads from none to 16 voices at 144 kHz. The sounds are made
+ * here: a chime of three notes in stereo, and a sine tone of a whole number of periods, so that
+ * it loops smoothly, which is also encoded to PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -281,6 +281,79 @@ static void test_hold(void)
 	audioMixStopVoice(6);
 	audioMixStopVoice(7);
 	wait_voices((1 << 6) | (1 << 7), 500);
+}
+
+/* marker callbacks: how often they ran, when, and the frame they gave */
+static volatile u32 marks;
+static volatile u64 mark_at[8];
+static volatile s32 mark_frame;
+
+static void mark_cb(s32 voice, s32 frame)
+{
+	if (marks < 8)
+		mark_at[marks] = sysGetSystemTime();
+	mark_frame = frame;
+	marks++;
+}
+
+/*
+ * Markers: at frame 12000 of the 1 s tone, half way, once; in its loop, each time round, 1 s
+ * apart; at frame 1000 of each chunk of the streamed chime, which all but its last 256-frame
+ * chunk reach.
+ */
+static void test_markers(void)
+{
+	char line[96];
+	u64 t0;
+	s32 ms, i, ok;
+
+	check("no marker on a voice not playing", audioMixSetVoiceMarker(6, 100, mark_cb) ==
+	      AUDIOMIX_ERROR_INVALID);
+
+	marks = 0;
+	t0 = sysGetSystemTime();
+	audioMixSetVoice(6, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	audioMixSetVoiceMarker(6, TONE_FREQ / 2, mark_cb);
+	wait_voices(1 << 6, 1500);
+	ms = marks ? (s32)((mark_at[0] - t0) / 1000) : -1;
+	snprintf(line, sizeof(line), "a marker half way: %u time, at %d ms, frame %d", marks, ms,
+		 mark_frame);
+	check(line, marks == 1 && ms >= 480 && ms <= 520 && mark_frame == TONE_FREQ / 2);
+
+	marks = 0;
+	audioMixSetVoice(6, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	audioMixSetVoiceLoop(6, 0, 0);
+	audioMixSetVoiceMarker(6, TONE_FREQ / 2, mark_cb);
+	usleep(2700 * 1000);
+	audioMixStopVoice(6);
+	wait_voices(1 << 6, 500);
+	ok = marks == 3;
+	for (i = 1; i < 3 && ok; i++) {
+		ms = (s32)((mark_at[i] - mark_at[i - 1]) / 1000);
+		ok = ms >= 980 && ms <= 1020;
+	}
+	snprintf(line, sizeof(line), "a marker in a loop, each time round: %u times in 2.7 s", marks);
+	check(line, ok);
+
+	marks = 0;
+	stream_pos = CHUNK_BYTES;
+	stream_chunks = 1;
+	audioMixSetVoice(1, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+			 CHUNK_BYTES, 64, 64, stream_cb);
+	audioMixSetVoiceMarker(1, 1000, mark_cb);
+	wait_voices(1 << 1, 2000);
+	snprintf(line, sizeof(line), "a marker in each streamed chunk: %u of %u chunks", marks,
+		 stream_chunks);
+	check(line, marks == CHIME_BYTES / CHUNK_BYTES && stream_chunks == CHIME_BYTES / CHUNK_BYTES + 1);
+
+	marks = 0;
+	audioMixSetVoice(6, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	audioMixSetVoiceMarker(6, 100, mark_cb);
+	audioMixSetVoiceMarker(6, -1, NULL);
+	usleep(300 * 1000);
+	audioMixStopVoice(6);
+	wait_voices(1 << 6, 500);
+	check("a marker removed does not run", marks == 0);
 }
 
 /*
@@ -571,6 +644,7 @@ int main(int argc, char *argv[])
 	test_position();
 	test_hold();
 	test_groups();
+	test_markers();
 	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());

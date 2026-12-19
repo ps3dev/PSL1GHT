@@ -78,6 +78,9 @@ struct voice_host {
 	u32 cur_start;				/* in the state */
 	u32 next_start;				/* of the buffer queued after it in the state */
 	u32 shadow_start;			/* cur_start as of shadow[] */
+
+	s32 marker;					/* the frame its marker callback runs at, -1: none */
+	audioMixMarkerCallback marker_cb;
 };
 
 static struct mix_state state __attribute__((aligned(128)));
@@ -109,6 +112,9 @@ static u32 in_flight;
 static u32 next_slot;
 static volatile u32 underruns;
 static u32 held;				/* audioMixHold() calls not released: requests wait */
+static u32 markers_passed;		/* voices whose marker the last job passed: their callbacks run */
+static s32 marker_frame[MIX_VOICES];
+static audioMixMarkerCallback marker_cb[MIX_VOICES];
 
 /* the mix jobs' own times, in decrementer ticks: under snd_lock */
 static u32 stat_jobs;
@@ -232,6 +238,17 @@ static void run_callbacks(void)
 	}
 }
 
+/* the callbacks of the markers the last block passed: audiomix's thread, no lock */
+static void run_markers(void)
+{
+	u32 passed = markers_passed, v;
+
+	markers_passed = 0;
+	for (v = 0; passed; v++, passed >>= 1)
+		if (passed & 1)
+			marker_cb[v]((s32)v, marker_frame[v]);
+}
+
 /* the mix job for one block of the port: audiomix's thread, snd_lock held */
 static void build_job(u32 slot)
 {
@@ -271,10 +288,23 @@ static void finish_job(void)
 	in_flight = 0;
 
 	lock();
-	/* a voice that went on to its next buffer in the block plays that one now */
-	for (v = 0; v < MIX_VOICES; v++)
+	/*
+	 * The markers the block passed, from the state its job started from, shadow[]: their
+	 * callbacks run after, without the lock. Then a voice that went on to its next buffer in the
+	 * block plays that one now.
+	 */
+	for (v = 0; v < MIX_VOICES; v++) {
+		struct voice_host *h = &host[v];
+
+		if (h->marker >= 0 && h->marker_cb &&
+		    mix_passes(&shadow[v], h->shadow_start, (u32)h->marker)) {
+			markers_passed |= 1u << v;
+			marker_frame[v] = h->marker;
+			marker_cb[v] = h->marker_cb;
+		}
 		if (state.voice[v].flags & MIX_VS_SWAPPED)
-			host[v].cur_start = host[v].next_start;
+			h->cur_start = h->next_start;
+	}
 
 	stat_jobs++;
 	stat_last = state.global.ticks;
@@ -290,6 +320,7 @@ static void mix_block(u32 slot)
 	u32 v;
 
 	finish_job();
+	run_markers();
 
 	lock();
 	if (!held)
@@ -410,7 +441,10 @@ s32 audioMixInitMars(struct mars_context *ctx)
 	memset(&state, 0, sizeof(state));
 	memset(shadow, 0, sizeof(shadow));
 	memset(host, 0, sizeof(host));
+	for (i = 0; i < MIX_VOICES; i++)
+		host[i].marker = -1;
 	held = 0;
+	markers_passed = 0;
 	master = 1.0f;
 	limiter = 1;
 	linear = 0;
@@ -612,6 +646,7 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	set->vol_r = set->tgt_r = volume(volume_r);
 	set->group = set->group_from = host[voice].group;
 	host[voice].set_cb = cb;
+	host[voice].marker = -1;
 	host[voice].buf_start = set->pos;
 	host[voice].buf_end = set->end;
 
@@ -739,6 +774,27 @@ s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end)
 			h->loop_end = end;
 			h->req |= REQ_LOOP;
 		}
+	}
+	unlock();
+	return ret;
+}
+
+s32 audioMixSetVoiceMarker(s32 voice, s32 frame, audioMixMarkerCallback cb)
+{
+	s32 ret = AUDIOMIX_OK;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	if (!voice_active(voice)) {
+		ret = AUDIOMIX_ERROR_INVALID;
+	} else if (frame < 0 || !cb) {
+		host[voice].marker = -1;
+		host[voice].marker_cb = NULL;
+	} else {
+		host[voice].marker = frame;
+		host[voice].marker_cb = cb;
 	}
 	unlock();
 	return ret;
