@@ -403,11 +403,15 @@ INLINE vec_float4 pair_of(float l, float r)
 }
 
 static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, const uint8_t *in,
-		      vec_float4 *f, vec_float4 *t, vec_float4 *out, uint32_t cubic)
+		      vec_float4 *f, vec_float4 *t, vec_float4 *out, uint32_t cubic,
+		      const struct mix_groups *groups)
 {
 	uint32_t n0 = seg[0].frames, n1 = seg[1].frames, avail = n0;
 	uint32_t fade = vs->flags & (MIX_VS_STOPPING | MIX_VS_PAUSING);
 	float tgt_l = fade ? 0.0f : vs->tgt_l, tgt_r = fade ? 0.0f : vs->tgt_r;
+	/* its group's volume, from that of the group it was in to that of the one it is in */
+	float g0 = groups->vol[vs->group_from & (MIX_GROUPS - 1)];
+	float g1 = groups->tgt[vs->group & (MIX_GROUPS - 1)];
 	uint32_t d, end;
 
 	if (vs->delay >= MIX_BLOCK_SAMPLES) {
@@ -421,8 +425,8 @@ static void mix_voice(struct mix_voice_state *vs, const struct mix_seg *seg, con
 
 	if (n0) {
 		float *pad;
-		vec_float4 vol = pair_of(vs->vol_l, vs->vol_r);
-		vec_float4 dvol = spu_sub(pair_of(tgt_l, tgt_r), vol);
+		vec_float4 vol = pair_of(vs->vol_l * g0, vs->vol_r * g0);
+		vec_float4 dvol = spu_sub(pair_of(tgt_l * g1, tgt_r * g1), vol);
 		uint32_t k = end >> MIX_FRAC_BITS;
 
 		/*
@@ -494,6 +498,7 @@ done:
 	/* the next block starts where this one's volume got to; a fade ends the voice or pauses it */
 	vs->vol_l = tgt_l;
 	vs->vol_r = tgt_r;
+	vs->group_from = vs->group;
 	if (vs->flags & MIX_VS_STOPPING)
 		vs->flags = (vs->flags & ~(MIX_VS_ON | MIX_VS_STOPPING)) | MIX_VS_ENDED;
 	if (vs->flags & MIX_VS_PAUSING)
@@ -599,8 +604,12 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 			continue;
 
 		mix_voice(vs, params->seg[v], env->in, f, t, out,
-			  !(state->global.flags & MIX_G_LINEAR));
+			  !(state->global.flags & MIX_G_LINEAR), &state->groups);
 	}
+
+	/* the next block starts where the groups' volumes got to */
+	for (m = 0; m < MIX_GROUPS; m++)
+		state->groups.vol[m] = state->groups.tgt[m];
 
 	finish(out, &state->global);
 

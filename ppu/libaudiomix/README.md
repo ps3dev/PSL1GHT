@@ -35,9 +35,11 @@ For every format, the job mixes into its 2 KB output, which it puts straight int
 slot, and puts the state back, advanced by one block.
 
 Volumes slide linearly over a block, from where the block before left them, so a change of
-volume does not click. Stopping and pausing a voice fade it out over its last block, and
-resuming fades it back in. After the voices, the job applies the master volume, which slides
-the same way, and limits the mix:
+volume does not click. A voice belongs to one of 4 groups, each with a volume of its own: its
+slide goes from its volume times its group's at the block's start to its target times its
+group's target, so a change of group volume, or a move to another group, slides too. Stopping
+and pausing a voice fade it out over its last block, and resuming fades it back in. After the
+voices, the job applies the master volume, which slides the same way, and limits the mix:
 
 - The **limiter** takes a gain from the block's peak. Where the peak needs a lower gain, the
   gain drops within the first quarter of the block; otherwise it recovers a tenth of the way
@@ -81,6 +83,8 @@ repeats the module's list once more in the job.)
 | `audioMixSetVoiceVolume`, `audioMixSetVoiceFreq`, `audioMixVoiceStatus` | as named; a new volume slides in over one block |
 | `audioMixVoicePosition(voice)` | the frame the voice has got to in the buffer it plays (a streaming voice's current one), as of the last block mixed, which is heard 11 to 16 ms later |
 | `audioMixHold()`, `audioMixRelease()` | hold back the calls between them, then apply them in the same block: voices set in between start together, to the sample |
+| `audioMixSetGroupVolume(group, volume)` | the volume of one of 4 groups of voices, such as music, effects and speech; a voice is heard at its volume times its group's |
+| `audioMixSetVoiceGroup(voice, group)` | puts a voice in a group (all start in group 0); kept for the voices set on that number later; a playing voice slides to its volume in the new group |
 | `audioMixSetMasterVolume(volume)` | the volume of the whole mix, 0 to 255 |
 | `audioMixSetLimiter(on)` | the limiter on (from the start) or off, when the mix is clamped |
 | `audioMixSetInterpolation(mode)` | `AUDIOMIX_INTERP_CUBIC` (from the start) or `AUDIOMIX_INTERP_LINEAR`, for every voice |
@@ -174,7 +178,9 @@ other samples. It makes its own sounds, a stereo chime of three notes and a 440 
 - the tone again, encoded to PS-ADPCM by the sample, with the data and the loops audiomix refuses
   for it, then from a VAG file whose flags loop it;
 - voices' positions against the clock, in one buffer, a loop, PS-ADPCM and streamed chunks, and
-  two voices set 30 ms apart under `audioMixHold()`, which start together.
+  two voices set 30 ms apart under `audioMixHold()`, which start together;
+- the chime and the tone in two groups: the chime's group fades out while the tone plays on, then
+  the tone moves into the silent group.
 
 It prints ok or FAIL for each check, and how many blocks underran. Last it times the mix job
 under loads from no voice to 16 voices at 144 kHz.

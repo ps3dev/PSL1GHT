@@ -2,12 +2,12 @@
  * Plays through what audiomix does: one buffer on a voice, the same sound streamed in chunks
  * through a voice's callback, and a resampled mono tone beside it; a looped tone, faded by the
  * master volume; a voice paused, resumed and stopped; eight chimes at once, too loud, first
- * through the limiter and then clipped without it; the tone from PS-ADPCM, then from a VAG
- * file that loops it by its flags; voices' positions against the clock, and two voices started
- * together under audioMixHold(). Last it times the mix jobs on the SPU under loads from none to
- * 16 voices at 144 kHz. The sounds are made here: a chime of three notes in stereo, and a sine
- * tone of a whole number of periods, so that it loops smoothly, which is also encoded to
- * PS-ADPCM.
+ * through the limiter and then clipped without it; the tone from PS-ADPCM, then from a VAG file
+ * that loops it by its flags; voices' positions against the clock, two voices started together
+ * under audioMixHold(), and a group faded out with its voices. Last it times the mix jobs on the
+ * SPU under loads from none to 16 voices at 144 kHz. The sounds are made here: a chime of three
+ * notes in stereo, and a sine tone of a whole number of periods, so that it loops smoothly, which
+ * is also encoded to PS-ADPCM.
  */
 
 #include <stdio.h>
@@ -283,6 +283,48 @@ static void test_hold(void)
 	wait_voices((1 << 6) | (1 << 7), 500);
 }
 
+/*
+ * Groups: the chime in group 1 and the tone in group 2. Group 1 fades out, the chime with it,
+ * while the tone plays on; then the tone moves into group 1 and fades out too. A group at 0 does
+ * not stop its voices.
+ */
+static void test_groups(void)
+{
+	s32 i;
+
+	check("a group out of range refused",
+	      audioMixSetGroupVolume(AUDIOMIX_GROUPS, 100) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoiceGroup(8, AUDIOMIX_GROUPS) == AUDIOMIX_ERROR_INVALID);
+	check("voices put in groups", audioMixSetVoiceGroup(8, 1) == AUDIOMIX_OK &&
+	      audioMixSetVoiceGroup(9, 2) == AUDIOMIX_OK);
+
+	audioMixSetVoice(8, AUDIOMIX_FMT_STEREO_16BIT, AUDIOMIX_FREQ_48000, 0, (const u8 *)chime,
+			 CHIME_BYTES, 200, 200, NULL);
+	audioMixSetVoice(9, AUDIOMIX_FMT_MONO_16BIT, TONE_FREQ, 0, tone, sizeof(tone), 64, 64, NULL);
+	audioMixSetVoiceLoop(9, 0, 0);
+	printf("  ..   the chime fades out with its group, the tone plays on\n");
+	usleep(200 * 1000);
+	for (i = 255; i >= 0; i -= 5) {
+		audioMixSetGroupVolume(1, i);
+		usleep(16 * 1000);
+	}
+	check("a voice in a group at 0 plays on, silent",
+	      audioMixVoiceStatus(8) == AUDIOMIX_VOICE_PLAYING);
+
+	printf("  ..   the tone moves into the silent group and fades out\n");
+	usleep(500 * 1000);
+	check("a playing voice moved to another group", audioMixSetVoiceGroup(9, 1) == AUDIOMIX_OK);
+	usleep(500 * 1000);
+	check("and plays on in it", audioMixVoiceStatus(9) == AUDIOMIX_VOICE_PLAYING);
+
+	audioMixStopVoice(8);
+	audioMixStopVoice(9);
+	wait_voices((1 << 8) | (1 << 9), 500);
+	audioMixSetGroupVolume(1, AUDIOMIX_VOL_MAX);
+	audioMixSetVoiceGroup(8, 0);
+	audioMixSetVoiceGroup(9, 0);
+}
+
 /* tone_adpcm as a VAG file: its header, and flags that loop it from its first block to its last */
 static void make_vag(void)
 {
@@ -528,6 +570,7 @@ int main(int argc, char *argv[])
 	test_vag();
 	test_position();
 	test_hold();
+	test_groups();
 	time_jobs();
 
 	printf("  ..   %u blocks played before they were mixed\n", audioMixUnderruns());

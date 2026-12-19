@@ -25,6 +25,7 @@
  */
 
 #define AUDIOMIX_VOICES				16
+#define AUDIOMIX_GROUPS				4		/* of voices, each with a volume: audioMixSetGroupVolume() */
 
 #define AUDIOMIX_FREQ_MIN			1
 #define AUDIOMIX_FREQ_MAX			144000
@@ -151,6 +152,20 @@ s32 audioMixVagInfo(const void *vag, s32 size, audioMixVag *info);
  */
 s32 audioMixSetVoiceVag(s32 voice, const void *vag, s32 size, s32 delay, s32 volume_l,
 			s32 volume_r);
+
+/*
+ * Groups of voices, such as music, effects and speech, each with a volume of its own, from
+ * AUDIOMIX_VOL_MIN to AUDIOMIX_VOL_MAX, the start's. A voice is heard at its own volume times its
+ * group's. A new group volume slides in over one block, as a voice's does.
+ */
+s32 audioMixSetGroupVolume(s32 group, s32 volume);
+
+/*
+ * Puts a voice in a group, 0 to AUDIOMIX_GROUPS - 1; every voice is in group 0 from the start. The
+ * group belongs to the voice's number: the voices audioMixSetVoice() sets on it later are in it
+ * too. A playing voice slides over one block to its volume in the new group.
+ */
+s32 audioMixSetVoiceGroup(s32 voice, s32 group);
 
 /* the volume of the whole mix, from AUDIOMIX_VOL_MIN to AUDIOMIX_VOL_MAX, the start's */
 s32 audioMixSetMasterVolume(s32 volume);

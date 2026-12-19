@@ -85,7 +85,8 @@ struct mix_voice_state {
 	uint32_t sub;			/* MIX_FMT_ADPCM: the frame of the block at pos, 0 to 27 */
 	int32_t hist1;			/* MIX_FMT_ADPCM: the decoder's last sample before the voice's place */
 	int32_t hist2;			/* and the one before it */
-	uint32_t pad;
+	uint16_t group;			/* its group, 0 to MIX_GROUPS - 1, whose volume it slides to */
+	uint16_t group_from;	/* its group at the start of the block, whose volume it slides from */
 } __attribute__((aligned(16)));
 
 /* mix_global.flags */
@@ -111,10 +112,23 @@ struct mix_global {
 #define MIX_LIMIT_RELEASE		0.1f
 #define MIX_LIMIT_KNEE			0.9f
 
+/*
+ * Groups of voices with a volume each, such as music, effects and speech: a voice's volume is its
+ * own times its group's. A group's volume slides over a block from vol to tgt, as the master
+ * volume does; a voice moved to another group slides from its volume in the one to the other.
+ */
+#define MIX_GROUPS				4
+
+struct mix_groups {
+	float vol[MIX_GROUPS];	/* at the start of the block, 0 to 1 */
+	float tgt[MIX_GROUPS];	/* the volume the block slides to */
+} __attribute__((aligned(16)));
+
 /* the state of all voices: the job's first input, which it puts back */
 struct mix_state {
 	struct mix_voice_state voice[MIX_VOICES];
 	struct mix_global global;
+	struct mix_groups groups;
 } __attribute__((aligned(16)));
 
 #define MIX_STATE_BYTES			(sizeof(struct mix_state))

@@ -33,6 +33,10 @@
 #include <audiomix/audiomix.h>
 #include "audiomix_job.h"
 
+#if AUDIOMIX_VOICES != MIX_VOICES || AUDIOMIX_GROUPS != MIX_GROUPS
+#error "audiomix.h and audiomix_job.h count the voices or the groups differently"
+#endif
+
 /* the mix job's ELF, which the Makefile makes into audiomix_job.c */
 extern const unsigned char audiomix_job_elf[];
 extern const unsigned int audiomix_job_elf_size;
@@ -51,6 +55,7 @@ extern const unsigned int audiomix_job_elf_size;
 #define REQ_VOLUME			0x10
 #define REQ_FREQ			0x20
 #define REQ_LOOP			0x40
+#define REQ_GROUP			0x80
 
 struct voice_host {
 	u32 req;					/* REQ_* */
@@ -64,6 +69,7 @@ struct voice_host {
 	u32 step;					/* REQ_FREQ */
 	u32 loop_start;				/* REQ_LOOP: loop_end 0 ends the loop */
 	u32 loop_end;
+	u32 group;					/* the voice's group, kept from one audioMixSetVoice() to the next */
 	u32 buf_start;				/* the buffer of audioMixSetVoice(), for its loop */
 	u32 buf_end;
 	audioMixCallback cb;		/* of the voice as it plays: audiomix's thread only */
@@ -78,6 +84,7 @@ static struct mix_state state __attribute__((aligned(128)));
 static struct mix_voice_state shadow[MIX_VOICES];
 static struct voice_host host[MIX_VOICES];
 static float master;			/* the master volume of the calls */
+static float group_vol[MIX_GROUPS];	/* the groups' volumes of the calls */
 static u32 limiter;
 static u32 linear;				/* AUDIOMIX_INTERP_LINEAR */
 static struct mix_job job;
@@ -194,6 +201,10 @@ static void apply_requests(void)
 		if (req & REQ_FREQ)
 			vs->step = h->step;
 
+		/* the job slides it from its volume in the group it was in to that in this one */
+		if (req & REQ_GROUP)
+			vs->group = h->group;
+
 		if ((req & REQ_LOOP) && (vs->flags & MIX_VS_ON) && !(vs->flags & MIX_VS_DOUBLEBUFFER)) {
 			/* a voice already past the loop's end plays on to its end */
 			if (h->loop_end && vs->pos < h->loop_end) {
@@ -228,6 +239,7 @@ static void build_job(u32 slot)
 	struct mix_params params;
 
 	state.global.master_tgt = master;
+	memcpy(state.groups.tgt, group_vol, sizeof(group_vol));
 	state.global.flags = (limiter ? MIX_G_LIMIT : 0) | (linear ? MIX_G_LINEAR : 0);
 
 	mix_plan(&state, ea32(&state), &in, &params);
@@ -387,6 +399,7 @@ s32 audioMixInitMars(struct mars_context *ctx)
 	struct mars_jq_params params = { 0, 1, 255, 1, MARS_JQ_FLAG_NONE, 0 };
 	sys_mutex_attr_t attr;
 	int ret;
+	u32 i;
 
 	if (inited)
 		return AUDIOMIX_OK;
@@ -403,6 +416,8 @@ s32 audioMixInitMars(struct mars_context *ctx)
 	linear = 0;
 	state.global.master = state.global.master_tgt = master;
 	state.global.gain = 1.0f;
+	for (i = 0; i < MIX_GROUPS; i++)
+		group_vol[i] = state.groups.vol[i] = state.groups.tgt[i] = 1.0f;
 	in_flight = 0;
 	underruns = 0;
 	stat_jobs = stat_last = stat_max = 0;
@@ -595,6 +610,7 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	set->delay = (u32)delay * (MIX_RATE / 1000);
 	set->vol_l = set->tgt_l = volume(volume_l);
 	set->vol_r = set->tgt_r = volume(volume_r);
+	set->group = set->group_from = host[voice].group;
 	host[voice].set_cb = cb;
 	host[voice].buf_start = set->pos;
 	host[voice].buf_end = set->end;
@@ -726,6 +742,35 @@ s32 audioMixSetVoiceLoop(s32 voice, s32 loop_start, s32 loop_end)
 	}
 	unlock();
 	return ret;
+}
+
+s32 audioMixSetGroupVolume(s32 group, s32 vol)
+{
+	if (!inited || group < 0 || group >= AUDIOMIX_GROUPS)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	group_vol[group] = volume(vol);
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetVoiceGroup(s32 voice, s32 group)
+{
+	struct voice_host *h;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES || group < 0 || group >= AUDIOMIX_GROUPS)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	h = &host[voice];
+	h->group = (u32)group;
+	if (h->req & REQ_SET)
+		h->set.group = h->set.group_from = (u16)group;	/* not started: it starts in it */
+	else if (voice_active(voice))
+		h->req |= REQ_GROUP;
+	unlock();
+	return AUDIOMIX_OK;
 }
 
 s32 audioMixSetMasterVolume(s32 vol)
