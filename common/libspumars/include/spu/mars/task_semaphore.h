@@ -32,7 +32,7 @@ extern "C" {
  * \n	MARS_ERROR_LIMIT	- maximum number of tasks already waiting
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_semaphore_acquire(uint64_t semaphore_ea);
+int marsTaskSemaphoreAcquire(uint64_t semaphore_ea);
 
 /**
  * \ingroup group_mars_task_semaphore
@@ -49,7 +49,7 @@ int mars_task_semaphore_acquire(uint64_t semaphore_ea);
  * \n	MARS_ERROR_NULL		- ea is 0
  * \n	MARS_ERROR_ALIGN	- ea not aligned properly
  */
-int mars_task_semaphore_release(uint64_t semaphore_ea);
+int marsTaskSemaphoreRelease(uint64_t semaphore_ea);
 
 #ifdef __cplusplus
 	}

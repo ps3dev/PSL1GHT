@@ -3,8 +3,7 @@
 
 #include <ppu-types.h>
 #include <mars/workload_types.h>
-
-struct mars_context;
+#include <mars/context.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,8 +15,8 @@ extern "C" {
  *
  * \note Query type \ref MARS_WORKLOAD_QUERY_IS_MODULE_CACHED and
  * \ref MARS_WORKLOAD_QUERY_IS_CONTEXT_CACHED are only valid queries for the
- * MPU-side call to \ref mars_module_workload_query.
- * Calling \ref mars_workload_queue_query with these queries will always return
+ * MPU-side call to \ref marsModuleWorkloadQuery.
+ * Calling \ref marsWorkloadQueueQuery with these queries will always return
  * 0.
  *
  * \param[in] mars		- address of pointer to MARS context
@@ -26,9 +25,9 @@ extern "C" {
  * \return
  *	int			- non-zero if query satisfied
  */
-int mars_workload_queue_query(struct mars_context *mars,
-			      uint16_t id,
-			      int query);
+int marsWorkloadQueueQuery(marsContext *mars,
+			   uint16_t id,
+			   int query);
 
 /**
  * \ingroup group_mars_workload_queue
@@ -37,13 +36,13 @@ int mars_workload_queue_query(struct mars_context *mars,
  * This function will begin the process to add a workload to the workload queue.
  * This only initiates the add operation.
  * This function must be completed with a matching call to
- * \ref mars_workload_queue_add_end to guarantee the completion of the add
+ * \ref marsWorkloadQueueAddEnd to guarantee the completion of the add
  * operation.
  *
  * If workload_ea is not NULL, the ea of the workload will be returned.
  *
  * The workload adding process is not completed until the matching call to
- * \ref mars_workload_queue_add_end is made.
+ * \ref marsWorkloadQueueAddEnd is made.
  * The user should make any necessary updates to the returned workload context
  * in between this begin call and the end call.
  *
@@ -58,20 +57,20 @@ int mars_workload_queue_query(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or module specified
  * \n	MARS_ERROR_LIMIT	- workload queue is full
  */
-int mars_workload_queue_add_begin(struct mars_context *mars,
-				  uint16_t *id,
-				  uint64_t *workload_ea,
-				  const void *module_elf,
-				  const char *module_name);
+int marsWorkloadQueueAddBegin(marsContext *mars,
+			      uint16_t *id,
+			      uint64_t *workload_ea,
+			      const void *module_elf,
+			      const char *module_name);
 
 /**
  * \ingroup group_mars_workload_queue
  * \brief <b>[host]</b> Ends adding of specified workload.
  *
  * This function will complete a add operation previously initiated with
- * \ref mars_workload_queue_add_begin.
+ * \ref marsWorkloadQueueAddBegin.
  * This function must be called in pair for each call to
- * \ref mars_workload_queue_add_begin to guarantee the completion of the
+ * \ref marsWorkloadQueueAddBegin to guarantee the completion of the
  * initiated add operation.
  *
  * \param[in] mars		- address of pointer to MARS context
@@ -83,9 +82,9 @@ int mars_workload_queue_add_begin(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or workload id specified
  * \n	MARS_ERROR_STATE	- workload adding not started
  */
-int mars_workload_queue_add_end(struct mars_context *mars,
-				uint16_t id,
-				int cancel);
+int marsWorkloadQueueAddEnd(marsContext *mars,
+			    uint16_t id,
+			    int cancel);
 
 /**
  * \ingroup group_mars_workload_queue
@@ -95,13 +94,13 @@ int mars_workload_queue_add_end(struct mars_context *mars,
  * queue.
  * This only initiates the remove operation.
  * This function must be completed with a matching call to
- * \ref mars_workload_queue_remove_end to guarantee the completion of the remove
+ * \ref marsWorkloadQueueRemoveEnd to guarantee the completion of the remove
  * operation.
  *
  * If workload_ea is not NULL, the ea of the workload will be returned.
  *
  * The workload removing process is not completed until the matching call to
- * \ref mars_workload_queue_remove_end is made.
+ * \ref marsWorkloadQueueRemoveEnd is made.
  * The user should make any necessary updates to the returned workload context
  * in between this begin call and the end call.
  *
@@ -114,18 +113,18 @@ int mars_workload_queue_add_end(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context specified
  * \n	MARS_ERROR_STATE	- specified workload not added or finished
  */
-int mars_workload_queue_remove_begin(struct mars_context *mars,
-				     uint16_t id,
-				     uint64_t *workload_ea);
+int marsWorkloadQueueRemoveBegin(marsContext *mars,
+				 uint16_t id,
+				 uint64_t *workload_ea);
 
 /**
  * \ingroup group_mars_workload_queue
  * \brief <b>[host]</b> Ends removing of specified workload.
  *
  * This function will complete a remove operation previously initiated with
- * \ref mars_workload_queue_remove_begin.
+ * \ref marsWorkloadQueueRemoveBegin.
  * This function must be called in pair for each call to
- * \ref mars_workload_queue_remove_begin to guarantee the completion of the
+ * \ref marsWorkloadQueueRemoveBegin to guarantee the completion of the
  * initiated remove operation.
  *
  * \param[in] mars		- address of pointer to MARS context
@@ -136,9 +135,9 @@ int mars_workload_queue_remove_begin(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or workload id specified
  * \n	MARS_ERROR_STATE	- workload removing not started
  */
-int mars_workload_queue_remove_end(struct mars_context *mars,
-				   uint16_t id,
-				   int cancel);
+int marsWorkloadQueueRemoveEnd(marsContext *mars,
+			       uint16_t id,
+			       int cancel);
 
 /**
  * \ingroup group_mars_workload_queue
@@ -147,13 +146,13 @@ int mars_workload_queue_remove_end(struct mars_context *mars,
  * This function will begin scheduling the workload specified.
  * This only initiates the scheduling of the workload.
  * This function must be completed with a matching call to
- * \ref mars_workload_queue_schedule_end to guarantee the completion of the
+ * \ref marsWorkloadQueueScheduleEnd to guarantee the completion of the
  * scheduling.
  *
  * If workload_ea is not NULL, the ea of the workload will be returned.
  *
  * The workload scheduling process is not completed until the matching call to
- * \ref mars_workload_queue_schedule_end is made.
+ * \ref marsWorkloadQueueScheduleEnd is made.
  * The user should make any necessary updates to the returned workload context
  * in between this begin call and the end call.
  *
@@ -167,18 +166,18 @@ int mars_workload_queue_remove_end(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or workload id specified
  * \n	MARS_ERROR_STATE	- specified workload not added or finished
  */
-int mars_workload_queue_schedule_begin(struct mars_context *mars,
-				       uint16_t id, uint8_t priority,
-				       uint64_t *workload_ea);
+int marsWorkloadQueueScheduleBegin(marsContext *mars,
+				   uint16_t id, uint8_t priority,
+				   uint64_t *workload_ea);
 
 /**
  * \ingroup group_mars_workload_queue
  * \brief <b>[host]</b> Ends scheduling of specified workload.
  *
  * This function will complete a schedule operation previously initiated with
- * \ref mars_workload_queue_schedule_begin.
+ * \ref marsWorkloadQueueScheduleBegin.
  * This function must be called in pair for each call to
- * \ref mars_workload_queue_schedule_begin to guarantee the completion of the
+ * \ref marsWorkloadQueueScheduleBegin to guarantee the completion of the
  * initiated schedule operation.
  *
  * \param[in] mars		- address of pointer to MARS context
@@ -190,9 +189,9 @@ int mars_workload_queue_schedule_begin(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or workload id specified
  * \n	MARS_ERROR_STATE	- workload scheduling not started
  */
-int mars_workload_queue_schedule_end(struct mars_context *mars,
-				     uint16_t id,
-				     int cancel);
+int marsWorkloadQueueScheduleEnd(marsContext *mars,
+				 uint16_t id,
+				 int cancel);
 
 /**
  * \ingroup group_mars_workload_queue
@@ -201,13 +200,13 @@ int mars_workload_queue_schedule_end(struct mars_context *mars,
  * This function will begin unscheduling the workload specified.
  * This only initiates the unscheduling of the workload.
  * This function must be completed with a matching call to
- * \ref mars_workload_queue_unschedule_end to guarantee the completion of the
+ * \ref marsWorkloadQueueUnscheduleEnd to guarantee the completion of the
  * unscheduling.
  *
  * If workload_ea is not NULL, the ea of the workload will be returned.
  *
  * The workload unscheduling process is not completed until the matching call to
- * \ref mars_workload_queue_unschedule_end is made.
+ * \ref marsWorkloadQueueUnscheduleEnd is made.
  * The user should make any necessary updates to the returned workload context
  * in between this begin call and the end call.
  *
@@ -237,18 +236,18 @@ int mars_workload_queue_schedule_end(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or workload id specified
  * \n	MARS_ERROR_STATE	- workload is not scheduled or has finished
  */
-int mars_workload_queue_unschedule_begin(struct mars_context *mars,
-					 uint16_t id,
-					 uint64_t *workload_ea);
+int marsWorkloadQueueUnscheduleBegin(marsContext *mars,
+				     uint16_t id,
+				     uint64_t *workload_ea);
 
 /**
  * \ingroup group_mars_workload_queue
  * \brief <b>[host]</b> Ends unscheduling of specified workload.
  *
  * This function will complete an unschedule operation previously initiated with
- * \ref mars_workload_queue_unschedule_begin.
+ * \ref marsWorkloadQueueUnscheduleBegin.
  * This function must be called in pair for each call to
- * \ref mars_workload_queue_unschedule_begin to guarantee the completion of the
+ * \ref marsWorkloadQueueUnscheduleBegin to guarantee the completion of the
  * initiated unschedule operation.
  *
  * \param[in] mars		- address of pointer to MARS context
@@ -259,8 +258,8 @@ int mars_workload_queue_unschedule_begin(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or workload id specified
  * \n	MARS_ERROR_STATE	- workload unscheduling not started
  */
-int mars_workload_queue_unschedule_end(struct mars_context *mars,
-				       uint16_t id);
+int marsWorkloadQueueUnscheduleEnd(marsContext *mars,
+				   uint16_t id);
 
 /**
  * \ingroup group_mars_workload_queue
@@ -279,9 +278,9 @@ int mars_workload_queue_unschedule_end(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or workload id specified
  * \n	MARS_ERROR_STATE	- invalid workload specified
  */
-int mars_workload_queue_wait(struct mars_context *mars,
-			     uint16_t id,
-			     uint64_t *workload_ea);
+int marsWorkloadQueueWait(marsContext *mars,
+			  uint16_t id,
+			  uint64_t *workload_ea);
 
 /**
  * \ingroup group_mars_workload_queue
@@ -302,9 +301,9 @@ int mars_workload_queue_wait(struct mars_context *mars,
  * \n	MARS_ERROR_STATE	- invalid workload specified
  * \n	MARS_ERROR_BUSY		- workload has not yet finished
  */
-int mars_workload_queue_try_wait(struct mars_context *mars,
-				 uint16_t id,
-				 uint64_t *workload_ea);
+int marsWorkloadQueueTryWait(marsContext *mars,
+			     uint16_t id,
+			     uint64_t *workload_ea);
 
 /**
  * \ingroup group_mars_workload_queue
@@ -320,8 +319,8 @@ int mars_workload_queue_try_wait(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- invalid mars context or workload id specified
  * \n	MARS_ERROR_STATE	- invalid workload specified
  */
-int mars_workload_queue_signal_send(struct mars_context *mars,
-				    uint16_t id);
+int marsWorkloadQueueSignalSend(marsContext *mars,
+				uint16_t id);
 
 #ifdef __cplusplus
 	}

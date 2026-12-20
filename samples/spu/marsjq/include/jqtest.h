@@ -125,7 +125,7 @@ struct jqtest_task_plan {
 	uint32_t jobs;
 	uint32_t first;
 	uint32_t group;
-	uint32_t flags;				/* for mars_task_jq_submit() */
+	uint32_t flags;				/* for marsTaskJqSubmit() */
 	/* written by the task */
 	int32_t ret;				/* the first submit that failed, but with BUSY, or 0 */
 	uint32_t submitted;

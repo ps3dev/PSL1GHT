@@ -72,14 +72,14 @@ static inline uint64_t timebase(void)
 	return tb;
 }
 
-int mars_ea_cond_spin(uint64_t watch_point_ea,
-		      int (*test_cond)(uint32_t , void *),
-		      void *test_cond_param)
+int marsEaCondSpin(uint64_t watch_point_ea,
+		   int (*test_cond)(uint32_t , void *),
+		   void *test_cond_param)
 {
 	uint64_t end = timebase() + eaCondSpinTicks;
 
 	do {
-		uint32_t val = *(volatile uint32_t *)mars_ea_to_ptr(watch_point_ea);
+		uint32_t val = *(volatile uint32_t *)marsEaToPtr(watch_point_ea);
 		int ret = (*test_cond)(val, test_cond_param);
 
 		if (ret >= 0) {
@@ -94,28 +94,28 @@ int mars_ea_cond_spin(uint64_t watch_point_ea,
 	return -1;
 }
 
-int mars_ea_cond_wait(uint64_t watch_point_ea,
-		      int (*test_cond)(uint32_t , void *),
-		      void *test_cond_param)
+int marsEaCondWait(uint64_t watch_point_ea,
+		   int (*test_cond)(uint32_t , void *),
+		   void *test_cond_param)
 {
-	int ret = mars_ea_cond_spin(watch_point_ea, test_cond, test_cond_param);
+	int ret = marsEaCondSpin(watch_point_ea, test_cond, test_cond_param);
 
 	if (ret >= 0)
 		return ret;
 
-	return mars_ea_cond_sleep(watch_point_ea, test_cond, test_cond_param);
+	return marsEaCondSleep(watch_point_ea, test_cond, test_cond_param);
 }
 
-int mars_ea_cond_sleep(uint64_t watch_point_ea,
-		       int (*test_cond)(uint32_t , void *),
-		       void *test_cond_param)
+int marsEaCondSleep(uint64_t watch_point_ea,
+		    int (*test_cond)(uint32_t , void *),
+		    void *test_cond_param)
 {
 	volatile int ret;
 	sys_cond_t cond = ea_cond(watch_point_ea);
 
 	sysMutexLock(eaCondMutex, 0);
 	do {
-		volatile uint32_t val = (volatile uint32_t)mars_ea_get_uint32(watch_point_ea);
+		volatile uint32_t val = (volatile uint32_t)marsEaGetUint32(watch_point_ea);
 
 		ret = (volatile int)(*test_cond)(val, test_cond_param);
 		if (ret >= 0)
@@ -145,9 +145,9 @@ static inline uint64_t ticks_to_usec(uint64_t ticks)
 
 /* sysCondWait's timeout counts from each wait, and a wakeup for another address in the bucket
  * starts another: so the end is kept in timebase ticks, and each wait gets what is left of it */
-int mars_ea_cond_sleep_timeout(uint64_t watch_point_ea,
-			       int (*test_cond)(uint32_t , void *),
-			       void *test_cond_param, uint64_t usec)
+int marsEaCondSleepTimeout(uint64_t watch_point_ea,
+			   int (*test_cond)(uint32_t , void *),
+			   void *test_cond_param, uint64_t usec)
 {
 	volatile int ret;
 	sys_cond_t cond = ea_cond(watch_point_ea);
@@ -156,7 +156,7 @@ int mars_ea_cond_sleep_timeout(uint64_t watch_point_ea,
 
 	sysMutexLock(eaCondMutex, 0);
 	for (;;) {
-		volatile uint32_t val = (volatile uint32_t)mars_ea_get_uint32(watch_point_ea);
+		volatile uint32_t val = (volatile uint32_t)marsEaGetUint32(watch_point_ea);
 
 		ret = (volatile int)(*test_cond)(val, test_cond_param);
 		if (ret >= 0)
@@ -176,7 +176,7 @@ int mars_ea_cond_sleep_timeout(uint64_t watch_point_ea,
 
 /* broadcast is ignored: threads watching other addresses can share the bucket, and waking only one
  * thread could wake the wrong one, so every thread in the bucket wakes and tests its value again */
-int mars_ea_cond_signal(uint64_t watch_point_ea, int broadcast)
+int marsEaCondSignal(uint64_t watch_point_ea, int broadcast)
 {
 	(void)broadcast;
 

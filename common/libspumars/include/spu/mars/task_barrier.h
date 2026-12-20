@@ -21,7 +21,7 @@ extern "C" {
  * This function notifies the barrier that the caller task has reached the
  * synchronization point. Once a task reaches the synchronization point and
  * notifies the barrier, it may handle other processing before calling the
- * required \ref mars_task_barrier_wait.
+ * required \ref marsTaskBarrierWait.
  *
  * If all tasks from the previous barrier cycle have not reached the
  * synchronization point and notified/waited on the barrier yet, the caller task
@@ -35,7 +35,7 @@ extern "C" {
  * \n	MARS_ERROR_LIMIT	- maximum number of tasks already waiting
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_barrier_notify(uint64_t barrier_ea);
+int marsTaskBarrierNotify(uint64_t barrier_ea);
 
 /**
  * \ingroup group_mars_task_barrier
@@ -44,7 +44,7 @@ int mars_task_barrier_notify(uint64_t barrier_ea);
  * This function notifies the barrier that the caller task has reached the
  * synchronization point. Once a task reaches the synchronization point and
  * notifies the barrier, it may handle other processing before calling the
- * required \ref mars_task_barrier_wait.
+ * required \ref marsTaskBarrierWait.
  *
  * If all tasks from the previous barrier cycle have not reached the
  * synchronization point and notified the barrier yet, this function will
@@ -57,7 +57,7 @@ int mars_task_barrier_notify(uint64_t barrier_ea);
  * \n	MARS_ERROR_ALIGN	- ea not properly aligned
  * \n	MARS_ERROR_BUSY		- previous waits have not completed
  */
-int mars_task_barrier_try_notify(uint64_t barrier_ea);
+int marsTaskBarrierTryNotify(uint64_t barrier_ea);
 
 /**
  * \ingroup group_mars_task_barrier
@@ -69,7 +69,7 @@ int mars_task_barrier_try_notify(uint64_t barrier_ea);
  * a <b>Task Switch Call</b> (<b>See</b> \ref sec_7_5).
  *
  * This function should be called after the caller task has previously called
- * \ref mars_task_barrier_notify. This function should be called when the task
+ * \ref marsTaskBarrierNotify. This function should be called when the task
  * that reached the synchronization point is ready to wait for others to arrive
  * at the synchronization point.
  *
@@ -86,14 +86,14 @@ int mars_task_barrier_try_notify(uint64_t barrier_ea);
  * \n	MARS_ERROR_LIMIT	- maximum number of tasks already waiting
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_barrier_wait(uint64_t barrier_ea);
+int marsTaskBarrierWait(uint64_t barrier_ea);
 
 /**
  * \ingroup group_mars_task_barrier
  * \brief <b>[MPU]</b> Waits on a task barrier.
  *
  * This function should be called after the caller task has previously called
- * \ref mars_task_barrier_notify. This function should be called when the task
+ * \ref marsTaskBarrierNotify. This function should be called when the task
  * that reached the synchronization point is ready to wait for others to arrive
  * at the synchronization point.
  *
@@ -108,7 +108,7 @@ int mars_task_barrier_wait(uint64_t barrier_ea);
  * \n	MARS_ERROR_ALIGN	- ea not properly aligned
  * \n	MARS_ERROR_BUSY		- not all notifications arrived yet
  */
-int mars_task_barrier_try_wait(uint64_t barrier_ea);
+int marsTaskBarrierTryWait(uint64_t barrier_ea);
 
 #ifdef __cplusplus
 	}

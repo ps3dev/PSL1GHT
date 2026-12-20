@@ -7,7 +7,7 @@
 #include "task_internal_types.h"
 #include "../module/task_module.h"
 
-static struct mars_task_barrier barrier;
+static marsTaskBarrier barrier;
 
 static int notify(uint64_t barrier_ea, int try)
 {
@@ -27,21 +27,21 @@ static int notify(uint64_t barrier_ea, int try)
 	if (!task->context_save_area_ea && !try)
 		return MARS_ERROR_FORMAT;
 
-	mars_mutex_lock_get(barrier_ea, (struct mars_mutex *)&barrier);
+	marsMutexLockGet(barrier_ea, (marsMutex *)&barrier);
 
 	/* previous barrier wait not complete so wait */
 	if (barrier.notified_count == barrier.total) {
 		/* only try so return busy */
 		if (try) {
-			mars_mutex_unlock_put(barrier_ea,
-					      (struct mars_mutex *)&barrier);
+			marsMutexUnlockPut(barrier_ea,
+					   (marsMutex *)&barrier);
 			return MARS_ERROR_BUSY;
 		}
 
 		/* check if barrier notify wait limit reached */
 		if (barrier.notify_wait_count == barrier.total) {
-			mars_mutex_unlock_put(barrier_ea,
-					      (struct mars_mutex *)&barrier);
+			marsMutexUnlockPut(barrier_ea,
+					   (marsMutex *)&barrier);
 			return MARS_ERROR_LIMIT;
 		}
 
@@ -50,13 +50,13 @@ static int notify(uint64_t barrier_ea, int try)
 			task->id.workload_id;
 		barrier.notify_wait_count++;
 
-		mars_mutex_unlock_put(barrier_ea,
-				      (struct mars_mutex *)&barrier);
+		marsMutexUnlockPut(barrier_ea,
+				   (marsMutex *)&barrier);
 
 		/* wait for signal */
 		mars_task_module_signal_wait(mars_task_module_get_heap());
 
-		mars_mutex_lock_get(barrier_ea, (struct mars_mutex *)&barrier);
+		marsMutexLockGet(barrier_ea, (marsMutex *)&barrier);
 	}
 
 	/* increment notified count */
@@ -70,17 +70,17 @@ static int notify(uint64_t barrier_ea, int try)
 		barrier.wait_count = 0;
 	}
 
-	mars_mutex_unlock_put(barrier_ea, (struct mars_mutex *)&barrier);
+	marsMutexUnlockPut(barrier_ea, (marsMutex *)&barrier);
 
 	return MARS_SUCCESS;
 }
 
-int mars_task_barrier_notify(uint64_t barrier_ea)
+int marsTaskBarrierNotify(uint64_t barrier_ea)
 {
 	return notify(barrier_ea, 0);
 }
 
-int mars_task_barrier_try_notify(uint64_t barrier_ea)
+int marsTaskBarrierTryNotify(uint64_t barrier_ea)
 {
 	return notify(barrier_ea, 1);
 }
@@ -103,21 +103,21 @@ static int wait(uint64_t barrier_ea, int try)
 	if (!task->context_save_area_ea && !try)
 		return MARS_ERROR_FORMAT;
 
-	mars_mutex_lock_get(barrier_ea, (struct mars_mutex *)&barrier);
+	marsMutexLockGet(barrier_ea, (marsMutex *)&barrier);
 
 	/* not all tasks notified barrier so need to wait */
 	if (barrier.notified_count != barrier.total) {
 		/* only try so return busy */
 		if (try) {
-			mars_mutex_unlock_put(barrier_ea,
-					      (struct mars_mutex *)&barrier);
+			marsMutexUnlockPut(barrier_ea,
+					   (marsMutex *)&barrier);
 			return MARS_ERROR_BUSY;
 		}
 
 		/* check if barrier wait limit reached */
 		if (barrier.wait_count == barrier.total) {
-			mars_mutex_unlock_put(barrier_ea,
-					      (struct mars_mutex *)&barrier);
+			marsMutexUnlockPut(barrier_ea,
+					   (marsMutex *)&barrier);
 			return MARS_ERROR_LIMIT;
 		}
 
@@ -125,13 +125,13 @@ static int wait(uint64_t barrier_ea, int try)
 		barrier.wait_id[barrier.wait_count] = task->id.workload_id;
 		barrier.wait_count++;
 
-		mars_mutex_unlock_put(barrier_ea,
-				      (struct mars_mutex *)&barrier);
+		marsMutexUnlockPut(barrier_ea,
+				   (marsMutex *)&barrier);
 
 		/* wait for signal */
 		mars_task_module_signal_wait(mars_task_module_get_heap());
 
-		mars_mutex_lock_get(barrier_ea, (struct mars_mutex *)&barrier);
+		marsMutexLockGet(barrier_ea, (marsMutex *)&barrier);
 	}
 
 	/* increment waited count */
@@ -148,17 +148,17 @@ static int wait(uint64_t barrier_ea, int try)
 		barrier.notify_wait_count = 0;
 	}
 
-	mars_mutex_unlock_put(barrier_ea, (struct mars_mutex *)&barrier);
+	marsMutexUnlockPut(barrier_ea, (marsMutex *)&barrier);
 
 	return MARS_SUCCESS;
 }
 
-int mars_task_barrier_wait(uint64_t barrier_ea)
+int marsTaskBarrierWait(uint64_t barrier_ea)
 {
 	return wait(barrier_ea, 0);
 }
 
-int mars_task_barrier_try_wait(uint64_t barrier_ea)
+int marsTaskBarrierTryWait(uint64_t barrier_ea)
 {
 	return wait(barrier_ea, 1);
 }

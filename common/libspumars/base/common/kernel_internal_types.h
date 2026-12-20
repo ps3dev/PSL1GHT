@@ -31,8 +31,8 @@ struct mars_kernel_syscalls {
 	uint64_t                       (*get_mars_context_ea)(void);
 	uint16_t                       (*get_kernel_id)(void);
 	uint16_t                       (*get_workload_id)(void);
-	struct mars_workload_context * (*get_workload)(void);
-	struct mars_workload_context * (*get_workload_by_id)(uint16_t id);
+	marsWorkloadContext * (*get_workload)(void);
+	marsWorkloadContext * (*get_workload_by_id)(uint16_t id);
 
 	void (*workload_exit)(uint8_t state);
 	int  (*workload_query)(uint16_t id, int query);
@@ -41,19 +41,19 @@ struct mars_kernel_syscalls {
 	int  (*workload_signal_set)(uint16_t id);
 	int  (*workload_signal_reset)(void);
 	int  (*workload_schedule_begin)(uint16_t id, uint8_t priority,
-				struct mars_workload_context **workload);
+				marsWorkloadContext **workload);
 	int  (*workload_schedule_end)(uint16_t id, int cancel);
 	int  (*workload_unschedule_begin)(uint16_t id,
-				struct mars_workload_context **workload);
+				marsWorkloadContext **workload);
 	int  (*workload_unschedule_end)(uint16_t id);
 	
 	void  (*host_signal_send)(uint64_t watch_point_ea);
 	int  (*host_callback_set)(uint64_t callback_ea,
-				  const struct mars_callback_args *in);
-	int  (*host_callback_reset)(struct mars_callback_args *out);
+				  const marsCallbackArgs *in);
+	int  (*host_callback_reset)(marsCallbackArgs *out);
 
-	int  (*mutex_lock_get)(uint64_t mutex_ea, struct mars_mutex *mutex);
-	int  (*mutex_unlock_put)(uint64_t mutex_ea, struct mars_mutex *mutex);
+	int  (*mutex_lock_get)(uint64_t mutex_ea, marsMutex *mutex);
+	int  (*mutex_unlock_put)(uint64_t mutex_ea, marsMutex *mutex);
 
 	int  (*dma_get)(void *ls, uint64_t ea, uint32_t size, uint32_t tag);
 	int  (*dma_put)(const void *ls, uint64_t ea, uint32_t size,
@@ -84,15 +84,15 @@ struct mars_kernel_params {
 
 /* mars kernel buffer */
 union mars_kernel_buffer {
-	struct mars_mutex mutex;
+	marsMutex mutex;
 	struct mars_callback_queue callback_queue;
 	struct mars_workload_queue_header workload_queue_header;
 	struct mars_workload_queue_block workload_queue_block;
 };
 
 /* mars kernel mutex */
-int mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex);
-int mutex_unlock_put(uint64_t mutex_ea, struct mars_mutex *mutex);
+int mutex_lock_get(uint64_t mutex_ea, marsMutex *mutex);
+int mutex_unlock_put(uint64_t mutex_ea, marsMutex *mutex);
 
 /* mars kernel dma */
 int dma_get(void *ls, uint64_t ea, uint32_t size, uint32_t tag);

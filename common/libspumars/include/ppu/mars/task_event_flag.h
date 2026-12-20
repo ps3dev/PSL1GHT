@@ -3,8 +3,7 @@
 
 #include <ppu-types.h>
 #include <mars/task_event_flag_types.h>
-
-struct mars_context;
+#include <mars/context.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,7 +32,7 @@ extern "C" {
  * notified of the event.
  * - Specify \ref MARS_TASK_EVENT_FLAG_CLEAR_MANUAL to have the event flag bits
  * remain set until the user manually clears them through
- * \ref mars_task_event_flag_clear.
+ * \ref marsTaskEventFlagClear.
  *
  * \param[in] mars		- pointer to MARS context
  * \param[out] event_flag_ea	- ea of event flag instance
@@ -44,10 +43,10 @@ extern "C" {
  * \n	MARS_ERROR_NULL		- null pointer specified
  * \n	MARS_ERROR_PARAMS	- invalid direction or clear mode specified
  */
-int mars_task_event_flag_create(struct mars_context *mars,
-				uint64_t *event_flag_ea,
-				uint8_t direction,
-				uint8_t clear_mode);
+int marsTaskEventFlagCreate(marsContext *mars,
+			    uint64_t *event_flag_ea,
+			    uint8_t direction,
+			    uint8_t clear_mode);
 
 /**
  * \ingroup group_mars_task_event_flag
@@ -63,31 +62,31 @@ int mars_task_event_flag_create(struct mars_context *mars,
  * \n	MARS_ERROR_ALIGN	- ea not properly aligned
  * \n	MARS_ERROR_STATE	- tasks still waiting
  */
-int mars_task_event_flag_destroy(uint64_t event_flag_ea);
+int marsTaskEventFlagDestroy(uint64_t event_flag_ea);
 
 /**
  * \ingroup group_mars_task_event_flag
  */
-int mars_task_event_flag_clear(uint64_t event_flag_ea, uint32_t bits);
+int marsTaskEventFlagClear(uint64_t event_flag_ea, uint32_t bits);
 
 /**
  * \ingroup group_mars_task_event_flag
  */
-int mars_task_event_flag_set(uint64_t event_flag_ea, uint32_t bits);
+int marsTaskEventFlagSet(uint64_t event_flag_ea, uint32_t bits);
 
 /**
  * \ingroup group_mars_task_event_flag
  */
-int mars_task_event_flag_wait(uint64_t event_flag_ea,
-			      uint32_t mask, uint8_t mask_mode,
-			      uint32_t *bits);
+int marsTaskEventFlagWait(uint64_t event_flag_ea,
+			  uint32_t mask, uint8_t mask_mode,
+			  uint32_t *bits);
 
 /**
  * \ingroup group_mars_task_event_flag
  */
-int mars_task_event_flag_try_wait(uint64_t event_flag_ea,
-				  uint32_t mask, uint8_t mask_mode,
-				  uint32_t *bits);
+int marsTaskEventFlagTryWait(uint64_t event_flag_ea,
+			     uint32_t mask, uint8_t mask_mode,
+			     uint32_t *bits);
 
 #ifdef __cplusplus
 	}

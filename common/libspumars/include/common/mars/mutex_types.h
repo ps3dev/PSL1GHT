@@ -13,19 +13,19 @@
 extern "C" {
 #endif
 
-struct mars_mutex_status
+typedef struct _mars_mutex_status
 {
 	uint8_t lock;
 	uint8_t pad;
 	uint8_t current_id;
 	uint8_t next_id;
-};
+} marsMutexStatus;
 
-struct mars_mutex
+typedef struct _mars_mutex
 {
-	struct mars_mutex_status status;
+	marsMutexStatus status;
 	uint8_t pad[124];
-} __attribute__((aligned(MARS_MUTEX_ALIGN)));
+} __attribute__((aligned(MARS_MUTEX_ALIGN))) marsMutex;
 
 #ifdef __cplusplus
 	}

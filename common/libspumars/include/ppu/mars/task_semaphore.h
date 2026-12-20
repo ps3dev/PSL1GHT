@@ -3,8 +3,7 @@
 
 #include <ppu-types.h>
 #include <mars/task_semaphore_types.h>
-
-struct mars_context;
+#include <mars/context.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,9 +32,9 @@ extern "C" {
  * \n	MARS_ERROR_NULL		- null pointer is specified
  * \n	MARS_ERROR_PARAMS	- count exceeds allowed limit
  */
-int mars_task_semaphore_create(struct mars_context *mars,
-			       uint64_t *semaphore_ea,
-			       int32_t count);
+int marsTaskSemaphoreCreate(marsContext *mars,
+			    uint64_t *semaphore_ea,
+			    int32_t count);
 
 /**
  * \ingroup group_mars_task_semaphore
@@ -51,7 +50,7 @@ int mars_task_semaphore_create(struct mars_context *mars,
  * \n	MARS_ERROR_ALIGN	- ea not properly aligned
  * \n	MARS_ERROR_STATE	- tasks still waiting
  */
-int mars_task_semaphore_destroy(uint64_t semaphore_ea);
+int marsTaskSemaphoreDestroy(uint64_t semaphore_ea);
 
 #ifdef __cplusplus
 	}

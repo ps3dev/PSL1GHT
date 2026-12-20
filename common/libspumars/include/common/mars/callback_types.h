@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-struct mars_callback_args
+typedef struct _mars_callback_args
 {
 	union
 	{
@@ -19,9 +19,9 @@ struct mars_callback_args
 		uint32_t	u32[12];
 		uint64_t	u64[6];
 	} type;
-}__attribute__((aligned(MARS_CALLBACK_ARGS_ALIGN)));
+}__attribute__((aligned(MARS_CALLBACK_ARGS_ALIGN))) marsCallbackArgs;
 
-typedef int (*mars_callback)(const struct mars_callback_args *in, struct mars_callback_args *out);
+typedef int (*marsCallback)(const marsCallbackArgs *in, marsCallbackArgs *out);
 
 #ifdef __cplusplus
 	}

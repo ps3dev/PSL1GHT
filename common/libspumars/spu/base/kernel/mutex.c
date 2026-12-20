@@ -15,10 +15,10 @@
 extern union mars_kernel_buffer kernel_buffer;
 #define mutex_buffer kernel_buffer.mutex
 
-/* the 4 bytes of struct mars_mutex_status as one word, which is cheaper to work on than its bytes */
+/* the 4 bytes of marsMutexStatus as one word, which is cheaper to work on than its bytes */
 typedef uint32_t mars_mutex_status_word __attribute__((may_alias));
 
-int mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex)
+int mutex_lock_get(uint64_t mutex_ea, marsMutex *mutex)
 {
 	int state = MARS_MUTEX_STATE_NONE;
 	int next;
@@ -93,7 +93,7 @@ int mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex)
 	return MARS_SUCCESS;
 }
 
-int mutex_unlock_put(uint64_t mutex_ea, struct mars_mutex *mutex)
+int mutex_unlock_put(uint64_t mutex_ea, marsMutex *mutex)
 {
 	int status;
 

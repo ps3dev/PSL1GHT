@@ -43,10 +43,10 @@ kernel_syscalls:
 	
 .section .text
 
-/* void mars_module_entry(const struct mars_kernel_syscalls *syscalls) */
-.global	mars_module_entry
-.type	mars_module_entry, @function
-mars_module_entry:
+/* void marsModuleEntry(const struct mars_kernel_syscalls *syscalls) */
+.global	marsModuleEntry
+.type	marsModuleEntry, @function
+marsModuleEntry:
 	ila	$SP, __stack			/* switch to module stack */
 	il	$LR, 0				/* set link register to NULL */
 	stqd	$LR, 0($SP)			/* init back chain to NULL */
@@ -54,250 +54,250 @@ mars_module_entry:
 	ai	$SP, $SP, -32			/* push stack frame */
 
 	stqr	$3, kernel_syscalls		/* save kernel syscalls ptr */
-	brsl	$LR, mars_module_main		/* call mars_module_main() */
-	br	mars_module_workload_finish	/* return to kernel */
-.size	mars_module_entry, .-mars_module_entry
+	brsl	$LR, marsModuleMain		/* call marsModuleMain() */
+	br	marsModuleWorkloadFinish	/* return to kernel */
+.size	marsModuleEntry, .-marsModuleEntry
 
 
-/* uint32_t mars_module_get_ticks(void) */
-.global	mars_module_get_ticks
-.type	mars_module_get_ticks, @function
-mars_module_get_ticks:
+/* uint32_t marsModuleGetTicks(void) */
+.global	marsModuleGetTicks
+.type	marsModuleGetTicks, @function
+marsModuleGetTicks:
 	il	$2, get_ticks
 	br	call_kernel_syscall
-.size	mars_module_get_ticks, .-mars_module_get_ticks
+.size	marsModuleGetTicks, .-marsModuleGetTicks
 
 
-/* uint64_t mars_module_get_mars_context_ea(void) */
-.global	mars_module_get_mars_context_ea
-.type	mars_module_get_mars_context_ea, @function
-mars_module_get_mars_context_ea:
+/* uint64_t marsModuleGetMarsContextEa(void) */
+.global	marsModuleGetMarsContextEa
+.type	marsModuleGetMarsContextEa, @function
+marsModuleGetMarsContextEa:
 	il	$2, get_mars_context_ea
 	br	call_kernel_syscall
-.size	mars_module_get_mars_context_ea, .-mars_module_get_mars_context_ea
+.size	marsModuleGetMarsContextEa, .-marsModuleGetMarsContextEa
 
 
-/* uint16_t mars_module_get_kernel_id(void) */
-.global	mars_module_get_kernel_id
-.type	mars_module_get_kernel_id, @function
-mars_module_get_kernel_id:
+/* uint16_t marsModuleGetKernelId(void) */
+.global	marsModuleGetKernelId
+.type	marsModuleGetKernelId, @function
+marsModuleGetKernelId:
 	il	$2, get_kernel_id
 	br	call_kernel_syscall
-.size	mars_module_get_kernel_id, .-mars_module_get_kernel_id
+.size	marsModuleGetKernelId, .-marsModuleGetKernelId
 
-/* uint16_t mars_module_get_workload_id(void) */
-.global	mars_module_get_workload_id
-.type	mars_module_get_workload_id, @function
-mars_module_get_workload_id:
+/* uint16_t marsModuleGetWorkloadId(void) */
+.global	marsModuleGetWorkloadId
+.type	marsModuleGetWorkloadId, @function
+marsModuleGetWorkloadId:
 	il	$2, get_workload_id
 	br	call_kernel_syscall
-.size	mars_module_get_workload_id, .-mars_module_get_workload_id
+.size	marsModuleGetWorkloadId, .-marsModuleGetWorkloadId
 
 
-/* struct mars_workload_context *mars_module_get_workload(void) */
-.global	mars_module_get_workload
-.type	mars_module_get_workload, @function
-mars_module_get_workload:
+/* marsWorkloadContext *marsModuleGetWorkload(void) */
+.global	marsModuleGetWorkload
+.type	marsModuleGetWorkload, @function
+marsModuleGetWorkload:
 	il	$2, get_workload
 	br	call_kernel_syscall
-.size	mars_module_get_workload, .-mars_module_get_workload
+.size	marsModuleGetWorkload, .-marsModuleGetWorkload
 
 
-/* struct mars_workload_context *mars_module_get_workload_by_id(uint16_t id) */
-.global	mars_module_get_workload_by_id
-.type	mars_module_get_workload_by_id, @function
-mars_module_get_workload_by_id:
+/* marsWorkloadContext *marsModuleGetWorkloadById(uint16_t id) */
+.global	marsModuleGetWorkloadById
+.type	marsModuleGetWorkloadById, @function
+marsModuleGetWorkloadById:
 	il	$2, get_workload_by_id
 	br	call_kernel_syscall
-.size	mars_module_get_workload_by_id, .-mars_module_get_workload_by_id
+.size	marsModuleGetWorkloadById, .-marsModuleGetWorkloadById
 
 
-/* int mars_module_workload_query(uint16_t id, int query) */
-.global	mars_module_workload_query
-.type	mars_module_workload_query, @function
-mars_module_workload_query:
+/* int marsModuleWorkloadQuery(uint16_t id, int query) */
+.global	marsModuleWorkloadQuery
+.type	marsModuleWorkloadQuery, @function
+marsModuleWorkloadQuery:
 	il	$2, workload_query
 	br	call_kernel_syscall
-.size	mars_module_workload_query, .-mars_module_workload_query
+.size	marsModuleWorkloadQuery, .-marsModuleWorkloadQuery
 
 
-/* int mars_module_workload_wait_set(uint16_t id) */
-.global	mars_module_workload_wait_set
-.type	mars_module_workload_wait_set, @function
-mars_module_workload_wait_set:
+/* int marsModuleWorkloadWaitSet(uint16_t id) */
+.global	marsModuleWorkloadWaitSet
+.type	marsModuleWorkloadWaitSet, @function
+marsModuleWorkloadWaitSet:
 	il	$2, workload_wait_set
 	br	call_kernel_syscall
-.size	mars_module_workload_wait_set, .-mars_module_workload_wait_set
+.size	marsModuleWorkloadWaitSet, .-marsModuleWorkloadWaitSet
 
-/* int mars_module_workload_wait_reset(void) */
-.global	mars_module_workload_wait_reset
-.type	mars_module_workload_wait_reset, @function
-mars_module_workload_wait_reset:
+/* int marsModuleWorkloadWaitReset(void) */
+.global	marsModuleWorkloadWaitReset
+.type	marsModuleWorkloadWaitReset, @function
+marsModuleWorkloadWaitReset:
 	il	$2, workload_wait_reset
 	br	call_kernel_syscall
-.size	mars_module_workload_wait_reset, .-mars_module_workload_wait_reset
+.size	marsModuleWorkloadWaitReset, .-marsModuleWorkloadWaitReset
 
 
-/* int mars_module_workload_signal_set(uint16_t id) */
-.global	mars_module_workload_signal_set
-.type	mars_module_workload_signal_set, @function
-mars_module_workload_signal_set:
+/* int marsModuleWorkloadSignalSet(uint16_t id) */
+.global	marsModuleWorkloadSignalSet
+.type	marsModuleWorkloadSignalSet, @function
+marsModuleWorkloadSignalSet:
 	il	$2, workload_signal_set
 	br	call_kernel_syscall
-.size	mars_module_workload_signal_set, .-mars_module_workload_signal_set
+.size	marsModuleWorkloadSignalSet, .-marsModuleWorkloadSignalSet
 
 
-/* int mars_module_workload_signal_reset(void) */
-.global	mars_module_workload_signal_reset
-.type	mars_module_workload_signal_reset, @function
-mars_module_workload_signal_reset:
+/* int marsModuleWorkloadSignalReset(void) */
+.global	marsModuleWorkloadSignalReset
+.type	marsModuleWorkloadSignalReset, @function
+marsModuleWorkloadSignalReset:
 	il	$2, workload_signal_reset
 	br	call_kernel_syscall
-.size	mars_module_workload_signal_reset, .-mars_module_workload_signal_reset
+.size	marsModuleWorkloadSignalReset, .-marsModuleWorkloadSignalReset
 
 
-/* int mars_module_workload_schedule_begin(uint16_t id, uint8_t priority,
-				struct mars_workload_context **workload) */
-.global	mars_module_workload_schedule_begin
-.type	mars_module_workload_schedule_begin, @function
-mars_module_workload_schedule_begin:
+/* int marsModuleWorkloadScheduleBegin(uint16_t id, uint8_t priority,
+				marsWorkloadContext **workload) */
+.global	marsModuleWorkloadScheduleBegin
+.type	marsModuleWorkloadScheduleBegin, @function
+marsModuleWorkloadScheduleBegin:
 	il	$2, workload_schedule_begin
 	br	call_kernel_syscall
-.size	mars_module_workload_schedule_begin, .-mars_module_workload_schedule_begin
+.size	marsModuleWorkloadScheduleBegin, .-marsModuleWorkloadScheduleBegin
 
 
-/* int mars_module_workload_schedule_end(uint16_t id, int cancel) */
-.global	mars_module_workload_schedule_end
-.type	mars_module_workload_schedule_end, @function
-mars_module_workload_schedule_end:
+/* int marsModuleWorkloadScheduleEnd(uint16_t id, int cancel) */
+.global	marsModuleWorkloadScheduleEnd
+.type	marsModuleWorkloadScheduleEnd, @function
+marsModuleWorkloadScheduleEnd:
 	il	$2, workload_schedule_end
 	br	call_kernel_syscall
-.size	mars_module_workload_schedule_end, .-mars_module_workload_schedule_end
+.size	marsModuleWorkloadScheduleEnd, .-marsModuleWorkloadScheduleEnd
 
 
-/* int mars_module_workload_unschedule_begin(uint16_t id,
-				struct mars_workload_context **workload) */
-.global	mars_module_workload_unschedule_begin
-.type	mars_module_workload_unschedule_begin, @function
-mars_module_workload_unschedule_begin:
+/* int marsModuleWorkloadUnscheduleBegin(uint16_t id,
+				marsWorkloadContext **workload) */
+.global	marsModuleWorkloadUnscheduleBegin
+.type	marsModuleWorkloadUnscheduleBegin, @function
+marsModuleWorkloadUnscheduleBegin:
 	il	$2, workload_unschedule_begin
 	br	call_kernel_syscall
-.size	mars_module_workload_unschedule_begin, .-mars_module_workload_unschedule_begin
+.size	marsModuleWorkloadUnscheduleBegin, .-marsModuleWorkloadUnscheduleBegin
 
 
-/* int mars_module_workload_unschedule_end(uint16_t id) */
-.global	mars_module_workload_unschedule_end
-.type	mars_module_workload_unschedule_end, @function
-mars_module_workload_unschedule_end:
+/* int marsModuleWorkloadUnscheduleEnd(uint16_t id) */
+.global	marsModuleWorkloadUnscheduleEnd
+.type	marsModuleWorkloadUnscheduleEnd, @function
+marsModuleWorkloadUnscheduleEnd:
 	il	$2, workload_unschedule_end
 	br	call_kernel_syscall
-.size	mars_module_workload_unschedule_end, .-mars_module_workload_unschedule_end
+.size	marsModuleWorkloadUnscheduleEnd, .-marsModuleWorkloadUnscheduleEnd
 
 
-/* void mars_module_workload_wait(void) */
-.global	mars_module_workload_wait
-.type	mars_module_workload_wait, @function
-mars_module_workload_wait:
+/* void marsModuleWorkloadWait(void) */
+.global	marsModuleWorkloadWait
+.type	marsModuleWorkloadWait, @function
+marsModuleWorkloadWait:
 	il	$3, WORKLOAD_EXIT_STATE_WAITING
 	il	$2, workload_exit
 	br	call_kernel_syscall
-.size	mars_module_workload_wait, .-mars_module_workload_wait
+.size	marsModuleWorkloadWait, .-marsModuleWorkloadWait
 
 
-/* void mars_module_workload_yield(void) */
-.global	mars_module_workload_yield
-.type	mars_module_workload_yield, @function
-mars_module_workload_yield:
+/* void marsModuleWorkloadYield(void) */
+.global	marsModuleWorkloadYield
+.type	marsModuleWorkloadYield, @function
+marsModuleWorkloadYield:
 	il	$3, WORKLOAD_EXIT_STATE_READY
 	il	$2, workload_exit
 	br	call_kernel_syscall
-.size	mars_module_workload_yield, .-mars_module_workload_yield
+.size	marsModuleWorkloadYield, .-marsModuleWorkloadYield
 
 
-/* void mars_module_workload_finish(void) */
-.global	mars_module_workload_finish
-.type	mars_module_workload_finish, @function
-mars_module_workload_finish:
+/* void marsModuleWorkloadFinish(void) */
+.global	marsModuleWorkloadFinish
+.type	marsModuleWorkloadFinish, @function
+marsModuleWorkloadFinish:
 	il	$3, WORKLOAD_EXIT_STATE_FINISHED
 	il	$2, workload_exit
 	br	call_kernel_syscall
-.size	mars_module_workload_finish, .-mars_module_workload_finish
+.size	marsModuleWorkloadFinish, .-marsModuleWorkloadFinish
 
-/* int mars_module_host_signal_send(uint64_t watch_point_ea) */
-.global	mars_module_host_signal_send
-.type	mars_module_host_signal_send, @function
-mars_module_host_signal_send:
+/* int marsModuleHostSignalSend(uint64_t watch_point_ea) */
+.global	marsModuleHostSignalSend
+.type	marsModuleHostSignalSend, @function
+marsModuleHostSignalSend:
 	il	$2, host_signal_send
 	br	call_kernel_syscall
-.size	mars_module_host_signal_send, .-mars_module_host_signal_send
+.size	marsModuleHostSignalSend, .-marsModuleHostSignalSend
 
 
-/* int mars_module_host_callback_set(uint64_t callback_ea,
-				     const struct mars_callback_args *in) */
-.global	mars_module_host_callback_set
-.type	mars_module_host_callback_set, @function
-mars_module_host_callback_set:
+/* int marsModuleHostCallbackSet(uint64_t callback_ea,
+				     const marsCallbackArgs *in) */
+.global	marsModuleHostCallbackSet
+.type	marsModuleHostCallbackSet, @function
+marsModuleHostCallbackSet:
 	il	$2, host_callback_set
 	br	call_kernel_syscall
-.size	mars_module_host_callback_set, .-mars_module_host_callback_set
+.size	marsModuleHostCallbackSet, .-marsModuleHostCallbackSet
 
 
-/* int mars_module_host_callback_reset(struct mars_callback_args *out) */
-.global	mars_module_host_callback_reset
-.type	mars_module_host_callback_reset, @function
-mars_module_host_callback_reset:
+/* int marsModuleHostCallbackReset(marsCallbackArgs *out) */
+.global	marsModuleHostCallbackReset
+.type	marsModuleHostCallbackReset, @function
+marsModuleHostCallbackReset:
 	il	$2, host_callback_reset
 	br	call_kernel_syscall
-.size	mars_module_host_callback_reset, .-mars_module_host_callback_reset
+.size	marsModuleHostCallbackReset, .-marsModuleHostCallbackReset
 
 
-/* int mars_module_mutex_lock_get(uint64_t mutex_ea,
-				  struct mars_mutex *mutex) */
-.global	mars_module_mutex_lock_get
-.type	mars_module_mutex_lock_get, @function
-mars_module_mutex_lock_get:
+/* int marsModuleMutexLockGet(uint64_t mutex_ea,
+				  marsMutex *mutex) */
+.global	marsModuleMutexLockGet
+.type	marsModuleMutexLockGet, @function
+marsModuleMutexLockGet:
 	il	$2, mutex_lock_get
 	br	call_kernel_syscall
-.size	mars_module_mutex_lock_get, .-mars_module_mutex_lock_get
+.size	marsModuleMutexLockGet, .-marsModuleMutexLockGet
 
 
-/* int mars_module_mutex_unlock_put(uint64_t mutex_ea,
-				    struct mars_mutex *mutex)  */
-.global	mars_module_mutex_unlock_put
-.type	mars_module_mutex_unlock_put, @function
-mars_module_mutex_unlock_put:
+/* int marsModuleMutexUnlockPut(uint64_t mutex_ea,
+				    marsMutex *mutex)  */
+.global	marsModuleMutexUnlockPut
+.type	marsModuleMutexUnlockPut, @function
+marsModuleMutexUnlockPut:
 	il	$2, mutex_unlock_put
 	br	call_kernel_syscall
-.size	mars_module_mutex_unlock_put, .-mars_module_mutex_unlock_put
+.size	marsModuleMutexUnlockPut, .-marsModuleMutexUnlockPut
 
 
-/* int mars_module_dma_get(void *ls, uint64_t ea, uint32_t size,
+/* int marsModuleDmaGet(void *ls, uint64_t ea, uint32_t size,
 			   uint32_t tag)  */
-.global	mars_module_dma_get
-.type	mars_module_dma_get, @function
-mars_module_dma_get:
+.global	marsModuleDmaGet
+.type	marsModuleDmaGet, @function
+marsModuleDmaGet:
 	il	$2, dma_get
 	br	call_kernel_syscall
-.size	mars_module_dma_get, .-mars_module_dma_get
+.size	marsModuleDmaGet, .-marsModuleDmaGet
 
 
-/* int mars_module_dma_put(const void *ls, uint64_t ea, uint32_t size,
+/* int marsModuleDmaPut(const void *ls, uint64_t ea, uint32_t size,
 			   uint32_t tag) */
-.global	mars_module_dma_put
-.type	mars_module_dma_put, @function
-mars_module_dma_put:
+.global	marsModuleDmaPut
+.type	marsModuleDmaPut, @function
+marsModuleDmaPut:
 	il	$2, dma_put
 	br	call_kernel_syscall
-.size	mars_module_dma_put, .-mars_module_dma_get
+.size	marsModuleDmaPut, .-marsModuleDmaGet
 
 
-/* int mars_module_dma_wait(uint32_t tag) */
-.global	mars_module_dma_wait
-.type	mars_module_dma_wait, @function
-mars_module_dma_wait:
+/* int marsModuleDmaWait(uint32_t tag) */
+.global	marsModuleDmaWait
+.type	marsModuleDmaWait, @function
+marsModuleDmaWait:
 	il	$2, dma_wait
 	br	call_kernel_syscall
-.size	mars_module_dma_wait, .-mars_module_dma_wait
+.size	marsModuleDmaWait, .-marsModuleDmaWait
 
 
 call_kernel_syscall:

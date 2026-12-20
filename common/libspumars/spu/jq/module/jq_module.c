@@ -83,7 +83,7 @@ static union {
 	struct mars_jq_fence fence;
 	struct mars_jq_tail tail;
 	struct mars_jq_command ring[MARS_JQ_COMMANDS_PER_LINE];
-	struct mars_job_header copy;
+	marsJobHeader copy;
 } line __attribute__((aligned(128)));
 
 #define ring_line				line.ring
@@ -102,7 +102,7 @@ static uint32_t batch_pos, batch_count, slot_next;
  * fit, up to 3. With 3 the next job loads into a slot no job uses; with 2 into that of the job
  * before, whose output may still be on its way.
  */
-static struct mars_job_env env;
+static marsJobEnv env;
 static uint32_t slot_stride, buf_count, stack_top;
 
 /*
@@ -134,15 +134,15 @@ struct jq_held {
 extern void jq_exit(void) __attribute__((noreturn));
 extern void jq_wait(void) __attribute__((noreturn));
 extern void jq_yield(void) __attribute__((noreturn));
-extern void jq_job_call(uint32_t entry, const struct mars_job_env *env,
-			const struct mars_job *job, void *stack_top);
+extern void jq_job_call(uint32_t entry, const marsJobEnv *env,
+			const marsJob *job, void *stack_top);
 
 /* called by jq_switch.S */
 void __module_main(void);
 
-static inline struct mars_job *job_desc(uint32_t slot)
+static inline marsJob *job_desc(uint32_t slot)
 {
-	return (struct mars_job *)(MARS_JQ_LS_JOB + slot * MARS_JOB_SIZE_MAX);
+	return (marsJob *)(MARS_JQ_LS_JOB + slot * MARS_JOB_SIZE_MAX);
 }
 
 /* a job's output tag: the job before it may still be putting on the other */
@@ -166,17 +166,17 @@ static inline int putllc(void *ls, uint64_t ea)
 
 static void load(void *ls, uint64_t ea, uint32_t size)
 {
-	mars_module_dma_get(ls, ea, size, JQ_DMA_TAG);
+	marsModuleDmaGet(ls, ea, size, JQ_DMA_TAG);
 }
 
 static void load_wait(void)
 {
-	mars_module_dma_wait(JQ_DMA_TAG);
+	marsModuleDmaWait(JQ_DMA_TAG);
 }
 
 static void prefetch_wait(void)
 {
-	mars_module_dma_wait(JQ_PREFETCH_TAG);
+	marsModuleDmaWait(JQ_PREFETCH_TAG);
 }
 
 static uint64_t ring_line_ea(uint32_t pos)
@@ -302,7 +302,7 @@ static int take(uint32_t max_jobs, int ahead)
 
 		/* head as stored: a host thread asleep for room learns of it */
 		if (head.host_wait)
-			mars_module_host_signal_send(head_ea);
+			marsModuleHostSignalSend(head_ea);
 
 		return n;
 	}
@@ -337,7 +337,7 @@ static void idle(void)
 		return;
 	}
 
-	/* no command can come once exit is set: mars_jq_destroy() signals every module after it */
+	/* no command can come once exit is set: marsJqDestroy() signals every module after it */
 	if (head.exit != MARS_JQ_EXIT_OFF)
 		jq_exit();
 
@@ -421,7 +421,7 @@ leave:
 		held_ls.jobs[i].prefetched = 0;
 		held_ls.jobs[i].buf = 0;
 	}
-	mars_module_dma_put(&held_ls, held_ea, MARS_JQ_HELD_SIZE, JQ_DMA_TAG);
+	marsModuleDmaPut(&held_ls, held_ea, MARS_JQ_HELD_SIZE, JQ_DMA_TAG);
 	load_wait();
 
 	/* a signal sent since the sign-up makes the wait end at once */
@@ -447,7 +447,7 @@ static void held_restore(void)
 	}
 
 	held_ls.count = 0;
-	mars_module_dma_put(&held_ls, held_ea, 16, JQ_DMA_TAG);
+	marsModuleDmaPut(&held_ls, held_ea, 16, JQ_DMA_TAG);
 	load_wait();
 }
 
@@ -476,7 +476,7 @@ static void count_done(const struct jq_taken *taken)
 
 	for (i = 0; wake; i++, wake >>= 1) {
 		if (wake & 1)
-			mars_module_workload_signal_set(config.workload_id[i]);
+			marsModuleWorkloadSignalSet(config.workload_id[i]);
 	}
 
 	if (!taken->fence_ea)
@@ -492,7 +492,7 @@ static void count_done(const struct jq_taken *taken)
 	/* sleep as read with the update: a host thread asleep for this count learns of it */
 	if (MARS_JQ_FENCE_SLEEP_THREADS(line.fence.sleep) &&
 	    (int32_t)(line.fence.done - MARS_JQ_FENCE_SLEEP_WAKE(line.fence.sleep)) >= 0)
-		mars_module_host_signal_send(taken->fence_ea + offsetof(struct mars_jq_fence, done));
+		marsModuleHostSignalSend(taken->fence_ea + offsetof(struct mars_jq_fence, done));
 }
 
 static void zero(void *ls, uint32_t size)
@@ -505,7 +505,7 @@ static void zero(void *ls, uint32_t size)
 }
 
 /* LS of the job's in and out buffers: one slot of in_size and out_size bytes */
-static uint32_t slot_size(const struct mars_job_header *header)
+static uint32_t slot_size(const marsJobHeader *header)
 {
 	return MARS_JQ_LS_ROUND(header->in_size) + MARS_JQ_LS_ROUND(header->out_size);
 }
@@ -515,7 +515,7 @@ static uint32_t slot_size(const struct mars_job_header *header)
  * and out buffers after the program, or the queue's program area, as fit, up to 3, then scratch.
  * Returns 0 when the job does not fit.
  */
-static int layout(const struct mars_job_header *header, const struct mars_job_dma *ro,
+static int layout(const marsJobHeader *header, const marsJobDma *ro,
 		  uint32_t buf, int exclusive)
 {
 	uint32_t ls, need = mars_jq_ls_job_need(&program, config.program_area, header, ro);
@@ -546,10 +546,10 @@ static int layout(const struct mars_job_header *header, const struct mars_job_dm
 
 /* the inputs back to back, by one list DMA of the descriptor's input entries: fenced, after
  * what went before on tag */
-static void inputs_load(void *in, const struct mars_job *job, uint32_t tag, int fenced)
+static void inputs_load(void *in, const marsJob *job, uint32_t tag, int fenced)
 {
-	const struct mars_job_header *header = &job->header;
-	uint32_t size = header->num_in * sizeof(struct mars_job_dma);
+	const marsJobHeader *header = &job->header;
+	uint32_t size = header->num_in * sizeof(marsJobDma);
 
 	if (!header->num_in)
 		return;
@@ -597,9 +597,9 @@ static int __attribute__((noinline)) program_hold(uint64_t program_ea)
  */
 static int job_prepare(const struct jq_taken *taken)
 {
-	struct mars_job *job = job_desc(taken->slot);
-	const struct mars_job_header *header = &job->header;
-	const struct mars_job_dma *dma;
+	marsJob *job = job_desc(taken->slot);
+	const marsJobHeader *header = &job->header;
+	const marsJobDma *dma;
 	uint32_t top, keep, i, same;
 
 	if (!taken->loading) {
@@ -637,7 +637,7 @@ static int job_prepare(const struct jq_taken *taken)
 	top = MARS_JQ_LS_TOP;
 	same = 1;
 	for (i = 0; i < MARS_JOB_RO_MAX; i++) {
-		const struct mars_job_dma *ro = &dma[header->num_in + i];
+		const marsJobDma *ro = &dma[header->num_in + i];
 		uint64_t ea;
 
 		env.ro[i] = 0;
@@ -675,7 +675,7 @@ static int job_prepare(const struct jq_taken *taken)
 
 	if (taken->prefetched) {
 		prefetch_wait();
-		mars_module_dma_wait(taken->in_tag);
+		marsModuleDmaWait(taken->in_tag);
 	} else
 		inputs_load(env.in, job, JQ_DMA_TAG, 0);
 
@@ -700,9 +700,9 @@ static int job_prepare(const struct jq_taken *taken)
  */
 static int prefetch_fits(const struct jq_taken *next, const struct jq_taken *cur)
 {
-	const struct mars_job_header *h = &job_desc(next->slot)->header;
-	const struct mars_job_header *c = &job_desc(cur->slot)->header;
-	const struct mars_job_dma *hro = MARS_JOB_DMA(job_desc(next->slot)) + h->num_in;
+	const marsJobHeader *h = &job_desc(next->slot)->header;
+	const marsJobHeader *c = &job_desc(cur->slot)->header;
+	const marsJobDma *hro = MARS_JOB_DMA(job_desc(next->slot)) + h->num_in;
 	uint32_t i;
 
 	if (buf_count < 2 || next->exclusive || next->generation != cur->generation)
@@ -759,18 +759,18 @@ static void pending_finish(void)
 	if (!pending_set)
 		return;
 
-	mars_module_dma_wait(slot_tag(pending.slot));
+	marsModuleDmaWait(slot_tag(pending.slot));
 	count_done(&pending);
 	pending_set = 0;
 }
 
 void __module_main(void)
 {
-	struct mars_jq_context *context = (struct mars_jq_context *)mars_module_get_workload();
+	struct mars_jq_context *context = (struct mars_jq_context *)marsModuleGetWorkload();
 	uint32_t max_jobs, ahead;
 
 	/* a signal that came while the module ran is answered by looking at the ring below */
-	mars_module_workload_signal_reset();
+	marsModuleWorkloadSignalReset();
 
 	jq_ea = context->jq_ea;
 	idle_bit = 1 << context->index;
@@ -782,8 +782,8 @@ void __module_main(void)
 	load_wait();
 
 	/* another module ran since: nothing it left in LS is ours */
-	if (!mars_module_workload_query(mars_module_get_workload_id(),
-					MARS_WORKLOAD_QUERY_IS_MODULE_CACHED))
+	if (!marsModuleWorkloadQuery(marsModuleGetWorkloadId(),
+				     MARS_WORKLOAD_QUERY_IS_MODULE_CACHED))
 		meta->jq_ea = 0;
 
 	max_jobs = config.jobs_per_take < MARS_JQ_BATCH_MAX ?

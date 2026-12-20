@@ -2,7 +2,6 @@
 #define __SAMPLE_H__
 
 #include <stdint.h>
-
 #include <mars/context.h>
 #include <mars/jq.h>
 
@@ -18,7 +17,7 @@ MARS_JOB_TYPE(jqtest_job, 256);
 /* LS the sample's job program takes, image and bss: the tests that fill LS leave this for it */
 #define PROGRAM_LS_MAX	0x1000
 
-extern struct mars_context *mars;
+extern marsContext *mars;
 extern uint64_t program, program2;	/* the same job, made twice: two programs to a module */
 extern int failures;
 

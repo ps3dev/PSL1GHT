@@ -4,14 +4,13 @@
 #include <malloc.h>
 
 #include <lv2/systime.h>
-
 #include <mars/context.h>
 #include <mars/jq.h>
 
 #include "jqtest.h"
 #include "sample.h"
 
-struct mars_context *mars;
+marsContext *mars;
 uint64_t program, program2;
 int failures;
 
@@ -34,17 +33,17 @@ void job_init_words(struct jqtest_job *job, const uint32_t *in, uint32_t *out,
 	memset(job, 0, sizeof(*job));
 	job->header.program_ea = program;
 	job->header.size = sizeof(*job);
-	job->header.dma_ea_high = (uint32_t)(mars_ptr_to_ea(in) >> 32);
+	job->header.dma_ea_high = (uint32_t)(marsPtrToEa(in) >> 32);
 	job->header.num_in = 1;
 	job->header.num_ro = 1;
 	job->header.in_size = bytes;
 	job->header.out_size = bytes;
 
-	mars_job_dma_set(&MARS_JOB_DMA(job)[0], bytes, mars_ptr_to_ea(in));
-	mars_job_dma_set(&MARS_JOB_DMA(job)[1], sizeof(*ro), mars_ptr_to_ea(ro));
+	marsJobDmaSet(&MARS_JOB_DMA(job)[0], bytes, marsPtrToEa(in));
+	marsJobDmaSet(&MARS_JOB_DMA(job)[1], sizeof(*ro), marsPtrToEa(ro));
 
 	params = MARS_JOB_USER_DATA(job);
-	params->out_ea = mars_ptr_to_ea(out);
+	params->out_ea = marsPtrToEa(out);
 	params->add = add;
 	params->passes = 1;
 }

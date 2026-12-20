@@ -3,8 +3,7 @@
 
 #include <ppu-types.h>
 #include <mars/task_queue_types.h>
-
-struct mars_context;
+#include <mars/context.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,11 +50,11 @@ extern "C" {
  * \n	MARS_ERROR_PARAMS	- invalid direction specified
  * \n	MARS_ERROR_MEMORY	- not enough memory for queue buffer allocation
  */
-int mars_task_queue_create(struct mars_context *mars,
-			   uint64_t *queue_ea,
-			   uint32_t size,
-			   uint32_t depth,
-			   uint8_t direction);
+int marsTaskQueueCreate(marsContext *mars,
+			uint64_t *queue_ea,
+			uint32_t size,
+			uint32_t depth,
+			uint8_t direction);
 
 /**
  * \ingroup group_mars_task_queue
@@ -71,47 +70,47 @@ int mars_task_queue_create(struct mars_context *mars,
  * \n	MARS_ERROR_ALIGN	- ea not properly aligned
  * \n	MARS_ERROR_STATE	- tasks still waiting
  */
-int mars_task_queue_destroy(uint64_t queue_ea);
+int marsTaskQueueDestroy(uint64_t queue_ea);
 
 /**
  * \ingroup group_mars_task_queue
  */
-int mars_task_queue_count(uint64_t queue_ea, uint32_t *count);
+int marsTaskQueueCount(uint64_t queue_ea, uint32_t *count);
 
 /**
  * \ingroup group_mars_task_queue
  */
-int mars_task_queue_clear(uint64_t queue_ea);
+int marsTaskQueueClear(uint64_t queue_ea);
 
 /**
  * \ingroup group_mars_task_queue
  */
-int mars_task_queue_push(uint64_t queue_ea, const void *data);
+int marsTaskQueuePush(uint64_t queue_ea, const void *data);
 
 /**
  * \ingroup group_mars_task_queue
  */
-int mars_task_queue_try_push(uint64_t queue_ea, const void *data);
+int marsTaskQueueTryPush(uint64_t queue_ea, const void *data);
 
 /**
  * \ingroup group_mars_task_queue
  */
-int mars_task_queue_pop(uint64_t queue_ea, void *data);
+int marsTaskQueuePop(uint64_t queue_ea, void *data);
 
 /**
  * \ingroup group_mars_task_queue
  */
-int mars_task_queue_try_pop(uint64_t queue_ea, void *data);
+int marsTaskQueueTryPop(uint64_t queue_ea, void *data);
 
 /**
  * \ingroup group_mars_task_queue
  */
-int mars_task_queue_peek(uint64_t queue_ea, void *data);
+int marsTaskQueuePeek(uint64_t queue_ea, void *data);
 
 /**
  * \ingroup group_mars_task_queue
  */
-int mars_task_queue_try_peek(uint64_t queue_ea, void *data);
+int marsTaskQueueTryPeek(uint64_t queue_ea, void *data);
 
 #ifdef __cplusplus
 	}

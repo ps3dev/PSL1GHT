@@ -13,13 +13,13 @@
 extern "C" {
 #endif
 
-struct mars_workload_context
+typedef struct _mars_workload_context
 {
 	uint8_t reserved[MARS_WORKLOAD_RESERVED_SIZE];
 	uint8_t data[MARS_WORKLOAD_CONTEXT_SIZE - MARS_WORKLOAD_RESERVED_SIZE];
-} __attribute__((aligned(MARS_WORKLOAD_CONTEXT_ALIGN)));
+} __attribute__((aligned(MARS_WORKLOAD_CONTEXT_ALIGN))) marsWorkloadContext;
 
-enum mars_workload_query
+typedef enum _mars_workload_query
 {
 	MARS_WORKLOAD_QUERY_IS_MODULE_CACHED = 0,	/**< module cached? */
 	MARS_WORKLOAD_QUERY_IS_CONTEXT_CACHED,		/**< context cached? */
@@ -29,7 +29,7 @@ enum mars_workload_query
 	MARS_WORKLOAD_QUERY_IS_RUNNING,			/**< is running? */
 	MARS_WORKLOAD_QUERY_IS_FINISHED,		/**< is finished? */
 	MARS_WORKLOAD_QUERY_IS_SIGNAL_SET		/**< has signal set? */
-};
+} marsWorkloadQuery;
 
 #ifdef __cplusplus
 	}

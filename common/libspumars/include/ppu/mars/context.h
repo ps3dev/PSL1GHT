@@ -10,7 +10,7 @@
  * An instance of this structure must be created and initialized before
  * using any of the MARS API.
  */
-struct mars_context;
+typedef struct _mars_context marsContext;
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,7 +24,7 @@ extern "C" {
  * created before any of the MARS functionality can be used. This will
  * create the MPU contexts that are each loaded with and run the MARS kernel.
  * The MARS kernel on each MPU will continue to run until the MARS context
- * is destroyed through \ref mars_context_destroy.
+ * is destroyed through \ref marsContextDestroy.
  *
  * <b>Key Parameters</b>:
  * \n \n
@@ -56,14 +56,14 @@ extern "C" {
  * \n	MARS_ERROR_MEMORY	- not enough memory
  * \n	MARS_ERROR_INTERNAL	- some internal error occurred
  */
-int mars_context_create(struct mars_context **mars, uint32_t num_mpus, uint32_t spu_prio, uint32_t ppu_prio);
+int marsContextCreate(marsContext **mars, uint32_t num_mpus, uint32_t spu_prio, uint32_t ppu_prio);
 
 /**
  * \ingroup group_mars_context
  * \brief <b>[host]</b> Destroys a single MARS context.
  *
  * This function destroys a single MARS context that was previously
- * created by \ref mars_context_create. In order to successfully destroy
+ * created by \ref marsContextCreate. In order to successfully destroy
  * a MARS context, all workloads added to the workload queue must be
  * completed and destroyed so that the workload queue is empty.
  *
@@ -73,7 +73,7 @@ int mars_context_create(struct mars_context **mars, uint32_t num_mpus, uint32_t 
  * \n	MARS_ERROR_NULL		- null pointer specified
  * \n	MARS_ERROR_STATE	- workload queue is not empty
  */
-int mars_context_destroy(struct mars_context *mars);
+int marsContextDestroy(marsContext *mars);
 
 /**
  * \ingroup group_mars_context
@@ -86,7 +86,7 @@ int mars_context_destroy(struct mars_context *mars);
  *	non-zero		- number of MPUs
  * \n	0			- invalid MARS context
  */
-uint32_t mars_context_get_num_mpus(struct mars_context *mars);
+uint32_t marsContextGetNumMpus(marsContext *mars);
 
 #ifdef __cplusplus
 	}

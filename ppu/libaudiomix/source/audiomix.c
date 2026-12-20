@@ -30,7 +30,6 @@
 #include <sys/thread.h>
 
 #include <audio/audio.h>
-
 #include <mars/context.h>
 #include <mars/jq.h>
 
@@ -153,10 +152,10 @@ static u32 port_num;
 static sys_event_queue_t snd_queue;
 static sys_ipc_key_t snd_key;
 
-static struct mars_context *mars;
+static marsContext *mars;
 /* the context of audioMixInit(), destroyed by audioMixEnd() */
-static struct mars_context *mars_own;
-static struct mars_jq_id jq;
+static marsContext *mars_own;
+static marsJqId jq;
 static u64 program;
 static u64 fence;
 
@@ -503,7 +502,7 @@ static void finish_job(void)
 	if (!in_flight)
 		return;
 
-	mars_jq_fence_wait(fence);
+	marsJqFenceWait(fence);
 	in_flight = 0;
 
 	lock();
@@ -580,13 +579,13 @@ static void mix_block(u32 slot)
 	for (v = 0; v < MIX_VOICES; v++)
 		host[v].shadow_start = host[v].cur_start;
 	build_job(slot);
-	ret = mars_jq_submit(&jq, (const struct mars_job *)&job, 0, fence, 0);
+	ret = marsJqSubmit(&jq, (const marsJob *)&job, 0, fence, 0);
 	if (ret == MARS_SUCCESS) {
 		in_flight = 1;
 		in_flight_slot = slot;
 	}
 	else
-		printf("audiomix: mars_jq_submit returned %d\n", ret);
+		printf("audiomix: marsJqSubmit returned %d\n", ret);
 	unlock();
 }
 
@@ -674,9 +673,9 @@ static void audio_close(void)
 	audioQuit();
 }
 
-s32 audioMixInitMars(struct mars_context *ctx)
+s32 audioMixInitMars(marsContext *ctx)
 {
-	struct mars_jq_params params = { 0, 1, 255, 1, MARS_JQ_FLAG_NONE, 0 };
+	marsJqParams params = { 0, 1, 255, 1, MARS_JQ_FLAG_NONE, 0 };
 	sys_mutex_attr_t attr;
 	int ret;
 	u32 i;
@@ -720,17 +719,17 @@ s32 audioMixInitMars(struct mars_context *ctx)
 	if (sysMutexCreate(&snd_lock, &attr) != 0)
 		return AUDIOMIX_ERROR;
 
-	ret = mars_job_program_create(audiomix_job_elf, audiomix_job_elf_size, &program);
+	ret = marsJobProgramCreate(audiomix_job_elf, audiomix_job_elf_size, &program);
 	if (ret != MARS_SUCCESS) {
-		printf("audiomix: mars_job_program_create returned %d\n", ret);
+		printf("audiomix: marsJobProgramCreate returned %d\n", ret);
 		goto mutex;
 	}
-	ret = mars_jq_create(mars, &jq, "audiomix", &params);
+	ret = marsJqCreate(mars, &jq, "audiomix", &params);
 	if (ret != MARS_SUCCESS) {
-		printf("audiomix: mars_jq_create returned %d\n", ret);
+		printf("audiomix: marsJqCreate returned %d\n", ret);
 		goto program;
 	}
-	ret = mars_jq_fence_create(&fence);
+	ret = marsJqFenceCreate(&fence);
 	if (ret != MARS_SUCCESS)
 		goto queue;
 
@@ -754,11 +753,11 @@ s32 audioMixInitMars(struct mars_context *ctx)
 audio:
 	audio_close();
 fence:
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 queue:
-	mars_jq_destroy(&jq);
+	marsJqDestroy(&jq);
 program:
-	mars_job_program_destroy(program);
+	marsJobProgramDestroy(program);
 mutex:
 	sysMutexDestroy(snd_lock);
 	return AUDIOMIX_ERROR;
@@ -774,12 +773,12 @@ s32 audioMixInit(void)
 	/* fails harmlessly when the program initialized the SPUs already */
 	sysSpuInitialize(6, 0);
 
-	if (mars_context_create(&mars_own, 1, 200, 100) != MARS_SUCCESS)
+	if (marsContextCreate(&mars_own, 1, 200, 100) != MARS_SUCCESS)
 		return AUDIOMIX_ERROR;
 
 	ret = audioMixInitMars(mars_own);
 	if (ret != AUDIOMIX_OK) {
-		mars_context_destroy(mars_own);
+		marsContextDestroy(mars_own);
 		mars_own = NULL;
 	}
 	return ret;
@@ -796,13 +795,13 @@ s32 audioMixEnd(void)
 	sysThreadJoin(thread_id, &retval);
 
 	audio_close();
-	mars_jq_destroy(&jq);
-	mars_jq_fence_destroy(fence);
-	mars_job_program_destroy(program);
+	marsJqDestroy(&jq);
+	marsJqFenceDestroy(fence);
+	marsJobProgramDestroy(program);
 	sysMutexDestroy(snd_lock);
 
 	if (mars_own) {
-		mars_context_destroy(mars_own);
+		marsContextDestroy(mars_own);
 		mars_own = NULL;
 	}
 	mars = NULL;

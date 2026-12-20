@@ -5,7 +5,6 @@
 
 #include <sys/thread.h>
 #include <lv2/systime.h>
-
 #include <mars/context.h>
 #include <mars/jq.h>
 
@@ -48,7 +47,7 @@ static int thread_start(sys_ppu_thread_t *id, void (*entry)(void *), void *arg, 
 #define SUBMITTER_LIST		7
 
 struct submitter {
-	const struct mars_jq_id *jq;
+	const marsJqId *jq;
 	struct jqtest_job *jobs;
 	uint32_t *in;
 	uint32_t *out;
@@ -62,7 +61,7 @@ struct submitter {
 static void submitter_main(void *arg)
 {
 	struct submitter *s = arg;
-	const struct mars_job *list[SUBMITTER_LIST];
+	const marsJob *list[SUBMITTER_LIST];
 	uint32_t j, n, k;
 	int ret;
 
@@ -71,25 +70,25 @@ static void submitter_main(void *arg)
 		for (k = 0; k < n; k++) {
 			job_init(&s->jobs[j + k], s->in + (j + k) * JQTEST_WORDS,
 				 s->out + (j + k) * JQTEST_WORDS, s->ro, j + k);
-			list[k] = (const struct mars_job *)&s->jobs[j + k];
+			list[k] = (const marsJob *)&s->jobs[j + k];
 		}
-		ret = n == 1 ? mars_jq_submit(s->jq, list[0], 0, s->fence, 0) :
-			mars_jq_submit_list(s->jq, list, n, 0, s->fence, 0);
+		ret = n == 1 ? marsJqSubmit(s->jq, list[0], 0, s->fence, 0) :
+			marsJqSubmitList(s->jq, list, n, 0, s->fence, 0);
 		if (ret != MARS_SUCCESS) {
 			s->ret = ret;
 			sysThreadExit(0);
 		}
 		s->submitted += n;
 	}
-	s->ret = mars_jq_fence_wait(s->fence);
+	s->ret = marsJqFenceWait(s->fence);
 
 	sysThreadExit(0);
 }
 
 static void test_submitters(uint32_t list)
 {
-	struct mars_jq_params params = { MARS_JQ_DEPTH_MIN, 0, 0, 0, MARS_JQ_FLAG_NONE };
-	struct mars_jq_id jq;
+	marsJqParams params = { MARS_JQ_DEPTH_MIN, 0, 0, 0, MARS_JQ_FLAG_NONE };
+	marsJqId jq;
 	struct submitter s[SUBMITTERS];
 	sys_ppu_thread_t ids[SUBMITTERS];
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
@@ -101,7 +100,7 @@ static void test_submitters(uint32_t list)
 	ro->scale = 89;
 	memset(s, 0, sizeof(s));
 
-	CHECK(mars_jq_create(mars, &jq, "submitters", &params));
+	CHECK(marsJqCreate(mars, &jq, "submitters", &params));
 	for (t = 0; t < SUBMITTERS; t++) {
 		s[t].jq = &jq;
 		s[t].jobs = jobs_alloc(SUBMITTER_JOBS);
@@ -110,13 +109,13 @@ static void test_submitters(uint32_t list)
 		s[t].ro = ro;
 		s[t].list = list;
 		memset(s[t].out, 0, SUBMITTER_JOBS * JQTEST_WORDS * sizeof(uint32_t));
-		CHECK(mars_jq_fence_create(&s[t].fence));
+		CHECK(marsJqFenceCreate(&s[t].fence));
 	}
 	for (t = 0; t < SUBMITTERS; t++)
 		CHECK(thread_start(&ids[t], submitter_main, &s[t], "submitter"));
 	for (t = 0; t < SUBMITTERS; t++)
 		sysThreadJoin(ids[t], &retval);
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqDestroy(&jq));
 
 	for (t = 0; t < SUBMITTERS; t++) {
 		snprintf(what, sizeof(what), "submitting thread %u of %u%s", t + 1, SUBMITTERS,
@@ -128,7 +127,7 @@ static void test_submitters(uint32_t list)
 		} else
 			verify(what, in, s[t].out, SUBMITTER_JOBS, 89, 0);
 
-		mars_jq_fence_destroy(s[t].fence);
+		marsJqFenceDestroy(s[t].fence);
 		free(s[t].out);
 		free(s[t].jobs);
 	}
@@ -154,7 +153,7 @@ static void sleeper_main(void *arg)
 {
 	struct sleeper *s = arg;
 
-	s->ret = mars_jq_fence_wait(s->fence);
+	s->ret = marsJqFenceWait(s->fence);
 	__atomic_store_n(&s->woke, 1, __ATOMIC_SEQ_CST);
 
 	sysThreadExit(0);
@@ -183,7 +182,7 @@ static uint32_t wait_woken(struct sleeper *s, uint32_t first, uint32_t n, s64 us
 
 static void test_sleepers(void)
 {
-	struct mars_jq_id jq;
+	marsJqId jq;
 	struct sleeper s[SLEEPERS];
 	sys_ppu_thread_t ids[SLEEPERS];
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
@@ -198,19 +197,19 @@ static void test_sleepers(void)
 	memset(lines, 0, 2 * LINE_WORDS * sizeof(uint32_t));
 	memset(s, 0, sizeof(s));
 
-	CHECK(mars_jq_create(mars, &jq, "sleepers", NULL));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "sleepers", NULL));
+	CHECK(marsJqFenceCreate(&fence));
 	for (t = 0; t < SLEEPERS; t++)
 		s[t].fence = fence;
 
 	/* threads 0 and 1 wait for the first job, thread 2 for both */
 	hold_init(&holds[0], in, lines, ro);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[0], 0, fence, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)&holds[0], 0, fence, 0));
 	CHECK(thread_start(&ids[0], sleeper_main, &s[0], "sleeper"));
 	CHECK(thread_start(&ids[1], sleeper_main, &s[1], "sleeper"));
 	wait_us(20000);
 	hold_init(&holds[1], in, lines + LINE_WORDS, ro);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[1], 0, fence, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)&holds[1], 0, fence, 0));
 	CHECK(thread_start(&ids[2], sleeper_main, &s[2], "sleeper"));
 	wait_us(20000);
 	early = woken(s, 0, SLEEPERS);
@@ -226,12 +225,12 @@ static void test_sleepers(void)
 	/* a sleeper that missed its wake-up wakes at the next job's */
 	if (woken(s, 0, SLEEPERS) < SLEEPERS) {
 		job_init(&holds[0], in, spare, ro, 0);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[0], 0, fence, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)&holds[0], 0, fence, 0));
 	}
 	for (t = 0; t < SLEEPERS; t++)
 		sysThreadJoin(ids[t], &retval);
-	CHECK(mars_jq_fence_wait(fence));
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqFenceWait(fence));
+	CHECK(marsJqDestroy(&jq));
 
 	if (!early && first == 2 && !second && late == 1 && !s[0].ret && !s[1].ret && !s[2].ret)
 		printf("  ok   three threads asleep on one fence woke at their jobs\n");
@@ -242,7 +241,7 @@ static void test_sleepers(void)
 		failures++;
 	}
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(holds);
 	free(lines);
 	free(spare);
@@ -260,7 +259,7 @@ static void test_sleepers(void)
 #define PARKED_JOBS			16
 
 struct destroyer {
-	struct mars_jq_id *jq;
+	marsJqId *jq;
 	int ret;
 	uint32_t done;
 };
@@ -269,7 +268,7 @@ static void destroyer_main(void *arg)
 {
 	struct destroyer *d = arg;
 
-	d->ret = mars_jq_destroy(d->jq);
+	d->ret = marsJqDestroy(d->jq);
 	__atomic_store_n(&d->done, 1, __ATOMIC_SEQ_CST);
 
 	sysThreadExit(0);
@@ -277,8 +276,8 @@ static void destroyer_main(void *arg)
 
 static void test_destroy_pending(void)
 {
-	struct mars_jq_params params_parked = { 0, 2, 0, 0, MARS_JQ_FLAG_NONE };
-	struct mars_jq_id jq, copy;
+	marsJqParams params_parked = { 0, 2, 0, 0, MARS_JQ_FLAG_NONE };
+	marsJqId jq, copy;
 	struct destroyer d;
 	sys_ppu_thread_t id;
 	uint32_t bytes = NUM_JOBS * PENDING_WORDS * sizeof(uint32_t);
@@ -293,20 +292,20 @@ static void test_destroy_pending(void)
 	for (j = 0; j < NUM_JOBS * PENDING_WORDS; j++)
 		in[j] = 97 + 3 * j;
 	ro->scale = 101;
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqFenceCreate(&fence));
 
 	/* jobs still queued */
 	memset(out, 0, bytes);
-	CHECK(mars_jq_create(mars, &jq, "pending", NULL));
+	CHECK(marsJqCreate(mars, &jq, "pending", NULL));
 	for (j = 0; j < NUM_JOBS; j++) {
 		job_init_words(&jobs[j], in + j * PENDING_WORDS, out + j * PENDING_WORDS, ro, j,
 			       PENDING_WORDS);
 		((struct jqtest_params *)MARS_JOB_USER_DATA(&jobs[j]))->passes = PENDING_PASSES;
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[j], 0, fence, 0));
 	}
-	CHECK(mars_jq_destroy(&jq));
-	finished = mars_jq_fence_try_wait(fence) == MARS_SUCCESS;
-	CHECK(mars_jq_fence_wait(fence));
+	CHECK(marsJqDestroy(&jq));
+	finished = marsJqFenceTryWait(fence) == MARS_SUCCESS;
+	CHECK(marsJqFenceWait(fence));
 	if (finished)
 		printf("  ok   destroy ran the jobs still queued\n");
 	else {
@@ -320,13 +319,13 @@ static void test_destroy_pending(void)
 	memset(out, 0, bytes);
 	memset(line, 0, LINE_WORDS * sizeof(uint32_t));
 	memset(&d, 0, sizeof(d));
-	CHECK(mars_jq_create(mars, &jq, "parked", &params_parked));
+	CHECK(marsJqCreate(mars, &jq, "parked", &params_parked));
 	hold_init(hold, in, line, ro);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, fence, 0));
-	CHECK(mars_jq_barrier(&jq, 1 << 0, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)hold, 0, fence, 0));
+	CHECK(marsJqBarrier(&jq, 1 << 0, 0));
 	for (j = 0; j < PARKED_JOBS; j++) {
 		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[j], 0, fence, 0));
 	}
 	wait_us(5000);
 
@@ -335,12 +334,12 @@ static void test_destroy_pending(void)
 	CHECK(thread_start(&id, destroyer_main, &d, "destroyer"));
 	wait_us(5000);
 	waited = !__atomic_load_n(&d.done, __ATOMIC_SEQ_CST);
-	refused = mars_jq_submit(&copy, (struct mars_job *)&jobs[0], 0, 0, 0) == MARS_ERROR_STATE;
+	refused = marsJqSubmit(&copy, (marsJob *)&jobs[0], 0, 0, 0) == MARS_ERROR_STATE;
 
 	hold_release(line);
 	sysThreadJoin(id, &retval);
-	finished = mars_jq_fence_try_wait(fence) == MARS_SUCCESS;
-	CHECK(mars_jq_fence_wait(fence));
+	finished = marsJqFenceTryWait(fence) == MARS_SUCCESS;
+	CHECK(marsJqFenceWait(fence));
 
 	expect("destroy while modules waited at a barrier", d.ret, MARS_SUCCESS);
 	if (waited && finished)
@@ -358,7 +357,7 @@ static void test_destroy_pending(void)
 	}
 	verify("jobs behind the barrier at destroy", in, out, PARKED_JOBS, 101, 0);
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(hold);
 	free(jobs);
 	free(ro);
@@ -387,7 +386,7 @@ static void timed_sleeper_main(void *arg)
 	struct timed_sleeper *s = arg;
 	s64 start = sysGetSystemTime();
 
-	s->ret = mars_jq_fence_wait_timeout(s->fence, TIMEOUT_LONG);
+	s->ret = marsJqFenceWaitTimeout(s->fence, TIMEOUT_LONG);
 	s->took = sysGetSystemTime() - start;
 	__atomic_store_n(&s->woke, 1, __ATOMIC_SEQ_CST);
 
@@ -396,7 +395,7 @@ static void timed_sleeper_main(void *arg)
 
 static void test_fence_timeout(void)
 {
-	struct mars_jq_id jq;
+	marsJqId jq;
 	struct timed_sleeper s;
 	sys_ppu_thread_t id;
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
@@ -413,16 +412,16 @@ static void test_fence_timeout(void)
 	memset(line, 0, LINE_WORDS * sizeof(uint32_t));
 	memset(&s, 0, sizeof(s));
 
-	CHECK(mars_jq_create(mars, &jq, "fence timeout", NULL));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "fence timeout", NULL));
+	CHECK(marsJqFenceCreate(&fence));
 	hold_init(hold, in, line, ro);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, fence, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)hold, 0, fence, 0));
 
 	expect("a fence wait with no time returns at once while a job runs",
-	       mars_jq_fence_wait_timeout(fence, 0), MARS_ERROR_BUSY);
+	       marsJqFenceWaitTimeout(fence, 0), MARS_ERROR_BUSY);
 
 	start = sysGetSystemTime();
-	ret = mars_jq_fence_wait_timeout(fence, TIMEOUT_SHORT);
+	ret = marsJqFenceWaitTimeout(fence, TIMEOUT_SHORT);
 	took = sysGetSystemTime() - start;
 	if (ret == MARS_ERROR_BUSY && took >= TIMEOUT_SHORT && took < TIMEOUT_SHORT + TIMEOUT_LATE)
 		printf("  ok   a fence wait gave up after %lld us of %u\n", (long long)took,
@@ -450,10 +449,10 @@ static void test_fence_timeout(void)
 	}
 
 	expect("a fence wait with time returns at once once its jobs finished",
-	       mars_jq_fence_wait_timeout(fence, TIMEOUT_SHORT), MARS_SUCCESS);
-	CHECK(mars_jq_destroy(&jq));
+	       marsJqFenceWaitTimeout(fence, TIMEOUT_SHORT), MARS_SUCCESS);
+	CHECK(marsJqDestroy(&jq));
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(hold);
 	free(line);
 	free(in);
@@ -474,11 +473,11 @@ static void test_fence_timeout(void)
 
 static void test_held_full(int copy)
 {
-	struct mars_jq_params params = { .num_spus = 2, .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
+	marsJqParams params = { .num_spus = 2, .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
 					 .copy_size = copy ? sizeof(struct jqtest_job) : 0 };
 	const char *what = copy ? "a module holding a full take of copies at a barrier" :
 		"a module holding a full take at a barrier";
-	struct mars_jq_id jq;
+	marsJqId jq;
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
 	uint32_t j, *in = words_alloc(HELD_JOBS + 1), *out = words_alloc(HELD_JOBS + 1);
 	uint32_t *lines = memalign(128, 2 * LINE_WORDS * sizeof(uint32_t));
@@ -491,31 +490,31 @@ static void test_held_full(int copy)
 	memset(out, 0, (HELD_JOBS + 1) * JQTEST_WORDS * sizeof(uint32_t));
 	memset(lines, 0, 2 * LINE_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "held full", &params));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "held full", &params));
+	CHECK(marsJqFenceCreate(&fence));
 
 	hold_init(&holds[0], in, lines, ro);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[0], 0, fence, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)&holds[0], 0, fence, 0));
 	if (!hold_wait_started(lines)) {
 		printf("  FAIL %s: hold A did not start\n", what);
 		failures++;
 		return;
 	}
 	hold_init(&holds[1], in, lines + LINE_WORDS, ro);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[1], 1, fence, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)&holds[1], 1, fence, 0));
 	if (!hold_wait_started(lines + LINE_WORDS)) {
 		printf("  FAIL %s: hold B did not start\n", what);
 		failures++;
 		return;
 	}
 
-	CHECK(mars_jq_barrier(&jq, 1 << 0, 0));
+	CHECK(marsJqBarrier(&jq, 1 << 0, 0));
 	for (j = 0; j < HELD_JOBS; j++) {
 		struct jqtest_job *job = copy ? &jobs[0] : &jobs[j];
 
 		job_init(job, in + (j + 1) * JQTEST_WORDS, out + (j + 1) * JQTEST_WORDS, ro, j);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, 0, fence,
-				     copy ? MARS_JQ_SUBMIT_COPY : 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)job, 0, fence,
+				   copy ? MARS_JQ_SUBMIT_COPY : 0));
 		if (copy)
 			memset(job, 0x5a, sizeof(*job));
 	}
@@ -525,18 +524,18 @@ static void test_held_full(int copy)
 	wait_us(20000);
 	hold_release(lines);
 
-	ret = mars_jq_fence_wait_timeout(fence, 2000000);
+	ret = marsJqFenceWaitTimeout(fence, 2000000);
 	if (ret != MARS_SUCCESS) {
 		/* the modules are past help: leave the queue, a destroy would wait for them */
 		printf("  FAIL %s: its jobs did not finish in 2 s (%d)\n", what, ret);
 		failures++;
 		return;
 	}
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqDestroy(&jq));
 	verify_words(what, in + JQTEST_WORDS,
 		     out + JQTEST_WORDS, HELD_JOBS, 101, 0, JQTEST_WORDS);
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(jobs);
 	free(holds);
 	free(lines);
@@ -557,10 +556,10 @@ static void test_held_full(int copy)
 
 static void test_copies_held(void)
 {
-	struct mars_jq_params params = { .depth = MARS_JQ_DEPTH_MIN, .num_spus = 3,
+	marsJqParams params = { .depth = MARS_JQ_DEPTH_MIN, .num_spus = 3,
 					 .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
 					 .copy_size = sizeof(struct jqtest_job) };
-	struct mars_jq_id jq;
+	marsJqId jq;
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
 	uint32_t j, *in = words_alloc(FILL_COPIES), *out = words_alloc(HELD_COPIES);
 	uint32_t *fill_out = words_alloc(FILL_COPIES);
@@ -575,12 +574,12 @@ static void test_copies_held(void)
 	memset(fill_out, 0, FILL_COPIES * JQTEST_WORDS * sizeof(uint32_t));
 	memset(lines, 0, 3 * LINE_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "copies held", &params));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "copies held", &params));
+	CHECK(marsJqFenceCreate(&fence));
 
 	for (j = 0; j < 3; j++) {
 		hold_init(&holds[j], in, lines + j * LINE_WORDS, ro);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[j], j, fence, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)&holds[j], j, fence, 0));
 		if (!hold_wait_started(lines + j * LINE_WORDS)) {
 			printf("  FAIL copies held off an SPU: hold %u did not start\n", j);
 			failures++;
@@ -588,10 +587,10 @@ static void test_copies_held(void)
 		}
 	}
 
-	CHECK(mars_jq_barrier(&jq, 1 << 0, 0));
+	CHECK(marsJqBarrier(&jq, 1 << 0, 0));
 	for (j = 0; j < HELD_COPIES; j++) {
 		job_init(job, in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, 0, fence, MARS_JQ_SUBMIT_COPY));
+		CHECK(marsJqSubmit(&jq, (marsJob *)job, 0, fence, MARS_JQ_SUBMIT_COPY));
 		memset(job, 0x5a, sizeof(*job));
 	}
 
@@ -603,23 +602,23 @@ static void test_copies_held(void)
 	hold_release(lines + 2 * LINE_WORDS);
 	for (j = 0; j < FILL_COPIES; j++) {
 		job_init(job, in + j * JQTEST_WORDS, fill_out + j * JQTEST_WORDS, ro, j);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, 2, fence, MARS_JQ_SUBMIT_COPY));
+		CHECK(marsJqSubmit(&jq, (marsJob *)job, 2, fence, MARS_JQ_SUBMIT_COPY));
 		memset(job, 0x5a, sizeof(*job));
 	}
 	wait_us(20000);
 
 	hold_release(lines);
-	ret = mars_jq_fence_wait_timeout(fence, 2000000);
+	ret = marsJqFenceWaitTimeout(fence, 2000000);
 	if (ret != MARS_SUCCESS) {
 		printf("  FAIL copies held off an SPU: jobs did not finish in 2 s (%d)\n", ret);
 		failures++;
 		return;
 	}
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqDestroy(&jq));
 	verify("jobs through every other copy meanwhile", in, fill_out, FILL_COPIES, 113, 0);
 	verify("jobs from copies held off an SPU", in, out, HELD_COPIES, 113, 0);
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(job);
 	free(holds);
 	free(lines);

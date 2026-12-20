@@ -24,7 +24,7 @@ static union {
 	struct mars_jq_head head;
 	struct mars_jq_fence fence;
 	struct mars_jq_command ring[MARS_JQ_COMMANDS_PER_LINE];
-	struct mars_job job;
+	marsJob job;
 	uint8_t bytes[MARS_JQ_LINE_SIZE];
 } line __attribute__((aligned(128)));
 static struct mars_jq_command ring_line[MARS_JQ_COMMANDS_PER_LINE] __attribute__((aligned(128)));
@@ -79,7 +79,7 @@ static int claim(uint64_t tail_ea, uint32_t flags, uint32_t *pos_ret, uint32_t *
 			/* holds the command of a lap before: the ring is full */
 			if (flags & MARS_JQ_SUBMIT_TRY)
 				return MARS_ERROR_BUSY;
-			mars_task_yield();
+			marsTaskYield();
 			continue;
 		}
 		if (diff > 0)
@@ -110,7 +110,7 @@ static uint64_t copy_take(uint32_t i, uint32_t size)
 
 		/* none free in a whole round: their jobs finish while other workloads run */
 		if (n == config.copy_count) {
-			mars_task_yield();
+			marsTaskYield();
 			n = 0;
 		}
 
@@ -157,8 +157,8 @@ static void wake_idle(uint64_t head_ea)
 	}
 }
 
-int mars_task_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
-			uint8_t group, uint64_t fence_ea, uint32_t flags)
+int marsTaskJqSubmit(const marsJqId *id, const marsJob *job,
+		     uint8_t group, uint64_t fence_ea, uint32_t flags)
 {
 	uint64_t jq_ea, tail_ea, line_ea, job_ea;
 	uint32_t pos, copy_i, size;
@@ -198,7 +198,7 @@ int mars_task_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 
 	/* nothing fails once the position is claimed: it must get its command */
 	memcpy(copy, job, size);
-	MARS_JQ_COPY_MARK((struct mars_job *)copy) = 1;
+	MARS_JQ_COPY_MARK((marsJob *)copy) = 1;
 
 	tail_ea = jq_ea + offsetof(struct mars_jq, tail);
 	ret = claim(tail_ea, flags, &pos, &copy_i);

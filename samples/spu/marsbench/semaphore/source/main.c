@@ -20,11 +20,11 @@
 
 static void measure(uint32_t spus, int tasks)
 {
-	struct mars_context *mars = bench_context(spus);
-	struct mars_task_id ids[TASKS_MAX];
+	marsContext *mars = bench_context(spus);
+	marsTaskId ids[TASKS_MAX];
 	uint64_t semaphore;
 	volatile uint32_t *counter;
-	struct mars_task_args args;
+	marsTaskArgs args;
 	struct bench_stats stats = {0};
 	char config[48];
 	int i, run;
@@ -36,10 +36,10 @@ static void measure(uint32_t spus, int tasks)
 	}
 	memset((void *)counter, 0, 128);
 
-	BENCH_CHECK(mars_task_semaphore_create(mars, &semaphore, 1));
+	BENCH_CHECK(marsTaskSemaphoreCreate(mars, &semaphore, 1));
 	for (i = 0; i < tasks; i++)
-		BENCH_CHECK(mars_task_create(mars, &ids[i], "semaphore", spu_bin,
-					     MARS_TASK_CONTEXT_SAVE_SIZE_MAX));
+		BENCH_CHECK(marsTaskCreate(mars, &ids[i], "semaphore", spu_bin,
+					   MARS_TASK_CONTEXT_SAVE_SIZE_MAX));
 
 	args.type.u64[0] = semaphore;
 	args.type.u64[1] = (uint64_t)(uintptr_t)counter;
@@ -52,11 +52,11 @@ static void measure(uint32_t spus, int tasks)
 		start = bench_now();
 
 		for (i = 0; i < tasks; i++)
-			BENCH_CHECK(mars_task_schedule(&ids[i], &args, 0));
+			BENCH_CHECK(marsTaskSchedule(&ids[i], &args, 0));
 		for (i = 0; i < tasks; i++) {
 			int32_t exit_code;
 
-			BENCH_CHECK(mars_task_wait(&ids[i], &exit_code));
+			BENCH_CHECK(marsTaskWait(&ids[i], &exit_code));
 			if (exit_code != ACQUIRES) {
 				printf("task %d ended with %d\n", i, (int)exit_code);
 				exit(1);
@@ -73,9 +73,9 @@ static void measure(uint32_t spus, int tasks)
 	}
 
 	for (i = 0; i < tasks; i++)
-		BENCH_CHECK(mars_task_destroy(&ids[i]));
-	BENCH_CHECK(mars_task_semaphore_destroy(semaphore));
-	BENCH_CHECK(mars_context_destroy(mars));
+		BENCH_CHECK(marsTaskDestroy(&ids[i]));
+	BENCH_CHECK(marsTaskSemaphoreDestroy(semaphore));
+	BENCH_CHECK(marsContextDestroy(mars));
 	free((void *)counter);
 
 	sprintf(config, "%u SPU%s, %d tasks", spus, spus == 1 ? "" : "s", tasks);

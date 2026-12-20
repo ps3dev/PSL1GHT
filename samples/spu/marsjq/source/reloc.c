@@ -4,7 +4,6 @@
 #include <malloc.h>
 
 #include <lv2/systime.h>
-
 #include <mars/context.h>
 #include <mars/error.h>
 #include <mars/jq.h>
@@ -79,15 +78,15 @@ static struct elf_rela *rela_find(uint8_t *elf, uint32_t type)
 	return 0;
 }
 
-/* what mars_job_program_create returns for the program as changed, of size bytes */
+/* what marsJobProgramCreate returns for the program as changed, of size bytes */
 static void expect_program_size(const char *what, uint8_t *elf, uint32_t size, int want)
 {
 	uint64_t made = 0;
-	int ret = mars_job_program_create(elf, size, &made);
+	int ret = marsJobProgramCreate(elf, size, &made);
 
 	expect(what, ret, want);
 	if (ret == MARS_SUCCESS)
-		mars_job_program_destroy(made);
+		marsJobProgramDestroy(made);
 }
 
 static void expect_program(const char *what, uint8_t *elf, int want)
@@ -95,7 +94,7 @@ static void expect_program(const char *what, uint8_t *elf, int want)
 	expect_program_size(what, elf, job_bin_size, want);
 }
 
-/* programs mars_job_program_create cannot relocate */
+/* programs marsJobProgramCreate cannot relocate */
 static void test_refused_programs(void)
 {
 	struct elf_ehdr *ehdr;
@@ -187,7 +186,7 @@ static void test_refused_programs(void)
  */
 static void test_relocated(const struct jqtest_ro *ro)
 {
-	struct mars_jq_id jq;
+	marsJqId jq;
 	struct jqtest_job *jobs = jobs_alloc(NUM_JOBS);
 	uint32_t *in = words_alloc(NUM_JOBS), *out = words_alloc(NUM_JOBS), j, bad = 0;
 	uint32_t pc_low = ~0u, pc_high = 0;
@@ -196,8 +195,8 @@ static void test_relocated(const struct jqtest_ro *ro)
 	memset(in, 0, NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 	memset(out, 0, NUM_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "reloc", NULL));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "reloc", NULL));
+	CHECK(marsJqFenceCreate(&fence));
 	for (j = 0; j < NUM_JOBS; j++) {
 		struct jqtest_params *params;
 
@@ -206,9 +205,9 @@ static void test_relocated(const struct jqtest_ro *ro)
 		params = MARS_JOB_USER_DATA(&jobs[j]);
 		params->copy = JQTEST_RELOC;
 		params->arg = j + 10;
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[j], 0, fence, 0));
 	}
-	CHECK(mars_jq_fence_wait(fence));
+	CHECK(marsJqFenceWait(fence));
 
 	for (j = 0; j < NUM_JOBS; j++) {
 		const struct jqtest_reloc *report =
@@ -236,34 +235,34 @@ static void test_relocated(const struct jqtest_ro *ro)
 	} else
 		printf("  ok   relocated addresses in text and data: %u jobs\n", NUM_JOBS);
 
-	mars_jq_destroy(&jq);
-	mars_jq_fence_destroy(fence);
+	marsJqDestroy(&jq);
+	marsJqFenceDestroy(fence);
 	free(out);
 	free(in);
 	free(jobs);
 }
 
-/* what mars_job_program_create_at returns for the job's program at ls_offset */
+/* what marsJobProgramCreateAt returns for the job's program at ls_offset */
 static void expect_program_at(const char *what, uint32_t ls_offset, int want)
 {
 	uint64_t made = 0;
-	int ret = mars_job_program_create_at(job_bin, job_bin_size, ls_offset, &made);
+	int ret = marsJobProgramCreateAt(job_bin, job_bin_size, ls_offset, &made);
 
 	expect(what, ret, want);
 	if (ret == MARS_SUCCESS)
-		mars_job_program_destroy(made);
+		marsJobProgramDestroy(made);
 }
 
-/* what mars_jq_create returns for a queue with a program area of area bytes */
+/* what marsJqCreate returns for a queue with a program area of area bytes */
 static void expect_area(const char *what, uint32_t area, int want)
 {
-	struct mars_jq_params params = { 0, 1, 0, 0, MARS_JQ_FLAG_NONE, area };
-	struct mars_jq_id jq;
-	int ret = mars_jq_create(mars, &jq, "area", &params);
+	marsJqParams params = { 0, 1, 0, 0, MARS_JQ_FLAG_NONE, area };
+	marsJqId jq;
+	int ret = marsJqCreate(mars, &jq, "area", &params);
 
 	expect(what, ret, want);
 	if (ret == MARS_SUCCESS)
-		mars_jq_destroy(&jq);
+		marsJqDestroy(&jq);
 }
 
 #define AT_OFFSET		0x1000
@@ -283,7 +282,7 @@ struct at_run {
  * Runs AT_JOBS jobs that check their addresses on jq, of program and program_at by turns of 4.
  * Returns 0 when the run itself failed.
  */
-static int at_run(const struct mars_jq_id *jq, const struct jqtest_ro *ro, uint64_t program_at,
+static int at_run(const marsJqId *jq, const struct jqtest_ro *ro, uint64_t program_at,
 		  struct at_run *run)
 {
 	struct jqtest_job *jobs = jobs_alloc(AT_JOBS);
@@ -296,7 +295,7 @@ static int at_run(const struct mars_jq_id *jq, const struct jqtest_ro *ro, uint6
 	memset(in, 0, AT_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 	memset(out, 0, AT_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 
-	if (mars_jq_fence_create(&fence) != MARS_SUCCESS)
+	if (marsJqFenceCreate(&fence) != MARS_SUCCESS)
 		goto out;
 	for (j = 0; j < AT_JOBS; j++) {
 		struct jqtest_params *params;
@@ -306,10 +305,10 @@ static int at_run(const struct mars_jq_id *jq, const struct jqtest_ro *ro, uint6
 		params = MARS_JOB_USER_DATA(&jobs[j]);
 		params->copy = JQTEST_RELOC;
 		params->arg = j + 10;
-		if (mars_jq_submit(jq, (struct mars_job *)&jobs[j], 0, fence, 0) != MARS_SUCCESS)
+		if (marsJqSubmit(jq, (marsJob *)&jobs[j], 0, fence, 0) != MARS_SUCCESS)
 			goto fence;
 	}
-	if (mars_jq_fence_wait(fence) != MARS_SUCCESS)
+	if (marsJqFenceWait(fence) != MARS_SUCCESS)
 		goto fence;
 
 	for (j = 0; j < AT_JOBS; j++) {
@@ -334,7 +333,7 @@ static int at_run(const struct mars_jq_id *jq, const struct jqtest_ro *ro, uint6
 	ok = 1;
 
 fence:
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 out:
 	if (!ok) {
 		printf("  FAIL jobs of two programs did not run\n");
@@ -352,12 +351,12 @@ out:
  */
 static void test_program_at(const struct jqtest_ro *ro, uint64_t program_at)
 {
-	struct mars_jq_id jq;
+	marsJqId jq;
 	struct jqtest_job *job = jobs_alloc(1);
 	uint32_t *words = words_alloc(1);
 	struct at_run run;
 
-	CHECK(mars_jq_create(mars, &jq, "program at", NULL));
+	CHECK(marsJqCreate(mars, &jq, "program at", NULL));
 	if (at_run(&jq, ro, program_at, &run)) {
 		if (run.bad) {
 			printf("  FAIL a program 4 KB in: %u of %u jobs wrong\n", run.bad, AT_JOBS);
@@ -376,9 +375,9 @@ static void test_program_at(const struct jqtest_ro *ro, uint64_t program_at)
 	job->header.scratch_size = MARS_JOB_LS_MAX - AT_OFFSET - MARS_JOB_STACK_SIZE_DEFAULT -
 				   2 * JQTEST_WORDS * sizeof(uint32_t) - 128;
 	expect("refuses a job that fits only with its program at 0",
-	       mars_jq_submit(&jq, (struct mars_job *)job, 0, 0, 0), MARS_ERROR_LIMIT);
+	       marsJqSubmit(&jq, (marsJob *)job, 0, 0, 0), MARS_ERROR_LIMIT);
 
-	mars_jq_destroy(&jq);
+	marsJqDestroy(&jq);
 	free(words);
 	free(job);
 }
@@ -390,8 +389,8 @@ static void test_program_at(const struct jqtest_ro *ro, uint64_t program_at)
  */
 static void test_program_area(const struct jqtest_ro *ro, uint64_t program_at)
 {
-	struct mars_jq_params params = { 0, 1, 0, 0, MARS_JQ_FLAG_NONE, AT_AREA };
-	struct mars_jq_id jq;
+	marsJqParams params = { 0, 1, 0, 0, MARS_JQ_FLAG_NONE, AT_AREA };
+	marsJqId jq;
 	struct jqtest_job *job = jobs_alloc(1);
 	uint32_t *words = words_alloc(1);
 	struct at_run run;
@@ -400,7 +399,7 @@ static void test_program_area(const struct jqtest_ro *ro, uint64_t program_at)
 	expect_area("refuses a program area larger than a job's LS", MARS_JOB_LS_MAX + 128,
 		    MARS_ERROR_PARAMS);
 
-	CHECK(mars_jq_create(mars, &jq, "program area", &params));
+	CHECK(marsJqCreate(mars, &jq, "program area", &params));
 	if (at_run(&jq, ro, program_at, &run)) {
 		if (run.bad || run.pc_bad || run.pc[1] != run.pc[0] + AT_OFFSET) {
 			printf("  FAIL programs in an area: %u jobs wrong, ran at 0x%x and 0x%x\n",
@@ -421,17 +420,17 @@ static void test_program_area(const struct jqtest_ro *ro, uint64_t program_at)
 	job->header.scratch_size = MARS_JOB_LS_MAX - AT_OFFSET - MARS_JOB_STACK_SIZE_DEFAULT -
 				   2 * JQTEST_WORDS * sizeof(uint32_t) - 128;
 	expect("refuses a job that fits only without the program area",
-	       mars_jq_submit(&jq, (struct mars_job *)job, 0, 0, 0), MARS_ERROR_LIMIT);
-	mars_jq_destroy(&jq);
+	       marsJqSubmit(&jq, (marsJob *)job, 0, 0, 0), MARS_ERROR_LIMIT);
+	marsJqDestroy(&jq);
 
 	/* the program 4 KB in ends past an area of 4 KB */
 	params.program_area = AT_OFFSET;
-	CHECK(mars_jq_create(mars, &jq, "small area", &params));
+	CHECK(marsJqCreate(mars, &jq, "small area", &params));
 	job_init(job, words, words, ro, 0);
 	job->header.program_ea = program_at;
 	expect("refuses a program past the queue's program area",
-	       mars_jq_submit(&jq, (struct mars_job *)job, 0, 0, 0), MARS_ERROR_LIMIT);
-	mars_jq_destroy(&jq);
+	       marsJqSubmit(&jq, (marsJob *)job, 0, 0, 0), MARS_ERROR_LIMIT);
+	marsJqDestroy(&jq);
 
 	free(words);
 	free(job);
@@ -487,7 +486,7 @@ static uint64_t program_marked(uint32_t mark, uint32_t ls_offset)
 	uint8_t *elf = elf_marked(mark);
 	uint64_t made = 0;
 
-	if (!elf || mars_job_program_create_at(elf, job_bin_size, ls_offset, &made) != MARS_SUCCESS) {
+	if (!elf || marsJobProgramCreateAt(elf, job_bin_size, ls_offset, &made) != MARS_SUCCESS) {
 		printf("  FAIL no program with job_mark 0x%08x at 0x%x\n", mark, ls_offset);
 		failures++;
 		made = 0;
@@ -509,19 +508,19 @@ static uint64_t program_marked(uint32_t mark, uint32_t ls_offset)
 
 enum marks_count { MARKS_ANY, MARKS_LOADED, MARKS_HELD };
 
-static void marks_run(const char *what, const struct mars_jq_id *jq, const struct jqtest_ro *ro,
+static void marks_run(const char *what, const marsJqId *jq, const struct jqtest_ro *ro,
 		      const uint64_t *programs, const uint32_t *marks, uint32_t count,
 		      enum marks_count counting, struct jqtest_job *hold, uint32_t *release)
 {
 	struct jqtest_job *jobs = jobs_alloc(HELD_JOBS);
-	const struct mars_job *list[HELD_JOBS];
+	const marsJob *list[HELD_JOBS];
 	uint32_t *in = words_alloc(HELD_JOBS), *out = words_alloc(HELD_JOBS), j, bad = 0;
 	uint64_t fence;
 
 	memset(in, 0, HELD_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 	memset(out, 0, HELD_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqFenceCreate(&fence));
 	for (j = 0; j < HELD_JOBS; j++) {
 		struct jqtest_params *params;
 
@@ -530,21 +529,21 @@ static void marks_run(const char *what, const struct mars_jq_id *jq, const struc
 		params = MARS_JOB_USER_DATA(&jobs[j]);
 		params->copy = JQTEST_RELOC;
 		params->arg = j + 10;
-		list[j] = (const struct mars_job *)&jobs[j];
+		list[j] = (const marsJob *)&jobs[j];
 	}
 	/*
 	 * All at once: submitted one by one, a job the module finished before the next came would
 	 * leave it idle, and a busy-waiting module yields its SPU then, which it may come back to
 	 * on another, holding nothing
 	 */
-	CHECK(mars_jq_submit_list(jq, list, HELD_JOBS, 0, fence, 0));
+	CHECK(marsJqSubmitList(jq, list, HELD_JOBS, 0, fence, 0));
 	/* queued before the jobs finish, so the module does not leave its SPU after them */
 	if (hold)
-		CHECK(mars_jq_submit(jq, (struct mars_job *)hold, 0, 0, 0));
+		CHECK(marsJqSubmit(jq, (marsJob *)hold, 0, 0, 0));
 	if (release)
 		__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
-	CHECK(mars_jq_fence_wait(fence));
-	mars_jq_fence_destroy(fence);
+	CHECK(marsJqFenceWait(fence));
+	marsJqFenceDestroy(fence);
 
 	for (j = 0; j < HELD_JOBS; j++) {
 		const struct jqtest_reloc *report =
@@ -580,8 +579,8 @@ static void marks_run(const char *what, const struct mars_jq_id *jq, const struc
  */
 static void test_programs_held(const struct jqtest_ro *ro, uint64_t program_at)
 {
-	struct mars_jq_params params = { 0, 1, 0, 0, MARS_JQ_FLAG_BUSY_WAIT, AT_AREA };
-	struct mars_jq_id jq;
+	marsJqParams params = { 0, 1, 0, 0, MARS_JQ_FLAG_BUSY_WAIT, AT_AREA };
+	marsJqId jq;
 	struct jqtest_job *hold = jobs_alloc(1);
 	uint32_t *release = memalign(128, 128), *hold_in = words_alloc(1);
 	uint64_t programs[5], first;
@@ -599,14 +598,14 @@ static void test_programs_held(const struct jqtest_ro *ro, uint64_t program_at)
 	hold->header.program_ea = program_at;
 	((struct jqtest_params *)MARS_JOB_USER_DATA(hold))->copy = JQTEST_HOLD;
 
-	CHECK(mars_jq_create(mars, &jq, "held", &params));
+	CHECK(marsJqCreate(mars, &jq, "held", &params));
 	marks[0] = 0x11110000;
 	programs[0] = program_marked(marks[0], 0);
 	if (programs[0]) {
 		marks_run("a program kept for its next jobs", &jq, ro, programs, marks, 1,
 			  MARKS_HELD, hold, NULL);
 		first = programs[0];
-		mars_job_program_destroy(programs[0]);
+		marsJobProgramDestroy(programs[0]);
 		marks[0] = 0x22220000;
 		programs[0] = program_marked(marks[0], 0);
 		if (programs[0] == first)
@@ -615,10 +614,10 @@ static void test_programs_held(const struct jqtest_ro *ro, uint64_t program_at)
 		else
 			printf("  ..   a program made where one was: made elsewhere, not checked\n");
 		if (programs[0])
-			mars_job_program_destroy(programs[0]);
+			marsJobProgramDestroy(programs[0]);
 	}
 	__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
-	mars_jq_destroy(&jq);
+	marsJqDestroy(&jq);
 	free(hold_in);
 	free(release);
 	free(hold);
@@ -631,24 +630,24 @@ static void test_programs_held(const struct jqtest_ro *ro, uint64_t program_at)
 	}
 	if (programs[0] && programs[1]) {
 		params.program_area = 0;
-		CHECK(mars_jq_create(mars, &jq, "no area", &params));
+		CHECK(marsJqCreate(mars, &jq, "no area", &params));
 		marks_run("two programs in turn, without an area only the last kept", &jq, ro,
 			  programs, marks, 2, MARKS_LOADED, NULL, NULL);
-		mars_jq_destroy(&jq);
+		marsJqDestroy(&jq);
 
 		params.program_area = 0x2000;
-		CHECK(mars_jq_create(mars, &jq, "area", &params));
+		CHECK(marsJqCreate(mars, &jq, "area", &params));
 		marks_run("two programs in turn, both kept in an area", &jq, ro, programs, marks, 2,
 			  MARKS_HELD, NULL, NULL);
-		mars_jq_destroy(&jq);
+		marsJqDestroy(&jq);
 	}
 	for (k = 0; k < 2; k++)
 		if (programs[k])
-			mars_job_program_destroy(programs[k]);
+			marsJobProgramDestroy(programs[k]);
 
 	/* 0x800 apart, each overlaps the other: neither holds once the other ran */
 	params.program_area = 0x2000;
-	CHECK(mars_jq_create(mars, &jq, "overlap", &params));
+	CHECK(marsJqCreate(mars, &jq, "overlap", &params));
 	for (k = 0; k < 2; k++) {
 		marks[k] = 0xa0000000 + (k << 16);
 		programs[k] = program_marked(marks[k], k * 0x800);
@@ -658,12 +657,12 @@ static void test_programs_held(const struct jqtest_ro *ro, uint64_t program_at)
 			  MARKS_LOADED, NULL, NULL);
 	for (k = 0; k < 2; k++)
 		if (programs[k])
-			mars_job_program_destroy(programs[k]);
-	mars_jq_destroy(&jq);
+			marsJobProgramDestroy(programs[k]);
+	marsJqDestroy(&jq);
 
 	/* side by side, one more than a module holds */
 	params.program_area = 0x5000;
-	CHECK(mars_jq_create(mars, &jq, "five", &params));
+	CHECK(marsJqCreate(mars, &jq, "five", &params));
 	for (k = 0; k < 5; k++) {
 		marks[k] = 0xb0000000 + (k << 16);
 		programs[k] = program_marked(marks[k], k * 0x1000);
@@ -673,8 +672,8 @@ static void test_programs_held(const struct jqtest_ro *ro, uint64_t program_at)
 			  MARKS_ANY, NULL, NULL);
 	for (k = 0; k < 5; k++)
 		if (programs[k])
-			mars_job_program_destroy(programs[k]);
-	mars_jq_destroy(&jq);
+			marsJobProgramDestroy(programs[k]);
+	marsJqDestroy(&jq);
 }
 
 /*
@@ -702,11 +701,11 @@ static void test_programs_in_turn(const struct jqtest_ro *ro, uint64_t program_a
 	uint64_t fence, start, took;
 
 	fill(in, TURN_JOBS, 0x300);
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqFenceCreate(&fence));
 	for (k = 0; k < sizeof(runs) / sizeof(runs[0]); k++) {
-		struct mars_jq_params params = { 2 * TURN_JOBS, 1, 0, 0, MARS_JQ_FLAG_NONE,
+		marsJqParams params = { 2 * TURN_JOBS, 1, 0, 0, MARS_JQ_FLAG_NONE,
 						 runs[k].area };
-		struct mars_jq_id jq;
+		marsJqId jq;
 
 		memset(out, 0, TURN_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 		for (j = 0; j < TURN_JOBS; j++) {
@@ -718,15 +717,15 @@ static void test_programs_in_turn(const struct jqtest_ro *ro, uint64_t program_a
 		((struct jqtest_params *)MARS_JOB_USER_DATA(hold))->copy = JQTEST_HOLD;
 		memset(release, 0, 128);
 
-		CHECK(mars_jq_create(mars, &jq, "in turn", &params));
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, 0, 0));
+		CHECK(marsJqCreate(mars, &jq, "in turn", &params));
+		CHECK(marsJqSubmit(&jq, (marsJob *)hold, 0, 0, 0));
 		for (j = 0; j < TURN_JOBS; j++)
-			CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+			CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[j], 0, fence, 0));
 		start = sysGetSystemTime();
 		__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
-		CHECK(mars_jq_fence_wait(fence));
+		CHECK(marsJqFenceWait(fence));
 		took = sysGetSystemTime() - start;
-		CHECK(mars_jq_destroy(&jq));
+		CHECK(marsJqDestroy(&jq));
 
 		printf("  ..   %s: %u jobs of 1 KB on 1 SPU in %llu us, %.2f us a job\n",
 		       runs[k].name, TURN_JOBS, (unsigned long long)took,
@@ -734,7 +733,7 @@ static void test_programs_in_turn(const struct jqtest_ro *ro, uint64_t program_a
 		verify(runs[k].name, in, out, TURN_JOBS, ro->scale, 7);
 	}
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(release);
 	free(hold);
 	free(out);
@@ -759,10 +758,10 @@ static void test_prefetch_slots(const struct jqtest_ro *ro, uint64_t program_at)
 	uint64_t fence;
 
 	memset(in, 0, SLOT_JOBS * JQTEST_WORDS * sizeof(uint32_t));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqFenceCreate(&fence));
 	for (k = 0; k < 2; k++) {
-		struct mars_jq_params params = { 64, 1, 0, 0, MARS_JQ_FLAG_NONE, k ? AT_AREA : 0 };
-		struct mars_jq_id jq;
+		marsJqParams params = { 64, 1, 0, 0, MARS_JQ_FLAG_NONE, k ? AT_AREA : 0 };
+		marsJqId jq;
 		uint32_t first[2] = { 0, 0 }, other = 0, low = ~0u;
 
 		memset(out, 0, SLOT_JOBS * JQTEST_WORDS * sizeof(uint32_t));
@@ -780,13 +779,13 @@ static void test_prefetch_slots(const struct jqtest_ro *ro, uint64_t program_at)
 		((struct jqtest_params *)MARS_JOB_USER_DATA(hold))->copy = JQTEST_HOLD;
 		memset(release, 0, 128);
 
-		CHECK(mars_jq_create(mars, &jq, "slots", &params));
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 0, 0, 0));
+		CHECK(marsJqCreate(mars, &jq, "slots", &params));
+		CHECK(marsJqSubmit(&jq, (marsJob *)hold, 0, 0, 0));
 		for (j = 0; j < SLOT_JOBS; j++)
-			CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+			CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[j], 0, fence, 0));
 		__atomic_store_n(&release[0], 1, __ATOMIC_SEQ_CST);
-		CHECK(mars_jq_fence_wait(fence));
-		CHECK(mars_jq_destroy(&jq));
+		CHECK(marsJqFenceWait(fence));
+		CHECK(marsJqDestroy(&jq));
 
 		/* jobs not in the first slot of their program, or of the area */
 		for (j = 0; j < SLOT_JOBS; j++) {
@@ -819,7 +818,7 @@ static void test_prefetch_slots(const struct jqtest_ro *ro, uint64_t program_at)
 			       "%u of %u\n", other, SLOT_JOBS);
 	}
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(release);
 	free(hold);
 	free(out);
@@ -841,11 +840,11 @@ void test_reloc(struct jqtest_ro *ro)
 	expect_program_at("refuses a program past the job's LS", MARS_JOB_LS_MAX, MARS_ERROR_LIMIT);
 	expect_program_at("refuses an offset past the end of LS", 0xffffff80, MARS_ERROR_LIMIT);
 
-	CHECK(mars_job_program_create_at(job_bin, job_bin_size, AT_OFFSET, &program_at));
+	CHECK(marsJobProgramCreateAt(job_bin, job_bin_size, AT_OFFSET, &program_at));
 	test_program_at(ro, program_at);
 	test_program_area(ro, program_at);
 	test_prefetch_slots(ro, program_at);
 	test_programs_in_turn(ro, program_at);
 	test_programs_held(ro, program_at);
-	mars_job_program_destroy(program_at);
+	marsJobProgramDestroy(program_at);
 }

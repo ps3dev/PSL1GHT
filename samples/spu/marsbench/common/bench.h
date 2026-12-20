@@ -16,7 +16,6 @@
 #include <ppu-asm.h>
 #include <sys/spu.h>
 #include <sys/systime.h>
-
 #include <mars/context.h>
 #include <mars/task.h>
 
@@ -55,11 +54,11 @@ static void bench_start(const char *title, const char *what)
 	printf("best and mean of %d runs\n\n", BENCH_RUNS);
 }
 
-static struct mars_context *bench_context(uint32_t spus)
+static marsContext *bench_context(uint32_t spus)
 {
-	struct mars_context *mars;
+	marsContext *mars;
 
-	BENCH_CHECK(mars_context_create(&mars, spus, 200, 100));
+	BENCH_CHECK(marsContextCreate(&mars, spus, 200, 100));
 	return mars;
 }
 
