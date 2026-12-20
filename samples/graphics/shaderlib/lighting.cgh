@@ -1,0 +1,31 @@
+// Shared shader code for the samples (see rsxtest_bump): point lights with Blinn-Phong
+// specular, and a hemisphere ambient. All colors are linear (color.cgh).
+#ifndef SHADERLIB_LIGHTING_CGH
+#define SHADERLIB_LIGHTING_CGH
+
+// One point light. lightCol.w is 1/radius^2: the light reaches nothing beyond its radius.
+float3 pointLight(float3 P,float3 N,float3 V,float3 albedo,float3 specColor,float shininess,
+				  float3 lightPos,float4 lightCol)
+{
+	float3 Lv = lightPos - P;
+	float d2 = dot(Lv,Lv);
+	float3 L = Lv*rsqrt(d2);
+
+	float falloff = saturate(1.0f - d2*lightCol.w);
+	falloff *= falloff;
+
+	float NdotL = saturate(dot(N,L));
+	float3 H = normalize(L + V);
+	// (n+8)/8: the energy-conserving factor of Blinn-Phong, relative to the diffuse term
+	float spec = pow(saturate(dot(N,H)),shininess)*(shininess + 8.0f)*0.125f;
+
+	return lightCol.xyz*(falloff*NdotL)*(albedo + specColor*spec);
+}
+
+// Light from a sky above and the ground below, blended by how far N faces up
+float3 hemisphereAmbient(float3 N,float3 sky,float3 ground)
+{
+	return lerp(ground,sky,N.y*0.5f + 0.5f);
+}
+
+#endif
