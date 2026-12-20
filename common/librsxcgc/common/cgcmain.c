@@ -53,6 +53,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string.h>
 
 #include "slglobals.h"
+#include "rsx_fp_hal.h"
 
 // Profile registration functions:
 
@@ -495,6 +496,8 @@ void PrintHelp()
     fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] \n           [-profile id] [-entry id] [-o ofile] [-bin] [file.cg]\n");
     fprintf(CgMessageFile(), "  -bin  write the RSX shader binary (rsxShaderProgram: .vpo for profile rsx_vp, .fpo for\n");
     fprintf(CgMessageFile(), "        rsx_fp) to ofile instead of assembly\n");
+    fprintf(CgMessageFile(), "  -regcount n  rsx_fp: declare at least n registers (default 2). A program drawn into\n");
+    fprintf(CgMessageFile(), "        n - 1 render targets needs n: COLOR1-COLOR3 are exported from R2-R4\n");
 #if defined(CGC_DEBUG_THE_COMPILER)
     fprintf(CgMessageFile(), "           [-atom] [-scan] [-tree] [-node] [-final] [-trap] [-comments] [-cdbg0]\n");
 #endif
@@ -537,6 +540,19 @@ int CommandLineArgs(int argc, char **argv, int pass)
             } else if (!strcmp(argv[ii], "-posinv")) {
                 if (pass == 0)
                     Cg->options.PositionInvariant = 1;
+            } else if (!strcmp(argv[ii], "-regcount")) {
+                ii++;
+                if (pass == 0) {
+                    char *end = NULL;
+                    long n = ii < argc ? strtol(argv[ii], &end, 10) : 0;
+
+                    if (ii >= argc || end == argv[ii] || *end || n < 1 || n > RSX_FP_MAX_TEMPS) {
+                        fprintf(CgMessageFile(), OPENSL_TAG ": \"-regcount\" needs a register count from 1 to %d\n",
+                                RSX_FP_MAX_TEMPS);
+                        return 0;
+                    }
+                    Cg->options.MinRegisterCount = (int) n;
+                }
             } else if (!strcmp(argv[ii], "-v")) {
                 if (pass == 0)
                     Cg->options.PrintVersion = 1;

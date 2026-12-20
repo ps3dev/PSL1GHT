@@ -74,6 +74,7 @@ typedef struct Options_Rec{
     int NoStdlib;
     int AllowLongPrograms;
     int PositionInvariant;
+    int MinRegisterCount;       // -regcount: fragment programs declare at least this many registers
     int BinaryOutput;           // Write the profile's binary program instead of assembly text
     // Tools:
     int Tokenize;

@@ -10168,6 +10168,8 @@ static void FpProgramHeader(RsxCgFpHeader *h)
 		}
 	}
 	h->texCoords2D = 0xffff & ~notOnly2D;
+	if(regs < Cg->options.MinRegisterCount)		/* -regcount: for several render targets */
+		regs = Cg->options.MinRegisterCount;
 	h->registerCount = (unsigned int) regs;
 	if(G.kill)
 		h->flags |= RSX_SHADER_FP_KILL;
@@ -15392,7 +15394,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		return i;
 	}
 	OutputBindings(out, hal, program);
-	for(i = 0; i < G.maxTemp; i++)
+	for(i = 0; i < G.maxTemp || (fp && i < Cg->options.MinRegisterCount); i++)
 		fprintf(out, "TEMP R%d;\n", i);
 	if(!fp)
 		fprintf(out, "TEMP RC;\n");
