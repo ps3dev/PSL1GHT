@@ -62,6 +62,6 @@
  * An instance of this structure must be created when using any of the
  * MARS event flag API.
  */
-struct mars_task_event_flag;
+typedef struct _mars_task_event_flag marsTaskEventFlag;
 
 #endif

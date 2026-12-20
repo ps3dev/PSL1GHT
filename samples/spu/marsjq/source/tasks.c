@@ -4,7 +4,6 @@
 #include <malloc.h>
 
 #include <lv2/systime.h>
-
 #include <mars/context.h>
 #include <mars/task.h>
 #include <mars/jq.h>
@@ -14,7 +13,7 @@
 #include "task_bin.h"
 
 /*
- * Jobs submitted from MARS tasks with mars_task_jq_submit(): what it refuses, a task that fills
+ * Jobs submitted from MARS tasks with marsTaskJqSubmit(): what it refuses, a task that fills
  * a queue and yields for room, tasks and the host submitting to one queue side by side, a task
  * that submits with MARS_JQ_SUBMIT_TRY behind a job that holds the only SPU, and copies a task
  * took that a module holds off its SPU.
@@ -34,7 +33,7 @@ static void wait_us(s64 us)
 		;
 }
 
-static void plan_init(struct jqtest_task_plan *plan, const struct mars_jq_id *jq, uint64_t fence,
+static void plan_init(struct jqtest_task_plan *plan, const marsJqId *jq, uint64_t fence,
 		      const uint32_t *in, uint32_t *out, const struct jqtest_ro *ro,
 		      uint32_t first, uint32_t jobs)
 {
@@ -43,45 +42,45 @@ static void plan_init(struct jqtest_task_plan *plan, const struct mars_jq_id *jq
 	plan->jq_ea = jq->jq_ea;
 	plan->fence_ea = fence;
 	plan->program_ea = program;
-	plan->in_ea = mars_ptr_to_ea(in);
-	plan->out_ea = mars_ptr_to_ea(out);
-	plan->ro_ea = mars_ptr_to_ea(ro);
+	plan->in_ea = marsPtrToEa(in);
+	plan->out_ea = marsPtrToEa(out);
+	plan->ro_ea = marsPtrToEa(ro);
 	plan->mode = JQTEST_TASK_RUN;
 	plan->first = first;
 	plan->jobs = jobs;
 }
 
 /* starts a task on plan: 0 when it could not be */
-static int task_start(struct mars_task_id *id, struct jqtest_task_plan *plan)
+static int task_start(marsTaskId *id, struct jqtest_task_plan *plan)
 {
-	struct mars_task_args args;
+	marsTaskArgs args;
 	int ret;
 
-	ret = mars_task_create(mars, id, "jq submit", task_bin, MARS_TASK_CONTEXT_SAVE_SIZE_MAX);
+	ret = marsTaskCreate(mars, id, "jq submit", task_bin, MARS_TASK_CONTEXT_SAVE_SIZE_MAX);
 	if (ret != MARS_SUCCESS) {
-		printf("  FAIL mars_task_create returned %d\n", ret);
+		printf("  FAIL marsTaskCreate returned %d\n", ret);
 		failures++;
 		return 0;
 	}
 
 	memset(&args, 0, sizeof(args));
-	args.type.u64[0] = mars_ptr_to_ea(plan);
-	ret = mars_task_schedule(id, &args, 0);
+	args.type.u64[0] = marsPtrToEa(plan);
+	ret = marsTaskSchedule(id, &args, 0);
 	if (ret != MARS_SUCCESS) {
-		printf("  FAIL mars_task_schedule returned %d\n", ret);
+		printf("  FAIL marsTaskSchedule returned %d\n", ret);
 		failures++;
-		mars_task_destroy(id);
+		marsTaskDestroy(id);
 		return 0;
 	}
 	return 1;
 }
 
-static void task_end(struct mars_task_id *id)
+static void task_end(marsTaskId *id)
 {
 	int32_t exit_code;
 
-	mars_task_wait(id, &exit_code);
-	mars_task_destroy(id);
+	marsTaskWait(id, &exit_code);
+	marsTaskDestroy(id);
 }
 
 /* the task's own report: every job submitted */
@@ -96,7 +95,7 @@ static void plan_check(const char *what, const struct jqtest_task_plan *plan)
 
 static int fence_done(const char *what, uint64_t fence)
 {
-	int ret = mars_jq_fence_wait_timeout(fence, 2000000);
+	int ret = marsJqFenceWaitTimeout(fence, 2000000);
 
 	if (ret != MARS_SUCCESS) {
 		printf("  FAIL %s: jobs not finished in 2 s (%d)\n", what, ret);
@@ -107,16 +106,16 @@ static int fence_done(const char *what, uint64_t fence)
 
 static void test_task_refused(void)
 {
-	struct mars_jq_params params = { .num_spus = 1, .copy_size = 256 };
-	struct mars_jq_params nocopy = { .num_spus = 1 };
+	marsJqParams params = { .num_spus = 1, .copy_size = 256 };
+	marsJqParams nocopy = { .num_spus = 1 };
 	struct jqtest_task_plan *plan = memalign(128, sizeof(*plan));
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
 	uint32_t *in = words_alloc(1), *out = words_alloc(1);
-	struct mars_jq_id jq, jq_nocopy;
-	struct mars_task_id id;
+	marsJqId jq, jq_nocopy;
+	marsTaskId id;
 
-	CHECK(mars_jq_create(mars, &jq, "task refused", &params));
-	CHECK(mars_jq_create(mars, &jq_nocopy, "task no copies", &nocopy));
+	CHECK(marsJqCreate(mars, &jq, "task refused", &params));
+	CHECK(marsJqCreate(mars, &jq_nocopy, "task no copies", &nocopy));
 	plan_init(plan, &jq, 0, in, out, ro, 0, 1);
 	plan->mode = JQTEST_TASK_REFUSED;
 	plan->nocopy_jq_ea = jq_nocopy.jq_ea;
@@ -130,8 +129,8 @@ static void test_task_refused(void)
 		expect("a task's submit refuses a queue without copies", plan->codes[3],
 		       MARS_ERROR_PARAMS);
 	}
-	CHECK(mars_jq_destroy(&jq_nocopy));
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqDestroy(&jq_nocopy));
+	CHECK(marsJqDestroy(&jq));
 
 	free(out);
 	free(in);
@@ -142,22 +141,22 @@ static void test_task_refused(void)
 /* one task fills a queue of 16 on 2 SPUs from idle, and yields for room */
 static void test_task_run(void)
 {
-	struct mars_jq_params params = { .depth = TASK_DEPTH, .num_spus = 2,
+	marsJqParams params = { .depth = TASK_DEPTH, .num_spus = 2,
 					 .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
 					 .copy_size = sizeof(struct jqtest_job) };
 	struct jqtest_task_plan *plan = memalign(128, sizeof(*plan));
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
 	uint32_t *in = words_alloc(TASK_JOBS), *out = words_alloc(TASK_JOBS);
-	struct mars_jq_id jq;
-	struct mars_task_id id;
+	marsJqId jq;
+	marsTaskId id;
 	uint64_t fence;
 
 	fill(in, TASK_JOBS, 137);
 	ro->scale = 139;
 	memset(out, 0, TASK_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "task run", &params));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "task run", &params));
+	CHECK(marsJqFenceCreate(&fence));
 	/* the modules found the queue empty and wait for a signal: the task's submits must wake them */
 	wait_us(20000);
 
@@ -169,9 +168,9 @@ static void test_task_run(void)
 			verify("jobs a task submitted to a queue of 16, from idle modules", in, out,
 			       TASK_JOBS, 139, 0);
 	}
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqDestroy(&jq));
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(out);
 	free(in);
 	free(ro);
@@ -181,14 +180,14 @@ static void test_task_run(void)
 /* two tasks and the host submit to one queue at once, on one fence */
 static void test_task_side_by_side(void)
 {
-	struct mars_jq_params params = { .depth = TASK_DEPTH, .num_spus = 2,
+	marsJqParams params = { .depth = TASK_DEPTH, .num_spus = 2,
 					 .copy_size = sizeof(struct jqtest_job) };
 	struct jqtest_task_plan *plans = memalign(128, 2 * sizeof(*plans));
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
 	uint32_t *in = words_alloc(3 * TASK_SIDE_JOBS), *out = words_alloc(3 * TASK_SIDE_JOBS);
 	struct jqtest_job *jobs = jobs_alloc(TASK_SIDE_JOBS);
-	struct mars_jq_id jq;
-	struct mars_task_id ids[2];
+	marsJqId jq;
+	marsTaskId ids[2];
 	uint32_t j, t, started = 0;
 	uint64_t fence;
 
@@ -196,8 +195,8 @@ static void test_task_side_by_side(void)
 	ro->scale = 151;
 	memset(out, 0, 3 * TASK_SIDE_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "task side by side", &params));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "task side by side", &params));
+	CHECK(marsJqFenceCreate(&fence));
 
 	for (t = 0; t < 2; t++) {
 		plan_init(&plans[t], &jq, fence, in, out, ro, t * TASK_SIDE_JOBS, TASK_SIDE_JOBS);
@@ -207,7 +206,7 @@ static void test_task_side_by_side(void)
 		struct jqtest_job *job = &jobs[j - 2 * TASK_SIDE_JOBS];
 
 		job_init(job, in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)job, 0, fence, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)job, 0, fence, 0));
 	}
 	for (t = 0; t < started; t++)
 		task_end(&ids[t]);
@@ -218,9 +217,9 @@ static void test_task_side_by_side(void)
 			verify("jobs two tasks and the host submitted to one queue at once", in, out,
 			       3 * TASK_SIDE_JOBS, 151, 0);
 	}
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqDestroy(&jq));
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(jobs);
 	free(out);
 	free(in);
@@ -234,15 +233,15 @@ static void test_task_side_by_side(void)
  */
 static void test_task_try(void)
 {
-	struct mars_jq_params params = { .depth = TASK_DEPTH, .num_spus = 1,
+	marsJqParams params = { .depth = TASK_DEPTH, .num_spus = 1,
 					 .copy_size = sizeof(struct jqtest_job) };
 	struct jqtest_task_plan *plan = memalign(128, sizeof(*plan));
 	struct jqtest_ro *ro = memalign(128, sizeof(*ro));
 	uint32_t *in = words_alloc(TASK_DEPTH + 4), *out = words_alloc(TASK_DEPTH + 4);
 	uint32_t *line = memalign(128, HOLD_LINE_WORDS * sizeof(uint32_t));
 	struct jqtest_job *hold = jobs_alloc(1);
-	struct mars_jq_id jq;
-	struct mars_task_id id;
+	marsJqId jq;
+	marsTaskId id;
 	uint64_t fence;
 
 	fill(in, TASK_DEPTH + 4, 157);
@@ -250,10 +249,10 @@ static void test_task_try(void)
 	memset(out, 0, (TASK_DEPTH + 4) * JQTEST_WORDS * sizeof(uint32_t));
 	memset(line, 0, HOLD_LINE_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "task try", &params));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "task try", &params));
+	CHECK(marsJqFenceCreate(&fence));
 	hold_init(hold, in, line, ro);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)hold, 1, 0, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)hold, 1, 0, 0));
 	hold_wait_started(line);
 
 	plan_init(plan, &jq, fence, in, out, ro, 0, TASK_DEPTH + 4);
@@ -280,9 +279,9 @@ static void test_task_try(void)
 			failures++;
 		}
 	}
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqDestroy(&jq));
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(hold);
 	free(line);
 	free(out);
@@ -302,7 +301,7 @@ static void test_task_try(void)
 
 static void test_task_copies_held(void)
 {
-	struct mars_jq_params params = { .depth = MARS_JQ_DEPTH_MIN, .num_spus = 3,
+	marsJqParams params = { .depth = MARS_JQ_DEPTH_MIN, .num_spus = 3,
 					 .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX,
 					 .copy_size = sizeof(struct jqtest_job) };
 	struct jqtest_task_plan *plans = memalign(128, 2 * sizeof(*plans));
@@ -311,8 +310,8 @@ static void test_task_copies_held(void)
 	uint32_t *out = words_alloc(HELD_COPIES + FILL_COPIES);
 	uint32_t *lines = memalign(128, 3 * HOLD_LINE_WORDS * sizeof(uint32_t));
 	struct jqtest_job *holds = jobs_alloc(3);
-	struct mars_jq_id jq;
-	struct mars_task_id id;
+	marsJqId jq;
+	marsTaskId id;
 	uint64_t fence;
 	uint32_t j;
 
@@ -321,19 +320,19 @@ static void test_task_copies_held(void)
 	memset(out, 0, (HELD_COPIES + FILL_COPIES) * JQTEST_WORDS * sizeof(uint32_t));
 	memset(lines, 0, 3 * HOLD_LINE_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "task copies held", &params));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "task copies held", &params));
+	CHECK(marsJqFenceCreate(&fence));
 
 	for (j = 0; j < 3; j++) {
 		hold_init(&holds[j], in, lines + j * HOLD_LINE_WORDS, ro);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&holds[j], j, fence, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)&holds[j], j, fence, 0));
 		if (!hold_wait_started(lines + j * HOLD_LINE_WORDS)) {
 			printf("  FAIL copies a task took, held off an SPU: hold %u did not start\n", j);
 			failures++;
 			return;
 		}
 	}
-	CHECK(mars_jq_barrier(&jq, 1 << 0, 0));
+	CHECK(marsJqBarrier(&jq, 1 << 0, 0));
 
 	plan_init(&plans[0], &jq, fence, in, out, ro, 0, HELD_COPIES);
 	if (task_start(&id, &plans[0])) {
@@ -359,9 +358,9 @@ static void test_task_copies_held(void)
 	if (fence_done("copies a task took, held off an SPU", fence))
 		verify("jobs from copies a task took, held off an SPU, and from every other copy",
 		       in, out, HELD_COPIES + FILL_COPIES, 173, 0);
-	CHECK(mars_jq_destroy(&jq));
+	CHECK(marsJqDestroy(&jq));
 
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 	free(holds);
 	free(lines);
 	free(out);

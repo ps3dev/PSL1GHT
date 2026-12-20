@@ -24,7 +24,7 @@ extern "C" {
  * An instance of this structure must be created when using any of the
  * MARS task barrier API.
  */
-struct mars_task_barrier;
+typedef struct _mars_task_barrier marsTaskBarrier;
 
 #ifdef __cplusplus
 	}

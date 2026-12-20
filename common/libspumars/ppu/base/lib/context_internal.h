@@ -6,6 +6,7 @@
 #include <sys/thread.h>
 #include <sys/spu.h>
 #include <sys/event_queue.h>
+#include <mars/context.h>
 
 #define MARS_SHARED_CONTEXT_MAX				16
 
@@ -42,7 +43,7 @@ typedef struct {
 typedef sys_mutex_t mars_host_mutex_t;
 typedef sys_ppu_thread_t mars_callback_t;
 
-struct mars_context {
+struct _mars_context {
 	/* parameters for the MARS kernel */
 	uint64_t kernel_params_ea;
 	/* workload queue where workloads are added */
@@ -68,13 +69,13 @@ int mars_mpu_initialize(mars_mpu_context_t *mpu, uint64_t params_ea, uint32_t id
 int mars_mpu_create(mars_mpu_context_t *mpu, uint32_t num_mpus, uint32_t spu_prio, uint32_t ppu_prio);
 int mars_mpu_wait_all(mars_mpu_context_t *mpu);
 
-int mars_workload_queue_create(struct mars_context *mars);
-int mars_workload_queue_destroy(struct mars_context *mars);
-int mars_workload_queue_exit(struct mars_context *mars);
+int mars_workload_queue_create(marsContext *mars);
+int mars_workload_queue_destroy(marsContext *mars);
+int mars_workload_queue_exit(marsContext *mars);
 
-int mars_callback_queue_create(struct mars_context *mars, uint32_t ppu_prio);
-int mars_callback_queue_destroy(struct mars_context *mars);
-int mars_callback_queue_exit(struct mars_context *mars);
+int mars_callback_queue_create(marsContext *mars, uint32_t ppu_prio);
+int mars_callback_queue_destroy(marsContext *mars);
+int mars_callback_queue_exit(marsContext *mars);
 
 int mars_host_mutex_lock(mars_host_mutex_t *mutex);
 int mars_host_mutex_unlock(mars_host_mutex_t *mutex);

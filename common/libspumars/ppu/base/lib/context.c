@@ -17,7 +17,7 @@
 
 #include "context_internal.h"
 
-uint32_t mars_get_ticks(void)
+uint32_t marsGetTicks(void)
 {
 	return __mftb() & 0xffffffff;
 }
@@ -31,26 +31,26 @@ static void kernel_ticks_sync(uint64_t kernel_ticks_ea)
 
 	/* wait until kernel sets the sync begin flag */
 	do {
-	} while (mars_ea_get_uint32(flag_ea) !=
+	} while (marsEaGetUint32(flag_ea) !=
 		 MARS_KERNEL_TICKS_FLAG_SYNC_BEGIN);
 
-	mars_ea_sync();
+	marsEaSync();
 
-	mars_ea_put_uint32(offset_ea, mars_get_ticks());
+	marsEaPutUint32(offset_ea, marsGetTicks());
 
-	mars_ea_sync();
+	marsEaSync();
 
 	/* set the sync end flag so kernel can finish sync */
-	mars_ea_put_uint32(flag_ea, MARS_KERNEL_TICKS_FLAG_SYNC_END);
+	marsEaPutUint32(flag_ea, MARS_KERNEL_TICKS_FLAG_SYNC_END);
 }
 
-static int kernel_params_init(struct mars_context *mars, uint64_t params_ea,
+static int kernel_params_init(marsContext *mars, uint64_t params_ea,
 			      uint16_t kernel_id)
 {
 	struct mars_kernel_params *params =
-		mars_ea_work_area_get(params_ea,
-				      MARS_KERNEL_PARAMS_ALIGN,
-				      MARS_KERNEL_PARAMS_SIZE);
+		marsEaWorkAreaGet(params_ea,
+				  MARS_KERNEL_PARAMS_ALIGN,
+				  MARS_KERNEL_PARAMS_SIZE);
 
 	if (!params)
 		return MARS_ERROR_MEMORY;
@@ -59,18 +59,18 @@ static int kernel_params_init(struct mars_context *mars, uint64_t params_ea,
 	memset(params, 0, MARS_KERNEL_PARAMS_SIZE);
 
 	params->kernel_id = kernel_id;
-	params->mars_context_ea = mars_ptr_to_ea(mars);
+	params->mars_context_ea = marsPtrToEa(mars);
 	params->workload_queue_ea = mars->workload_queue_ea;
 	params->callback_queue_ea = mars->callback_queue_ea;
 
 	/* update params on EA */
-	mars_ea_put(params_ea, params, MARS_KERNEL_PARAMS_SIZE);
-	mars_ea_sync();
+	marsEaPut(params_ea, params, MARS_KERNEL_PARAMS_SIZE);
+	marsEaSync();
 
 	return MARS_SUCCESS;
 }
 
-static int mpu_context_create(struct mars_context *mars, uint32_t num_mpus, uint32_t spu_prio, uint32_t ppu_prio)
+static int mpu_context_create(marsContext *mars, uint32_t num_mpus, uint32_t spu_prio, uint32_t ppu_prio)
 {
 	int ret;
 	uint16_t i;
@@ -115,7 +115,7 @@ static int mpu_context_create(struct mars_context *mars, uint32_t num_mpus, uint
 	return MARS_SUCCESS;
 }
 
-static int mpu_context_destroy(struct mars_context *mars)
+static int mpu_context_destroy(marsContext *mars)
 {
 	int ret;
 
@@ -130,17 +130,17 @@ static int mpu_context_destroy(struct mars_context *mars)
 static int system_sanity_check(void)
 {
 	if ((MARS_CALLBACK_ARGS_SIZE !=
-		sizeof(struct mars_callback_args)) ||
+		sizeof(marsCallbackArgs)) ||
 	    (MARS_CALLBACK_QUEUE_SIZE !=
 		sizeof(struct mars_callback_queue)) ||
 	    (MARS_KERNEL_PARAMS_SIZE !=
 		sizeof(struct mars_kernel_params)) ||
 	    (MARS_MUTEX_SIZE !=
-		sizeof(struct mars_mutex)) ||
+		sizeof(marsMutex)) ||
 	    (MARS_WORKLOAD_CALLBACK_SIZE !=
 		sizeof(struct mars_workload_callback)) ||
 	    (MARS_WORKLOAD_CONTEXT_SIZE !=
-		sizeof(struct mars_workload_context)) ||
+		sizeof(marsWorkloadContext)) ||
 	    (MARS_WORKLOAD_MODULE_SIZE !=
 		sizeof(struct mars_workload_module)) ||
 	    (MARS_WORKLOAD_QUEUE_SIZE !=
@@ -154,11 +154,11 @@ static int system_sanity_check(void)
 	return MARS_SUCCESS;
 }
 
-int mars_context_create(struct mars_context **mars_ret, uint32_t num_mpus, uint32_t spu_prio, uint32_t ppu_prio)
+int marsContextCreate(marsContext **mars_ret, uint32_t num_mpus, uint32_t spu_prio, uint32_t ppu_prio)
 {
 	int ret;
 	uint32_t num_mpus_max;
-	struct mars_context *mars = NULL;
+	marsContext *mars = NULL;
 
 	/* check function params */
 	if (!mars_ret)
@@ -186,20 +186,20 @@ int mars_context_create(struct mars_context **mars_ret, uint32_t num_mpus, uint3
 		return ret;
 
 	/* allocate context */
-	mars = mars_malloc(sizeof(struct mars_context));
+	mars = marsMalloc(sizeof(marsContext));
 	if (!mars) {
 		ret = MARS_ERROR_MEMORY;
 		goto error;
 	}
 
 	/* zero context */
-	memset(mars, 0, sizeof(struct mars_context));
+	memset(mars, 0, sizeof(marsContext));
 
 	/* increment reference count */
 	mars->reference_count++;
 
 	/* allocate kernel params */
-	mars->kernel_params_ea = mars_ea_memalign(
+	mars->kernel_params_ea = marsEaMemalign(
 			MARS_KERNEL_PARAMS_ALIGN,
 			MARS_KERNEL_PARAMS_SIZE * num_mpus_max);
 	if (!mars->kernel_params_ea) {
@@ -208,7 +208,7 @@ int mars_context_create(struct mars_context **mars_ret, uint32_t num_mpus, uint3
 	}
 
 	/* allocate mpu context thread array */
-	mars->mpu_context = (mars_mpu_context_t *)mars_malloc(sizeof(mars_mpu_context_t));
+	mars->mpu_context = (mars_mpu_context_t *)marsMalloc(sizeof(mars_mpu_context_t));
 	if (!mars->mpu_context) {
 		ret = MARS_ERROR_MEMORY;
 		goto error_malloc_mpu_context;
@@ -248,18 +248,18 @@ error_callback_queue_create:
 	mars_workload_queue_exit(mars);
 	mars_workload_queue_destroy(mars);
 error_workload_queue_create:
-	mars_free(mars->mpu_context);
+	marsFree(mars->mpu_context);
 error_malloc_mpu_context:
-	mars_ea_free(mars->kernel_params_ea);
+	marsEaFree(mars->kernel_params_ea);
 error_malloc_kernel_params:
-	mars_free(mars);
+	marsFree(mars);
 error:
 	mars_host_mutex_unlock(&mars_shared_context_lock);
 
 	return ret;
 }
 
-int mars_context_destroy(struct mars_context *mars)
+int marsContextDestroy(marsContext *mars)
 {
 	int ret;
 
@@ -311,9 +311,9 @@ int mars_context_destroy(struct mars_context *mars)
 	}
 
 	/* free allocated memory */
-	mars_free(mars->mpu_context);
-	mars_ea_free(mars->kernel_params_ea);
-	mars_free(mars);
+	marsFree(mars->mpu_context);
+	marsEaFree(mars->kernel_params_ea);
+	marsFree(mars);
 
 done:
 	/* unlock mutex */
@@ -329,7 +329,7 @@ error:
 	return ret;
 }
 
-uint32_t mars_context_get_num_mpus(struct mars_context *mars)
+uint32_t marsContextGetNumMpus(marsContext *mars)
 {
 	/* check function params */
 	if (!mars)

@@ -18,21 +18,21 @@
 
 static void measure(uint32_t spus, int pairs)
 {
-	struct mars_context *mars = bench_context(spus);
-	struct mars_task_id ids[PAIRS_MAX][2];
+	marsContext *mars = bench_context(spus);
+	marsTaskId ids[PAIRS_MAX][2];
 	uint64_t flags[PAIRS_MAX];
-	struct mars_task_args args;
+	marsTaskArgs args;
 	struct bench_stats stats = {0};
 	char config[48];
 	int pair, role, run;
 
 	for (pair = 0; pair < pairs; pair++) {
-		BENCH_CHECK(mars_task_event_flag_create(mars, &flags[pair],
-							MARS_TASK_EVENT_FLAG_MPU_TO_MPU,
-							MARS_TASK_EVENT_FLAG_CLEAR_AUTO));
+		BENCH_CHECK(marsTaskEventFlagCreate(mars, &flags[pair],
+						    MARS_TASK_EVENT_FLAG_MPU_TO_MPU,
+						    MARS_TASK_EVENT_FLAG_CLEAR_AUTO));
 		for (role = 0; role < 2; role++)
-			BENCH_CHECK(mars_task_create(mars, &ids[pair][role], "event_flag", spu_bin,
-						     MARS_TASK_CONTEXT_SAVE_SIZE_MAX));
+			BENCH_CHECK(marsTaskCreate(mars, &ids[pair][role], "event_flag", spu_bin,
+						   MARS_TASK_CONTEXT_SAVE_SIZE_MAX));
 	}
 
 	for (run = -1; run < BENCH_RUNS; run++) {
@@ -43,14 +43,14 @@ static void measure(uint32_t spus, int pairs)
 				args.type.u64[0] = flags[pair];
 				args.type.u32[2] = ROUND_TRIPS;
 				args.type.u32[3] = role;
-				BENCH_CHECK(mars_task_schedule(&ids[pair][role], &args, 0));
+				BENCH_CHECK(marsTaskSchedule(&ids[pair][role], &args, 0));
 			}
 		}
 		for (pair = 0; pair < pairs; pair++) {
 			for (role = 0; role < 2; role++) {
 				int32_t exit_code;
 
-				BENCH_CHECK(mars_task_wait(&ids[pair][role], &exit_code));
+				BENCH_CHECK(marsTaskWait(&ids[pair][role], &exit_code));
 				if (exit_code != ROUND_TRIPS) {
 					printf("pair %d task %d ended with %d\n", pair, role,
 					       (int)exit_code);
@@ -64,10 +64,10 @@ static void measure(uint32_t spus, int pairs)
 
 	for (pair = 0; pair < pairs; pair++) {
 		for (role = 0; role < 2; role++)
-			BENCH_CHECK(mars_task_destroy(&ids[pair][role]));
-		BENCH_CHECK(mars_task_event_flag_destroy(flags[pair]));
+			BENCH_CHECK(marsTaskDestroy(&ids[pair][role]));
+		BENCH_CHECK(marsTaskEventFlagDestroy(flags[pair]));
 	}
-	BENCH_CHECK(mars_context_destroy(mars));
+	BENCH_CHECK(marsContextDestroy(mars));
 
 	sprintf(config, "%u SPU%s, %d pair%s", spus, spus == 1 ? "" : "s", pairs,
 		pairs == 1 ? "" : "s");

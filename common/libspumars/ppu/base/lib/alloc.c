@@ -2,17 +2,17 @@
 
 #include <mars/base.h>
 
-void *mars_malloc(size_t size)
+void *marsMalloc(size_t size)
 {
 	return malloc(size);
 }
 
-void *mars_realloc(void *ptr, size_t size)
+void *marsRealloc(void *ptr, size_t size)
 {
 	return realloc(ptr, size);
 }
 
-void mars_free(void *ptr)
+void marsFree(void *ptr)
 {
 	free(ptr);
 }

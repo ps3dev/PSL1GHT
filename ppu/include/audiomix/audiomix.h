@@ -2,6 +2,7 @@
 #define __AUDIOMIX_H__
 
 #include <ppu-types.h>
+#include <mars/context.h>
 
 /*
  * audiomix: 16 voices mixed into the audio port, one MARS job per block of 256 samples.
@@ -87,8 +88,6 @@
 extern "C" {
 #endif
 
-struct mars_context;
-
 typedef void (*audioMixCallback)(s32 voice);
 
 /*
@@ -146,7 +145,7 @@ s32 audioMixInit(void);
  * queues: its job queue's module is one more workload of the context. The context must outlive
  * audioMixEnd().
  */
-s32 audioMixInitMars(struct mars_context *mars);
+s32 audioMixInitMars(marsContext *mars);
 
 /* stops every voice and the audio port, and frees what audioMixInit() made */
 s32 audioMixEnd(void);

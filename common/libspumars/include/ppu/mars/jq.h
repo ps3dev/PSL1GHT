@@ -25,7 +25,7 @@ extern "C" {
  *
  * With a program area (params->program_area) every job's buffers start after it, whatever its
  * program, and only programs made to lie within it run: programs made at offsets side by side
- * in it (mars_job_program_create_at()) share it.
+ * in it (marsJobProgramCreateAt()) share it.
  *
  * With params->copy_size the queue keeps descriptor copies for MARS_JQ_SUBMIT_COPY: as many as it
  * can have jobs, about depth + 6 per module, each copy_size rounded up to 128 bytes.
@@ -41,8 +41,8 @@ extern "C" {
  * \n	MARS_ERROR_MEMORY	- not enough memory for the queue
  * \n	MARS_ERROR_LIMIT	- no room in the workload queue for the modules
  */
-int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
-		   const char *name, const struct mars_jq_params *params);
+int marsJqCreate(marsContext *mars, marsJqId *id_ret,
+		 const char *name, const marsJqParams *params);
 
 /**
  * \brief <b>[host]</b> Lets the modules run the jobs left in the queue, ends them and frees it.
@@ -52,15 +52,15 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
  * MARS_ERROR_STATE; one already under way is finished first, and its job runs. Once destroy
  * returned the queue is gone: id must not be used again.
  */
-int mars_jq_destroy(struct mars_jq_id *id);
+int marsJqDestroy(marsJqId *id);
 
 /**
  * \brief <b>[host]</b> Submits a job.
  *
  * The descriptor and everything it names must stay unchanged until the job finished. With
  * MARS_JQ_SUBMIT_COPY the job runs from a copy of the descriptor: the descriptor may change or be
- * freed once mars_jq_submit() returned, but what it names (program, inputs, read-only data and
- * where the output goes) must still stay. The job sees the copy's address in mars_job_env.
+ * freed once marsJqSubmit() returned, but what it names (program, inputs, read-only data and
+ * where the output goes) must still stay. The job sees the copy's address in marsJobEnv.
  *
  * \param[in] id		- the job queue
  * \param[in] job		- job descriptor in main memory, MARS_JOB_ALIGN aligned
@@ -79,12 +79,12 @@ int mars_jq_destroy(struct mars_jq_id *id);
  *				  queue without copy_size
  * \n	MARS_ERROR_STATE	- the queue is being destroyed
  */
-int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
-		   uint8_t group, uint64_t fence_ea, uint32_t flags);
+int marsJqSubmit(const marsJqId *id, const marsJob *job,
+		 uint8_t group, uint64_t fence_ea, uint32_t flags);
 
 /**
  * \brief <b>[host]</b> Submits count jobs of one group, counted on one fence, as
- * mars_jq_submit() would one after the other.
+ * marsJqSubmit() would one after the other.
  *
  * Every descriptor is checked first: when one is refused, none is submitted. The jobs take
  * positions in the queue in their order, as many at a time as it has room for, and each run of
@@ -94,15 +94,15 @@ int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
  * jobs, MARS_ERROR_PARAMS when count is larger than its depth.
  *
  * \param[in] id		- the job queue
- * \param[in] jobs		- count job descriptors, as for mars_jq_submit()
+ * \param[in] jobs		- count job descriptors, as for marsJqSubmit()
  * \param[in] count		- jobs in jobs: 0 submits none
  * \param[in] group		- the jobs' group, 0 to MARS_JQ_GROUPS - 1
  * \param[in] fence_ea		- fence to count the jobs on, or 0
  * \param[in] flags		- MARS_JQ_SUBMIT_*, for every job
- * \return as mars_jq_submit()
+ * \return as marsJqSubmit()
  */
-int mars_jq_submit_list(const struct mars_jq_id *id, const struct mars_job *const *jobs,
-			uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags);
+int marsJqSubmitList(const marsJqId *id, const marsJob *const *jobs,
+		     uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags);
 
 /**
  * \brief <b>[host]</b> Orders the jobs of the groups in group_mask.
@@ -110,7 +110,7 @@ int mars_jq_submit_list(const struct mars_jq_id *id, const struct mars_job *cons
  * Jobs of those groups submitted after the barrier start only once all jobs of those groups
  * submitted before it finished. Only MARS_JQ_SUBMIT_TRY applies to flags.
  */
-int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t flags);
+int marsJqBarrier(const marsJqId *id, uint16_t group_mask, uint32_t flags);
 
 /**
  * \brief <b>[host]</b> Drops the programs and read-only data the modules cached.
@@ -118,35 +118,35 @@ int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t f
  * Jobs submitted after it load them from main memory again. Only MARS_JQ_SUBMIT_TRY applies to
  * flags.
  */
-int mars_jq_invalidate(const struct mars_jq_id *id, uint32_t flags);
+int marsJqInvalidate(const marsJqId *id, uint32_t flags);
 
 /**
  * \brief <b>[host]</b> Creates a fence, which counts the jobs submitted with it.
  */
-int mars_jq_fence_create(uint64_t *fence_ea_ret);
+int marsJqFenceCreate(uint64_t *fence_ea_ret);
 
 /**
  * \brief <b>[host]</b> Frees a fence. No job submitted with it may still run.
  */
-int mars_jq_fence_destroy(uint64_t fence_ea);
+int marsJqFenceDestroy(uint64_t fence_ea);
 
 /**
  * \brief <b>[host]</b> Waits until every job submitted with the fence so far finished.
  */
-int mars_jq_fence_wait(uint64_t fence_ea);
+int marsJqFenceWait(uint64_t fence_ea);
 
 /**
- * \brief <b>[host]</b> Like mars_jq_fence_wait(), but returns MARS_ERROR_BUSY at once while a job
+ * \brief <b>[host]</b> Like marsJqFenceWait(), but returns MARS_ERROR_BUSY at once while a job
  * submitted with the fence has not finished.
  */
-int mars_jq_fence_try_wait(uint64_t fence_ea);
+int marsJqFenceTryWait(uint64_t fence_ea);
 
 /**
- * \brief <b>[host]</b> Like mars_jq_fence_wait(), but gives up after usec microseconds.
+ * \brief <b>[host]</b> Like marsJqFenceWait(), but gives up after usec microseconds.
  *
  * It watches the fence for about 20 microseconds before it sleeps, so it may return that much
- * later than usec. With usec 0 it is mars_jq_fence_try_wait(); a usec too large to count, such as
- * UINT64_MAX, waits as long as mars_jq_fence_wait().
+ * later than usec. With usec 0 it is marsJqFenceTryWait(); a usec too large to count, such as
+ * UINT64_MAX, waits as long as marsJqFenceWait().
  *
  * \return
  *	MARS_SUCCESS		- every job submitted with the fence so far finished
@@ -154,14 +154,14 @@ int mars_jq_fence_try_wait(uint64_t fence_ea);
  * \n	MARS_ERROR_NULL		- fence_ea is 0
  * \n	MARS_ERROR_ALIGN	- fence_ea is not aligned
  */
-int mars_jq_fence_wait_timeout(uint64_t fence_ea, uint64_t usec);
+int marsJqFenceWaitTimeout(uint64_t fence_ea, uint64_t usec);
 
 /**
  * \brief <b>[host]</b> Reads how many jobs counted on the fence failed, and the first error.
  *
- * A job fails when it calls mars_job_fail(), or with MARS_ERROR_LIMIT when the module could not
+ * A job fails when it calls marsJobFail(), or with MARS_ERROR_LIMIT when the module could not
  * fit it in LS and did not run it. It still counts as finished. The count and the error are of
- * all jobs the fence counted since it was made: read them once mars_jq_fence_wait() returned,
+ * all jobs the fence counted since it was made: read them once marsJqFenceWait() returned,
  * and the jobs it waited for are in them.
  *
  * \param[in] fence_ea		- the fence
@@ -172,7 +172,7 @@ int mars_jq_fence_wait_timeout(uint64_t fence_ea, uint64_t usec);
  * \n	MARS_ERROR_NULL		- fence_ea or count is 0
  * \n	MARS_ERROR_ALIGN	- fence_ea is not aligned
  */
-int mars_jq_fence_failed(uint64_t fence_ea, uint32_t *count, int32_t *error);
+int marsJqFenceFailed(uint64_t fence_ea, uint32_t *count, int32_t *error);
 
 /**
  * \brief <b>[host]</b> Makes a job program from a job's SPU ELF.
@@ -187,7 +187,7 @@ int mars_jq_fence_failed(uint64_t fence_ea, uint32_t *count, int32_t *error);
  *
  * Nothing outside the elf_size bytes from elf_image is read: an ELF cut short is refused.
  *
- * The program runs at the start of the LS a job has: mars_job_program_create_at() with an
+ * The program runs at the start of the LS a job has: marsJobProgramCreateAt() with an
  * ls_offset of 0.
  *
  * \param[in] elf_image		- the job's ELF
@@ -200,16 +200,16 @@ int mars_jq_fence_failed(uint64_t fence_ea, uint32_t *count, int32_t *error);
  * \n	MARS_ERROR_FORMAT	- not an SPU ELF a job can run, or one that cannot be relocated
  * \n	MARS_ERROR_MEMORY	- not enough memory for the program
  */
-int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *program_ea_ret);
+int marsJobProgramCreate(const void *elf_image, uint32_t elf_size, uint64_t *program_ea_ret);
 
 /**
  * \brief <b>[host]</b> Makes a job program from a job's SPU ELF, to run ls_offset bytes into the
  * LS a job has.
  *
- * As mars_job_program_create(), but the program runs ls_offset bytes into the MARS_JOB_LS_MAX
+ * As marsJobProgramCreate(), but the program runs ls_offset bytes into the MARS_JOB_LS_MAX
  * bytes of LS a job has: a job's buffers, scratch, stack and read-only data share what the
  * program leaves from ls_offset on. Programs made at offsets where they do not overlap can lie
- * side by side, in the program area of a queue (see mars_jq_create()).
+ * side by side, in the program area of a queue (see marsJqCreate()).
  *
  * \param[in] elf_image		- the job's ELF
  * \param[in] elf_size		- its size in bytes
@@ -224,8 +224,8 @@ int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *
  * \n	MARS_ERROR_FORMAT	- not an SPU ELF a job can run, or one that cannot be relocated
  * \n	MARS_ERROR_MEMORY	- not enough memory for the program
  */
-int mars_job_program_create_at(const void *elf_image, uint32_t elf_size, uint32_t ls_offset,
-			       uint64_t *program_ea_ret);
+int marsJobProgramCreateAt(const void *elf_image, uint32_t elf_size, uint32_t ls_offset,
+			   uint64_t *program_ea_ret);
 
 /**
  * \brief <b>[host]</b> Frees a job program. No job running it may still be in a queue.
@@ -233,7 +233,7 @@ int mars_job_program_create_at(const void *elf_image, uint32_t elf_size, uint32_
  * Modules keep a program's text loaded for later jobs, by its address and when it was made: a
  * program made later at the same address is not taken for this one.
  */
-int mars_job_program_destroy(uint64_t program_ea);
+int marsJobProgramDestroy(uint64_t program_ea);
 
 #ifdef __cplusplus
 	}

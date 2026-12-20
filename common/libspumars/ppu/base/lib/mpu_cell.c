@@ -39,7 +39,7 @@ static void mpu_mars_handler_entry(void *arg)
 		if(ea == MARS_HOST_SIGNAL_EXIT)
 			break;
 			
-		mars_ea_cond_signal(ea, 1);
+		marsEaCondSignal(ea, 1);
 	}
 	sysThreadExit(0);
 }
@@ -70,7 +70,7 @@ int mars_mpu_create(mars_mpu_context_t *mpu, uint32_t num_mpus, uint32_t spu_pri
 
 	sysSpuThreadGroupAttributeInitialize(attr);
 
-	mpu->spu_threads = (sys_spu_thread_t*)mars_malloc(sizeof(sys_spu_thread_t)*num_mpus);
+	mpu->spu_threads = (sys_spu_thread_t*)marsMalloc(sizeof(sys_spu_thread_t)*num_mpus);
 	if(!mpu->spu_threads)
 		return MARS_ERROR_MEMORY;
 	

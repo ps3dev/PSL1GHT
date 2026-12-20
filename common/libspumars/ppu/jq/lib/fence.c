@@ -7,33 +7,33 @@
 
 #include "jq_internal_types.h"
 
-int mars_jq_fence_create(uint64_t *fence_ea_ret)
+int marsJqFenceCreate(uint64_t *fence_ea_ret)
 {
 	uint64_t fence_ea;
 
 	if (!fence_ea_ret)
 		return MARS_ERROR_NULL;
 
-	fence_ea = mars_ea_memalign(MARS_JQ_FENCE_ALIGN, MARS_JQ_FENCE_SIZE);
+	fence_ea = marsEaMemalign(MARS_JQ_FENCE_ALIGN, MARS_JQ_FENCE_SIZE);
 	if (!fence_ea)
 		return MARS_ERROR_MEMORY;
 
-	memset(mars_ea_to_ptr(fence_ea), 0, MARS_JQ_FENCE_SIZE);
-	mars_ea_sync();
+	memset(marsEaToPtr(fence_ea), 0, MARS_JQ_FENCE_SIZE);
+	marsEaSync();
 
 	*fence_ea_ret = fence_ea;
 
 	return MARS_SUCCESS;
 }
 
-int mars_jq_fence_destroy(uint64_t fence_ea)
+int marsJqFenceDestroy(uint64_t fence_ea)
 {
 	if (!fence_ea)
 		return MARS_ERROR_NULL;
 	if (fence_ea & MARS_JQ_FENCE_ALIGN_MASK)
 		return MARS_ERROR_ALIGN;
 
-	mars_ea_free(fence_ea);
+	marsEaFree(fence_ea);
 
 	return MARS_SUCCESS;
 }
@@ -53,7 +53,7 @@ static int fence_get(uint64_t fence_ea, struct mars_jq_fence **fence_ret)
 	if (fence_ea & MARS_JQ_FENCE_ALIGN_MASK)
 		return MARS_ERROR_ALIGN;
 
-	*fence_ret = mars_ea_to_ptr(fence_ea);
+	*fence_ret = marsEaToPtr(fence_ea);
 
 	return MARS_SUCCESS;
 }
@@ -107,15 +107,15 @@ static int fence_wait(uint64_t fence_ea, int timed, uint64_t usec)
 		return ret;
 
 	target = __atomic_load_n(&fence->submitted, __ATOMIC_ACQUIRE);
-	done_ea = mars_ptr_to_ea(&fence->done);
+	done_ea = marsPtrToEa(&fence->done);
 
-	ret = mars_ea_cond_spin(done_ea, test_done, &target);
+	ret = marsEaCondSpin(done_ea, test_done, &target);
 	if (ret < 0) {
 		sleep_enter(fence, target);
 		if (timed)
-			ret = mars_ea_cond_sleep_timeout(done_ea, test_done, &target, usec);
+			ret = marsEaCondSleepTimeout(done_ea, test_done, &target, usec);
 		else
-			ret = mars_ea_cond_sleep(done_ea, test_done, &target);
+			ret = marsEaCondSleep(done_ea, test_done, &target);
 		sleep_leave(fence);
 		if (ret < 0)
 			return MARS_ERROR_BUSY;
@@ -124,20 +124,20 @@ static int fence_wait(uint64_t fence_ea, int timed, uint64_t usec)
 	return ret;
 }
 
-int mars_jq_fence_wait(uint64_t fence_ea)
+int marsJqFenceWait(uint64_t fence_ea)
 {
 	return fence_wait(fence_ea, 0, 0);
 }
 
-int mars_jq_fence_wait_timeout(uint64_t fence_ea, uint64_t usec)
+int marsJqFenceWaitTimeout(uint64_t fence_ea, uint64_t usec)
 {
 	if (!usec)
-		return mars_jq_fence_try_wait(fence_ea);
+		return marsJqFenceTryWait(fence_ea);
 
 	return fence_wait(fence_ea, 1, usec);
 }
 
-int mars_jq_fence_failed(uint64_t fence_ea, uint32_t *count, int32_t *error)
+int marsJqFenceFailed(uint64_t fence_ea, uint32_t *count, int32_t *error)
 {
 	int ret;
 	uint64_t both;
@@ -159,7 +159,7 @@ int mars_jq_fence_failed(uint64_t fence_ea, uint32_t *count, int32_t *error)
 	return MARS_SUCCESS;
 }
 
-int mars_jq_fence_try_wait(uint64_t fence_ea)
+int marsJqFenceTryWait(uint64_t fence_ea)
 {
 	int ret;
 	uint32_t target;

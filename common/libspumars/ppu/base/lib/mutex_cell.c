@@ -11,11 +11,11 @@
 #include "kernel_internal_types.h"
 
 union mars_mutex_header {
-	struct mars_mutex_status status;
+	marsMutexStatus status;
 	uint32_t bits;
 };
 
-static void init_status(struct mars_mutex_status *status)
+static void init_status(marsMutexStatus *status)
 {
 	status->lock = MARS_MUTEX_UNLOCKED;
 	status->current_id = 0;
@@ -23,19 +23,19 @@ static void init_status(struct mars_mutex_status *status)
 }
 
 
-int mars_mutex_create(uint64_t *mutex_ea_ret)
+int marsMutexCreate(uint64_t *mutex_ea_ret)
 {
-	struct mars_mutex *mutex;
+	marsMutex *mutex;
 	uint64_t mutex_ea;
 
 	if (!mutex_ea_ret)
 		return MARS_ERROR_NULL;
 
-	mutex_ea = mars_ea_memalign(MARS_MUTEX_ALIGN, MARS_MUTEX_SIZE);
+	mutex_ea = marsEaMemalign(MARS_MUTEX_ALIGN, MARS_MUTEX_SIZE);
 	if (!mutex_ea)
 		return MARS_ERROR_MEMORY;
 
-	mutex = mars_ea_to_ptr(mutex_ea);
+	mutex = marsEaToPtr(mutex_ea);
 
 	init_status(&mutex->status);
 	__lwsync();
@@ -45,19 +45,19 @@ int mars_mutex_create(uint64_t *mutex_ea_ret)
 	return MARS_SUCCESS;
 }
 
-int mars_mutex_destroy(uint64_t mutex_ea)
+int marsMutexDestroy(uint64_t mutex_ea)
 {
 	if (!mutex_ea)
 		return MARS_ERROR_NULL;
 
-	mars_ea_free(mutex_ea);
+	marsEaFree(mutex_ea);
 
 	return MARS_SUCCESS;
 }
 
-int mars_mutex_reset(uint64_t mutex_ea)
+int marsMutexReset(uint64_t mutex_ea)
 {
-	struct mars_mutex *mutex = mars_ea_to_ptr(mutex_ea);
+	marsMutex *mutex = marsEaToPtr(mutex_ea);
 
 	if (!mutex_ea)
 		return MARS_ERROR_NULL;
@@ -68,9 +68,9 @@ int mars_mutex_reset(uint64_t mutex_ea)
 	return MARS_SUCCESS;
 }
 
-int mars_mutex_lock(uint64_t mutex_ea)
+int marsMutexLock(uint64_t mutex_ea)
 {
-	struct mars_mutex *mutex = mars_ea_to_ptr(mutex_ea);
+	marsMutex *mutex = marsEaToPtr(mutex_ea);
 	union mars_mutex_header header;
 	uint8_t id;
 	int spins = 0;
@@ -112,9 +112,9 @@ int mars_mutex_lock(uint64_t mutex_ea)
 	return MARS_SUCCESS;
 }
 
-int mars_mutex_unlock(uint64_t mutex_ea)
+int marsMutexUnlock(uint64_t mutex_ea)
 {
-	struct mars_mutex *mutex = mars_ea_to_ptr(mutex_ea);
+	marsMutex *mutex = marsEaToPtr(mutex_ea);
 	union mars_mutex_header header;
 
 	if (!mutex_ea)
@@ -132,34 +132,34 @@ int mars_mutex_unlock(uint64_t mutex_ea)
 	return MARS_SUCCESS;
 }
 
-int mars_mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex)
+int marsMutexLockGet(uint64_t mutex_ea, marsMutex *mutex)
 {
 #ifdef MARS_ENABLE_DISCRETE_SHARED_MEMORY
 	int ret;
-	ret = mars_mutex_lock(mutex_ea);
+	ret = marsMutexLock(mutex_ea);
 	if (ret != MARS_SUCCESS)
 		return ret;
-	mars_ea_get(mutex_ea, mutex, MARS_MUTEX_SIZE);
+	marsEaGet(mutex_ea, mutex, MARS_MUTEX_SIZE);
 	return MARS_SUCCESS;
 #else /* !MARS_ENABLE_DISCRETE_SHARED_MEMORY */
 	(void)mutex; /* ignored */
-	return mars_mutex_lock(mutex_ea);
+	return marsMutexLock(mutex_ea);
 #endif /* !MARS_ENABLE_DISCRETE_SHARED_MEMORY */
 }
 
-int mars_mutex_unlock_put(uint64_t mutex_ea, struct mars_mutex *mutex)
+int marsMutexUnlockPut(uint64_t mutex_ea, marsMutex *mutex)
 {
 #ifdef MARS_ENABLE_DISCRETE_SHARED_MEMORY
 	int ret;
-	mars_ea_put(
-		mutex_ea + offsetof(struct mars_mutex, pad),
+	marsEaPut(
+		mutex_ea + offsetof(marsMutex, pad),
 		mutex->pad, sizeof(mutex->pad));
-	ret = mars_mutex_unlock(mutex_ea);
+	ret = marsMutexUnlock(mutex_ea);
 	if (ret == MARS_SUCCESS)
 		mutex->status.lock = MARS_MUTEX_UNLOCKED;
 	return ret;
 #else /* !MARS_ENABLE_DISCRETE_SHARED_MEMORY */
 	(void)mutex; /* ignored */
-	return mars_mutex_unlock(mutex_ea);
+	return marsMutexUnlock(mutex_ea);
 #endif /* !MARS_ENABLE_DISCRETE_SHARED_MEMORY */
 }

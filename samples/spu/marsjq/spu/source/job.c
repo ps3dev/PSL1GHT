@@ -85,7 +85,7 @@ static int all_are(const vec_uint4 *p, uint32_t n, vec_uint4 pattern)
 	return 1;
 }
 
-void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
+void marsJobMain(const marsJobEnv *env, const marsJob *job)
 {
 	const struct jqtest_params *params = MARS_JOB_USER_DATA(job);
 	const struct jqtest_ro *ro = env->ro[0];
@@ -100,7 +100,7 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 	 */
 	if (params->copy == JQTEST_RELOC) {
 		struct jqtest_reloc *report = env->out;
-		uint32_t pc = pc_here(), main = (uint32_t)mars_job_main;
+		uint32_t pc = pc_here(), main = (uint32_t)marsJobMain;
 
 		report->pc = pc;
 		report->in = (uint32_t)env->in;
@@ -154,7 +154,7 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 
 	if (params->copy == JQTEST_RO_CHECK) {
 		struct jqtest_ro_report *report = env->out;
-		const struct mars_job_dma *dma = MARS_JOB_DMA(job) + job->header.num_in;
+		const marsJobDma *dma = MARS_JOB_DMA(job) + job->header.num_in;
 
 		report->num_ro = env->num_ro;
 		report->aligned = 1;
@@ -218,9 +218,9 @@ void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
 
 	/* a job may set its error and take it back: only the last counts */
 	if (params->copy == JQTEST_FAIL) {
-		mars_job_fail(env, params->arg ? (int32_t)params->arg : 1);
+		marsJobFail(env, params->arg ? (int32_t)params->arg : 1);
 		if (!params->arg)
-			mars_job_fail(env, 0);
+			marsJobFail(env, 0);
 	}
 
 	runs++;

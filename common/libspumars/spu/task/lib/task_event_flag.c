@@ -9,9 +9,9 @@
 #include "task_internal_types.h"
 #include "../module/task_module.h"
 
-static struct mars_task_event_flag event_flag;
+static marsTaskEventFlag event_flag;
 
-int mars_task_event_flag_clear(uint64_t event_flag_ea, uint32_t bits)
+int marsTaskEventFlagClear(uint64_t event_flag_ea, uint32_t bits)
 {
 	/* check function params */
 	if (!event_flag_ea)
@@ -19,17 +19,17 @@ int mars_task_event_flag_clear(uint64_t event_flag_ea, uint32_t bits)
 	if (event_flag_ea & MARS_TASK_EVENT_FLAG_ALIGN_MASK)
 		return MARS_ERROR_ALIGN;
 
-	mars_mutex_lock_get(event_flag_ea, (struct mars_mutex *)&event_flag);
+	marsMutexLockGet(event_flag_ea, (marsMutex *)&event_flag);
 
 	/* clear the necessary bits */
 	event_flag.bits &= ~bits;
 
-	mars_mutex_unlock_put(event_flag_ea, (struct mars_mutex *)&event_flag);
+	marsMutexUnlockPut(event_flag_ea, (marsMutex *)&event_flag);
 
 	return MARS_SUCCESS;
 }
 
-int mars_task_event_flag_set(uint64_t event_flag_ea, uint32_t bits)
+int marsTaskEventFlagSet(uint64_t event_flag_ea, uint32_t bits)
 {
 	int i;
 
@@ -39,13 +39,13 @@ int mars_task_event_flag_set(uint64_t event_flag_ea, uint32_t bits)
 	if (event_flag_ea & MARS_TASK_EVENT_FLAG_ALIGN_MASK)
 		return MARS_ERROR_ALIGN;
 
-	mars_mutex_lock_get(event_flag_ea, (struct mars_mutex *)&event_flag);
+	marsMutexLockGet(event_flag_ea, (marsMutex *)&event_flag);
 
 	/* check for valid direction */
 	if (event_flag.direction != MARS_TASK_EVENT_FLAG_MPU_TO_HOST &&
 	    event_flag.direction != MARS_TASK_EVENT_FLAG_MPU_TO_MPU) {
-		mars_mutex_unlock_put(event_flag_ea,
-				      (struct mars_mutex *)&event_flag);
+		marsMutexUnlockPut(event_flag_ea,
+				   (marsMutex *)&event_flag);
 		return MARS_ERROR_STATE;
 	}
 
@@ -87,7 +87,7 @@ int mars_task_event_flag_set(uint64_t event_flag_ea, uint32_t bits)
 		i--;
 	}
 
-	mars_mutex_unlock_put(event_flag_ea, (struct mars_mutex *)&event_flag);
+	marsMutexUnlockPut(event_flag_ea, (marsMutex *)&event_flag);
 
 	/* signal the waiting host: only one asleep needs it, and counts itself in the event flag
 	 * under its lock */
@@ -95,7 +95,7 @@ int mars_task_event_flag_set(uint64_t event_flag_ea, uint32_t bits)
 	    event_flag.direction != MARS_TASK_EVENT_FLAG_MPU_TO_MPU &&
 	    event_flag.host_wait_count)
 		mars_task_module_signal_host(event_flag_ea +
-			offsetof(struct mars_task_event_flag, bits));
+			offsetof(marsTaskEventFlag, bits));
 
 	return MARS_SUCCESS;
 }
@@ -122,13 +122,13 @@ static int wait(uint64_t event_flag_ea,uint32_t mask, uint8_t mask_mode,
 	if (!task->context_save_area_ea && !try)
 		return MARS_ERROR_FORMAT;
 
-	mars_mutex_lock_get(event_flag_ea, (struct mars_mutex *)&event_flag);
+	marsMutexLockGet(event_flag_ea, (marsMutex *)&event_flag);
 
 	/* check for valid direction */
 	if (event_flag.direction != MARS_TASK_EVENT_FLAG_HOST_TO_MPU &&
 	    event_flag.direction != MARS_TASK_EVENT_FLAG_MPU_TO_MPU) {
-		mars_mutex_unlock_put(event_flag_ea,
-				      (struct mars_mutex *)&event_flag);
+		marsMutexUnlockPut(event_flag_ea,
+				   (marsMutex *)&event_flag);
 		return MARS_ERROR_STATE;
 	}
 
@@ -151,16 +151,16 @@ static int wait(uint64_t event_flag_ea,uint32_t mask, uint8_t mask_mode,
 			if (bits)
 				*bits = event_flag.bits;
 
-			mars_mutex_unlock_put(event_flag_ea,
-					      (struct mars_mutex *)&event_flag);
+			marsMutexUnlockPut(event_flag_ea,
+					   (marsMutex *)&event_flag);
 
 			return MARS_ERROR_BUSY;
 		}
 
 		/* check if event flag wait limit reached */
 		if (event_flag.wait_count == MARS_TASK_EVENT_FLAG_WAIT_MAX) {
-			mars_mutex_unlock_put(event_flag_ea,
-					      (struct mars_mutex *)&event_flag);
+			marsMutexUnlockPut(event_flag_ea,
+					   (marsMutex *)&event_flag);
 			return MARS_ERROR_LIMIT;
 		}
 
@@ -171,14 +171,14 @@ static int wait(uint64_t event_flag_ea,uint32_t mask, uint8_t mask_mode,
 		event_flag.wait_mask_mode[event_flag.wait_count] = mask_mode;
 		event_flag.wait_count++;
 
-		mars_mutex_unlock_put(event_flag_ea,
-				      (struct mars_mutex *)&event_flag);
+		marsMutexUnlockPut(event_flag_ea,
+				   (marsMutex *)&event_flag);
 
 		/* wait for signal */
 		mars_task_module_signal_wait(mars_task_module_get_heap());
 
-		mars_mutex_lock_get(event_flag_ea,
-				    (struct mars_mutex *)&event_flag);
+		marsMutexLockGet(event_flag_ea,
+				 (marsMutex *)&event_flag);
 	}
 
 	/* return bits if requested */
@@ -189,21 +189,21 @@ static int wait(uint64_t event_flag_ea,uint32_t mask, uint8_t mask_mode,
 	if (event_flag.clear_mode == MARS_TASK_EVENT_FLAG_CLEAR_AUTO)
 		event_flag.bits &= ~mask;
 
-	mars_mutex_unlock_put(event_flag_ea, (struct mars_mutex *)&event_flag);
+	marsMutexUnlockPut(event_flag_ea, (marsMutex *)&event_flag);
 
 	return MARS_SUCCESS;
 }
 
-int mars_task_event_flag_wait(uint64_t event_flag_ea,
-			      uint32_t mask, uint8_t mask_mode,
-			      uint32_t *bits)
+int marsTaskEventFlagWait(uint64_t event_flag_ea,
+			  uint32_t mask, uint8_t mask_mode,
+			  uint32_t *bits)
 {
 	return wait(event_flag_ea, mask, mask_mode, bits, 0);
 }
 
-int mars_task_event_flag_try_wait(uint64_t event_flag_ea,
-				  uint32_t mask, uint8_t mask_mode,
-				  uint32_t *bits)
+int marsTaskEventFlagTryWait(uint64_t event_flag_ea,
+			     uint32_t mask, uint8_t mask_mode,
+			     uint32_t *bits)
 {
 	return wait(event_flag_ea, mask, mask_mode, bits, 1);
 }

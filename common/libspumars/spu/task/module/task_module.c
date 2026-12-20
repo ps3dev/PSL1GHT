@@ -23,42 +23,42 @@ extern void task_save(void *task_heap, int wait);
 extern void task_restore(int task_cached);
 
 /* task entry */
-typedef void (*mars_task_entry)(struct mars_task_args *args,
+typedef void (*mars_task_entry)(marsTaskArgs *args,
 	struct mars_task_module_syscalls *task_module_syscalls);
 
 static uint32_t get_ticks(void)
 {
-	return mars_module_get_ticks();
+	return marsModuleGetTicks();
 }
 
 static uint16_t get_kernel_id(void)
 {
-	return mars_module_get_kernel_id();
+	return marsModuleGetKernelId();
 }
 
 static struct mars_task_context *get_task(void)
 {
-	return (struct mars_task_context *)mars_module_get_workload();
+	return (struct mars_task_context *)marsModuleGetWorkload();
 }
 
 static struct mars_task_context *
-	get_task_by_id(const struct mars_task_id *task_id)
+	get_task_by_id(const marsTaskId *task_id)
 {
 	return (struct mars_task_context *)
-		mars_module_get_workload_by_id(task_id->workload_id);
+		marsModuleGetWorkloadById(task_id->workload_id);
 }
 
 static void dma_wait(void)
 {
-	mars_module_dma_wait(MARS_TASK_MODULE_DMA_TAG);
+	marsModuleDmaWait(MARS_TASK_MODULE_DMA_TAG);
 }
 
 static void dma(void *ls, uint64_t ea, int size, int put)
 {
 	if (put)
-		mars_module_dma_put(ls, ea, size, MARS_TASK_MODULE_DMA_TAG);
+		marsModuleDmaPut(ls, ea, size, MARS_TASK_MODULE_DMA_TAG);
 	else
-		mars_module_dma_get(ls, ea, size, MARS_TASK_MODULE_DMA_TAG);
+		marsModuleDmaGet(ls, ea, size, MARS_TASK_MODULE_DMA_TAG);
 }
 
 /*
@@ -130,7 +130,7 @@ static void task_yield(void *task_heap)
 	task_save(task_heap, 0);
 }
 
-static void task_arg_copy(struct mars_task_args* __restrict__ dst, const struct mars_task_args* __restrict__ src)
+static void task_arg_copy(marsTaskArgs* __restrict__ dst, const marsTaskArgs* __restrict__ src)
 {
 	__vector const int *v_src = (__vector const int*)src;
 	__vector int *v_dst = (__vector int*)dst;
@@ -140,15 +140,15 @@ static void task_arg_copy(struct mars_task_args* __restrict__ dst, const struct 
 }
  
 static int task_schedule(uint16_t workload_id,
-			 const struct mars_task_args *args,
+			 const marsTaskArgs *args,
 			 uint8_t priority)
 {
 	int ret;
 	struct mars_task_context *schedule_task;
-	struct mars_workload_context *schedule_workload;
+	marsWorkloadContext *schedule_workload;
 
-	ret = mars_module_workload_schedule_begin(workload_id, priority,
-						  &schedule_workload);
+	ret = marsModuleWorkloadScheduleBegin(workload_id, priority,
+					      &schedule_workload);
 	if (ret != MARS_SUCCESS)
 		return ret;
 
@@ -162,17 +162,17 @@ static int task_schedule(uint16_t workload_id,
 		task_arg_copy(&schedule_task->args, args);
 	
 	/* end process to schedule the workload in the workload queue */
-	return mars_module_workload_schedule_end(workload_id, 0);
+	return marsModuleWorkloadScheduleEnd(workload_id, 0);
 }
 
 static int task_unschedule(uint16_t workload_id, int32_t exit_code)
 {
 	int ret;
 	struct mars_task_context *unschedule_task;
-	struct mars_workload_context *unschedule_workload;
+	marsWorkloadContext *unschedule_workload;
 
-	ret = mars_module_workload_unschedule_begin(workload_id,
-						    &unschedule_workload);
+	ret = marsModuleWorkloadUnscheduleBegin(workload_id,
+						&unschedule_workload);
 	if (ret != MARS_SUCCESS)
 		return ret;
 
@@ -182,79 +182,79 @@ static int task_unschedule(uint16_t workload_id, int32_t exit_code)
 	unschedule_task->exit_code = exit_code;
 
 	/* end process to unschedule the workload in the workload queue */
-	return mars_module_workload_unschedule_end(workload_id);
+	return marsModuleWorkloadUnscheduleEnd(workload_id);
 }
 
 static int task_wait(uint16_t workload_id, void *task_heap)
 {
 	int ret;
 
-	ret = mars_module_workload_wait_set(workload_id);
+	ret = marsModuleWorkloadWaitSet(workload_id);
 	if (ret != MARS_SUCCESS)
 		return ret;
 
 	task_save(task_heap, 1);
 
-	return mars_module_workload_wait_reset();
+	return marsModuleWorkloadWaitReset();
 }
 
 static int task_try_wait(uint16_t workload_id)
 {
 	/* make sure workload is initialized */
-	if (!mars_module_workload_query(workload_id,
-					MARS_WORKLOAD_QUERY_IS_INITIALIZED))
+	if (!marsModuleWorkloadQuery(workload_id,
+				     MARS_WORKLOAD_QUERY_IS_INITIALIZED))
 		return MARS_ERROR_STATE;
 
 	/* if workload not finished return busy */
-	if (!mars_module_workload_query(workload_id,
-					MARS_WORKLOAD_QUERY_IS_FINISHED))
+	if (!marsModuleWorkloadQuery(workload_id,
+				     MARS_WORKLOAD_QUERY_IS_FINISHED))
 		return MARS_ERROR_BUSY;
 
-	return mars_module_workload_wait_reset();
+	return marsModuleWorkloadWaitReset();
 }
 
 static void task_signal_host(uint64_t watch_point_ea)
 {
-	mars_module_host_signal_send(watch_point_ea);
+	marsModuleHostSignalSend(watch_point_ea);
 }
 
 static int task_signal_send(uint16_t workload_id)
 {
-	return mars_module_workload_signal_set(workload_id);
+	return marsModuleWorkloadSignalSet(workload_id);
 }
 
 static int task_signal_wait(void *task_heap)
 {
 	task_save(task_heap, 1);
 
-	return mars_module_workload_signal_reset();
+	return marsModuleWorkloadSignalReset();
 }
 
 static int task_signal_try_wait(void)
 {
 	/* if signal not yet received return busy */
-	if (!mars_module_workload_query(mars_module_get_workload_id(),
-					MARS_WORKLOAD_QUERY_IS_SIGNAL_SET))
+	if (!marsModuleWorkloadQuery(marsModuleGetWorkloadId(),
+				     MARS_WORKLOAD_QUERY_IS_SIGNAL_SET))
 		return MARS_ERROR_BUSY;
 
-	return mars_module_workload_signal_reset();
+	return marsModuleWorkloadSignalReset();
 }
 
 static int task_call_host(uint64_t callback_ea,
-			  const struct mars_callback_args *in,
-			  struct mars_callback_args *out, void *task_heap)
+			  const marsCallbackArgs *in,
+			  marsCallbackArgs *out, void *task_heap)
 {
 	int ret;
 
-	ret = mars_module_host_callback_set(callback_ea, in);
+	ret = marsModuleHostCallbackSet(callback_ea, in);
 	if (ret != MARS_SUCCESS)
 		return ret;
 
 	task_save(task_heap, 1);
 
-	mars_module_workload_signal_reset();
+	marsModuleWorkloadSignalReset();
 
-	return mars_module_host_callback_reset(out);
+	return marsModuleHostCallbackReset(out);
 }
 
 static struct mars_task_module_syscalls task_module_syscalls =
@@ -276,12 +276,12 @@ static struct mars_task_module_syscalls task_module_syscalls =
 	task_signal_try_wait,
 	task_call_host,
 
-	mars_module_mutex_lock_get,
-	mars_module_mutex_unlock_put,
+	marsModuleMutexLockGet,
+	marsModuleMutexUnlockPut,
 
-	mars_module_dma_get,
-	mars_module_dma_put,
-	mars_module_dma_wait
+	marsModuleDmaGet,
+	marsModuleDmaPut,
+	marsModuleDmaWait
 };
 
 static void task_run(void)
@@ -319,11 +319,11 @@ void __module_main(void)
 	task = get_task();
 
 	/* check if this workload module was in the cache */
-	if (mars_module_workload_query(mars_module_get_workload_id(),
-				       MARS_WORKLOAD_QUERY_IS_MODULE_CACHED)) {
+	if (marsModuleWorkloadQuery(marsModuleGetWorkloadId(),
+				    MARS_WORKLOAD_QUERY_IS_MODULE_CACHED)) {
 		/* check if task context is cached in mpu storage */
-		task_cached = mars_module_workload_query(
-					mars_module_get_workload_id(),
+		task_cached = marsModuleWorkloadQuery(
+					marsModuleGetWorkloadId(),
 					MARS_WORKLOAD_QUERY_IS_CONTEXT_CACHED);
 
 		/* check if text is cached in mpu storage */

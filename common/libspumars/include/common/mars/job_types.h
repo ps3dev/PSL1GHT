@@ -8,12 +8,12 @@
  * in main memory: a 48-byte header, then the job's DMA entries (inputs first, read-only data
  * after them), then data of the job's own, which the job reads from its descriptor.
  *
- * The program comes from mars_job_program_create(), made from an SPU ELF linked from LS address
- * 0 with its relocations kept (JOB_LDFLAGS in spu_rules), mars_job_main as its entry: it is
+ * The program comes from marsJobProgramCreate(), made from an SPU ELF linked from LS address
+ * 0 with its relocations kept (JOB_LDFLAGS in spu_rules), marsJobMain as its entry: it is
  * relocated to where the modules run it when the program is made. Before the job starts its inputs are in one
  * LS buffer, back to back, and each read-only entry is in a buffer of its own. Read-only data
  * stays cached on the SPU for jobs that name the same addresses and sizes, until
- * mars_jq_invalidate().
+ * marsJqInvalidate().
  */
 
 #define MARS_JOB_ALIGN				16
@@ -31,7 +31,7 @@
 #define MARS_JOB_LS_MAX				0x3a200
 #define MARS_JOB_STACK_SIZE_DEFAULT	0x2000
 
-/* first of the two tags of jobs' output DMA (mars_job_env.dma_tag), which the module waits for
+/* first of the two tags of jobs' output DMA (marsJobEnv.dma_tag), which the module waits for
  * after the job returned: these and tags 29 to 31 belong to the module and kernel, the job may use
  * any other */
 #define MARS_JOB_DMA_TAG			1
@@ -49,13 +49,13 @@ extern "C" {
  * One DMA entry, in the MFC list element format: the upper 32 bits come from dma_ea_high. The
  * entries live in a descriptor's uint64_t data, so they may alias it.
  */
-struct mars_job_dma {
+typedef struct _mars_job_dma {
 	uint32_t size;
 	uint32_t eal;
-} __attribute__((may_alias));
+} __attribute__((may_alias)) marsJobDma;
 
-struct mars_job_header {
-	uint64_t program_ea;	/* from mars_job_program_create() */
+typedef struct _mars_job_header {
+	uint64_t program_ea;	/* from marsJobProgramCreate() */
 	uint32_t size;			/* descriptor bytes: multiple of 16, MIN..MAX */
 	uint32_t flags;			/* MARS_JOB_FLAG_* */
 	uint32_t dma_ea_high;	/* upper 32 bits of every input and read-only address */
@@ -66,13 +66,13 @@ struct mars_job_header {
 	uint32_t scratch_size;	/* LS scratch buffer bytes, multiple of 16 */
 	uint32_t stack_size;	/* LS stack bytes, multiple of 16: 0 for MARS_JOB_STACK_SIZE_DEFAULT */
 	uint32_t reserved[2];
-} __attribute__((aligned(MARS_JOB_ALIGN)));
+} __attribute__((aligned(MARS_JOB_ALIGN))) marsJobHeader;
 
 /* a job descriptor of any size: data holds the DMA entries, then the job's own data */
-struct mars_job {
-	struct mars_job_header header;
+typedef struct _mars_job {
+	marsJobHeader header;
 	uint64_t data[];
-} __attribute__((aligned(MARS_JOB_ALIGN)));
+} __attribute__((aligned(MARS_JOB_ALIGN))) marsJob;
 
 /*
  * Declares a job descriptor type of a fixed size, a multiple of 16 bytes from MARS_JOB_SIZE_MIN to
@@ -80,12 +80,12 @@ struct mars_job {
  */
 #define MARS_JOB_TYPE(name, bytes)										\
 	struct name {														\
-		struct mars_job_header header;									\
+		marsJobHeader header;									\
 		uint64_t data[((bytes) - MARS_JOB_HEADER_SIZE) / 8];			\
 	} __attribute__((aligned(MARS_JOB_ALIGN)))
 
 /* the DMA entries of a job descriptor: inputs from 0, read-only data from header.num_in */
-#define MARS_JOB_DMA(job)		((struct mars_job_dma *)(job)->data)
+#define MARS_JOB_DMA(job)		((marsJobDma *)(job)->data)
 
 /* the job's own data, after its DMA entries */
 #define MARS_JOB_USER_DATA(job)												\
@@ -96,7 +96,7 @@ struct mars_job {
  * also at most MARS_JOB_DMA_SIZE_MAX bytes; a read-only entry may be larger.
  * Returns 0, or -1 when size or address break those rules.
  */
-static inline int mars_job_dma_set(struct mars_job_dma *dma, uint32_t size, uint64_t ea)
+static inline int marsJobDmaSet(marsJobDma *dma, uint32_t size, uint64_t ea)
 {
 	if ((size | (uint32_t)ea) & 0xf)
 		return -1;

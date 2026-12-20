@@ -44,6 +44,6 @@
  * An instance of this structure must be created when using any of the
  * MARS queue API.
  */
-struct mars_task_queue;
+typedef struct _mars_task_queue marsTaskQueue;
 
 #endif
