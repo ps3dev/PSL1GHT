@@ -689,6 +689,11 @@ void RSX_FUNC(UpdateFragmentProgramLocation)(gcmContextData *context,u32 offset,
 	RSX_CONTEXT_CURRENT_END(2);
 }
 
+void RSX_FUNC(SetUpdateFragmentProgramParameter)(gcmContextData *context,u32 offset,u32 location)
+{
+	RSX_FUNC(UpdateFragmentProgramLocation)(context,offset,location);
+}
+
 void RSX_FUNC(SetFragmentProgramControl)(gcmContextData *context,const rsxFragmentProgram *program,u8 allowTex,u8 reserved0,u8 reserved1)
 {
 	u32 fpcontrol = __rsxFragmentProgramControl(program) | ((allowTex<<15)&0x00008000);
