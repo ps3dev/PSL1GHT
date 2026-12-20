@@ -364,12 +364,61 @@ void RSX_FUNC(LoadVertexProgram)(gcmContextData *context,const rsxVertexProgram 
 - \ref GCM_LOCATION_CELL
 */
 void RSX_FUNC(LoadFragmentProgramLocation)(gcmContextData *context,const rsxFragmentProgram *program,u32 offset,u32 location);
+
+/*! \brief Make the RSX reload the fragment program at the given location.
+
+Fragment programs have no constant registers: \ref rsxSetFragmentProgramParameter
+writes the values into the program's microcode in RSX memory. The RSX keeps
+the program it is running cached, so after changing parameters of the program
+that is already bound, call this function (or load the program again with
+\ref rsxLoadFragmentProgramLocation) before the next draw, so that it reads the
+new values. Only the program address is sent; the texture coordinate and
+control state set by \ref rsxLoadFragmentProgramLocation stay as they are.
+
+This does not protect draws that are still in flight: one of them can read
+the microcode after the next draw's values have been written to it. Use a
+copy of the program per draw, or wait for the earlier draws to finish, when
+that matters.
+\param context Pointer to the context object
+\param offset Memory offset of fragment program
+\param location Memory location type where the program relies. Possible values are:
+- \ref GCM_LOCATION_RSX
+- \ref GCM_LOCATION_CELL
+*/
 void RSX_FUNC(UpdateFragmentProgramLocation)(gcmContextData *context,u32 offset,u32 location);
+
+/*! \brief Make the RSX pick up changed fragment program parameters.
+
+The same as \ref rsxUpdateFragmentProgramLocation, under the name of libgcm's
+cellGcmSetUpdateFragmentProgramParameter.
+\param context Pointer to the context object
+\param offset Memory offset of fragment program
+\param location Memory location type where the program relies. Possible values are:
+- \ref GCM_LOCATION_RSX
+- \ref GCM_LOCATION_CELL
+*/
+void RSX_FUNC(SetUpdateFragmentProgramParameter)(gcmContextData *context,u32 offset,u32 location);
+
 void RSX_FUNC(SetFragmentProgramControl)(gcmContextData *context,const rsxFragmentProgram *program,u8 allowTex,u8 reserved0,u8 reserved1);
 void RSX_FUNC(LoadVertexProgramBlock)(gcmContextData *context,const rsxVertexProgram *program,const void *ucode);
 void RSX_FUNC(LoadVertexProgramParameterBlock)(gcmContextData *context,u32 base_const,u32 const_cnt,const f32 *value); 
 void RSX_FUNC(SetVertexProgramParameter)(gcmContextData *context,const rsxVertexProgram *program,const rsxProgramConst *param,const f32 *value);
 void RSX_FUNC(SetVertexProgramConstants)(gcmContextData *context,u32 start,u32 count,const f32 *data);
+
+/*! \brief Set a fragment program parameter.
+
+The value is written into the program's microcode in RSX memory. If the
+program is already bound, call \ref rsxSetUpdateFragmentProgramParameter
+afterwards, or load it again, so the RSX reads the new value.
+\param context Pointer to the context object
+\param program Pointer to the fragment program configuration
+\param param The parameter to set, from \ref rsxFragmentProgramGetConst
+\param value Pointer to the value: as many floats as the parameter has components
+\param offset Memory offset of fragment program
+\param location Memory location type where the program relies. Possible values are:
+- \ref GCM_LOCATION_RSX
+- \ref GCM_LOCATION_CELL
+*/
 void RSX_FUNC(SetFragmentProgramParameter)(gcmContextData *context,const rsxFragmentProgram *program,const rsxProgramConst *param,const f32 *value,u32 offset,u32 location);
 void RSX_FUNC(DrawVertexArray)(gcmContextData *context,u32 type,u32 start,u32 count);
 void RSX_FUNC(BindVertexArrayAttrib)(gcmContextData *context,u8 attr,u16 frequency,u32 offset,u8 stride,u8 elems,u8 dtype,u8 location);
