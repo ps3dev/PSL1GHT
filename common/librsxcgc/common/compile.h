@@ -75,6 +75,8 @@ typedef struct Options_Rec{
     int AllowLongPrograms;
     int PositionInvariant;
     int MinRegisterCount;       // -regcount: fragment programs declare at least this many registers
+    int argc;                   // The command line, for its -I directories (OpenIncludeFile)
+    char **argv;
     int BinaryOutput;           // Write the profile's binary program instead of assembly text
     // Tools:
     int Tokenize;

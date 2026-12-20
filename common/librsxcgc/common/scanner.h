@@ -76,6 +76,9 @@ int InitScanner(CgStruct *Cg);
 int FreeScanner(CgStruct *Cg);
 int SetInputFile(const char *fname);
 int SetInputStream(FILE *fd, const char *name);
+FILE *OpenIncludeFile(const char *name, int quoted, const char *from, const char *mode,
+                      char *path, size_t size);
+const char *IncludeDirArg(char **argv, int argc, int *ii);
 void FreeInputSources(void);
 int ScanFromString(char *);
 int scan_include_name(void);

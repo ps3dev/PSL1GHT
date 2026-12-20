@@ -139,9 +139,10 @@ static char *lReadAll(FILE *f, size_t *n)
     return buf;
 } // lReadAll
 
-static void lUseFile(lUse *u, const char *name, int depth);
+static void lUseFile(lUse *u, FILE *f, const char *path, int depth);
 
-static void lUseText(lUse *u, const char *t, size_t n, int depth)
+/* the text of the file path (NULL: the working directory's), depth #includes down */
+static void lUseText(lUse *u, const char *t, size_t n, const char *path, int depth)
 {
     size_t i = 0, j;
 
@@ -166,7 +167,7 @@ static void lUseText(lUse *u, const char *t, size_t n, int depth)
             for (j = i + 1; j < n && (t[j] == ' ' || t[j] == '\t'); j++)
                 ;
             if (n - j > 7 && !strncmp(t + j, "include", 7) && !lWordChar(t[j + 7])) {
-                char file[1024], last;
+                char file[1024], found[4096], last;
                 size_t k, len;
 
                 for (j += 7; j < n && (t[j] == ' ' || t[j] == '\t'); j++)
@@ -179,7 +180,10 @@ static void lUseText(lUse *u, const char *t, size_t n, int depth)
                     if (k < n && t[k] == last && len < sizeof(file)) {
                         memcpy(file, t + j, len);
                         file[len] = 0;
-                        lUseFile(u, file, depth + 1);
+                        // (not found: the compilation reports it)
+                        if (depth < 32)
+                            lUseFile(u, OpenIncludeFile(file, last == '"', path, "rb", found,
+                                                        sizeof(found)), found, depth + 1);
                     }
                 }
             }
@@ -188,14 +192,13 @@ static void lUseText(lUse *u, const char *t, size_t n, int depth)
     }
 } // lUseText
 
-/* file name, as cpp opens it (SetInputFile); none there, no names */
-static void lUseFile(lUse *u, const char *name, int depth)
+/* the names in an open file f (closed here; NULL: none), opened by path */
+static void lUseFile(lUse *u, FILE *f, const char *path, int depth)
 {
-    FILE *f;
     char *text;
     size_t n;
 
-    if (depth > 32 || !(f = fopen(name, "rb")))
+    if (!f)
         return;                     // (the compilation reports what is wrong)
     text = lReadAll(f, &n);
     fclose(f);
@@ -203,7 +206,7 @@ static void lUseFile(lUse *u, const char *name, int depth)
         u->all = 1;
         return;
     }
-    lUseText(u, text, n, depth);
+    lUseText(u, text, n, path, depth);
     (free)(text);
 } // lUseFile
 
@@ -239,7 +242,7 @@ static TokenStream *StdlibStream(FILE *in, const char *fileName, int argc, char 
     inc = u.need + stdlib_cg_numnames;
     for (i = 1; i < argc; i++)
         if (argv[i][0] == '-' && argv[i][1] == 'D')
-            lUseText(&u, argv[i] + 2, strlen(argv[i] + 2), 0);
+            lUseText(&u, argv[i] + 2, strlen(argv[i] + 2), NULL, 0);
     if (in) {
         size_t n;
         char *text = fseek(in, 0, SEEK_CUR) ? NULL : lReadAll(in, &n);
@@ -247,10 +250,10 @@ static TokenStream *StdlibStream(FILE *in, const char *fileName, int argc, char 
         if (!text || fseek(in, 0, SEEK_SET))
             u.all = 1;              // (not rewound: the compilation then reports an empty program)
         else
-            lUseText(&u, text, n, 0);
+            lUseText(&u, text, n, Cg->options.sourceFileName, 0);
         (free)(text);
     } else if (fileName) {
-        lUseFile(&u, fileName, 0);
+        lUseFile(&u, fopen(fileName, "rb"), fileName, 0);
     } else {
         u.all = 1;
     }
@@ -493,9 +496,11 @@ void PrintHelp()
     slProfile *lProfile;
     int ii;
 
-    fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] \n           [-profile id] [-entry id] [-o ofile] [-bin] [file.cg]\n");
+    fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] [-Idir]\n           [-profile id] [-entry id] [-o ofile] [-bin] [file.cg]\n");
     fprintf(CgMessageFile(), "  -bin  write the RSX shader binary (rsxShaderProgram: .vpo for profile rsx_vp, .fpo for\n");
     fprintf(CgMessageFile(), "        rsx_fp) to ofile instead of assembly\n");
+    fprintf(CgMessageFile(), "  -Idir  look for #include files in dir too: \"file\" first next to the file that\n");
+    fprintf(CgMessageFile(), "        includes it, then, like <file>, in the -I directories in their order\n");
     fprintf(CgMessageFile(), "  -regcount n  rsx_fp: declare at least n registers (default 2). A program drawn into\n");
     fprintf(CgMessageFile(), "        n - 1 render targets needs n: COLOR1-COLOR3 are exported from R2-R4\n");
 #if defined(CGC_DEBUG_THE_COMPILER)
@@ -511,6 +516,10 @@ int CommandLineArgs(int argc, char **argv, int pass)
 {
     int ii;
 
+    if (pass == 0) {
+        Cg->options.argc = argc;
+        Cg->options.argv = argv;
+    }
     for (ii = 1; ii < argc; ii++) {
         if (argv[ii][0] == '-') {
             if (!strcmp(argv[ii], "-debug")) {
@@ -646,6 +655,12 @@ int CommandLineArgs(int argc, char **argv, int pass)
                         fprintf(CgMessageFile(), OPENSL_TAG ": missing entry name after \"-entry\"\n");
                         return 0;
                     }
+                }
+            } else if (argv[ii][1] == 'I') {
+                if (!*IncludeDirArg(argv, argc, &ii)) {
+                    if (pass == 0)
+                        fprintf(CgMessageFile(), OPENSL_TAG ": missing directory after \"-I\"\n");
+                    return 0;
                 }
             } else if (argv[ii][1] == 'D') {
                 if (pass == 1) {

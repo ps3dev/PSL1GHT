@@ -154,6 +154,81 @@ int SetInputFile(const char *fname)
 } // SetInputFile
 
 /*
+ * IncludeDirArg() - The directory of an -I option at argv[*ii] ("-Idir" or "-I dir", then
+ *         stepping *ii over dir), or NULL if argv[*ii] is not one. An -I without a directory
+ *         (last, or before another option) gives "".
+ */
+
+const char *IncludeDirArg(char **argv, int argc, int *ii)
+{
+    const char *a = argv[*ii];
+
+    if (a[0] != '-' || a[1] != 'I')
+        return NULL;
+    if (a[2])
+        return a + 2;
+    if (*ii + 1 >= argc || argv[*ii + 1][0] == '-')
+        return "";
+    return argv[++*ii];
+} // IncludeDirArg
+
+/* path = dir (the first dirLen characters) / name; 0 if it does not fit */
+static int lJoinPath(char *path, size_t size, const char *dir, size_t dirLen, const char *name)
+{
+    size_t n = strlen(name);
+    int sep = dirLen > 0 && dir[dirLen - 1] != '/' && dir[dirLen - 1] != '\\';
+
+    if (dirLen + sep + n + 1 > size)
+        return 0;
+    memcpy(path, dir, dirLen);
+    if (sep)
+        path[dirLen] = '/';
+    memcpy(path + dirLen + sep, name, n + 1);
+    return 1;
+} // lJoinPath
+
+/*
+ * OpenIncludeFile() - Open the file an #include names, as the reference compiler finds it: a
+ *         quoted name in the directory of the file it is in (from; the working directory if
+ *         from has none), then, quoted or <>, in the -I directories in their order. An
+ *         absolute name is opened as it is. path gets the name the file was opened by.
+ *
+ *         Returns the file, or NULL if none was found.
+ */
+
+FILE *OpenIncludeFile(const char *name, int quoted, const char *from, const char *mode,
+                      char *path, size_t size)
+{
+    FILE *f;
+    int ii;
+
+    if (!name || !*name)
+        return NULL;
+    if (name[0] == '/' || name[0] == '\\' || (name[0] && name[1] == ':')) {
+        if (strlen(name) >= size)
+            return NULL;
+        strcpy(path, name);
+        return fopen(path, mode);
+    }
+    if (quoted) {
+        size_t dirLen = 0, i;
+
+        for (i = 0; from && from[i]; i++)
+            if (from[i] == '/' || from[i] == '\\')
+                dirLen = i + 1;
+        if (lJoinPath(path, size, from, dirLen, name) && (f = fopen(path, mode)))
+            return f;
+    }
+    for (ii = 1; ii < Cg->options.argc; ii++) {
+        const char *dir = IncludeDirArg(Cg->options.argv, Cg->options.argc, &ii);
+
+        if (dir && lJoinPath(path, size, dir, strlen(dir), name) && (f = fopen(path, mode)))
+            return f;
+    }
+    return NULL;
+} // OpenIncludeFile
+
+/*
  * SetInputStream() - Scan the source from an open stream (closed at its end); name is the file
  *         name messages give.
  */

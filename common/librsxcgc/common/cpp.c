@@ -441,17 +441,32 @@ static int CPPifdef(int defined)
 static int CPPinclude()
 {
     int tok = Cg->currentInput->scan(Cg->currentInput);
-    int file = 0;
+    int file = 0, quoted = 0;
+    const char *from = GetAtomString(atable, Cg->currentInput->name);
+    char path[4096];
+    FILE *fd;
+
     if (tok == STRCONST_SY) {
         file = yylval.sc_ident;
+        quoted = 1;
     } else if (tok == '<') {
         file = scan_include_name();
     } else {
         SemanticError(Cg->tokenLoc, ERROR___CPP_SYNTAX, "include");
+        file = -1;
     }
     while (tok != '\n')
         tok = Cg->currentInput->scan(Cg->currentInput);
-    SetInputFile(GetAtomString(atable, file));
+    if (file < 0)
+        return '\n';
+    fd = OpenIncludeFile(GetAtomString(atable, file), quoted, from, "r", path, sizeof(path));
+    if (!fd) {
+        SemanticError(Cg->tokenLoc, ERROR___CPP_INCLUDE_OPEN, GetAtomString(atable, file));
+        return '\n';
+    }
+    if (!Cg->options.Quiet)
+        fprintf(CgMessageFile(), "%s\n", path);
+    SetInputStream(fd, path);
     return '\n';
 } // CPPinclude
 
