@@ -166,12 +166,19 @@ endef
 # this make deletes them, forcing a rebuild
 .PRECIOUS: %.vpo %.fpo
 
-# shaders compile to rsxShaderProgram containers (rsx/rsx_program.h)
+# shaders compile to rsxShaderProgram containers (rsx/rsx_program.h). With DEPSDIR set,
+# rsx-cgc also writes the files a shader #includes to $(DEPSDIR)/foo.vpo.d (foo.fpo.d), the
+# names a project's DEPENDS := $(OFILES:.o=.d) gives, so editing an include rebuilds the
+# shaders that read it. A shader that fails to compile leaves no .vpo/.fpo behind.
+ifneq (,$(DEPSDIR))
+CGCDEPSOPT	=	-MD -MP -MF $(DEPSDIR)/$(notdir $@).d
+endif
+
 %.vpo: %.vcg
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CGCOMP) -quiet -profile rsx_vp -bin $(CGCFLAGS) -o $@ $<
+	$(VERB) $(CGCOMP) -quiet -profile rsx_vp -bin $(CGCFLAGS) $(CGCDEPSOPT) -o $@ $<
 
 %.fpo: %.fcg
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CGCOMP) -quiet -profile rsx_fp -bin $(CGCFLAGS) -o $@ $<
+	$(VERB) $(CGCOMP) -quiet -profile rsx_fp -bin $(CGCFLAGS) $(CGCDEPSOPT) -o $@ $<
 

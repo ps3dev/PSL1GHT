@@ -249,13 +249,12 @@ int CloseOutputFiles(const char *mess)
             FatalError("Error closing output file.");
             return 0;
         }
-        // as gcc does: no program file (and no dependency file) after errors, so make does not
-        // take a program that failed to compile for one that is up to date
-        if (Cg->errorCount && !Cg->options.outStream && Cg->options.outputFileName) {
+        // no program file after errors, so make does not take a program that failed to compile
+        // for one that is up to date. A -MD file stays as the last good compilation wrote it:
+        // it still names the includes, so make tries again when one changes (a rule file gone,
+        // make would take an older program built from it, a .vpo.o, for up to date)
+        if (Cg->errorCount && !Cg->options.outStream && Cg->options.outputFileName)
             remove(Cg->options.outputFileName);
-            if (Cg->options.DepFileName)
-                remove(Cg->options.DepFileName);
-        }
     }
     if (Cg->options.ListFileOpen) {
         fprintf(Cg->options.listfd, "%s %s\n", Cg->theHAL->comment, mess);

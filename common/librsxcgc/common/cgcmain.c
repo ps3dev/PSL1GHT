@@ -507,7 +507,7 @@ void PrintHelp()
     fprintf(CgMessageFile(), "        includes it, then, like <file>, in the -I directories in their order\n");
     fprintf(CgMessageFile(), "  -MD  write a make rule \"ofile: file.cg includes...\" to ofile with .d for its extension\n");
     fprintf(CgMessageFile(), "        (-MF dfile: to dfile); -MP adds an empty rule for each include. After errors\n");
-    fprintf(CgMessageFile(), "        neither ofile nor the rule file is left\n");
+    fprintf(CgMessageFile(), "        ofile is removed and the rule file kept as it was\n");
     fprintf(CgMessageFile(), "  -regcount n  rsx_fp: declare at least n registers (default 2). A program drawn into\n");
     fprintf(CgMessageFile(), "        n - 1 render targets needs n: COLOR1-COLOR3 are exported from R2-R4\n");
 #if defined(CGC_DEBUG_THE_COMPILER)
