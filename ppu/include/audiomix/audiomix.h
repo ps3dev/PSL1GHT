@@ -42,6 +42,7 @@
 #define AUDIOMIX_FREQ_48000			48000	/* the audio port's rate */
 
 #define AUDIOMIX_ENV_TIME_MAX		60000		/* ms, of an envelope's attack, decay and release */
+#define AUDIOMIX_3D_CUTOFF_MAX		20000		/* Hz, of audioMixSetVoice3DRange()'s far_cutoff */
 #define AUDIOMIX_DELAY_MAX			86400000	/* ms, a day: longer delays are cut to it */
 
 #define AUDIOMIX_VOL_MIN			0
@@ -320,9 +321,10 @@ s32 audioMixSetVoice3D(s32 voice, float x, float y, float z);
 /*
  * A voice's range in 3D: at full volume within near, near / distance past it, and from far on
  * as at far; with far_cutoff, in Hz, also muffled from near on, through the voice's low-pass
- * down to far_cutoff at far, evenly in octaves over the distance in octaves; 0 for none. The
- * voice's own audioMixSetVoiceFilter() still applies where it muffles more. Kept for the voice
- * as its place is; at the start near 1, far 100, far_cutoff 0.
+ * from 20 kHz down to far_cutoff at far, evenly in octaves over the distance in octaves; 0 for
+ * none, up to AUDIOMIX_3D_CUTOFF_MAX. The voice's own audioMixSetVoiceFilter() still applies
+ * where it muffles more. Kept for the voice as its place is; at the start near 1, far 100,
+ * far_cutoff 0.
  */
 s32 audioMixSetVoice3DRange(s32 voice, float near, float far, s32 far_cutoff);
 

@@ -65,8 +65,8 @@ voice plays in the block and sets the volume the voice slides to, so an envelope
 nothing, and its levels move once a block, 5.3 ms, sliding in between. A voice in 3D is
 placed by the calls that move it or the listener: its direction becomes its pan, its distance a
 gain on it and, if asked, the cutoff of its low-pass, so 3D too costs the SPU nothing but that
-low-pass. After the
-voices, the job applies the master volume, which slides the same way, and limits the mix:
+low-pass. After the voices, the job applies the master volume, which slides the same way, and
+limits the mix:
 
 - The **limiter** takes a gain from the block's peak. Where the peak needs a lower gain, the
   gain drops within the first quarter of the block; otherwise it recovers a tenth of the way
@@ -124,7 +124,7 @@ repeats the module's list once more in the job.)
 | `audioMixSetVoiceEnvelope(voice, attack, decay, sustain, release)` | a volume envelope: up from silence in `attack` ms, down to `sustain` (0 to 255) in `decay` ms, held until released, then down to silence in `release` ms and stopped; decay and release are exponential, their times from full to -60 dB, so a release from a lower level takes less; a sustain of 0 stops the voice once it decayed; kept for the sounds set on the voice later; 0, 0, 255, 0 is none |
 | `audioMixSetListener(x, y, z, yaw)` | where the listener is for the voices in 3D: x to its right, y up, z ahead at yaw 0; yaw in degrees turns it to the right |
 | `audioMixSetVoice3D(voice, x, y, z)` | puts a voice in 3D: placed round the listener by its direction in the horizontal, through the pan, and turned down by its distance; kept for the sounds set on the voice later; `audioMixSetVoicePan()` takes it out of 3D |
-| `audioMixSetVoice3DRange(voice, near, far, far_cutoff)` | full volume within `near`, then `near / distance`, held from `far` on; with `far_cutoff` Hz, muffled through the low-pass from `near` down to it at `far`; at the start 1, 100, 0 |
+| `audioMixSetVoice3DRange(voice, near, far, far_cutoff)` | full volume within `near`, then `near / distance`, held from `far` on; with `far_cutoff` Hz, up to 20,000, muffled through the low-pass from 20 kHz at `near` down to it at `far`; at the start 1, 100, 0 |
 | `audioMixReleaseVoice(voice)` | lets a voice's envelope go into its release, as a note's key is let go; without a release time, a stop |
 | `audioMixSetTap(cb, arg)` | runs `cb(samples, frames, channels, number, arg)` with each block once it is mixed, 11 to 16 ms before it is heard: 256 float frames of 2 or 8 channels after the master volume and limiter, as the port plays them, valid during the call; for recording, metering or showing the output |
 | `audioMixSetVoiceMarker(voice, frame, cb)` | runs `cb(voice, frame)` each time the voice passes a frame of its buffer: once, each time round a loop, in each streamed buffer; on audiomix's thread, 11 to 16 ms before the frame is heard |

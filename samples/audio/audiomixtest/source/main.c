@@ -907,7 +907,7 @@ static void test_3d(void)
 	check("3D settings out of range refused",
 	      audioMixSetVoice3DRange(12, 0.0f, 10.0f, 0) == AUDIOMIX_ERROR_INVALID &&
 	      audioMixSetVoice3DRange(12, 5.0f, 5.0f, 0) == AUDIOMIX_ERROR_INVALID &&
-	      audioMixSetVoice3DRange(12, 1.0f, 100.0f, 30000) == AUDIOMIX_ERROR_INVALID &&
+	      audioMixSetVoice3DRange(12, 1.0f, 100.0f, AUDIOMIX_3D_CUTOFF_MAX + 1) == AUDIOMIX_ERROR_INVALID &&
 	      audioMixSetListener(NAN, 0.0f, 0.0f, 0.0f) == AUDIOMIX_ERROR_INVALID &&
 	      audioMixSetVoice3D(12, 0.0f, INFINITY, 0.0f) == AUDIOMIX_ERROR_INVALID);
 

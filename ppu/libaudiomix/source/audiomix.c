@@ -997,7 +997,8 @@ static void place3d(struct voice_host *h)
 	h->dist_k = 0.0f;
 	if (h->far_cutoff > 0.0f && d > h->near) {
 		float t = logf(d / h->near) / logf(h->far / h->near);
-		float fc = 20000.0f * powf(h->far_cutoff / 20000.0f, t < 1.0f ? t : 1.0f);
+		float fc = (float)AUDIOMIX_3D_CUTOFF_MAX *
+			   powf(h->far_cutoff / (float)AUDIOMIX_3D_CUTOFF_MAX, t < 1.0f ? t : 1.0f);
 
 		h->dist_k = expf(-2.0f * (float)M_PI * fc / (float)AUDIOMIX_FREQ_48000);
 	}
@@ -1364,7 +1365,7 @@ s32 audioMixSetVoice3DRange(s32 voice, float near, float far, s32 far_cutoff)
 	struct voice_host *h;
 
 	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES || !(near > 0.0f) || !(far > near) ||
-	    !isfinite(far) || far_cutoff < 0 || far_cutoff > AUDIOMIX_FREQ_48000 / 2)
+	    !isfinite(far) || far_cutoff < 0 || far_cutoff > AUDIOMIX_3D_CUTOFF_MAX)
 		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
