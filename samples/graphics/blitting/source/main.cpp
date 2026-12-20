@@ -49,8 +49,7 @@ void blit_simple(Bitmap *bitmap, u32 dstX, u32 dstY, u32 srcX, u32 srcY, u32 w, 
 {
   rsxSetTransferImage(context, GCM_TRANSFER_LOCAL_TO_LOCAL,
     color_offset[curr_fb], color_pitch, dstX-w/2, dstY-h/2,
-    bitmap->offset, bitmap->width*4, rsxGetFixedUint16((float)srcX),
-    rsxGetFixedUint16((float)srcY), w, h, 4);
+    bitmap->offset, bitmap->width*4, srcX, srcY, w, h, 4);
 }
 
 void blit_data(Bitmap *bitmap, u32 dstX, u32 dstY, u32 srcX, u32 srcY, u32 w, u32 h)
