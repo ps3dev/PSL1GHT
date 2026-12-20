@@ -467,6 +467,7 @@ static int CPPinclude()
     if (!Cg->options.Quiet)
         fprintf(CgMessageFile(), "%s\n", path);
     SetInputStream(fd, path);
+    AddDependency(path);
     return '\n';
 } // CPPinclude
 

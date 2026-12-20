@@ -470,6 +470,10 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
         FreeSymbolTable(Cg);
         FreeAtomTable(atable);
     }
+    if (!WriteDependencies()) {
+        numerrors++;
+        Cg->errorCount++;               // (so the program file goes too)
+    }
     CloseOutputFiles("End of program");
 done:
     FreeStdlibStream();
@@ -496,11 +500,14 @@ void PrintHelp()
     slProfile *lProfile;
     int ii;
 
-    fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] [-Idir]\n           [-profile id] [-entry id] [-o ofile] [-bin] [file.cg]\n");
+    fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] [-Idir]\n           [-profile id] [-entry id] [-o ofile] [-bin] [-MD [-MF dfile] [-MP]] [file.cg]\n");
     fprintf(CgMessageFile(), "  -bin  write the RSX shader binary (rsxShaderProgram: .vpo for profile rsx_vp, .fpo for\n");
     fprintf(CgMessageFile(), "        rsx_fp) to ofile instead of assembly\n");
     fprintf(CgMessageFile(), "  -Idir  look for #include files in dir too: \"file\" first next to the file that\n");
     fprintf(CgMessageFile(), "        includes it, then, like <file>, in the -I directories in their order\n");
+    fprintf(CgMessageFile(), "  -MD  write a make rule \"ofile: file.cg includes...\" to ofile with .d for its extension\n");
+    fprintf(CgMessageFile(), "        (-MF dfile: to dfile); -MP adds an empty rule for each include. After errors\n");
+    fprintf(CgMessageFile(), "        neither ofile nor the rule file is left\n");
     fprintf(CgMessageFile(), "  -regcount n  rsx_fp: declare at least n registers (default 2). A program drawn into\n");
     fprintf(CgMessageFile(), "        n - 1 render targets needs n: COLOR1-COLOR3 are exported from R2-R4\n");
 #if defined(CGC_DEBUG_THE_COMPILER)
@@ -512,6 +519,10 @@ void PrintHelp()
         fprintf(CgMessageFile(), "    \"%s\"\n", GetAtomString(atable, lProfile->name));
 } // PrintHelp
 
+/* -MD (with no -MF: the -o file's name with .d for its extension) */
+static int lDepWanted;
+static char lDepName[4096];
+
 int CommandLineArgs(int argc, char **argv, int pass)
 {
     int ii;
@@ -519,6 +530,7 @@ int CommandLineArgs(int argc, char **argv, int pass)
     if (pass == 0) {
         Cg->options.argc = argc;
         Cg->options.argv = argv;
+        lDepWanted = 0;
     }
     for (ii = 1; ii < argc; ii++) {
         if (argv[ii][0] == '-') {
@@ -562,6 +574,20 @@ int CommandLineArgs(int argc, char **argv, int pass)
                     }
                     Cg->options.MinRegisterCount = (int) n;
                 }
+            } else if (!strcmp(argv[ii], "-MD")) {
+                lDepWanted = 1;
+            } else if (!strcmp(argv[ii], "-MP")) {
+                Cg->options.DepPhony = 1;
+            } else if (!strncmp(argv[ii], "-MF", 3)) {
+                const char *name = argv[ii][3] ? argv[ii] + 3 : ++ii < argc ? argv[ii] : "";
+
+                if (!*name) {
+                    if (pass == 0)
+                        fprintf(CgMessageFile(), OPENSL_TAG ": missing file name after \"-MF\"\n");
+                    return 0;
+                }
+                lDepWanted = 1;
+                Cg->options.DepFileName = name;
             } else if (!strcmp(argv[ii], "-v")) {
                 if (pass == 0)
                     Cg->options.PrintVersion = 1;
@@ -708,6 +734,34 @@ int CommandLineArgs(int argc, char **argv, int pass)
             if (!Cg->options.outputFileName && !Cg->options.outStream) {
                 fprintf(CgMessageFile(), OPENSL_TAG ": -bin needs an output file (-o)\n");
                 return 0;
+            }
+        }
+        if (lDepWanted) {
+            if (Cg->options.outStream) {
+                fprintf(CgMessageFile(), OPENSL_TAG ": -MD, -MF and -MP are command line options\n");
+                return 0;
+            }
+            if (!Cg->options.outputFileName) {
+                fprintf(CgMessageFile(), OPENSL_TAG ": -MD needs an output file (-o), the target it names\n");
+                return 0;
+            }
+            if (!Cg->options.DepFileName) {
+                const char *o = Cg->options.outputFileName, *dot = NULL, *p;
+                size_t len;
+
+                for (p = o; *p; p++)
+                    if (*p == '.')
+                        dot = p;
+                    else if (*p == '/' || *p == '\\')
+                        dot = NULL;
+                len = dot ? (size_t) (dot - o) : strlen(o);
+                if (len + 3 > sizeof(lDepName)) {
+                    fprintf(CgMessageFile(), OPENSL_TAG ": output file name too long for -MD\n");
+                    return 0;
+                }
+                memcpy(lDepName, o, len);
+                strcpy(lDepName + len, ".d");
+                Cg->options.DepFileName = lDepName;
             }
         }
     }
