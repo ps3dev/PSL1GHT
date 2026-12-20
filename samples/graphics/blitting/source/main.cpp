@@ -100,6 +100,7 @@ int main(int argc,const char *argv[])
 	padInfo padinfo;
 	padData paddata;
     Bitmap bitmap;
+	memset(&paddata, 0, sizeof(paddata));
 	void *host_addr = memalign(1024*1024,HOST_SIZE);
 
 	printf("blitting started...\n");
