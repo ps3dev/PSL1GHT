@@ -62,6 +62,25 @@ extern const unsigned int audiomix_job_elf_size;
 #define REQ_FILTER			0x100
 #define REQ_SEND			0x200
 #define REQ_PAN				0x400
+#define REQ_ENVELOPE		0x800
+#define REQ_RELEASE			0x1000
+
+/*
+ * A voice's volume envelope, per frame at 48 kHz: the attack's rise, 0 for none; the decay's
+ * factor, which takes the level to the sustain's, 0 at once; the release's factor, 0 at once.
+ * None: attack 0, sustain 1, release 0.
+ */
+struct envelope {
+	float inc;
+	float kd;
+	float sus;
+	float kr;
+};
+
+enum { ENV_OFF, ENV_ATTACK, ENV_DECAY, ENV_SUSTAIN, ENV_RELEASE };
+
+/* below this level, -60 dB, a release or a decay to 0 has ended: the voice stops */
+#define ENV_END				0.001f
 
 struct voice_host {
 	u32 req;					/* REQ_* */
@@ -82,6 +101,7 @@ struct voice_host {
 	u32 loop_end;
 	u32 group;					/* the voice's group, kept from one audioMixSetVoice() to the next */
 	float filt_k;				/* its low-pass's k, 0 for none: see audiomix_job.h */
+	float dist_k;				/* the k of its muffling by distance, in 3D: the higher k is used */
 	float send;					/* what of it goes to the reverb, 0 to 1 */
 	u32 buf_start;				/* the buffer of audioMixSetVoice(), for its loop */
 	u32 buf_end;
@@ -94,7 +114,23 @@ struct voice_host {
 
 	s32 marker;					/* the frame its marker callback runs at, -1: none */
 	audioMixMarkerCallback marker_cb;
+
+	/* the envelope, kept from one audioMixSetVoice() to the next: the thread's, under snd_lock */
+	struct envelope env_req;	/* REQ_ENVELOPE */
+	struct envelope env;
+	u32 env_phase;				/* ENV_*, of the sound playing */
+	float env_level;			/* its level, 0 to 1, as of the end of the block in the state */
+
+	/* in 3D: its place, kept from one audioMixSetVoice() to the next, and its range */
+	u32 is3d;
+	float pos[3];
+	float near;
+	float far;
+	float far_cutoff;			/* Hz at far, 0: not muffled */
 };
+
+/* where the listener is, and where it faces: yaw in degrees, 0 facing +z, 90 facing +x */
+static float listener[4];
 
 static struct mix_state state __attribute__((aligned(128)));
 static struct mix_voice_state shadow[MIX_VOICES];
@@ -166,6 +202,83 @@ static void unlock(void)
 	sysMutexUnlock(snd_lock);
 }
 
+/* the voice fades out in its next block, then stops; paused, it stops at once */
+static void stop_voice(struct voice_host *h, struct mix_voice_state *vs)
+{
+	if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED)) == MIX_VS_ON)
+		vs->flags = (vs->flags & ~(MIX_VS_DOUBLEBUFFER | MIX_VS_PAUSING)) | MIX_VS_STOPPING;
+	else
+		vs->flags = 0;
+	vs->next_start = vs->next_end = 0;
+	h->cb = NULL;
+}
+
+static inline int env_none(const struct envelope *e)
+{
+	return e->inc == 0.0f && e->sus == 1.0f && e->kr == 0.0f;
+}
+
+/* the envelope's level n frames on */
+static float env_advance(struct voice_host *h, u32 n)
+{
+	const struct envelope *e = &h->env;
+	float lv = h->env_level;
+
+	if (h->env_phase == ENV_ATTACK) {
+		float need = e->inc > 0.0f ? (1.0f - lv) / e->inc : 0.0f;
+
+		/* need is a whole number of frames but for rounding */
+		if ((float)n + 0.5f < need) {
+			lv += (float)n * e->inc;
+			n = 0;
+		} else {
+			n -= (u32)(need + 0.5f) < n ? (u32)(need + 0.5f) : n;
+			lv = 1.0f;
+			h->env_phase = ENV_DECAY;
+		}
+	}
+	if (h->env_phase == ENV_DECAY && n) {
+		lv = e->sus + (lv - e->sus) * powf(e->kd, (float)n);
+		if (fabsf(lv - e->sus) < 1.0e-4f) {
+			lv = e->sus;
+			h->env_phase = ENV_SUSTAIN;
+		}
+	}
+	if (h->env_phase == ENV_RELEASE)
+		lv *= powf(e->kr, (float)n);
+	h->env_level = lv;
+	return lv;
+}
+
+/*
+ * The envelopes into the volumes the job slides to over the next block, each moved on by the
+ * frames its voice plays in it: audiomix's thread, snd_lock held. A voice that has released, or
+ * decayed to a sustain of 0, stops.
+ */
+static void run_envelopes(void)
+{
+	u32 v;
+
+	for (v = 0; v < MIX_VOICES; v++) {
+		struct voice_host *h = &host[v];
+		struct mix_voice_state *vs = &state.voice[v];
+		float lv = h->env_level;
+
+		if (h->env_phase == ENV_OFF || (vs->flags & (MIX_VS_ON | MIX_VS_STOPPING)) != MIX_VS_ON)
+			continue;
+		if (!(vs->flags & (MIX_VS_PAUSED | MIX_VS_PAUSING)) && vs->delay < MIX_BLOCK_SAMPLES) {
+			lv = env_advance(h, MIX_BLOCK_SAMPLES - vs->delay);
+			if (lv < ENV_END && h->env_phase != ENV_ATTACK &&
+			    (h->env_phase == ENV_RELEASE || h->env.sus == 0.0f)) {
+				stop_voice(h, vs);
+				continue;
+			}
+		}
+		vs->tgt_l = h->user_l * h->pan_l * lv;
+		vs->tgt_r = h->user_r * h->pan_r * lv;
+	}
+}
+
 /* the requests of the user's calls, into the voice state: audiomix's thread, snd_lock held */
 static void apply_requests(void)
 {
@@ -187,27 +300,33 @@ static void apply_requests(void)
 
 		if (wait && (req & REQ_SET)) {
 			/* the requests stay for the next block; the sound playing stops, as asked */
-			if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED | MIX_VS_STOPPING)) == MIX_VS_ON) {
-				vs->flags = (vs->flags & ~(MIX_VS_DOUBLEBUFFER | MIX_VS_PAUSING)) |
-					    MIX_VS_STOPPING;
-				vs->next_start = vs->next_end = 0;
-			}
+			if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED | MIX_VS_STOPPING)) == MIX_VS_ON)
+				stop_voice(h, vs);
 			h->cb = NULL;
 			continue;
 		}
 
 		h->req = 0;
 
-		if (req & REQ_STOP) {
-			/* one more block, in which it fades out: without a callback or a next buffer */
-			if ((vs->flags & (MIX_VS_ON | MIX_VS_PAUSED)) == MIX_VS_ON)
-				vs->flags = (vs->flags & ~(MIX_VS_DOUBLEBUFFER | MIX_VS_PAUSING)) |
-					    MIX_VS_STOPPING;
-			else
-				vs->flags = 0;
-			vs->next_start = vs->next_end = 0;
-			h->cb = NULL;
+		/* the envelope's new times, for the sound set now, or from here on of the one playing */
+		if (req & REQ_ENVELOPE) {
+			h->env = h->env_req;
+			if (!(req & REQ_SET) && (vs->flags & MIX_VS_ON) && h->env_phase != ENV_RELEASE) {
+				if (env_none(&h->env)) {
+					h->env_phase = ENV_OFF;
+					vs->tgt_l = h->user_l * h->pan_l;
+					vs->tgt_r = h->user_r * h->pan_r;
+				} else if (h->env_phase == ENV_OFF || h->env_phase == ENV_SUSTAIN) {
+					if (h->env_phase == ENV_OFF)
+						h->env_level = 1.0f;
+					h->env_phase = ENV_DECAY;
+				}
+			}
 		}
+
+		/* one more block, in which it fades out: without a callback or a next buffer */
+		if (req & REQ_STOP)
+			stop_voice(h, vs);
 
 		if (req & REQ_SET) {
 			*vs = h->set;
@@ -216,6 +335,11 @@ static void apply_requests(void)
 			/* it starts where it is placed */
 			memcpy(state.pan[v].gl, h->pan, sizeof(h->pan));
 			memcpy(state.pan[v].gl_tgt, h->pan, sizeof(h->pan));
+			/* with an attack it starts from silence */
+			h->env_phase = env_none(&h->env) ? ENV_OFF : ENV_ATTACK;
+			h->env_level = h->env.inc > 0.0f ? 0.0f : 1.0f;
+			if (h->env.inc > 0.0f)
+				vs->vol_l = vs->vol_r = vs->tgt_l = vs->tgt_r = 0.0f;
 		}
 
 		if (req & REQ_QUEUE) {
@@ -265,7 +389,7 @@ static void apply_requests(void)
 
 		/* the job slides the low-pass to it over the block */
 		if (req & REQ_FILTER)
-			vs->filt_tgt = h->filt_k;
+			vs->filt_tgt = h->filt_k > h->dist_k ? h->filt_k : h->dist_k;
 
 		if (req & REQ_SEND)
 			vs->send_tgt = h->send;
@@ -282,6 +406,17 @@ static void apply_requests(void)
 				vs->loop_end = h->loop_end;
 			} else {
 				vs->flags &= ~MIX_VS_LOOP;
+			}
+		}
+
+		/* the release from its level, or without one a stop */
+		if ((req & REQ_RELEASE) && (vs->flags & (MIX_VS_ON | MIX_VS_STOPPING)) == MIX_VS_ON) {
+			if (h->env.kr == 0.0f) {
+				stop_voice(h, vs);
+			} else {
+				if (h->env_phase == ENV_OFF)
+					h->env_level = 1.0f;
+				h->env_phase = ENV_RELEASE;
 			}
 		}
 	}
@@ -439,6 +574,7 @@ static void mix_block(u32 slot)
 	lock();
 	if (!held)
 		apply_requests();
+	run_envelopes();
 	memcpy(shadow, state.voice, sizeof(shadow));
 	for (v = 0; v < MIX_VOICES; v++)
 		host[v].shadow_start = host[v].cur_start;
@@ -553,8 +689,13 @@ s32 audioMixInitMars(marsContext *ctx)
 	memset(&state, 0, sizeof(state));
 	memset(shadow, 0, sizeof(shadow));
 	memset(host, 0, sizeof(host));
-	for (i = 0; i < MIX_VOICES; i++)
+	for (i = 0; i < MIX_VOICES; i++) {
 		host[i].marker = -1;
+		host[i].env.sus = host[i].env_req.sus = 1.0f;
+		host[i].near = 1.0f;
+		host[i].far = 100.0f;
+	}
+	memset(listener, 0, sizeof(listener));
 	held = 0;
 	markers_passed = 0;
 	tap_cb = tap_now = NULL;
@@ -770,6 +911,100 @@ static void place(float *g, float angle)
 	}
 }
 
+/*
+ * The gains of a voice's L at angle - spread / 2 and its R at angle + spread / 2: in surround
+ * the 8 channels of each into pan, and pl, pr 1; in stereo pan 0, and the volumes of L and R.
+ */
+static void pan_gains(float angle, float spread, float *pan, float *pl, float *pr)
+{
+	memset(pan, 0, 16 * sizeof(float));
+	*pl = *pr = 1.0f;
+	if (out_flags & MIX_G_SURROUND) {
+		place(pan, angle - 0.5f * spread);
+		place(pan + 8, angle + 0.5f * spread);
+	} else {
+		/* the side it is on: behind is as in front, -90 to 90 from left to right */
+		float a = fmodf(angle, 360.0f), phi;
+
+		if (a >= 180.0f)
+			a -= 360.0f;
+		else if (a < -180.0f)
+			a += 360.0f;
+		if (a > 90.0f)
+			a = 180.0f - a;
+		else if (a < -90.0f)
+			a = -180.0f - a;
+		phi = (a / 90.0f + 1.0f) * (float)M_PI_4;
+		*pl = (float)M_SQRT2 * cosf(phi);
+		*pr = (float)M_SQRT2 * sinf(phi);
+	}
+}
+
+/* a pan into the voice, sliding to it, or for a voice not started from its start: snd_lock held */
+static void set_pan(struct voice_host *h, const float *pan, float pl, float pr)
+{
+	memcpy(h->pan, pan, sizeof(h->pan));
+	h->pan_l = pl;
+	h->pan_r = pr;
+	h->vol_l = h->user_l * pl;
+	h->vol_r = h->user_r * pr;
+	if (h->req & REQ_SET) {
+		h->set.vol_l = h->set.tgt_l = h->vol_l;
+		h->set.vol_r = h->set.tgt_r = h->vol_r;
+	} else {
+		h->req |= REQ_VOLUME | REQ_PAN;
+	}
+}
+
+/* the low-pass, the voice's own or its muffling, the higher k: snd_lock held */
+static void set_filter(struct voice_host *h)
+{
+	float k = h->filt_k > h->dist_k ? h->filt_k : h->dist_k;
+
+	if (h->req & REQ_SET)
+		h->set.filt_k = h->set.filt_tgt = k;	/* not started: it starts filtered */
+	else
+		h->req |= REQ_FILTER;
+}
+
+/*
+ * A voice in 3D placed for the listener: its angle round the listener, in the horizontal; its
+ * volume near / distance past near, held from far on; muffled from near to far_cutoff at far.
+ * Within near of the listener, its L and R spread apart, to 180 degrees, or in stereo to the
+ * middle, at it, so that it does not swing round as it passes.
+ */
+static void place3d(struct voice_host *h)
+{
+	float dx = h->pos[0] - listener[0], dy = h->pos[1] - listener[1];
+	float dz = h->pos[2] - listener[2];
+	float dh = sqrtf(dx * dx + dz * dz), d = sqrtf(dh * dh + dy * dy);
+	float a = dh > 0.0f ? atan2f(dx, dz) * (float)(180.0 / M_PI) - listener[3] : 0.0f;
+	float in = dh < h->near ? 1.0f - dh / h->near : 0.0f;
+	float g = d <= h->near ? 1.0f : h->near / (d < h->far ? d : h->far);
+	float pan[16], pl, pr;
+	u32 i;
+
+	pan_gains(a, 180.0f * in, pan, &pl, &pr);
+	if (out_flags & MIX_G_SURROUND) {
+		for (i = 0; i < 16; i++)
+			pan[i] *= g;
+	} else {
+		pl = (pl + (1.0f - pl) * in) * g;
+		pr = (pr + (1.0f - pr) * in) * g;
+	}
+	set_pan(h, pan, pl, pr);
+
+	h->dist_k = 0.0f;
+	if (h->far_cutoff > 0.0f && d > h->near) {
+		float t = logf(d / h->near) / logf(h->far / h->near);
+		float fc = (float)AUDIOMIX_3D_CUTOFF_MAX *
+			   powf(h->far_cutoff / (float)AUDIOMIX_3D_CUTOFF_MAX, t < 1.0f ? t : 1.0f);
+
+		h->dist_k = expf(-2.0f * (float)M_PI * fc / (float)AUDIOMIX_FREQ_48000);
+	}
+	set_filter(h);
+}
+
 /* a voice's pan undone: L to L and R to R */
 static void unpanned(struct voice_host *h)
 {
@@ -814,7 +1049,8 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	set->vol_l = set->tgt_l = host[voice].user_l = volume(volume_l);
 	set->vol_r = set->tgt_r = host[voice].user_r = volume(volume_r);
 	set->group = set->group_from = host[voice].group;
-	unpanned(&host[voice]);
+	if (!host[voice].is3d)
+		unpanned(&host[voice]);
 	host[voice].set_cb = cb;
 	host[voice].marker = -1;
 	host[voice].filt_k = 0.0f;
@@ -823,7 +1059,10 @@ s32 audioMixSetVoice(s32 voice, s32 format, s32 freq, s32 delay, const void *dat
 	host[voice].buf_start = set->pos;
 	host[voice].buf_end = set->end;
 
-	host[voice].req = REQ_SET;
+	host[voice].req = REQ_SET | (host[voice].req & REQ_ENVELOPE);
+	/* a voice in 3D starts where it is */
+	if (host[voice].is3d)
+		place3d(&host[voice]);
 	unlock();
 	return AUDIOMIX_OK;
 }
@@ -865,7 +1104,7 @@ s32 audioMixStopVoice(s32 voice)
 		return AUDIOMIX_ERROR_INVALID;
 
 	lock();
-	host[voice].req = REQ_STOP;
+	host[voice].req = REQ_STOP | (host[voice].req & REQ_ENVELOPE);
 	unlock();
 	return AUDIOMIX_OK;
 }
@@ -969,10 +1208,7 @@ s32 audioMixSetVoiceFilter(s32 voice, s32 cutoff)
 	lock();
 	h = &host[voice];
 	h->filt_k = k;
-	if (h->req & REQ_SET)
-		h->set.filt_k = h->set.filt_tgt = k;	/* not started: it starts filtered */
-	else
-		h->req |= REQ_FILTER;
+	set_filter(h);
 	unlock();
 	return AUDIOMIX_OK;
 }
@@ -1066,47 +1302,79 @@ s32 audioMixSetReverb(s32 level, s32 room, s32 damping)
 s32 audioMixSetVoicePan(s32 voice, s32 angle, s32 spread)
 {
 	struct voice_host *h;
-	float pan[16];
-	float pl = 1.0f, pr = 1.0f;
+	float pan[16], pl, pr;
 
 	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES || spread < 0 || spread > 360)
 		return AUDIOMIX_ERROR_INVALID;
 
-	memset(pan, 0, sizeof(pan));
-	if (out_flags & MIX_G_SURROUND) {
-		place(pan, (float)angle - 0.5f * (float)spread);
-		place(pan + 8, (float)angle + 0.5f * (float)spread);
-	} else {
-		/* the side it is on: behind is as in front, -90 to 90 from left to right */
-		float a = fmodf((float)angle, 360.0f), phi;
-
-		if (a >= 180.0f)
-			a -= 360.0f;
-		else if (a < -180.0f)
-			a += 360.0f;
-		if (a > 90.0f)
-			a = 180.0f - a;
-		else if (a < -90.0f)
-			a = -180.0f - a;
-		phi = (a / 90.0f + 1.0f) * (float)M_PI_4;
-		pl = (float)M_SQRT2 * cosf(phi);
-		pr = (float)M_SQRT2 * sinf(phi);
-	}
+	pan_gains((float)angle, (float)spread, pan, &pl, &pr);
 
 	lock();
 	h = &host[voice];
-	memcpy(h->pan, pan, sizeof(pan));
-	h->pan_l = pl;
-	h->pan_r = pr;
-	h->vol_l = h->user_l * pl;
-	h->vol_r = h->user_r * pr;
-	if (h->req & REQ_SET) {
-		/* not started: it starts there */
-		h->set.vol_l = h->set.tgt_l = h->vol_l;
-		h->set.vol_r = h->set.tgt_r = h->vol_r;
-	} else {
-		h->req |= REQ_VOLUME | REQ_PAN;
+	/* out of 3D, and its muffling off */
+	if (h->is3d) {
+		h->is3d = 0;
+		h->dist_k = 0.0f;
+		set_filter(h);
 	}
+	set_pan(h, pan, pl, pr);
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetListener(float x, float y, float z, float yaw)
+{
+	u32 v;
+
+	if (!inited || !isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(yaw))
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	listener[0] = x;
+	listener[1] = y;
+	listener[2] = z;
+	listener[3] = yaw;
+	for (v = 0; v < MIX_VOICES; v++)
+		if (host[v].is3d)
+			place3d(&host[v]);
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetVoice3D(s32 voice, float x, float y, float z)
+{
+	struct voice_host *h;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES || !isfinite(x) || !isfinite(y) ||
+	    !isfinite(z))
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	h = &host[voice];
+	h->is3d = 1;
+	h->pos[0] = x;
+	h->pos[1] = y;
+	h->pos[2] = z;
+	place3d(h);
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixSetVoice3DRange(s32 voice, float near, float far, s32 far_cutoff)
+{
+	struct voice_host *h;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES || !(near > 0.0f) || !(far > near) ||
+	    !isfinite(far) || far_cutoff < 0 || far_cutoff > AUDIOMIX_3D_CUTOFF_MAX)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	h = &host[voice];
+	h->near = near;
+	h->far = far;
+	h->far_cutoff = (float)far_cutoff;
+	if (h->is3d)
+		place3d(h);
 	unlock();
 	return AUDIOMIX_OK;
 }
@@ -1116,6 +1384,46 @@ s32 audioMixSetSpeakers(s32 n)
 	if (n != AUDIOMIX_SPEAKERS_STEREO && n != AUDIOMIX_SPEAKERS_5_1 && n != AUDIOMIX_SPEAKERS_7_1)
 		return AUDIOMIX_ERROR_INVALID;
 	speakers = (u32)n;
+	return AUDIOMIX_OK;
+}
+
+/* the factor per frame at 48 kHz that takes a level to -60 dB in ms */
+static float env_factor(s32 ms)
+{
+	return ms ? powf(ENV_END, 1.0f / (float)(ms * (MIX_RATE / 1000))) : 0.0f;
+}
+
+s32 audioMixSetVoiceEnvelope(s32 voice, s32 attack, s32 decay, s32 sustain, s32 release)
+{
+	struct envelope e;
+
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
+	if (attack < 0 || attack > AUDIOMIX_ENV_TIME_MAX || decay < 0 || decay > AUDIOMIX_ENV_TIME_MAX ||
+	    release < 0 || release > AUDIOMIX_ENV_TIME_MAX || sustain < AUDIOMIX_VOL_MIN ||
+	    sustain > AUDIOMIX_VOL_MAX)
+		return AUDIOMIX_ERROR_INVALID;
+
+	e.inc = attack ? 1.0f / (float)(attack * (MIX_RATE / 1000)) : 0.0f;
+	e.kd = env_factor(decay);
+	e.sus = volume(sustain);
+	e.kr = env_factor(release);
+
+	lock();
+	host[voice].env_req = e;
+	host[voice].req |= REQ_ENVELOPE;
+	unlock();
+	return AUDIOMIX_OK;
+}
+
+s32 audioMixReleaseVoice(s32 voice)
+{
+	if (!inited || voice < 0 || voice >= AUDIOMIX_VOICES)
+		return AUDIOMIX_ERROR_INVALID;
+
+	lock();
+	host[voice].req |= REQ_RELEASE;
+	unlock();
 	return AUDIOMIX_OK;
 }
 
