@@ -6,9 +6,9 @@
 #include "task_semaphore_internal_types.h"
 #include "../module/task_module.h"
 
-static struct mars_task_semaphore semaphore;
+static marsTaskSemaphore semaphore;
 
-int mars_task_semaphore_acquire(uint64_t semaphore_ea)
+int marsTaskSemaphoreAcquire(uint64_t semaphore_ea)
 {
 	struct mars_task_context *task;
 
@@ -25,12 +25,12 @@ int mars_task_semaphore_acquire(uint64_t semaphore_ea)
 	if (!task->context_save_area_ea)
 		return MARS_ERROR_FORMAT;
 
-	mars_mutex_lock_get(semaphore_ea, (struct mars_mutex *)&semaphore);
+	marsMutexLockGet(semaphore_ea, (marsMutex *)&semaphore);
 
 	/* check if semaphore wait limit reached */
 	if (semaphore.wait_count == MARS_TASK_SEMAPHORE_WAIT_MAX) {
-		mars_mutex_unlock_put(semaphore_ea,
-				      (struct mars_mutex *)&semaphore);
+		marsMutexUnlockPut(semaphore_ea,
+				   (marsMutex *)&semaphore);
 		return MARS_ERROR_LIMIT;
 	}
 
@@ -42,8 +42,8 @@ int mars_task_semaphore_acquire(uint64_t semaphore_ea)
 		semaphore.wait_id[wait_tail] = task->id.workload_id;
 		semaphore.wait_count++;
 
-		mars_mutex_unlock_put(semaphore_ea,
-				      (struct mars_mutex *)&semaphore);
+		marsMutexUnlockPut(semaphore_ea,
+				   (marsMutex *)&semaphore);
 
 		/* wait for signal */
 		mars_task_module_signal_wait(mars_task_module_get_heap());
@@ -54,12 +54,12 @@ int mars_task_semaphore_acquire(uint64_t semaphore_ea)
 	/* decrement semaphore count */
 	semaphore.count--;
 
-	mars_mutex_unlock_put(semaphore_ea, (struct mars_mutex *)&semaphore);
+	marsMutexUnlockPut(semaphore_ea, (marsMutex *)&semaphore);
 
 	return MARS_SUCCESS;
 }
 
-int mars_task_semaphore_release(uint64_t semaphore_ea)
+int marsTaskSemaphoreRelease(uint64_t semaphore_ea)
 {
 	/* check function params */
 	if (!semaphore_ea)
@@ -67,7 +67,7 @@ int mars_task_semaphore_release(uint64_t semaphore_ea)
 	if (semaphore_ea & MARS_TASK_SEMAPHORE_ALIGN_MASK)
 		return MARS_ERROR_ALIGN;
 
-	mars_mutex_lock_get(semaphore_ea, (struct mars_mutex *)&semaphore);
+	marsMutexLockGet(semaphore_ea, (marsMutex *)&semaphore);
 
 	/* increment semaphore count */
 	semaphore.count++;
@@ -87,7 +87,7 @@ int mars_task_semaphore_release(uint64_t semaphore_ea)
 		semaphore.wait_head %= MARS_TASK_SEMAPHORE_WAIT_MAX;
 	}
 
-	mars_mutex_unlock_put(semaphore_ea, (struct mars_mutex *)&semaphore);
+	marsMutexUnlockPut(semaphore_ea, (marsMutex *)&semaphore);
 
 	return MARS_SUCCESS;
 }

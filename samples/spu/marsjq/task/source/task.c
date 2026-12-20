@@ -36,8 +36,8 @@ static void job_build(uint32_t j)
 	job.header.in_size = bytes;
 	job.header.out_size = bytes;
 
-	mars_job_dma_set(&MARS_JOB_DMA(&job)[0], bytes, in);
-	mars_job_dma_set(&MARS_JOB_DMA(&job)[1], sizeof(struct jqtest_ro), plan.ro_ea);
+	marsJobDmaSet(&MARS_JOB_DMA(&job)[0], bytes, in);
+	marsJobDmaSet(&MARS_JOB_DMA(&job)[1], sizeof(struct jqtest_ro), plan.ro_ea);
 
 	params = MARS_JOB_USER_DATA(&job);
 	params->out_ea = plan.out_ea + (uint64_t)j * bytes;
@@ -48,10 +48,10 @@ static void job_build(uint32_t j)
 
 static int submit(uint64_t jq_ea, uint8_t group, uint32_t flags)
 {
-	struct mars_jq_id id = { plan.mars_context_ea, jq_ea };
+	marsJqId id = { plan.mars_context_ea, jq_ea };
 
-	return mars_task_jq_submit(&id, (const struct mars_job *)&job, group, plan.fence_ea,
-				   flags);
+	return marsTaskJqSubmit(&id, (const marsJob *)&job, group, plan.fence_ea,
+				flags);
 }
 
 static void run(void)
@@ -88,7 +88,7 @@ static void refused(void)
 	plan.codes[3] = submit(plan.nocopy_jq_ea, 0, 0);
 }
 
-int mars_task_main(const struct mars_task_args *args)
+int marsTaskMain(const marsTaskArgs *args)
 {
 	uint64_t plan_ea = args->type.u64[0];
 

@@ -23,7 +23,7 @@ extern "C" {
  * \n	MARS_ERROR_NULL		- ea is 0
  * \n	MARS_ERROR_ALIGN	- ea not aligned properly
  */
-int mars_task_queue_count(uint64_t queue_ea, uint32_t *count);
+int marsTaskQueueCount(uint64_t queue_ea, uint32_t *count);
 
 /**
  * \ingroup group_mars_task_queue
@@ -39,7 +39,7 @@ int mars_task_queue_count(uint64_t queue_ea, uint32_t *count);
  * \n	MARS_ERROR_NULL		- ea is 0
  * \n	MARS_ERROR_ALIGN	- ea not aligned properly
  */
-int mars_task_queue_clear(uint64_t queue_ea);
+int marsTaskQueueClear(uint64_t queue_ea);
 
 /**
  * \ingroup group_mars_task_queue
@@ -74,7 +74,7 @@ int mars_task_queue_clear(uint64_t queue_ea);
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_queue_push(uint64_t queue_ea, const void *data);
+int marsTaskQueuePush(uint64_t queue_ea, const void *data);
 
 /**
  * \ingroup group_mars_task_queue
@@ -88,7 +88,7 @@ int mars_task_queue_push(uint64_t queue_ea, const void *data);
  * This function will begin pushing the data specified into the queue.
  * This only initiates the memory transfer of data into the queue.
  * This function must be completed with a matching call to
- * \ref mars_task_queue_push_end to guarantee the completion of the push.
+ * \ref marsTaskQueuePushEnd to guarantee the completion of the push.
  *
  * If the queue is full at the time of this call, this function will cause the
  * caller task to enter a waiting state until there is room in the queue to push
@@ -118,17 +118,17 @@ int mars_task_queue_push(uint64_t queue_ea, const void *data);
  * \n	MARS_ERROR_PARAMS	- invalid tag
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_queue_push_begin(uint64_t queue_ea, const void *data,
-			       uint32_t tag);
+int marsTaskQueuePushBegin(uint64_t queue_ea, const void *data,
+			   uint32_t tag);
 
 /**
  * \ingroup group_mars_task_queue
  * \brief <b>[MPU]</b> Completes push operation on a task queue.
  *
  * This function will complete a push operation initiated with
- * \ref mars_task_queue_push_begin or \ref mars_task_queue_try_push_begin.
+ * \ref marsTaskQueuePushBegin or \ref marsTaskQueueTryPushBegin.
  * This function must be called in pair for each call to
- * \ref mars_task_queue_push_begin or \ref mars_task_queue_try_push_begin to
+ * \ref marsTaskQueuePushBegin or \ref marsTaskQueueTryPushBegin to
  * guarantee the completion of the initiated push operation.
  *
  * <b>Key Parameters</b>:
@@ -147,7 +147,7 @@ int mars_task_queue_push_begin(uint64_t queue_ea, const void *data,
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_PARAMS	- invalid tag
  */
-int mars_task_queue_push_end(uint64_t queue_ea, uint32_t tag);
+int marsTaskQueuePushEnd(uint64_t queue_ea, uint32_t tag);
 
 /**
  * \ingroup group_mars_task_queue
@@ -175,7 +175,7 @@ int mars_task_queue_push_end(uint64_t queue_ea, uint32_t tag);
  * \n	MARS_ERROR_BUSY		- queue is full
  * \n	MARS_ERROR_STATE	- invalid direction
  */
-int mars_task_queue_try_push(uint64_t queue_ea, const void *data);
+int marsTaskQueueTryPush(uint64_t queue_ea, const void *data);
 
 /**
  * \ingroup group_mars_task_queue
@@ -184,7 +184,7 @@ int mars_task_queue_try_push(uint64_t queue_ea, const void *data);
  * This function will begin pushing the data specified into the queue.
  * This only initiates the memory transfer of data into the queue.
  * This function must be completed with a matching call to
- * \ref mars_task_queue_push_end to guarantee the completion of the push.
+ * \ref marsTaskQueuePushEnd to guarantee the completion of the push.
  *
  * If the queue is full at the time of this call, this function will return
  * immedately with \ref MARS_ERROR_BUSY.
@@ -212,8 +212,8 @@ int mars_task_queue_try_push(uint64_t queue_ea, const void *data);
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_PARAMS	- invalid tag
  */
-int mars_task_queue_try_push_begin(uint64_t queue_ea, const void *data,
-				   uint32_t tag);
+int marsTaskQueueTryPushBegin(uint64_t queue_ea, const void *data,
+			      uint32_t tag);
 
 /**
  * \ingroup group_mars_task_queue
@@ -248,7 +248,7 @@ int mars_task_queue_try_push_begin(uint64_t queue_ea, const void *data,
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_queue_pop(uint64_t queue_ea, void *data);
+int marsTaskQueuePop(uint64_t queue_ea, void *data);
 
 /**
  * \ingroup group_mars_task_queue
@@ -262,7 +262,7 @@ int mars_task_queue_pop(uint64_t queue_ea, void *data);
  * This function will begin popping data from the queue.
  * This only initiates the memory transfer of data from the queue.
  * This function must be completed with a matching call to
- * \ref mars_task_queue_pop_end to guarantee the completion of the pop.
+ * \ref marsTaskQueuePopEnd to guarantee the completion of the pop.
  *
  * If the queue is empty at the time of this call, this function will cause the
  * caller task to enter a waiting state until there is data in the queue to
@@ -288,16 +288,16 @@ int mars_task_queue_pop(uint64_t queue_ea, void *data);
  * \n	MARS_ERROR_PARAMS	- invalid tag
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_queue_pop_begin(uint64_t queue_ea, void *data, uint32_t tag);
+int marsTaskQueuePopBegin(uint64_t queue_ea, void *data, uint32_t tag);
 
 /**
  * \ingroup group_mars_task_queue
  * \brief <b>[MPU]</b> Completes pop operation on a task queue.
  *
  * This function will complete a pop operation initiated with
- * \ref mars_task_queue_pop_begin or \ref mars_task_queue_try_pop_begin.
+ * \ref marsTaskQueuePopBegin or \ref marsTaskQueueTryPopBegin.
  * This function must be called in pair for each call to
- * \ref mars_task_queue_pop_begin or \ref mars_task_queue_try_pop_begin to
+ * \ref marsTaskQueuePopBegin or \ref marsTaskQueueTryPopBegin to
  * guarantee the completion of the initiated pop operation.
  *
  * <b>Key Parameters</b>:
@@ -316,7 +316,7 @@ int mars_task_queue_pop_begin(uint64_t queue_ea, void *data, uint32_t tag);
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_PARAMS	- invalid tag
  */
-int mars_task_queue_pop_end(uint64_t queue_ea, uint32_t tag);
+int marsTaskQueuePopEnd(uint64_t queue_ea, uint32_t tag);
 
 /**
  * \ingroup group_mars_task_queue
@@ -344,7 +344,7 @@ int mars_task_queue_pop_end(uint64_t queue_ea, uint32_t tag);
  * \n	MARS_ERROR_BUSY		- queue is empty
  * \n	MARS_ERROR_STATE	- invalid direction
  */
-int mars_task_queue_try_pop(uint64_t queue_ea, void *data);
+int marsTaskQueueTryPop(uint64_t queue_ea, void *data);
 
 /**
  * \ingroup group_mars_task_queue
@@ -353,7 +353,7 @@ int mars_task_queue_try_pop(uint64_t queue_ea, void *data);
  * This function will begin popping data from the queue.
  * This only initiates the memory transfer of data from the queue.
  * This function must be completed with a matching call to
- * \ref mars_task_queue_pop_end to guarantee the completion of the pop.
+ * \ref marsTaskQueuePopEnd to guarantee the completion of the pop.
  *
  * If the queue is empty at the time of this call, this function will return
  * immedately with \ref MARS_ERROR_BUSY.
@@ -377,7 +377,7 @@ int mars_task_queue_try_pop(uint64_t queue_ea, void *data);
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_PARAMS	- invalid tag
  */
-int mars_task_queue_try_pop_begin(uint64_t queue_ea, void *data, uint32_t tag);
+int marsTaskQueueTryPopBegin(uint64_t queue_ea, void *data, uint32_t tag);
 
 /**
  * \ingroup group_mars_task_queue
@@ -413,7 +413,7 @@ int mars_task_queue_try_pop_begin(uint64_t queue_ea, void *data, uint32_t tag);
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_queue_peek(uint64_t queue_ea, void *data);
+int marsTaskQueuePeek(uint64_t queue_ea, void *data);
 
 /**
  * \ingroup group_mars_task_queue
@@ -428,7 +428,7 @@ int mars_task_queue_peek(uint64_t queue_ea, void *data);
  * data from the queue.
  * This only initiates the memory transfer of data from the queue.
  * This function must be completed with a matching call to
- * \ref mars_task_queue_peek_end to guarantee the completion of the peek.
+ * \ref marsTaskQueuePeekEnd to guarantee the completion of the peek.
  *
  * If the queue is empty at the time of this call, this function will cause the
  * caller task to enter a waiting state until there is data in the queue to
@@ -454,16 +454,16 @@ int mars_task_queue_peek(uint64_t queue_ea, void *data);
  * \n	MARS_ERROR_PARAMS	- invalid tag
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_queue_peek_begin(uint64_t queue_ea, void *data, uint32_t tag);
+int marsTaskQueuePeekBegin(uint64_t queue_ea, void *data, uint32_t tag);
 
 /**
  * \ingroup group_mars_task_queue
  * \brief <b>[MPU]</b> Completes peek operation on a task queue.
  *
  * This function will complete a peek operation initiated with
- * \ref mars_task_queue_peek_begin or \ref mars_task_queue_try_peek_begin.
+ * \ref marsTaskQueuePeekBegin or \ref marsTaskQueueTryPeekBegin.
  * This function must be called in pair for each call to
- * \ref mars_task_queue_peek_begin or \ref mars_task_queue_try_peek_begin to
+ * \ref marsTaskQueuePeekBegin or \ref marsTaskQueueTryPeekBegin to
  * guarantee the completion of the initiated peek operation.
  *
  * <b>Key Parameters</b>:
@@ -482,7 +482,7 @@ int mars_task_queue_peek_begin(uint64_t queue_ea, void *data, uint32_t tag);
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_PARAMS	- invalid tag
  */
-int mars_task_queue_peek_end(uint64_t queue_ea, uint32_t tag);
+int marsTaskQueuePeekEnd(uint64_t queue_ea, uint32_t tag);
 
 /**
  * \ingroup group_mars_task_queue
@@ -511,7 +511,7 @@ int mars_task_queue_peek_end(uint64_t queue_ea, uint32_t tag);
  * \n	MARS_ERROR_BUSY		- queue is empty
  * \n	MARS_ERROR_STATE	- invalid direction
  */
-int mars_task_queue_try_peek(uint64_t queue_ea, void *data);
+int marsTaskQueueTryPeek(uint64_t queue_ea, void *data);
 
 /**
  * \ingroup group_mars_task_queue
@@ -521,7 +521,7 @@ int mars_task_queue_try_peek(uint64_t queue_ea, void *data);
  * data from the queue.
  * This only initiates the memory transfer of data from the queue.
  * This function must be completed with a matching call to
- * \ref mars_task_queue_peek_end to guarantee the completion of the peek.
+ * \ref marsTaskQueuePeekEnd to guarantee the completion of the peek.
  *
  * If the queue is empty at the time of this call, this function will return
  * immedately with \ref MARS_ERROR_BUSY.
@@ -545,7 +545,7 @@ int mars_task_queue_try_peek(uint64_t queue_ea, void *data);
  * \n	MARS_ERROR_STATE	- invalid direction
  * \n	MARS_ERROR_PARAMS	- invalid tag
  */
-int mars_task_queue_try_peek_begin(uint64_t queue_ea, void *data, uint32_t tag);
+int marsTaskQueueTryPeekBegin(uint64_t queue_ea, void *data, uint32_t tag);
 
 #ifdef __cplusplus
 	}

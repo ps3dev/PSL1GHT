@@ -13,15 +13,15 @@
 
 extern const unsigned char mars_jq_module_entry[];
 
-static inline struct mars_jq *jq_get(const struct mars_jq_id *id)
+static inline struct mars_jq *jq_get(const marsJqId *id)
 {
-	return (struct mars_jq *)mars_ea_to_ptr(id->jq_ea);
+	return (struct mars_jq *)marsEaToPtr(id->jq_ea);
 }
 
-static int params_get(struct mars_context *mars, const struct mars_jq_params *params,
-		      struct mars_jq_params *out)
+static int params_get(marsContext *mars, const marsJqParams *params,
+		      marsJqParams *out)
 {
-	uint32_t num_mpus = mars_context_get_num_mpus(mars);
+	uint32_t num_mpus = marsContextGetNumMpus(mars);
 
 	if (params)
 		*out = *params;
@@ -57,61 +57,61 @@ static int params_get(struct mars_context *mars, const struct mars_jq_params *pa
 	return MARS_SUCCESS;
 }
 
-static int module_add(struct mars_context *mars, uint64_t jq_ea, uint8_t index,
+static int module_add(marsContext *mars, uint64_t jq_ea, uint8_t index,
 		      uint16_t *workload_id_ret)
 {
 	int ret;
 	uint64_t workload_ea;
 	struct mars_jq_context *context;
 
-	ret = mars_workload_queue_add_begin(mars, workload_id_ret, &workload_ea,
-					    mars_jq_module_entry, MARS_JQ_MODULE_NAME);
+	ret = marsWorkloadQueueAddBegin(mars, workload_id_ret, &workload_ea,
+					mars_jq_module_entry, MARS_JQ_MODULE_NAME);
 	if (ret != MARS_SUCCESS)
 		return ret;
 
-	context = mars_ea_work_area_get(workload_ea, MARS_JQ_CONTEXT_ALIGN,
-					MARS_JQ_CONTEXT_SIZE);
+	context = marsEaWorkAreaGet(workload_ea, MARS_JQ_CONTEXT_ALIGN,
+				    MARS_JQ_CONTEXT_SIZE);
 	/* add_begin put the module's load info in the reserved part: keep it */
 	memset((uint8_t *)context + MARS_WORKLOAD_RESERVED_SIZE, 0,
 	       MARS_JQ_CONTEXT_SIZE - MARS_WORKLOAD_RESERVED_SIZE);
 	context->jq_ea = jq_ea;
 	context->index = index;
 
-	mars_ea_put(workload_ea, context, MARS_JQ_CONTEXT_SIZE);
-	mars_ea_sync();
+	marsEaPut(workload_ea, context, MARS_JQ_CONTEXT_SIZE);
+	marsEaSync();
 
-	ret = mars_workload_queue_add_end(mars, *workload_id_ret, 0);
+	ret = marsWorkloadQueueAddEnd(mars, *workload_id_ret, 0);
 	if (ret != MARS_SUCCESS)
-		mars_workload_queue_add_end(mars, *workload_id_ret, 1);
+		marsWorkloadQueueAddEnd(mars, *workload_id_ret, 1);
 
 	return ret;
 }
 
-static int module_schedule(struct mars_context *mars, uint16_t workload_id, uint8_t priority)
+static int module_schedule(marsContext *mars, uint16_t workload_id, uint8_t priority)
 {
 	int ret;
 	uint64_t workload_ea;
 
-	ret = mars_workload_queue_schedule_begin(mars, workload_id, priority, &workload_ea);
+	ret = marsWorkloadQueueScheduleBegin(mars, workload_id, priority, &workload_ea);
 	if (ret != MARS_SUCCESS)
 		return ret;
 
-	return mars_workload_queue_schedule_end(mars, workload_id, 0);
+	return marsWorkloadQueueScheduleEnd(mars, workload_id, 0);
 }
 
-static void module_remove(struct mars_context *mars, uint16_t workload_id)
+static void module_remove(marsContext *mars, uint16_t workload_id)
 {
 	uint64_t workload_ea;
 
-	if (mars_workload_queue_remove_begin(mars, workload_id, &workload_ea) == MARS_SUCCESS)
-		mars_workload_queue_remove_end(mars, workload_id, 0);
+	if (marsWorkloadQueueRemoveBegin(mars, workload_id, &workload_ea) == MARS_SUCCESS)
+		marsWorkloadQueueRemoveEnd(mars, workload_id, 0);
 }
 
 /*
  * Tells the modules to finish once the ring is empty, waits for the num_scheduled first to
  * finish, removes the num_added first and frees the queue.
  */
-static int modules_end(struct mars_context *mars, struct mars_jq *jq, int num_added,
+static int modules_end(marsContext *mars, struct mars_jq *jq, int num_added,
 		       int num_scheduled)
 {
 	int i, ret = MARS_SUCCESS, spins = 0;
@@ -130,10 +130,10 @@ static int modules_end(struct mars_context *mars, struct mars_jq *jq, int num_ad
 
 	/* a module waiting for a command wakes on its signal and sees exit */
 	for (i = 0; i < num_scheduled; i++)
-		mars_workload_queue_signal_send(mars, jq->config.workload_id[i]);
+		marsWorkloadQueueSignalSend(mars, jq->config.workload_id[i]);
 
 	for (i = 0; i < num_scheduled; i++) {
-		int r = mars_workload_queue_wait(mars, jq->config.workload_id[i], &workload_ea);
+		int r = marsWorkloadQueueWait(mars, jq->config.workload_id[i], &workload_ea);
 
 		if (r != MARS_SUCCESS && ret == MARS_SUCCESS)
 			ret = r;
@@ -142,20 +142,20 @@ static int modules_end(struct mars_context *mars, struct mars_jq *jq, int num_ad
 	for (i = 0; i < num_added; i++)
 		module_remove(mars, jq->config.workload_id[i]);
 
-	mars_ea_free(mars_ptr_to_ea(jq));
+	marsEaFree(marsPtrToEa(jq));
 
 	return ret;
 }
 
-int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
-		   const char *name, const struct mars_jq_params *params)
+int marsJqCreate(marsContext *mars, marsJqId *id_ret,
+		 const char *name, const marsJqParams *params)
 {
 	int ret = MARS_SUCCESS, i, num_added, num_scheduled;
 	uint32_t size, ring_size, copy_count = 0, copy_stride = 0;
 	uint64_t jq_ea;
 	struct mars_jq *jq;
 	struct mars_jq_command *ring;
-	struct mars_jq_params p;
+	marsJqParams p;
 
 	if (!mars)
 		return MARS_ERROR_NULL;
@@ -179,11 +179,11 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 		copy_stride = (p.copy_size + MARS_JQ_LINE_SIZE - 1) & ~(MARS_JQ_LINE_SIZE - 1);
 		size += copy_count * copy_stride;
 	}
-	jq_ea = mars_ea_memalign(MARS_JQ_ALIGN, size);
+	jq_ea = marsEaMemalign(MARS_JQ_ALIGN, size);
 	if (!jq_ea)
 		return MARS_ERROR_MEMORY;
 
-	jq = mars_ea_to_ptr(jq_ea);
+	jq = marsEaToPtr(jq_ea);
 	memset(jq, 0, sizeof(struct mars_jq));
 
 	/*
@@ -191,9 +191,9 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 	 * for. A queue made where a destroyed one was must not find those: start from a generation
 	 * of its own.
 	 */
-	jq->head.generation = mars_get_ticks();
+	jq->head.generation = marsGetTicks();
 
-	jq->config.mars_context_ea = mars_ptr_to_ea(mars);
+	jq->config.mars_context_ea = marsPtrToEa(mars);
 	jq->config.ring_ea = jq_ea + sizeof(struct mars_jq);
 	jq->config.depth = p.depth;
 	jq->config.program_area = p.program_area;
@@ -205,13 +205,13 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 		jq->config.copy_count = copy_count;
 		jq->config.copy_stride = copy_stride;
 		jq->config.copy_size = p.copy_size;
-		memset(mars_ea_to_ptr(jq->config.copies_ea), 0, copy_count * copy_stride);
+		memset(marsEaToPtr(jq->config.copies_ea), 0, copy_count * copy_stride);
 	}
 	if (name)
 		strcpy((char *)jq->config.name, name);
 
 	/* every command is free for a submitter at its own position */
-	ring = mars_ea_to_ptr(jq->config.ring_ea);
+	ring = marsEaToPtr(jq->config.ring_ea);
 	memset(ring, 0, p.depth * sizeof(struct mars_jq_command));
 	for (i = 0; i < (int)p.depth; i++)
 		ring[i].seq = i;
@@ -223,7 +223,7 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 	}
 
 	/* the modules read the queue once they run */
-	mars_ea_sync();
+	marsEaSync();
 
 	num_scheduled = 0;
 	if (ret == MARS_SUCCESS) {
@@ -240,13 +240,13 @@ int mars_jq_create(struct mars_context *mars, struct mars_jq_id *id_ret,
 		return ret;
 	}
 
-	id_ret->mars_context_ea = mars_ptr_to_ea(mars);
+	id_ret->mars_context_ea = marsPtrToEa(mars);
 	id_ret->jq_ea = jq_ea;
 
 	return MARS_SUCCESS;
 }
 
-int mars_jq_destroy(struct mars_jq_id *id)
+int marsJqDestroy(marsJqId *id)
 {
 	int ret;
 	struct mars_jq *jq;
@@ -257,7 +257,7 @@ int mars_jq_destroy(struct mars_jq_id *id)
 		return MARS_ERROR_PARAMS;
 
 	jq = jq_get(id);
-	ret = modules_end(mars_ea_to_ptr(id->mars_context_ea), jq, jq->config.num_spus,
+	ret = modules_end(marsEaToPtr(id->mars_context_ea), jq, jq->config.num_spus,
 			  jq->config.num_spus);
 
 	id->mars_context_ea = 0;
@@ -287,13 +287,13 @@ static int test_room(uint32_t head, void *param)
 static int wait_room(struct mars_jq *jq, uint32_t pos)
 {
 	int ret;
-	uint64_t head_ea = mars_ptr_to_ea(&jq->head.head);
+	uint64_t head_ea = marsPtrToEa(&jq->head.head);
 	struct room_param room = { jq->config.depth, pos };
 
-	ret = mars_ea_cond_spin(head_ea, test_room, &room);
+	ret = marsEaCondSpin(head_ea, test_room, &room);
 	if (ret < 0) {
 		__atomic_add_fetch(&jq->head.host_wait, 1, __ATOMIC_SEQ_CST);
-		ret = mars_ea_cond_sleep(head_ea, test_room, &room);
+		ret = marsEaCondSleep(head_ea, test_room, &room);
 		__atomic_sub_fetch(&jq->head.host_wait, 1, __ATOMIC_SEQ_CST);
 	}
 
@@ -310,7 +310,7 @@ static void wake_idle(struct mars_jq *jq)
 {
 	int i;
 	uint32_t idle;
-	struct mars_context *mars;
+	marsContext *mars;
 
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 
@@ -321,10 +321,10 @@ static void wake_idle(struct mars_jq *jq)
 	if (!idle)
 		return;
 
-	mars = mars_ea_to_ptr(jq->config.mars_context_ea);
+	mars = marsEaToPtr(jq->config.mars_context_ea);
 	for (i = 0; i < jq->config.num_spus; i++) {
 		if (idle & (1u << i))
-			mars_workload_queue_signal_send(mars, jq->config.workload_id[i]);
+			marsWorkloadQueueSignalSend(mars, jq->config.workload_id[i]);
 	}
 }
 
@@ -333,7 +333,7 @@ static void wake_idle(struct mars_jq *jq)
  * claimed its position in the ring, so one is free (see MARS_JQ_COPY_COUNT) or about to be: a
  * module frees a copy as its job finishes.
  */
-static uint64_t copy_take(struct mars_jq *jq, const struct mars_job *job)
+static uint64_t copy_take(struct mars_jq *jq, const marsJob *job)
 {
 	uint32_t i = __atomic_fetch_add(&jq->tail.copy_next, 1, __ATOMIC_RELAXED);
 	uint32_t n, count = jq->config.copy_count, size = job->header.size;
@@ -342,7 +342,7 @@ static uint64_t copy_take(struct mars_jq *jq, const struct mars_job *job)
 	for (;;) {
 		for (n = 0; n < count; n++, i++) {
 			uint64_t ea = jq->config.copies_ea + (uint64_t)(i % count) * jq->config.copy_stride;
-			struct mars_job *copy = mars_ea_to_ptr(ea);
+			marsJob *copy = marsEaToPtr(ea);
 			uint32_t *mark = &MARS_JQ_COPY_MARK(copy), unused = 0;
 
 			if (__atomic_load_n(mark, __ATOMIC_RELAXED) ||
@@ -350,7 +350,7 @@ static uint64_t copy_take(struct mars_jq *jq, const struct mars_job *job)
 							 __ATOMIC_RELAXED))
 				continue;
 
-			memcpy(copy, job, offsetof(struct mars_job_header, reserved));
+			memcpy(copy, job, offsetof(marsJobHeader, reserved));
 			copy->header.reserved[1] = job->header.reserved[1];
 			memcpy(copy->data, job->data, size - MARS_JOB_HEADER_SIZE);
 
@@ -368,7 +368,7 @@ static uint32_t claim(struct mars_jq *jq, uint32_t count, uint32_t flags, uint32
 		      int *ret_ret)
 {
 	uint32_t pos, n, mask = jq->config.depth - 1;
-	struct mars_jq_command *ring = mars_ea_to_ptr(jq->config.ring_ea);
+	struct mars_jq_command *ring = marsEaToPtr(jq->config.ring_ea);
 
 	pos = __atomic_load_n(&jq->tail.tail, __ATOMIC_RELAXED);
 	for (;;) {
@@ -420,12 +420,12 @@ static uint32_t claim(struct mars_jq *jq, uint32_t count, uint32_t flags, uint32
  * fence and wakes idle modules once.
  */
 static int push_commands(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
-			 const struct mars_job *const *jobs, uint32_t count, uint64_t fence_ea,
+			 const marsJob *const *jobs, uint32_t count, uint64_t fence_ea,
 			 uint32_t flags)
 {
 	int ret = MARS_SUCCESS;
 	uint32_t pos, n, i, mask = jq->config.depth - 1;
-	struct mars_jq_command *ring = mars_ea_to_ptr(jq->config.ring_ea);
+	struct mars_jq_command *ring = marsEaToPtr(jq->config.ring_ea);
 
 	while (count) {
 		n = claim(jq, count, flags, &pos, &ret);
@@ -438,7 +438,7 @@ static int push_commands(struct mars_jq *jq, uint8_t type, uint8_t command_flags
 			uint32_t job_size = 0;
 
 			if (jobs) {
-				job_ea = mars_ptr_to_ea(jobs[i]);
+				job_ea = marsPtrToEa(jobs[i]);
 				job_size = jobs[i]->header.size;
 
 				/* the copy is written before the command is stored, which makes it
@@ -458,7 +458,7 @@ static int push_commands(struct mars_jq *jq, uint8_t type, uint8_t command_flags
 
 		/* counted before a module can finish the jobs, so a wait for them never misses one */
 		if (fence_ea) {
-			struct mars_jq_fence *fence = mars_ea_to_ptr(fence_ea);
+			struct mars_jq_fence *fence = marsEaToPtr(fence_ea);
 
 			__atomic_add_fetch(&fence->submitted, n, __ATOMIC_SEQ_CST);
 		}
@@ -483,7 +483,7 @@ static int push_commands(struct mars_jq *jq, uint8_t type, uint8_t command_flags
  * for, and destroy frees nothing a submit still writes to.
  */
 static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_t group,
-		const struct mars_job *const *jobs, uint32_t count, uint64_t fence_ea,
+		const marsJob *const *jobs, uint32_t count, uint64_t fence_ea,
 		uint32_t flags)
 {
 	int ret = MARS_ERROR_STATE;
@@ -496,7 +496,7 @@ static int push(struct mars_jq *jq, uint8_t type, uint8_t command_flags, uint16_
 	return ret;
 }
 
-static int job_check(const struct mars_job *job, uint32_t program_area)
+static int job_check(const marsJob *job, uint32_t program_area)
 {
 	const struct mars_job_program *program;
 	int ret;
@@ -506,7 +506,7 @@ static int job_check(const struct mars_job *job, uint32_t program_area)
 		return ret;
 
 	/* a module runs only what fits in its LS */
-	program = mars_ea_to_ptr(job->header.program_ea);
+	program = marsEaToPtr(job->header.program_ea);
 	if (mars_jq_ls_job_need(program, program_area, &job->header,
 				MARS_JOB_DMA(job) + job->header.num_in) > MARS_JQ_LS_JOB_MAX)
 		return MARS_ERROR_LIMIT;
@@ -514,7 +514,7 @@ static int job_check(const struct mars_job *job, uint32_t program_area)
 	return MARS_SUCCESS;
 }
 
-static int jobs_check(const struct mars_jq_id *id, const struct mars_job *const *jobs,
+static int jobs_check(const marsJqId *id, const marsJob *const *jobs,
 		      uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags)
 {
 	const struct mars_jq_config *config;
@@ -555,7 +555,7 @@ static int jobs_check(const struct mars_jq_id *id, const struct mars_job *const 
 	return MARS_SUCCESS;
 }
 
-static int jobs_push(const struct mars_jq_id *id, const struct mars_job *const *jobs,
+static int jobs_push(const marsJqId *id, const marsJob *const *jobs,
 		     uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags)
 {
 	return push(jq_get(id), MARS_JQ_COMMAND_JOB,
@@ -564,8 +564,8 @@ static int jobs_push(const struct mars_jq_id *id, const struct mars_job *const *
 		    group, jobs, count, fence_ea, flags);
 }
 
-int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
-		   uint8_t group, uint64_t fence_ea, uint32_t flags)
+int marsJqSubmit(const marsJqId *id, const marsJob *job,
+		 uint8_t group, uint64_t fence_ea, uint32_t flags)
 {
 	int ret;
 
@@ -579,8 +579,8 @@ int mars_jq_submit(const struct mars_jq_id *id, const struct mars_job *job,
 	return jobs_push(id, &job, 1, group, fence_ea, flags);
 }
 
-int mars_jq_submit_list(const struct mars_jq_id *id, const struct mars_job *const *jobs,
-			uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags)
+int marsJqSubmitList(const marsJqId *id, const marsJob *const *jobs,
+		     uint32_t count, uint8_t group, uint64_t fence_ea, uint32_t flags)
 {
 	int ret;
 
@@ -593,7 +593,7 @@ int mars_jq_submit_list(const struct mars_jq_id *id, const struct mars_job *cons
 	return jobs_push(id, jobs, count, group, fence_ea, flags);
 }
 
-int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t flags)
+int marsJqBarrier(const marsJqId *id, uint16_t group_mask, uint32_t flags)
 {
 	if (!id)
 		return MARS_ERROR_NULL;
@@ -607,7 +607,7 @@ int mars_jq_barrier(const struct mars_jq_id *id, uint16_t group_mask, uint32_t f
 	return push(jq_get(id), MARS_JQ_COMMAND_BARRIER, 0, group_mask, NULL, 1, 0, flags);
 }
 
-int mars_jq_invalidate(const struct mars_jq_id *id, uint32_t flags)
+int marsJqInvalidate(const marsJqId *id, uint32_t flags)
 {
 	if (!id)
 		return MARS_ERROR_NULL;

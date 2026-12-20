@@ -4,7 +4,7 @@
 
 #include "../module/task_module.h"
 
-int mars_task_signal_send(struct mars_task_id *id)
+int marsTaskSignalSend(marsTaskId *id)
 {
 	/* check function params */
 	if (!id)
@@ -13,7 +13,7 @@ int mars_task_signal_send(struct mars_task_id *id)
 	return mars_task_module_signal_send(id->workload_id);
 }
 
-int mars_task_signal_wait(void)
+int marsTaskSignalWait(void)
 {
 	struct mars_task_context *task;
 
@@ -27,7 +27,7 @@ int mars_task_signal_wait(void)
 	return mars_task_module_signal_wait(mars_task_module_get_heap());
 }
 
-int mars_task_signal_try_wait(void)
+int marsTaskSignalTryWait(void)
 {
 	return mars_task_module_signal_try_wait();
 }

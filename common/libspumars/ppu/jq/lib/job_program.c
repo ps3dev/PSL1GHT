@@ -251,8 +251,8 @@ static int relocate(const Elf32_Ehdr *ehdr, uint32_t elf_size, uint8_t *image, u
 	return MARS_SUCCESS;
 }
 
-int mars_job_program_create_at(const void *elf_image, uint32_t elf_size, uint32_t ls_offset,
-			       uint64_t *program_ea_ret)
+int marsJobProgramCreateAt(const void *elf_image, uint32_t elf_size, uint32_t ls_offset,
+			   uint64_t *program_ea_ret)
 {
 	int ret, i, found = 0;
 	uint32_t file_end = 0, mem_end = 0, text_end = ~0u, start = ~0u, image_size, bss_size;
@@ -310,12 +310,12 @@ int mars_job_program_create_at(const void *elf_image, uint32_t elf_size, uint32_
 	if (ls_offset > MARS_JOB_LS_MAX || image_size + bss_size > MARS_JOB_LS_MAX - ls_offset)
 		return MARS_ERROR_LIMIT;
 
-	program_ea = mars_ea_memalign(MARS_JOB_PROGRAM_ALIGN,
-				      MARS_JOB_PROGRAM_HEADER_SIZE + image_size);
+	program_ea = marsEaMemalign(MARS_JOB_PROGRAM_ALIGN,
+				    MARS_JOB_PROGRAM_HEADER_SIZE + image_size);
 	if (!program_ea)
 		return MARS_ERROR_MEMORY;
 
-	program = mars_ea_to_ptr(program_ea);
+	program = marsEaToPtr(program_ea);
 	image = (uint8_t *)program + MARS_JOB_PROGRAM_HEADER_SIZE;
 
 	/* gaps between segments and the rounding up are zero */
@@ -332,7 +332,7 @@ int mars_job_program_create_at(const void *elf_image, uint32_t elf_size, uint32_
 	/* the program runs where the modules load it */
 	ret = relocate(ehdr, elf_size, image, file_end, base);
 	if (ret != MARS_SUCCESS) {
-		mars_ea_free(program_ea);
+		marsEaFree(program_ea);
 		return ret;
 	}
 
@@ -342,28 +342,28 @@ int mars_job_program_create_at(const void *elf_image, uint32_t elf_size, uint32_
 	program->bss_size = bss_size;
 	program->entry = base + ehdr->e_entry;
 	program->base = base;
-	program->stamp = mars_get_ticks();
+	program->stamp = marsGetTicks();
 
-	mars_ea_sync();
+	marsEaSync();
 
 	*program_ea_ret = program_ea;
 
 	return MARS_SUCCESS;
 }
 
-int mars_job_program_create(const void *elf_image, uint32_t elf_size, uint64_t *program_ea_ret)
+int marsJobProgramCreate(const void *elf_image, uint32_t elf_size, uint64_t *program_ea_ret)
 {
-	return mars_job_program_create_at(elf_image, elf_size, 0, program_ea_ret);
+	return marsJobProgramCreateAt(elf_image, elf_size, 0, program_ea_ret);
 }
 
-int mars_job_program_destroy(uint64_t program_ea)
+int marsJobProgramDestroy(uint64_t program_ea)
 {
 	if (!program_ea)
 		return MARS_ERROR_NULL;
 	if (program_ea & (MARS_JOB_PROGRAM_ALIGN - 1))
 		return MARS_ERROR_ALIGN;
 
-	mars_ea_free(program_ea);
+	marsEaFree(program_ea);
 
 	return MARS_SUCCESS;
 }

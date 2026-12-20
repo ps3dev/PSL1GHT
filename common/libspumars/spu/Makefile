@@ -129,7 +129,7 @@ $(TASKMODULE).elf: $(OBJS_TASK)
 	$(VERB) $(LD)  $^ -nostdlib \
 			   -Wl,--defsym=__stack=0x39e0 \
 			   -Wl,-Ttext-segment=0x2a00 \
-			   -Wl,--entry,mars_module_entry -Wl,-u,mars_module_entry \
+			   -Wl,--entry,marsModuleEntry -Wl,-u,marsModuleEntry \
 			   -Wl,-Map -Wl,$(CURDIR)/$(notdir $@).map \
 			   -Wl,--gc-sections \
 			   -Wl,--sort-common \
@@ -143,7 +143,7 @@ $(JQMODULE).elf: $(OBJS_JQ)
 	@echo linking ... $(notdir $@)
 	$(VERB) $(LD)  $^ -nostdlib \
 			   -Wl,-Ttext-segment=0x2a00 \
-			   -Wl,--entry,mars_module_entry -Wl,-u,mars_module_entry \
+			   -Wl,--entry,marsModuleEntry -Wl,-u,marsModuleEntry \
 			   -Wl,-Map -Wl,$(CURDIR)/$(notdir $@).map \
 			   -Wl,--gc-sections \
 			   -Wl,--sort-common \

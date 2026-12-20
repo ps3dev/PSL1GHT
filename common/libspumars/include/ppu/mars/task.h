@@ -24,10 +24,10 @@ extern "C" {
  * This function creates a single task and adds it the MARS context's
  * workload queue.
  * Upon success, a valid task id will be returned.
- * You must call \ref mars_task_schedule in order for it to be scheduled for
+ * You must call \ref marsTaskSchedule in order for it to be scheduled for
  * execution by the kernel.
  * The task is in the finished state upon creation and may be destroyed by
- * \ref mars_task_destroy without ever being scheduled for execution.
+ * \ref marsTaskDestroy without ever being scheduled for execution.
  *
  * <b>Key Parameters</b>:
  * \n \n
@@ -35,7 +35,7 @@ extern "C" {
  * - The name is optional, but if specified to other than NULL its
  * length must not exceed \ref MARS_TASK_NAME_LEN_MAX.
  * - An empty string will be treated the same as passing NULL, and will return
- * NULL if \ref mars_task_get_name is called on the task.
+ * NULL if \ref marsTaskGetName is called on the task.
  * - The name does need to be kept allocated after this function returns.
 
  * \e elf_image
@@ -71,23 +71,23 @@ extern "C" {
  * \n	MARS_ERROR_MEMORY	- not enough memory
  * \n	MARS_ERROR_LIMIT	- task queue is currently full
  */
-int mars_task_create(struct mars_context *mars,
-		     struct mars_task_id *id,
-		     const char *name,
-		     const void *elf_image,
-		     uint32_t context_save_size);
+int marsTaskCreate(marsContext *mars,
+		   marsTaskId *id,
+		   const char *name,
+		   const void *elf_image,
+		   uint32_t context_save_size);
 
 /**
  * \ingroup group_mars_task
  * \brief <b>[host]</b> Destroys a MARS task.
  *
- * This function destroys a task created by \ref mars_task_create.
+ * This function destroys a task created by \ref marsTaskCreate.
  * The task will only be destroyed if the task is in the finished state.
  * Once this function returns successfully and the task is destroyed, the task
  * id is no longer valid.
  * To guarantee the task has finished before calling this function, you should
- * wait for task completion by calling \ref mars_task_wait or
- * \ref mars_task_try_wait.
+ * wait for task completion by calling \ref marsTaskWait or
+ * \ref marsTaskTryWait.
  *
  * \param[in] id		- pointer to task id instance
  * \return
@@ -96,34 +96,34 @@ int mars_task_create(struct mars_context *mars,
  * \n	MARS_ERROR_PARAMS	- bad task id specified
  * \n	MARS_ERROR_STATE	- task is in an invalid state
  */
-int mars_task_destroy(struct mars_task_id *id);
+int marsTaskDestroy(marsTaskId *id);
 
 /**
  * \ingroup group_mars_task
  */
-int mars_task_schedule(const struct mars_task_id *id,
-		       const struct mars_task_args *args,
-		       uint8_t priority);
+int marsTaskSchedule(const marsTaskId *id,
+		     const marsTaskArgs *args,
+		     uint8_t priority);
 
 /**
  * \ingroup group_mars_task
  */
-int mars_task_unschedule(const struct mars_task_id *id, int32_t exit_code);
+int marsTaskUnschedule(const marsTaskId *id, int32_t exit_code);
 
 /**
  * \ingroup group_mars_task
  */
-int mars_task_wait(const struct mars_task_id *id, int32_t *exit_code);
+int marsTaskWait(const marsTaskId *id, int32_t *exit_code);
 
 /**
  * \ingroup group_mars_task
  */
-int mars_task_try_wait(const struct mars_task_id *id, int32_t *exit_code);
+int marsTaskTryWait(const marsTaskId *id, int32_t *exit_code);
 
 /**
  * \ingroup group_mars_task
  */
-uint32_t mars_task_get_ticks(void);
+uint32_t marsTaskGetTicks(void);
 
 #ifdef __cplusplus
 	}

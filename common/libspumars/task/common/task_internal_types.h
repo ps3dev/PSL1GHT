@@ -31,15 +31,15 @@ struct mars_task_context {
 	uint64_t context_save_area_ea;		/* context save area */
 	uint32_t context_save_area_low_size;	/* size of low save area */
 	uint32_t context_save_area_high_size;	/* size of high save area */
-	struct mars_task_id id;			/* task id */
-	struct mars_task_args args;		/* task args */
+	marsTaskId id;			/* task id */
+	marsTaskArgs args;		/* task args */
 
 	uint8_t pad[MARS_TASK_CONTEXT_SIZE -
 				(MARS_WORKLOAD_RESERVED_SIZE	+
 				 sizeof(uint64_t)*3  			+
 				 sizeof(uint32_t)*10 			+
-				 sizeof(struct mars_task_id)	+
-				 sizeof(struct mars_task_args))
+				 sizeof(marsTaskId)	+
+				 sizeof(marsTaskArgs))
 			   ];
 } __attribute__((aligned(MARS_TASK_CONTEXT_ALIGN)));
 

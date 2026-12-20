@@ -3,8 +3,7 @@
 
 #include <ppu-types.h>
 #include <mars/task_barrier_types.h>
-
-struct mars_context;
+#include <mars/context.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,9 +33,9 @@ extern "C" {
  * \n	MARS_ERROR_NULL		- null pointer specified
  * \n	MARS_ERROR_PARAMS	- total is 0 or exceeds allowed limit
  */
-int mars_task_barrier_create(struct mars_context *mars,
-			     uint64_t *barrier_ea,
-			     uint32_t total);
+int marsTaskBarrierCreate(marsContext *mars,
+			  uint64_t *barrier_ea,
+			  uint32_t total);
 
 
 /**
@@ -53,7 +52,7 @@ int mars_task_barrier_create(struct mars_context *mars,
  * \n	MARS_ERROR_NULL		- null pointer specified
  * \n	MARS_ERROR_PARAMS	- total is 0 or exceeds allowed limit
  */
-int mars_task_barrier_initialize(uint64_t barrier_ea,
+int marsTaskBarrierInitialize(uint64_t barrier_ea,
 								 uint32_t total);
 /**
  * \ingroup group_mars_task_barrier
@@ -69,7 +68,7 @@ int mars_task_barrier_initialize(uint64_t barrier_ea,
  * \n	MARS_ERROR_ALIGN	- ea not properly aligned
  * \n	MARS_ERROR_STATE	- tasks still waiting
  */
-int mars_task_barrier_destroy(uint64_t barrier_ea);
+int marsTaskBarrierDestroy(uint64_t barrier_ea);
 
 #ifdef __cplusplus
 	}

@@ -22,16 +22,16 @@ extern "C" {
  * This function is the main entry point for the task program. All task
  * programs will need to have a definition of this function. The arguments
  * passed into this function are specified during task scheduling through
- * the call to \ref mars_task_schedule.
+ * the call to \ref marsTaskSchedule.
  *
- * \note If NULL was specified for \e args when calling \ref mars_task_schedule,
+ * \note If NULL was specified for \e args when calling \ref marsTaskSchedule,
  * the contents of args are undefined.
  *
  * \param[in] args		- pointer to task args structure in MPU storage
  * \return
  *	user specified
  */
-int mars_task_main(const struct mars_task_args *args);
+int marsTaskMain(const marsTaskArgs *args);
 
 /**
  * \ingroup group_mars_task
@@ -40,7 +40,7 @@ int mars_task_main(const struct mars_task_args *args);
  * This function causes the task to exit and terminate execution. Calling this
  * function will cause the task to enter the finished state, and will no
  * longer be scheduled to run. This function does not need to be called when
- * returning from \ref mars_task_main since it is called automatically.
+ * returning from \ref marsTaskMain since it is called automatically.
  *
  * \note This function is a scheduling call and will put the caller task into a
  * finished state.
@@ -48,12 +48,12 @@ int mars_task_main(const struct mars_task_args *args);
  * <b>Key Parameters</b>:
  * \n \n
  * \e exit_code
- * - The value passed into here can be obtained when calling \ref mars_task_wait
- * or \ref mars_task_try_wait.
+ * - The value passed into here can be obtained when calling \ref marsTaskWait
+ * or \ref marsTaskTryWait.
  *
  * \param[out] exit_code	- value to be returned to the task wait call
  */
-void mars_task_exit(int32_t exit_code);
+void marsTaskExit(int32_t exit_code);
 
 /**
  * \ingroup group_mars_task
@@ -82,7 +82,7 @@ void mars_task_exit(int32_t exit_code);
  *	MARS_SUCCESS		- successfully yielded task
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_yield(void);
+int marsTaskYield(void);
 
 /**
  * \ingroup group_mars_task
@@ -92,18 +92,18 @@ int mars_task_yield(void);
  * The actual time of execution is determined by the scheduler.
  * Once the task is scheduled for execution by this function, it may not be
  * scheduled for execution until previous execution has finished.
- * You can wait for task completion by calling \ref mars_task_wait or
- * \ref mars_task_try_wait.
+ * You can wait for task completion by calling \ref marsTaskWait or
+ * \ref marsTaskTryWait.
  *
  * You can call this function with a valid task id returned by
- * \ref mars_task_create as many times as you want after each scheduled
+ * \ref marsTaskCreate as many times as you want after each scheduled
  * execution has completed. The task id is valid until the task is destroyed by
- * \ref mars_task_destroy.
+ * \ref marsTaskDestroy.
  *
  * <b>Key Parameters</b>:
  * \n \n
  * \e args
- * - The task args (\ref mars_task_args) are optional, and only
+ * - The task args (\ref marsTaskArgs) are optional, and only
  * need to be passed in if the task executable expects it.
  * - If NULL is specified the task args passed into the task executable's main
  * function will not be initialized.
@@ -124,9 +124,9 @@ int mars_task_yield(void);
  * \n	MARS_ERROR_PARAMS	- bad task id specified
  * \n	MARS_ERROR_STATE	- task is in an invalid state
  */
-int mars_task_schedule(const struct mars_task_id *id,
-		       const struct mars_task_args *args,
-		       uint8_t priority);
+int marsTaskSchedule(const marsTaskId *id,
+		     const marsTaskArgs *args,
+		     uint8_t priority);
 
 /**
  * \ingroup group_mars_task
@@ -155,8 +155,8 @@ int mars_task_schedule(const struct mars_task_id *id,
  * <b>Key Parameters</b>:
  * \n \n
  * \e exit_code
- * - The value passed into here can be obtained when calling \ref mars_task_wait
- * or \ref mars_task_try_wait.
+ * - The value passed into here can be obtained when calling \ref marsTaskWait
+ * or \ref marsTaskTryWait.
  *
  * \param[in] id		- pointer to task id to abort
  * \param[out] exit_code	- value to be returned to the task wait call
@@ -166,7 +166,7 @@ int mars_task_schedule(const struct mars_task_id *id,
  * \n	MARS_ERROR_PARAMS	- bad task id specified
  * \n	MARS_ERROR_STATE	- task is in an invalid state
  */
-int mars_task_unschedule(const struct mars_task_id *id, int32_t exit_code);
+int marsTaskUnschedule(const marsTaskId *id, int32_t exit_code);
 
 /**
  * \ingroup group_mars_task
@@ -204,7 +204,7 @@ int mars_task_unschedule(const struct mars_task_id *id, int32_t exit_code);
  * \n	MARS_ERROR_STATE	- task is in an invalid state
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_wait(const struct mars_task_id *id, int32_t *exit_code);
+int marsTaskWait(const marsTaskId *id, int32_t *exit_code);
 
 /**
  * \ingroup group_mars_task
@@ -229,7 +229,7 @@ int mars_task_wait(const struct mars_task_id *id, int32_t *exit_code);
  * \n	MARS_ERROR_STATE	- task is in an invalid state
  * \n	MARS_ERROR_BUSY		- task has not yet finished execution
  */
-int mars_task_try_wait(const struct mars_task_id *id, int32_t *exit_code);
+int marsTaskTryWait(const marsTaskId *id, int32_t *exit_code);
 
 /**
  * \ingroup group_mars_task
@@ -246,7 +246,7 @@ int mars_task_try_wait(const struct mars_task_id *id, int32_t *exit_code);
  * \n \n
  * \e callback_ea
  * - Pass in the EA of the host callback function you want called. This function
- * should be of type \ref mars_callback.
+ * should be of type \ref marsCallback.
  * - If an invalid EA is specified, the resulting behavior is undetermined.
  *
  * \e in
@@ -260,7 +260,7 @@ int mars_task_try_wait(const struct mars_task_id *id, int32_t *exit_code);
  * - If NULL is specified, the output argument structure initialized by the host
  * callback function will not be returned to the caller.
  *
- * \param[in] callback_ea	- ea of host callback of type \ref mars_callback
+ * \param[in] callback_ea	- ea of host callback of type \ref marsCallback
  * \param[in] in		- pointer to args, passed into to host callback
  * \param[out] out		- pointer to args, initialized by host callback
  * \return
@@ -268,9 +268,9 @@ int mars_task_try_wait(const struct mars_task_id *id, int32_t *exit_code);
  * \n	MARS_ERROR_LIMIT	- host callback queue is full
  * \n	MARS_ERROR_FORMAT	- no context save area specified
  */
-int mars_task_call_host(uint64_t callback_ea,
-			const struct mars_callback_args *in,
-			struct mars_callback_args *out);
+int marsTaskCallHost(uint64_t callback_ea,
+		     const marsCallbackArgs *in,
+		     marsCallbackArgs *out);
 
 /**
  * \ingroup group_mars_task
@@ -281,7 +281,7 @@ int mars_task_call_host(uint64_t callback_ea,
  * \return
  *	uint32_t			- 32-bit tick counter value
  */
-uint32_t mars_task_get_ticks(void);
+uint32_t marsTaskGetTicks(void);
 
 /**
  * \ingroup group_mars_task
@@ -293,16 +293,16 @@ uint32_t mars_task_get_ticks(void);
  * \return
  *	uint16_t			- id of MARS kernel
  */
-uint16_t mars_task_get_kernel_id(void);
+uint16_t marsTaskGetKernelId(void);
 
 /**
  * \ingroup group_mars_task
  * \brief <b>[MPU]</b> Gets id of caller task.
  *
  * \return
- *	const struct mars_task_id *	- pointer to task id in MPU storage
+ *	const marsTaskId *	- pointer to task id in MPU storage
  */
-const struct mars_task_id *mars_task_get_id(void);
+const marsTaskId *marsTaskGetId(void);
 
 /**
  * \ingroup group_mars_task
@@ -311,7 +311,7 @@ const struct mars_task_id *mars_task_get_id(void);
  * \return
  *	const char *			- pointer to task name in MPU storage
  */
-const char *mars_task_get_name(void);
+const char *marsTaskGetName(void);
 
 #ifdef __cplusplus
 	}

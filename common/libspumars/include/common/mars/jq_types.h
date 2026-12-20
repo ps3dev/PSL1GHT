@@ -11,7 +11,7 @@
 #define MARS_JQ_DEPTH_MAX				16384
 #define MARS_JQ_DEPTH_DEFAULT			256
 
-#define MARS_JQ_JOBS_PER_TAKE_MAX		4		/* mars_jq_params.jobs_per_take, at most */
+#define MARS_JQ_JOBS_PER_TAKE_MAX		4		/* marsJqParams.jobs_per_take, at most */
 
 /*
  * Jobs belong to one of 16 groups. A barrier names groups by a mask: jobs of those groups
@@ -22,32 +22,32 @@
 #define MARS_JQ_GROUPS					16
 #define MARS_JQ_GROUP_MASK_ALL			0xffff
 
-/* mars_jq_params.flags */
+/* marsJqParams.flags */
 #define MARS_JQ_FLAG_NONE				0x00
 #define MARS_JQ_FLAG_BUSY_WAIT			0x01	/* a module keeps its SPU while the queue is empty */
 #define MARS_JQ_FLAG_NO_PREFETCH		0x02	/* a module loads a job only once the one before
 						   finished, and takes no jobs ahead while one runs */
 
-/* flags of mars_jq_submit(), mars_jq_barrier() and mars_jq_invalidate() */
+/* flags of marsJqSubmit(), marsJqBarrier() and marsJqInvalidate() */
 #define MARS_JQ_SUBMIT_NONE				0x00
 #define MARS_JQ_SUBMIT_TRY				0x01	/* MARS_ERROR_BUSY at once when the queue is full */
 #define MARS_JQ_SUBMIT_EXCLUSIVE		0x02	/* the job runs alone on its SPU, with the LS and DMA
-						   tags of the others (see mars_job_env) */
+						   tags of the others (see marsJobEnv) */
 #define MARS_JQ_SUBMIT_COPY				0x04	/* the job runs from a copy of its descriptor, made
-						   by mars_jq_submit(): only for a queue with
-						   copy_size, mars_jq_submit() only */
+						   by marsJqSubmit(): only for a queue with
+						   copy_size, marsJqSubmit() only */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-struct mars_jq_id {
+typedef struct _mars_jq_id {
 	uint64_t mars_context_ea;
 	uint64_t jq_ea;
-};
+} marsJqId;
 
 /* A field left 0 takes its default, so name only the fields set: { .num_spus = 1 } */
-struct mars_jq_params {
+typedef struct _mars_jq_params {
 	uint32_t depth;				/* commands the queue holds: power of 2, 0 for the default */
 	uint8_t num_spus;			/* modules running jobs: 0 for every MPU of the context */
 	uint8_t priority;			/* workload priority of the modules */
@@ -62,8 +62,8 @@ struct mars_jq_params {
 	uint32_t copy_size;			/* bytes of the largest descriptor MARS_JQ_SUBMIT_COPY copies, a
 					   multiple of 16 up to MARS_JOB_SIZE_MAX: the queue keeps
 					   room for as many copies as it can have jobs. 0 for no
-					   copies. A task's mars_task_jq_submit() always copies */
-};
+					   copies. A task's marsTaskJqSubmit() always copies */
+} marsJqParams;
 
 #ifdef __cplusplus
 	}

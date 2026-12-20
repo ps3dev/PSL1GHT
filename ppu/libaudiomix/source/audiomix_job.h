@@ -304,7 +304,7 @@ typedef char mix_inputs_fit[(MIX_STATE_BYTES + MIX_REV_LINES * MIX_REV_WINDOW +
 
 /* the input entries of a mix job in the making */
 struct mix_inputs {
-	struct mars_job_dma dma[MIX_IN_MAX];
+	marsJobDma dma[MIX_IN_MAX];
 	uint32_t num;
 	uint32_t size;		/* bytes of the inputs together: the job's in_size */
 };
@@ -322,7 +322,7 @@ static inline struct mix_seg mix_add_seg(struct mix_inputs *in, uint32_t ea, uin
 	seg.off = in->size + (ea & 15);
 	seg.frames = frames;
 
-	mars_job_dma_set(&in->dma[in->num++], bytes, ea & ~15u);
+	marsJobDmaSet(&in->dma[in->num++], bytes, ea & ~15u);
 	in->size += bytes;
 	return seg;
 }
@@ -399,12 +399,12 @@ static inline void mix_plan(const struct mix_state *state, uint32_t state_ea,
 	in->num = 0;
 	in->size = 0;
 	in->size = MIX_STATE_BYTES_OF(state->global.flags);
-	mars_job_dma_set(&in->dma[in->num++], in->size, state_ea);
+	marsJobDmaSet(&in->dma[in->num++], in->size, state_ea);
 
 	if (state->reverb.ea)
 		for (v = 0; v < MIX_REV_LINES; v++) {
-			mars_job_dma_set(&in->dma[in->num++], MIX_REV_WINDOW,
-					 mix_rev_window(&state->reverb, v));
+			marsJobDmaSet(&in->dma[in->num++], MIX_REV_WINDOW,
+				      mix_rev_window(&state->reverb, v));
 			in->size += MIX_REV_WINDOW;
 		}
 

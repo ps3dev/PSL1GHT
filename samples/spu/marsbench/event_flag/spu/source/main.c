@@ -7,7 +7,7 @@
 #define PONG			0x2	/* set by role 1, waited for by role 0 */
 
 /* pass the event flag back and forth as often as asked, and return how often that was */
-int mars_task_main(const struct mars_task_args *task_args)
+int marsTaskMain(const marsTaskArgs *task_args)
 {
 	uint64_t flag = task_args->type.u64[0];
 	uint32_t round_trips = task_args->type.u32[2];
@@ -17,11 +17,11 @@ int mars_task_main(const struct mars_task_args *task_args)
 	uint32_t i;
 
 	for (i = 0; i < round_trips; i++) {
-		if (!role && mars_task_event_flag_set(flag, set))
+		if (!role && marsTaskEventFlagSet(flag, set))
 			return -1;
-		if (mars_task_event_flag_wait(flag, wait, MARS_TASK_EVENT_FLAG_MASK_OR, NULL))
+		if (marsTaskEventFlagWait(flag, wait, MARS_TASK_EVENT_FLAG_MASK_OR, NULL))
 			return -1;
-		if (role && mars_task_event_flag_set(flag, set))
+		if (role && marsTaskEventFlagSet(flag, set))
 			return -1;
 	}
 

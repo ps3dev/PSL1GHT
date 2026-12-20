@@ -20,6 +20,6 @@
  * An instance of this structure must be created when using any of the
  * MARS semaphore API.
  */
-struct mars_task_semaphore;
+typedef struct _mars_task_semaphore marsTaskSemaphore;
 
 #endif

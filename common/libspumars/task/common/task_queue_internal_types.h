@@ -12,7 +12,7 @@
 #define MARS_TASK_QUEUE_BUFFER_ALIGN		16
 #define MARS_TASK_QUEUE_BUFFER_ALIGN_MASK	0xf
 
-struct mars_task_queue {
+struct _mars_task_queue {
 	uint32_t lock;
 	uint32_t size;
 	uint32_t depth;

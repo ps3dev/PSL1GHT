@@ -931,7 +931,7 @@ static void finish(vec_float4 *out, struct mix_global *g)
 	}
 }
 
-void mars_job_main(const struct mars_job_env *env, const struct mars_job *job)
+void marsJobMain(const marsJobEnv *env, const marsJob *job)
 {
 	const struct mix_params *params = MARS_JOB_USER_DATA(job);
 	struct mix_state *state = env->in;

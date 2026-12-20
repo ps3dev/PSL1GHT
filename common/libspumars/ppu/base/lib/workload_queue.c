@@ -14,9 +14,9 @@
 static inline uint64_t get_workload_ea(uint64_t queue_ea, uint16_t workload_id)
 {
 	uint64_t context_ea =
-		mars_ea_get_uint64(queue_ea +
-				   offsetof(struct mars_workload_queue_header,
-				   context_ea));
+		marsEaGetUint64(queue_ea +
+				offsetof(struct mars_workload_queue_header,
+				context_ea));
 	int context_index =
 		workload_id - (workload_id / MARS_WORKLOAD_PER_BLOCK) - 1;
 
@@ -37,14 +37,14 @@ static inline uint64_t get_block_bits_ea(uint64_t block_ea, int index)
 	       sizeof(uint64_t) * index;
 }
 
-static int change_bits(struct mars_context *mars,
+static int change_bits(marsContext *mars,
 		       uint16_t id,
 		       uint64_t *workload_ea,
 		       int (*check_bits)(uint64_t bits, uint64_t param),
 		       uint64_t check_bits_param,
 		       uint64_t (*set_bits)(uint64_t bits, uint64_t param),
 		       uint64_t set_bits_param,
-		       void (*callback)(struct mars_context *mars, uint16_t id))
+		       void (*callback)(marsContext *mars, uint16_t id))
 {
 	int block;
 	int index;
@@ -70,15 +70,15 @@ static int change_bits(struct mars_context *mars,
 	/* prepare work area for queue block */
 	block_ea = get_block_ea(queue_ea, block);
 
-	mars_mutex_lock(block_ea);
+	marsMutexLock(block_ea);
 
 	/* get bits from workload queue block */
 	bits_ea = get_block_bits_ea(block_ea, index);
-	bits = mars_ea_get_uint64(bits_ea);
+	bits = marsEaGetUint64(bits_ea);
 
 	/* check for valid state */
 	if (!(*check_bits)(bits, check_bits_param)) {
-		mars_mutex_unlock(block_ea);
+		marsMutexUnlock(block_ea);
 		return MARS_ERROR_STATE;
 	}
 
@@ -86,13 +86,13 @@ static int change_bits(struct mars_context *mars,
 	bits = (*set_bits)(bits, set_bits_param);
 
 	/* store new bits into queue block */
-	mars_ea_put_uint64(bits_ea, bits);
+	marsEaPutUint64(bits_ea, bits);
 
 	/* if callback requested call it */
 	if (callback)
 		(*callback)(mars, id);
 
-	mars_mutex_unlock(block_ea);
+	marsMutexUnlock(block_ea);
 
 	/* if requested set workload context pointer to return */
 	if (workload_ea)
@@ -119,12 +119,12 @@ static uint64_t set_state_bits(uint64_t bits, uint64_t state)
 }
 
 static int change_state(
-		struct mars_context *mars,
+		marsContext *mars,
 		uint16_t id,
 		uint64_t *workload_ea,
 		unsigned int old_state,
 		unsigned int new_state,
-		void (*callback)(struct mars_context *mars, uint16_t id))
+		void (*callback)(marsContext *mars, uint16_t id))
 {
 	return change_bits(mars, id, workload_ea,
 			   check_state_bits, old_state,
@@ -139,7 +139,7 @@ static void init_header(uint64_t queue_ea)
 	struct mars_workload_queue *queue;
 
 	/* prepare work area for queue header */
-	queue = mars_ea_work_area_get(queue_ea,
+	queue = marsEaWorkAreaGet(queue_ea,
 				MARS_WORKLOAD_QUEUE_HEADER_ALIGN,
 				MARS_WORKLOAD_QUEUE_HEADER_SIZE);
 
@@ -159,28 +159,28 @@ static void init_header(uint64_t queue_ea)
 		queue->header.bits[block] = bits;
 
 	/* update queue header on EA */
-	mars_ea_put(queue_ea, queue, MARS_WORKLOAD_QUEUE_HEADER_SIZE);
+	marsEaPut(queue_ea, queue, MARS_WORKLOAD_QUEUE_HEADER_SIZE);
 
 	/* reset mutex portion of queue header */
-	mars_mutex_reset(queue_ea);
+	marsMutexReset(queue_ea);
 }
 
 static void init_block(uint64_t block_ea, uint64_t initial_bits)
 {
 	int index;
 	struct mars_workload_queue_block *block =
-		mars_ea_work_area_get(block_ea,
-				      MARS_WORKLOAD_QUEUE_BLOCK_ALIGN,
-				      MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
+		marsEaWorkAreaGet(block_ea,
+				  MARS_WORKLOAD_QUEUE_BLOCK_ALIGN,
+				  MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
 
 	for (index = 1; index < MARS_WORKLOAD_PER_BLOCK; index++)
 		block->bits[index] = initial_bits;
 
 	/* update queue block on EA */
-	mars_ea_put(block_ea, block, MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
+	marsEaPut(block_ea, block, MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
 
 	/* reset mutex portion of queue block */
-	mars_mutex_reset(block_ea);
+	marsMutexReset(block_ea);
 }
 
 static void init_blocks(uint64_t queue_ea)
@@ -191,7 +191,7 @@ static void init_blocks(uint64_t queue_ea)
 	/* create initial bit pattern of workload queue blocks */
 	MARS_BITS_SET(&bits, WORKLOAD_STATE, MARS_WORKLOAD_STATE_NONE);
 
-	/* other bits are set by mars_workload_queue_schedule_begin properly */
+	/* other bits are set by marsWorkloadQueueScheduleBegin properly */
 
 	/* initialize workload queue blocks */
 	for (block = 0; block < MARS_WORKLOAD_NUM_BLOCKS; block++) {
@@ -201,7 +201,7 @@ static void init_blocks(uint64_t queue_ea)
 	}
 }
 
-int mars_workload_queue_create(struct mars_context *mars)
+int mars_workload_queue_create(marsContext *mars)
 {
 	uint64_t queue_ea;
 
@@ -212,8 +212,8 @@ int mars_workload_queue_create(struct mars_context *mars)
 		return MARS_ERROR_STATE;
 
 	/* allocate workload instance */
-	queue_ea = mars_ea_memalign(MARS_WORKLOAD_QUEUE_ALIGN,
-				    MARS_WORKLOAD_QUEUE_SIZE);
+	queue_ea = marsEaMemalign(MARS_WORKLOAD_QUEUE_ALIGN,
+				  MARS_WORKLOAD_QUEUE_SIZE);
 	if (!queue_ea)
 		return MARS_ERROR_MEMORY;
 
@@ -224,7 +224,7 @@ int mars_workload_queue_create(struct mars_context *mars)
 	init_blocks(queue_ea);
 
 	/* sync EA */
-	mars_ea_sync();
+	marsEaSync();
 
 	/* set the workload queue instance in the mars context */
 	mars->workload_queue_ea = queue_ea;
@@ -236,12 +236,12 @@ static int is_block_empty(uint64_t block_ea)
 {
 	int index;
 	struct mars_workload_queue_block *block =
-		mars_ea_work_area_get(block_ea,
-				      MARS_WORKLOAD_QUEUE_BLOCK_ALIGN,
-				      MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
+		marsEaWorkAreaGet(block_ea,
+				  MARS_WORKLOAD_QUEUE_BLOCK_ALIGN,
+				  MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
 
 	/* get the workload queue block from shared memory */
-	mars_ea_get(block_ea, block, sizeof(struct mars_workload_queue_block));
+	marsEaGet(block_ea, block, sizeof(struct mars_workload_queue_block));
 
 	/* check status */
 	for (index = 1; index < MARS_WORKLOAD_PER_BLOCK; index++) {
@@ -253,7 +253,7 @@ static int is_block_empty(uint64_t block_ea)
 	return MARS_SUCCESS;
 }
 
-int mars_workload_queue_destroy(struct mars_context *mars)
+int mars_workload_queue_destroy(marsContext *mars)
 {
 	int block;
 	uint64_t queue_ea;
@@ -275,7 +275,7 @@ int mars_workload_queue_destroy(struct mars_context *mars)
 	}
 
 	/* free workload queue instance */
-	mars_ea_free(queue_ea);
+	marsEaFree(queue_ea);
 
 	/* set the workload queue to NULL for error checking */
 	mars->workload_queue_ea = 0;
@@ -283,7 +283,7 @@ int mars_workload_queue_destroy(struct mars_context *mars)
 	return MARS_SUCCESS;
 }
 
-int mars_workload_queue_exit(struct mars_context *mars)
+int mars_workload_queue_exit(marsContext *mars)
 {
 	uint64_t queue_ea;
 	uint64_t flag_ea;
@@ -297,20 +297,20 @@ int mars_workload_queue_exit(struct mars_context *mars)
 	queue_ea = mars->workload_queue_ea;
 	flag_ea = queue_ea + offsetof(struct mars_workload_queue_header, flag);
 
-	mars_mutex_lock(queue_ea);
+	marsMutexLock(queue_ea);
 
 	/* keep the count of waiting host threads */
-	mars_ea_put_uint32(flag_ea, mars_ea_get_uint32(flag_ea) |
+	marsEaPutUint32(flag_ea, marsEaGetUint32(flag_ea) |
 				    MARS_WORKLOAD_QUEUE_FLAG_EXIT);
 
-	mars_mutex_unlock(queue_ea);
+	marsMutexUnlock(queue_ea);
 
 	return MARS_SUCCESS;
 }
 
-int mars_workload_queue_query(struct mars_context *mars,
-			      uint16_t id,
-			      int query)
+int marsWorkloadQueueQuery(marsContext *mars,
+			   uint16_t id,
+			   int query)
 {
 	int block;
 	int index;
@@ -336,13 +336,13 @@ int mars_workload_queue_query(struct mars_context *mars,
 	/* prepare work area for queue block */
 	block_ea = get_block_ea(queue_ea, block);
 
-	mars_mutex_lock(block_ea);
+	marsMutexLock(block_ea);
 
 	/* get bits from workload queue block */
 	bits_ea = get_block_bits_ea(block_ea, index);
-	bits = mars_ea_get_uint64(bits_ea);
+	bits = marsEaGetUint64(bits_ea);
 
-	mars_mutex_unlock(block_ea);
+	marsMutexUnlock(block_ea);
 
 	switch (query) {
 	case MARS_WORKLOAD_QUERY_IS_INITIALIZED:
@@ -373,14 +373,14 @@ static int alloc_block(uint64_t block_ea)
 	int ret = -1;
 	int index;
 	struct mars_workload_queue_block *block =
-		mars_ea_work_area_get(block_ea,
-				      MARS_WORKLOAD_QUEUE_BLOCK_ALIGN,
-				      MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
+		marsEaWorkAreaGet(block_ea,
+				  MARS_WORKLOAD_QUEUE_BLOCK_ALIGN,
+				  MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
 
-	mars_mutex_lock(block_ea);
+	marsMutexLock(block_ea);
 
 	/* get the workload queue block from shared memory */
-	mars_ea_get(block_ea, block, MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
+	marsEaGet(block_ea, block, MARS_WORKLOAD_QUEUE_BLOCK_SIZE);
 
 	/* check status */
 	for (index = 1; index < MARS_WORKLOAD_PER_BLOCK; index++) {
@@ -391,14 +391,14 @@ static int alloc_block(uint64_t block_ea)
 				      MARS_WORKLOAD_STATE_ADDING);
 			MARS_BITS_SET(&bits, WORKLOAD_KERNEL_ID,
 				      MARS_KERNEL_ID_NONE);
-			mars_ea_put_uint64(get_block_bits_ea(block_ea, index),
-					   bits);
+			marsEaPutUint64(get_block_bits_ea(block_ea, index),
+					bits);
 			ret = index;
 			break;
 		}
 	}
 
-	mars_mutex_unlock(block_ea);
+	marsMutexUnlock(block_ea);
 
 	return ret;
 }
@@ -415,9 +415,9 @@ static int add_workload_module(uint64_t workload_ea,
 	struct mars_workload_module *workload_module;
 
 	/* get work area for workload module */
-	workload_module = mars_ea_work_area_get(workload_ea,
-						MARS_WORKLOAD_MODULE_ALIGN,
-						MARS_WORKLOAD_MODULE_SIZE);
+	workload_module = marsEaWorkAreaGet(workload_ea,
+					    MARS_WORKLOAD_MODULE_ALIGN,
+					    MARS_WORKLOAD_MODULE_SIZE);
 
 	memset(workload_module, 0, MARS_WORKLOAD_MODULE_SIZE);
 
@@ -443,9 +443,9 @@ static int add_workload_module(uint64_t workload_ea,
 			}
 
 			/* initialize the workload module text info */
-			workload_module->text_ea = mars_ea_map((void *)ehdr +
-							       phdr->p_offset,
-							       phdr->p_filesz);
+			workload_module->text_ea = marsEaMap((void *)ehdr +
+							     phdr->p_offset,
+							     phdr->p_filesz);
 			if (!workload_module->text_ea) {
 				ret = MARS_ERROR_MEMORY;
 				goto error;
@@ -465,9 +465,9 @@ static int add_workload_module(uint64_t workload_ea,
 				goto error;
 			}
 
-			workload_module->data_ea = mars_ea_map((void *)ehdr +
-							       phdr->p_offset,
-							       phdr->p_filesz);
+			workload_module->data_ea = marsEaMap((void *)ehdr +
+							     phdr->p_offset,
+							     phdr->p_filesz);
 			if (!workload_module->data_ea) {
 				ret = MARS_ERROR_MEMORY;
 				goto error;
@@ -501,45 +501,45 @@ static int add_workload_module(uint64_t workload_ea,
 		       MARS_WORKLOAD_MODULE_NAME_LEN_MAX + 1);
 
 	/* update workload module on EA */
-	mars_ea_put(workload_ea, workload_module, MARS_WORKLOAD_MODULE_SIZE);
-	mars_ea_sync();
+	marsEaPut(workload_ea, workload_module, MARS_WORKLOAD_MODULE_SIZE);
+	marsEaSync();
 
 	return MARS_SUCCESS;
 
 error:
 	if (text_found)
-		mars_ea_unmap(workload_module->text_ea,
-			      workload_module->text_size);
+		marsEaUnmap(workload_module->text_ea,
+			    workload_module->text_size);
 	if (data_found)
-		mars_ea_unmap(workload_module->data_ea,
-			      workload_module->data_size);
+		marsEaUnmap(workload_module->data_ea,
+			    workload_module->data_size);
 
 	return ret;
 }
 
-static void remove_workload_module(struct mars_context *mars, uint16_t id)
+static void remove_workload_module(marsContext *mars, uint16_t id)
 {
 	struct mars_workload_module *workload_module;
 
 	/* prepare work area for workload module */
-	workload_module = mars_ea_work_area_get(
+	workload_module = marsEaWorkAreaGet(
 				get_workload_ea(mars->workload_queue_ea, id),
 				MARS_WORKLOAD_MODULE_ALIGN,
 				MARS_WORKLOAD_MODULE_SIZE);
 
 	/* get workload module from ea */
-	mars_ea_get(mars->workload_queue_ea, workload_module,
-		    MARS_WORKLOAD_MODULE_SIZE);
+	marsEaGet(mars->workload_queue_ea, workload_module,
+		  MARS_WORKLOAD_MODULE_SIZE);
 
-	mars_ea_unmap(workload_module->text_ea, workload_module->text_size);
-	mars_ea_unmap(workload_module->data_ea, workload_module->data_size);
+	marsEaUnmap(workload_module->text_ea, workload_module->text_size);
+	marsEaUnmap(workload_module->data_ea, workload_module->data_size);
 }
 
-int mars_workload_queue_add_begin(struct mars_context *mars,
-				  uint16_t *id,
-				  uint64_t *workload_ea,
-				  const void *workload_module_elf,
-				  const char *workload_module_name)
+int marsWorkloadQueueAddBegin(marsContext *mars,
+			      uint16_t *id,
+			      uint64_t *workload_ea,
+			      const void *workload_module_elf,
+			      const char *workload_module_name)
 {
 	int ret;
 	int block;
@@ -611,9 +611,9 @@ int mars_workload_queue_add_begin(struct mars_context *mars,
 	return MARS_SUCCESS;
 }
 
-int mars_workload_queue_add_end(struct mars_context *mars,
-				uint16_t id,
-				int cancel)
+int marsWorkloadQueueAddEnd(marsContext *mars,
+			    uint16_t id,
+			    int cancel)
 {
 	return change_state(mars, id, NULL,
 			    MARS_WORKLOAD_STATE_ADDING,
@@ -622,9 +622,9 @@ int mars_workload_queue_add_end(struct mars_context *mars,
 			    cancel ? remove_workload_module : NULL);
 }
 
-int mars_workload_queue_remove_begin(struct mars_context *mars,
-				     uint16_t id,
-				     uint64_t *workload_ea)
+int marsWorkloadQueueRemoveBegin(marsContext *mars,
+				 uint16_t id,
+				 uint64_t *workload_ea)
 {
 	return change_state(mars, id, workload_ea,
 			    MARS_WORKLOAD_STATE_FINISHED,
@@ -632,9 +632,9 @@ int mars_workload_queue_remove_begin(struct mars_context *mars,
 			    NULL);
 }
 
-int mars_workload_queue_remove_end(struct mars_context *mars,
-				   uint16_t id,
-				   int cancel)
+int marsWorkloadQueueRemoveEnd(marsContext *mars,
+			       uint16_t id,
+			       int cancel)
 {
 	return change_state(mars, id, NULL,
 			    MARS_WORKLOAD_STATE_REMOVING,
@@ -655,9 +655,9 @@ static uint64_t set_schedule_bits(uint64_t bits, uint64_t priority)
 	return bits;
 }
 
-int mars_workload_queue_schedule_begin(struct mars_context *mars,
-				       uint16_t id, uint8_t priority,
-				       uint64_t *workload_ea)
+int marsWorkloadQueueScheduleBegin(marsContext *mars,
+				   uint16_t id, uint8_t priority,
+				   uint64_t *workload_ea)
 {
 	return change_bits(mars, id, workload_ea,
 			   check_state_bits, MARS_WORKLOAD_STATE_FINISHED,
@@ -665,7 +665,7 @@ int mars_workload_queue_schedule_begin(struct mars_context *mars,
 			   NULL);
 }
 
-static void update_header_bits(struct mars_context *mars, uint16_t id)
+static void update_header_bits(marsContext *mars, uint16_t id)
 {
 	int block = id / MARS_WORKLOAD_PER_BLOCK;;
 	int index;
@@ -686,7 +686,7 @@ static void update_header_bits(struct mars_context *mars, uint16_t id)
 	/* search through currently locked queue block workload bits */
 	for (index = 1; index < MARS_WORKLOAD_PER_BLOCK; index++) {
 		uint64_t bits_ea = get_block_bits_ea(block_ea, index);
-		uint64_t bits = mars_ea_get_uint64(bits_ea);
+		uint64_t bits = marsEaGetUint64(bits_ea);
 		uint8_t state = MARS_BITS_GET(&bits, WORKLOAD_STATE);
 
 		/* workload state is ready so check priority */
@@ -707,36 +707,36 @@ static void update_header_bits(struct mars_context *mars, uint16_t id)
 	}
 
 	/* lock the queue header */
-	mars_mutex_lock(queue_ea);
+	marsMutexLock(queue_ea);
 
 	/* set the info bits inside queue header for this queue block */
 	header_bits_ea = queue_ea +
 			 offsetof(struct mars_workload_queue_header, bits) +
 			 sizeof(uint16_t) * block;
-	header_bits = mars_ea_get_uint16(header_bits_ea);
+	header_bits = marsEaGetUint16(header_bits_ea);
 
 	MARS_BITS_SET(&header_bits, BLOCK_READY, block_ready);
 	MARS_BITS_SET(&header_bits, BLOCK_WAITING, block_waiting);
 	MARS_BITS_SET(&header_bits, BLOCK_PRIORITY, block_priority);
 
-	mars_ea_put_uint16(header_bits_ea, header_bits);
+	marsEaPutUint16(header_bits_ea, header_bits);
 
 	/* increment the header access value */
 	header_access_ea = queue_ea +
 			   offsetof(struct mars_workload_queue_header, access);
-	header_access = mars_ea_get_uint32(header_access_ea);
+	header_access = marsEaGetUint32(header_access_ea);
 
 	header_access++;
 
-	mars_ea_put_uint32(header_access_ea, header_access);
+	marsEaPutUint32(header_access_ea, header_access);
 
 	/* unlock the queue header */
-	mars_mutex_unlock(queue_ea);
+	marsMutexUnlock(queue_ea);
 }
 
-int mars_workload_queue_schedule_end(struct mars_context *mars,
-				     uint16_t id,
-				     int cancel)
+int marsWorkloadQueueScheduleEnd(marsContext *mars,
+				 uint16_t id,
+				 int cancel)
 {
 	return change_state(mars, id, NULL,
 			    MARS_WORKLOAD_STATE_SCHEDULING,
@@ -760,9 +760,9 @@ static int unscheduling_state_bits(uint64_t bits, uint64_t param)
 	}
 }
 
-int mars_workload_queue_unschedule_begin(struct mars_context *mars,
-					 uint16_t id,
-					 uint64_t *workload_ea)
+int marsWorkloadQueueUnscheduleBegin(marsContext *mars,
+				     uint16_t id,
+				     uint64_t *workload_ea)
 {
 	return change_bits(mars, id, workload_ea,
 			  unscheduling_state_bits, 0,
@@ -770,8 +770,8 @@ int mars_workload_queue_unschedule_begin(struct mars_context *mars,
 			  NULL);
 }
 
-int mars_workload_queue_unschedule_end(struct mars_context *mars,
-				       uint16_t id)
+int marsWorkloadQueueUnscheduleEnd(marsContext *mars,
+				   uint16_t id)
 {
 	int ret;
 	int block;
@@ -796,7 +796,7 @@ int mars_workload_queue_unschedule_end(struct mars_context *mars,
 	bits_ea = get_block_bits_ea(block_ea, index);
 
 	/* signal any threads possibly waiting for workload to finish */
-	mars_ea_cond_signal(bits_ea, 1);
+	marsEaCondSignal(bits_ea, 1);
 
 	return MARS_SUCCESS;
 }
@@ -827,19 +827,19 @@ static void host_wait_count(uint64_t queue_ea, int delta)
 	uint64_t flag_ea =
 		queue_ea + offsetof(struct mars_workload_queue_header, flag);
 
-	mars_mutex_lock(queue_ea);
+	marsMutexLock(queue_ea);
 
-	mars_ea_put_uint32(flag_ea, mars_ea_get_uint32(flag_ea) +
-			   delta * MARS_WORKLOAD_QUEUE_FLAG_HOST_WAIT_ONE);
+	marsEaPutUint32(flag_ea, marsEaGetUint32(flag_ea) +
+			delta * MARS_WORKLOAD_QUEUE_FLAG_HOST_WAIT_ONE);
 
-	mars_mutex_unlock(queue_ea);
+	marsMutexUnlock(queue_ea);
 
 	/* the count has to be visible before the waiting thread reads the workload's state: a
 	 * kernel reads the count after it stores the state, so one of them sees the other */
 	__sync();
 }
 
-static int workload_queue_wait(struct mars_context *mars,
+static int workload_queue_wait(marsContext *mars,
 			       uint16_t id,
 			       int try,
 			       uint64_t *workload_ea)
@@ -870,18 +870,18 @@ static int workload_queue_wait(struct mars_context *mars,
 	bits_ea = get_block_bits_ea(block_ea, index);
 
 	if (try) {
-		ret = is_workload_finished(mars_ea_get_uint32(bits_ea), NULL);
+		ret = is_workload_finished(marsEaGetUint32(bits_ea), NULL);
 		if (ret < 0)
 			ret = MARS_ERROR_BUSY;
 	} else {
 		/* most workloads finish soon: watch for that first, and count
 		 * this thread as waiting, for the kernels to signal, only when
 		 * it has to sleep */
-		ret = mars_ea_cond_spin(bits_ea, is_workload_finished, NULL);
+		ret = marsEaCondSpin(bits_ea, is_workload_finished, NULL);
 		if (ret < 0) {
 			host_wait_count(queue_ea, 1);
-			ret = mars_ea_cond_sleep(bits_ea, is_workload_finished,
-						 NULL);
+			ret = marsEaCondSleep(bits_ea, is_workload_finished,
+					      NULL);
 			host_wait_count(queue_ea, -1);
 		}
 	}
@@ -896,16 +896,16 @@ static int workload_queue_wait(struct mars_context *mars,
 	return MARS_SUCCESS;
 }
 
-int mars_workload_queue_wait(struct mars_context *mars,
-			     uint16_t id,
-			     uint64_t *workload_ea)
+int marsWorkloadQueueWait(marsContext *mars,
+			  uint16_t id,
+			  uint64_t *workload_ea)
 {
 	return workload_queue_wait(mars, id, 0, workload_ea);
 }
 
-int mars_workload_queue_try_wait(struct mars_context *mars,
-				 uint16_t id,
-				 uint64_t *workload_ea)
+int marsWorkloadQueueTryWait(marsContext *mars,
+			     uint16_t id,
+			     uint64_t *workload_ea)
 {
 	return workload_queue_wait(mars, id, 1, workload_ea);
 }
@@ -917,8 +917,8 @@ static uint64_t set_signal_bits(uint64_t bits, uint64_t signal)
 	return bits;
 }
 
-int mars_workload_queue_signal_send(struct mars_context *mars,
-				    uint16_t id)
+int marsWorkloadQueueSignalSend(marsContext *mars,
+				uint16_t id)
 {
 	return change_bits(mars, id, NULL,
 			   check_state_bits_not, MARS_WORKLOAD_STATE_NONE,
