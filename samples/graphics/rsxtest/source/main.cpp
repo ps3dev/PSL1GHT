@@ -536,7 +536,9 @@ void drawFrame()
 	rsxSetFragmentProgramParameter(context,fpo,Kd,materialColorDiffuse,fp_offset,GCM_LOCATION_RSX);
 	rsxSetFragmentProgramParameter(context,fpo,Ks,materialColorSpecular,fp_offset,GCM_LOCATION_RSX);
 
-	rsxLoadFragmentProgramLocation(context,fpo,fp_offset,GCM_LOCATION_RSX);
+	// the program is still bound from the sphere, only its parameters changed:
+	// make the RSX read them again instead of loading the whole program
+	rsxSetUpdateFragmentProgramParameter(context,fp_offset,GCM_LOCATION_RSX);
 
 	rsxSetUserClipPlaneControl(context,GCM_USER_CLIP_PLANE_DISABLE,
 									   GCM_USER_CLIP_PLANE_DISABLE,
