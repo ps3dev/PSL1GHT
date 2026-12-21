@@ -1735,15 +1735,15 @@ void RSX_FUNC(SetPointSize)(gcmContextData *context,f32 size)
 	RSX_CONTEXT_CURRENT_END(2);
 }
 
-static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferData)(gcmContextData *context,u32 dstOffset,u32 dstPitch,u32 srcOffset,u32 srcPitch,u32 bytesPerRow,u32 rowCount)
+static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferData)(gcmContextData *context,u32 dstOffset,s32 dstPitch,u32 srcOffset,s32 srcPitch,u32 bytesPerRow,u32 rowCount)
 {
 	const s32 MIN_PITCH = -32768;
-	const s32 MAX_PITCH =  32768;
+	const s32 MAX_PITCH =  32767;
 	const s32 MAX_ROWS = 0x7ff;
 	const u32 MAX_LINES = 0x3fffff;
 	u32 colCount, rows, cols;
 
-	if (srcPitch == bytesPerRow && dstPitch == bytesPerRow) {
+	if (srcPitch == (s32)bytesPerRow && dstPitch == (s32)bytesPerRow) {
 		bytesPerRow *= rowCount;
 		rowCount = 1;
 		srcPitch = 0;
@@ -1751,7 +1751,8 @@ static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferD
 	}
 
 	if (srcPitch < MIN_PITCH || srcPitch > MAX_PITCH || dstPitch < MIN_PITCH || dstPitch > MAX_PITCH) {
-		while (--rowCount >= 0) {
+		// a pitch the engine cannot take: one row at a time
+		for (;rowCount > 0;rowCount--) {
 			for (colCount=bytesPerRow;colCount > 0;colCount-=cols) {
 				cols = (colCount > MAX_LINES) ? MAX_LINES : colCount;
 
@@ -1767,6 +1768,9 @@ static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferD
 				RSX_CONTEXT_CURRENTP[8] = 0;
 				RSX_CONTEXT_CURRENT_END(9);
 			}
+
+			srcOffset += srcPitch;
+			dstOffset += dstPitch;
 		}
 	} else {
 		for (;rowCount > 0;rowCount-=rows) {
@@ -1796,7 +1800,7 @@ static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferD
 
 }
 
-void RSX_FUNC(SetTransferData)(gcmContextData *context,u8 mode,u32 dst,u32 outpitch,u32 src,u32 inpitch,u32 linelength,u32 linecount)
+void RSX_FUNC(SetTransferData)(gcmContextData *context,u8 mode,u32 dst,s32 outpitch,u32 src,s32 inpitch,u32 linelength,u32 linecount)
 {
 	RSX_CONTEXT_CURRENT_BEGIN(3);
 	RSX_CONTEXT_CURRENTP[0] = RSX_SUBCHANNEL_METHOD(1,NV_MEMORY_TO_MEMORY_FORMAT_DMA_BUFFER_IN,2);

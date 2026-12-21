@@ -673,8 +673,11 @@ void RSX_FUNC(SetTransferDataFormat)(gcmContextData *context,s32 inpitch,s32 out
 \param inpitch Pitch size, in bytes, of the source buffer (e.g., for a buffer that represents a rectangular image, this would be the width multiplied by the number of bytes in each pixel).
 \param linelength Size, in bytes, of each line of data that will be transfered.
 \param linecount Number of lines of data to transfer.
+
+A negative pitch walks its buffer from the given offset towards lower addresses, e.g. to copy
+an image upside down. Pitches outside -32768..32767 are copied one line at a time.
 */
-void RSX_FUNC(SetTransferData)(gcmContextData *context,u8 mode,u32 dst,u32 outpitch,u32 src,u32 inpitch,u32 linelength,u32 linecount);
+void RSX_FUNC(SetTransferData)(gcmContextData *context,u8 mode,u32 dst,s32 outpitch,u32 src,s32 inpitch,u32 linelength,u32 linecount);
 
 /*! \brief Configure an upcoming asynchronous RSX blit.
 \param context Pointer to the context object
