@@ -9696,6 +9696,27 @@ static int ScaOnly(const RsxVpInsn *in)
 		   in->scaOp != RSX_SCA_PUSHA && in->scaOp != RSX_SCA_POPA && !in->ccUpdate && !in->ccTest;
 }
 
+/* Would vector-only v and scalar-only s, co-issued, share a temp that one of them writes? The
+   hardware loses every output written after such a pair: a DP3 R1.y with an RSQ R1.x reading
+   R1.x left all later outputs unwritten. The register counts, not the components: the reference
+   compiler never pairs ops where one unit writes a temp the other reads or writes, only ones that
+   read a common temp. */
+static int PairSharesTemp(const RsxVpInsn *v, const RsxVpInsn *s)
+{
+	int slots = RsxVpSlots(v), i;
+
+	if(v->vec.temp != RSX_VP_NO_REG &&
+	   (v->vec.temp == s->sca.temp || (s->src[2].type == RSX_SRC_TEMP && s->src[2].index == v->vec.temp)))
+		return 1;
+	if(s->sca.temp != RSX_VP_NO_REG) {
+		for(i = 0; i < 2; i++) {
+			if((slots & (1 << i)) && v->src[i].type == RSX_SRC_TEMP && v->src[i].index == s->sca.temp)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 /* Can instruction x move across the live instructions strictly between from and to? */
 static int VpMovable(int x, int from, int to, const VpUse *rd, const VpUse *wr, const char *dead)
 {
@@ -9746,7 +9767,7 @@ static void PairUnits(void)
 					continue;
 				e = i < j ? i : j;
 				l = i < j ? j : i;
-				if(VpDepends(&rd[e], &wr[e], &rd[l], &wr[l]))
+				if(VpDepends(&rd[e], &wr[e], &rd[l], &wr[l]) || PairSharesTemp(&c[i], &c[j]))
 					continue;
 				if(VpMovable(l, e, l, rd, wr, dead))
 					at = e;					/* the later one moves up */
