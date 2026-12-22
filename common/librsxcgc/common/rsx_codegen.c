@@ -11617,6 +11617,13 @@ static void ReallocateTemps(void)
 					if(rj->src[k].type != RSX_FP_SRC_TEMP || srcWeb[j * 3 + k] < 0 ||
 					   WebFind(w, srcWeb[j * 3 + k]) != g)
 						continue;
+					/* a divide keeps its copy of an input with perspective correction: one reading
+					   f[] itself takes SCT in two passes, the interpolation in the first (the
+					   reference compiler copies there too) */
+					if(!ci->noPersp && (rj->op == RSX_FP_DIV || rj->op == RSX_FP_DIVSQ)) {
+						left++;
+						continue;
+					}
 					/* a half precision copy only for a reader as coarse, reading it as the same
 					   register */
 					if(other || unsure || cover || rj->src[k].half != ci->dstHalf || j < i ||
@@ -14309,6 +14316,206 @@ static void PackScalarsFp(void)
 }
 
 /*
+ * Fragment programs: vectors read together in one register, as PackScalarsFp does for scalars.
+ * A value of two or three elements that a per-element operation writes and that is read within
+ * one straight run moves to free elements of a register its readers read anyway, so a reader
+ * that read three registers reads two (a third read takes SCT in its pass): the reference
+ * compiler's normal mapping "MADR R0.xyw, R0.x, f[TEX6].xyzz, R2.xyzz; MADR R0.xyz, R2, R0.z,
+ * R0.xywz" keeps a partial sum in the elements of the texel it has used. Each element goes to
+ * one of the new register's elements that is free all along the value's life (its own where
+ * it can); the write's sources follow its elements, and the readers' swizzles follow the value.
+ */
+/* Can instruction in, writing elements mask, write them elsewhere with its sources following? */
+static int FpMovableVecDef(const RsxFpInsn *in)
+{
+	if(in->flow || in->ccUpdate || in->cond != RSX_FP_COND_TR || in->dstHalf || in->dst == RSX_FP_NO_DST ||
+	   in->halfOut || !in->mask || in->mask == 15 || !(in->mask & (in->mask - 1)))
+		return 0;
+	switch(in->op) {
+	case RSX_FP_MOV: case RSX_FP_MUL: case RSX_FP_ADD: case RSX_FP_MAD: case RSX_FP_MIN: case RSX_FP_MAX:
+	case RSX_FP_SLT: case RSX_FP_SGE: case RSX_FP_SLE: case RSX_FP_SGT: case RSX_FP_SNE: case RSX_FP_SEQ:
+	case RSX_FP_FRC: case RSX_FP_FLR: case RSX_FP_LRP: case RSX_FP_DIV: case RSX_FP_DIVSQ:
+		return 1;
+	}
+	return 0;
+}
+
+/* The readers of the elements mask instruction i writes to R register r, in its straight run,
+   up to where they are all dead or written again (use[k], source useK[k]), each reading only
+   elements of the value from r; their number, -1 if the value cannot move. *last: the last. */
+static int FpVectorReaders(int i, int r, int mask, const unsigned long long *lv, const unsigned long long *lo,
+						   int *use, int *useK, int *last)
+{
+	int n = G.nfucode, t, k, p, c, ok = 1, nuse = 0, live;
+
+	*last = -1;
+	for(t = i + 1; t < n && ok; t++) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(q->flow || FpJoins(t)) {
+			for(c = 0; c < 4; c++)
+				if(((mask >> c) & 1) && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + c))
+					ok = 0;
+			break;
+		}
+		for(k = 0; k < q->nsrc; k++) {
+			const RsxFpSrc *s = &q->src[k];
+			int pos = RsxFpReadPositions(q->op, k, q->op == RSX_FP_KIL ? 15 : q->mask), reads = 0;
+
+			if(s->type != RSX_FP_SRC_TEMP || FpRegOf(s->index, s->half) != r)
+				continue;
+			for(p = 0; p < 4; p++)
+				if((pos >> p) & 1)
+					reads |= 1 << (s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p]);
+			if(!(reads & mask))
+				continue;
+			if(s->half || (reads & ~mask) || G.fline[t] < 0) {
+				ok = 0;			/* read with other elements of its register */
+				break;
+			}
+			use[nuse] = t;
+			useK[nuse++] = k;
+			*last = t;
+		}
+		live = 0;
+		for(c = 0; c < 4; c++)
+			if(((mask >> c) & 1) && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c))
+				live = 1;
+		for(c = 0; c < 4 && ok; c++)
+			if(((mask >> c) & 1) && FpWritesReg(t, r, c))
+				break;
+		if(c < 4 || !live)
+			break;
+	}
+	if(!ok || t == n || !nuse || G.fucode[t].flow)
+		return -1;
+	for(c = 0; c < 4; c++)
+		if(((mask >> c) & 1) && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c) &&
+		   (!FpWritesReg(t, r, c) || G.fucode[t].cond != RSX_FP_COND_TR || G.fucode[t].dstHalf))
+			return -1;			/* partly written again, the rest still read: not one value */
+	return nuse;
+}
+
+static void PackVectorsFp(void)
+{
+	int n = G.nfucode, i, k, c, e, p;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2, nuse;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *d = &G.fucode[i];
+		int r, last, cur, rr, score, best = -1, bestScore, bestMap[4], map[4], elems[4], ne, m, a, ok, same,
+			bestSame = -1;
+
+		if(!FpMovableVecDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS || ((G.reserved >> d->dst) & 1))
+			continue;
+		r = d->dst;
+		nuse = FpVectorReaders(i, r, d->mask, lv, lo, use, useK, &last);
+		if(nuse < 0)
+			continue;
+		for(ne = 0, c = 0; c < 4; c++)
+			if((d->mask >> c) & 1)
+				elems[ne++] = c;
+		/* the registers its readers read besides it */
+		cur = 0;
+		for(k = 0; k < nuse; k++) {
+			const RsxFpInsn *q = &G.fucode[use[k]];
+			int j;
+
+			for(j = 0; j < q->nsrc; j++)
+				if(j != useK[k] && q->src[j].type == RSX_FP_SRC_TEMP && FpRegOf(q->src[j].index, q->src[j].half) == r)
+					cur++;
+		}
+		bestScore = cur;
+		for(rr = 0; rr < G.maxTemp && rr < FP_LIVE_REGS; rr++) {
+			int freeE = 0;
+
+			if(rr == r)
+				continue;		/* (an output register too: its elements are free while nothing is in them) */
+			score = 0;
+			for(k = 0; k < nuse; k++) {
+				const RsxFpInsn *q = &G.fucode[use[k]];
+				int j;
+
+				for(j = 0; j < q->nsrc; j++)
+					if(j != useK[k] && q->src[j].type == RSX_FP_SRC_TEMP && FpRegOf(q->src[j].index, q->src[j].half) == rr) {
+						score++;
+						break;
+					}
+			}
+			if(score < bestScore || (score == bestScore && best >= 0) || score == cur)
+				continue;
+			for(e = 0; e < 4; e++)
+				if(FpElementFree(i, last, rr, e, lv, lo))
+					freeE |= 1 << e;
+			/* every way to give the elements distinct free elements, its own where it can */
+			for(m = 0; m < 256; m++) {
+				int used = 0;
+
+				for(a = 0, ok = 1, same = 0; a < ne && ok; a++) {
+					map[a] = (m >> (2 * a)) & 3;
+					ok = ((freeE >> map[a]) & 1) && !((used >> map[a]) & 1) && FpMovesElement(d, elems[a], map[a]);
+					used |= 1 << map[a];
+					same += map[a] == elems[a];
+				}
+				if(!ok || (m >> (2 * ne)))
+					continue;
+				if(best != rr || score > bestScore || same > bestSame) {
+					best = rr;
+					bestScore = score;
+					bestSame = same;
+					memcpy(bestMap, map, sizeof(map));
+				}
+			}
+		}
+		if(best < 0)
+			continue;
+		{
+			RsxFpSrc old[3];
+			int to[4] = { 0, 1, 2, 3 }, newMask = 0;
+
+			for(a = 0; a < ne; a++) {
+				to[elems[a]] = bestMap[a];
+				newMask |= 1 << bestMap[a];
+			}
+			memcpy(old, d->src, sizeof(old));
+			for(k = 0; k < d->nsrc; k++) {
+				int moved = 0;
+
+				for(a = 0; a < ne; a++)
+					if(RsxFpReadPositions(d->op, k, 1 << elems[a]) == 1 << elems[a]) {
+						d->src[k].swz[bestMap[a]] = old[k].swz[elems[a]];		/* follows the result */
+						moved = 1;
+					}
+				if(moved && (d->src[k].type == RSX_FP_SRC_TEMP || d->src[k].type == RSX_FP_SRC_INPUT ||
+							 d->src[k].type == RSX_FP_SRC_CONST))
+					FpSetLineSwz(i, k);
+			}
+			d->mask = newMask;
+			d->dst = best;
+			FpSetLineDst(i);
+			for(k = 0; k < nuse; k++) {
+				RsxFpSrc *s = &G.fucode[use[k]].src[useK[k]];
+				int pos = RsxFpReadPositions(G.fucode[use[k]].op, useK[k],
+											 G.fucode[use[k]].op == RSX_FP_KIL ? 15 : G.fucode[use[k]].mask);
+
+				s->index = best;
+				for(p = 0; p < 4; p++)
+					if((pos >> p) & 1)
+						s->swz[p] = (unsigned char) to[s->swz[p]];
+				FpSetLineSrc(use[k], useK[k]);
+			}
+		}
+		FpLiveness(lv, lo);
+	}
+	free(lv);
+	free(lo);
+	free(use);
+}
+
+/*
  * Fragment programs: scalars in the other half. A pass runs one instruction on half 0 (xyz) and
  * one on half 1 (w) of each unit together, so two scalars of x, y or z computed side by side
  * take two passes where one in w would share one (the reference compiler puts a loop's
@@ -15188,6 +15395,7 @@ static void AllocateAndScheduleFp(void)
 		RemoveSelfMoves();
 		ForwardMovesFp(1);		/* copies in place the registers made ("MOVH H0, |H0|") */
 		PackScalarsFp();
+		PackVectorsFp();
 		SplitHalvesFp();
 		SplitPairsFp();
 		{
