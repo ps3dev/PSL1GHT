@@ -7052,6 +7052,84 @@ static expr *FreeCastArg(expr *e)
 
 static void GenIntoUnsubst(expr *e, Dest *d);
 
+/*
+ * Fragment programs: a vector of like choices between constants, "float2(x >= 0 ? 1 : -1,
+ * y >= 0 ? 1 : -1)", is one choice of vectors, "float2(x, y) >= 0 ? float2(1, 1) :
+ * float2(-1, -1)": one MOVC sets an element of CC for each ("MOVC RC.xy, R1.yz", as the
+ * reference compiler), where one element of CC each would be set and tested in turn. Returns 0
+ * where e is not such a vector.
+ */
+static int GenCondCtor(expr *e, Dest *d)
+{
+	expr *l, *el, *c, *x[4];
+	float a[4], b[4], v[4];
+	int m = 0, i, cond = -1, ci, zr;
+	Operand o[4], xo;
+	Dest dc;
+
+	if(!G.fp || d->cond || d->ccTest || d->sat || d->scale)
+		return 0;
+	for(l = e->un.arg; l; l = l->bin.right) {
+		el = Unsubst(l->bin.left);
+		if(m == 4 || TypeLen(el->common.type) != 1 || el->common.kind != TRINARY_N ||
+		   (el->tri.op != COND_OP && el->tri.op != COND_SV_OP) || ConstEval(el->tri.arg2, v) != 1)
+			return 0;
+		a[m] = v[0];
+		if(ConstEval(el->tri.arg3, v) != 1)
+			return 0;
+		b[m] = v[0];
+		c = Unsubst(el->tri.arg1);
+		if(!CompareOp(c) || TypeLen(c->common.type) != 1)
+			return 0;
+		if((zr = IsZeroConst(c->bin.right)) != 0)
+			ci = CompareCond(CompareOp(c));
+		else if(IsZeroConst(c->bin.left))
+			ci = MirrorCond(CompareCond(CompareOp(c)));
+		else
+			return 0;
+		if(cond >= 0 && ci != cond)
+			return 0;
+		cond = ci;
+		x[m++] = zr ? c->bin.left : c->bin.right;
+	}
+	if(m < 2 || m != d->len)
+		return 0;
+	/* the tested values: one operand where they are elements of one register, else a temp */
+	for(i = 0; i < m; i++) {
+		o[i] = Gen(x[i]);
+		if(o[i].len != 1) {
+			Internal("conditional constructor element");
+			return 1;
+		}
+	}
+	for(i = 1; i < m && !o[i].owned && !o[0].owned && o[i].kind != RK_NONE && SameRegister(&o[0], &o[i]); i++)
+		;
+	if(i == m && !o[0].owned && o[0].kind != RK_NONE && o[0].kind != RK_ADDR && !o[0].rel) {
+		xo = o[0];
+		for(i = 1; i < m; i++)
+			xo.swz[i] = o[i].swz[0];
+		xo.len = m;
+	} else {
+		int t = NewTemp();
+
+		for(i = 0; i < m; i++) {
+			Dest td = DestTemp(t, 1);
+
+			td.comp[0] = i;
+			Emit1("MOV", &td, o[i], SL_DEST);
+			Release(&o[i]);
+		}
+		xo = OpTemp(t, m);
+	}
+	SetCC(xo);
+	Release(&xo);
+	G.ccCond = cond;
+	Emit1("MOV", d, OpConst(b, m), SL_DEST);
+	dc = CondDest(*d, m);
+	Emit1("MOV", &dc, OpConst(a, m), SL_DEST);
+	return 1;
+}
+
 static void GenVectorConstructor(expr *e, Dest *d)
 {
 	expr *l, *el;
@@ -7060,6 +7138,8 @@ static void GenVectorConstructor(expr *e, Dest *d)
 	float val[4], cv[4], cval[4];
 	int pos = 0, n, i, j, cstart = -1, cn = 0, np = 0;
 
+	if(GenCondCtor(e, d))
+		return;
 	/* the constant elements, all written by one MOV at the end ("float4(0, h, 0, 0)": MOV
 	   R1.xzw, 0, as the reference compiler) */
 	cd = *d;
