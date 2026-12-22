@@ -11,7 +11,7 @@ Ensure you understand these instructions before working on or with PSL1GHT.
 
 PSL1GHT and the PS3DEV ecosystem are the pillars of PS3 homebrew development. They are the work of years of hard work by countless maintainers and developers. To support and enrich the homebrew scene, we have a few guidelines we would like followed:
 
-- Read AI_POLICY.md. Contributions with LLM-generated descriptions will be closed automatically. The human contributor is responsible for reviewing the changes, understanding their implementation and writing the final submission description in accordance with the AI policy.
+- Read AI_POLICY.md. The human contributor is responsible for reviewing the changes, understanding their implementation and writing the final submission description in accordance with the AI policy.
 - When there's a bug or enhancement at SDK level, please contribute it upstream. Submitting fixes and improvements upstream helps other developers and projects later.
 - Whether contributing to PSL1GHT or simply developing a project with PSL1GHT, remember that your code should be reference-quality. Expect your code to become an important educational reference for another developer later. Prefer documented, reusable implementations over project-specific solutions. Record non-obvious hardware constraints, architectural decisions and workarounds in comments or accompanying documentation.
 - Ensure your code is backed by testing on real hardware and any findings are thorough to serve as valuable lessons for the next project.
