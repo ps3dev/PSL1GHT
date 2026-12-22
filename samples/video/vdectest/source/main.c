@@ -81,7 +81,6 @@ static int take_pictures(u32 handle,u32 *taken)
 	int errors = 0;
 
 	format.format_type = VDEC_PICFMT_ARGB32;
-	format.color_matrix = VDEC_COLOR_MATRIX_BT601;
 	format.alpha = 0xff;
 
 	while(*taken < pics_out) {
@@ -125,6 +124,9 @@ static int take_pictures(u32 handle,u32 *taken)
 			errors += check("entropy_coding_mode_flag",info->entropy_coding_mode_flag,1);
 		}
 
+		// convert with the matrix the stream asks for: matrix_coefficients 1 is BT.709
+		format.color_matrix = (info->matrix_coefficients==1) ? VDEC_COLOR_MATRIX_BT709 :
+															   VDEC_COLOR_MATRIX_BT601;
 		ret = vdecGetPicture(handle,&format,picture);
 		if(ret) { printf("vdecGetPicture: 0x%08x\n",ret); return errors + 1; }
 		(*taken)++;
@@ -155,9 +157,10 @@ int main(int argc,const char *argv[])
 	type.codec_type = VDEC_CODEC_TYPE_H264;
 	type.profile_level = 42;		// level 4.2
 	ret = vdecQueryAttr(&type,&attr);
-	if(ret) { printf("vdecQueryAttr: 0x%08x\n",ret); goto unload; }
+	if(ret) { printf("vdecQueryAttr: 0x%08x\n",ret); errors++; goto unload; }
 
 	mem = memalign(1024*1024,attr.mem_size);
+	if(!mem) { printf("no memory for the decoder (%u bytes)\n",attr.mem_size); errors++; goto unload; }
 	config.mem_addr = (u32)(u64)mem;
 	config.mem_size = attr.mem_size;
 	config.ppu_thread_prio = 400;
@@ -169,10 +172,10 @@ int main(int argc,const char *argv[])
 	closure.arg = 0;
 
 	ret = vdecOpen(&type,&config,&closure,&handle);
-	if(ret) { printf("vdecOpen: 0x%08x\n",ret); goto freemem; }
+	if(ret) { printf("vdecOpen: 0x%08x\n",ret); errors++; goto freemem; }
 
 	ret = vdecStartSequence(handle);
-	if(ret) { printf("vdecStartSequence: 0x%08x\n",ret); goto close; }
+	if(ret) { printf("vdecStartSequence: 0x%08x\n",ret); errors++; goto close; }
 
 	count = split_aus(testsrc_h264,testsrc_h264_size,au_start,au_len);
 	printf("%u access units\n",count);
