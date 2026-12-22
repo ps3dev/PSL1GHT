@@ -348,8 +348,14 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 				ALT(f, SCT, 0, SCT, 2);
 			else
 				ALT(f, SRB, 0, SCT, 2, SRB, 1);
-		} else
+		} else {
+			/* first on SCB in its pass, as an interpolated input's (Info.scbFirst): the hardware's
+			   schedules never have SCT interpolate a colour for an instruction behind one on SCB
+			   of the same pass ("MULR R0.w, f[COL0].w, R1.w" after "MADR R0.xyz" on SCB0 waits
+			   for the next pass) */
 			ALT(f, SCB, 0, SCT, 2, SRB, 1, SCB, h);
+			f->scbFirst = 1;
+		}
 		return;
 	}
 	if(input == 'f') {
@@ -377,9 +383,11 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 		return;
 	}
 	if(input == 'g' && !SctOnly(op) && op != RSX_FP_MOV) {
-		/* SCT interpolates, SCB computes in the halves it takes */
+		/* SCT interpolates, SCB computes in the halves it takes; interpolating for SCB, SCT
+		   takes both halves (in the hardware's schedules it does nothing else in that pass:
+		   "MADR R2.xyz, g[TEX6], R0.x, R2" on SCB waits for SCT1's "MULR_sat R1.w") */
 		ALT(f, SCT, 0, SCT, h);
-		ALT(f, SCB, 0, SCT, h, SCB, h);
+		ALT(f, SCB, 0, SCT, 3, SCB, h);
 		return;
 	}
 	if(input == 'g' || SctOnly(op)) {

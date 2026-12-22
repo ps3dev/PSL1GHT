@@ -5413,6 +5413,7 @@ static Operand GenWithScale(expr *e, int code)
  * "z + 0.5 * ((a * b) * 8)": the constants together are 4, put on the instruction that computes
  * a or b ("MAX_M4"), and one MAD remains. Fragment programs.
  */
+static int ProductReadsInput(expr *e);
 static int GenScaledMad(expr *m, expr *z, Dest *d, int isSub, int mulFirst)
 {
 	expr *f[4];
@@ -5693,6 +5694,19 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 	if((IsMulNode(l) && TypeLen(l->common.type) == n && GenScaledMad(l, r, d, isSub, 1)) ||
 	   (IsMulNode(r) && TypeLen(r->common.type) == n && GenScaledMad(r, l, d, isSub, 0)))
 		return;
+	/* a sum of two products written to an output: the MAD takes the one reading an input, as
+	   the reference compiler has it ("albedo.rgb * diffuse + materialSpecular.rgb * specular":
+	   "MULR R4.xyz, R4, R3; MADR R0.xyz, f[COL1], R0, R4"). The last instruction then reads
+	   its input through SCT half 1 and a result of SCT, where the other way it reads the MUL's
+	   result from SCB of the pass before, which the hardware hands over through SCT: a pass
+	   more for the output */
+	if(G.fp && !isSub && d->kind == RK_OUTPUT && IsMulNode(l) && IsMulNode(r) &&
+	   !ProductReadsInput(l) && ProductReadsInput(r)) {
+		expr *x = l;
+
+		l = r;
+		r = x;
+	}
 	if(IsMulNode(l)) {								/* x*y + z, x*y - z */
 		a = Gen(l->bin.left);
 		b = Gen(l->bin.right);
@@ -5780,6 +5794,13 @@ static VarInfo *InputRoot(expr *e)
 		return v && (v = Resolve(v))->cls == VC_INPUT ? v : NULL;
 	}
 	return NULL;
+}
+
+/* Is one factor of the product e an input read as it is ("materialSpecular.rgb * specular")? */
+static int ProductReadsInput(expr *e)
+{
+	e = Unsubst(e);
+	return InputRoot(e->bin.left) || InputRoot(e->bin.right);
 }
 
 /* Does e have a dot product of x with itself other than in rsqrt(dot) (normalize)? */
@@ -16344,32 +16365,46 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
  * scalar in w: "MULR_sat R0.w" beside "DIVSQR R0.xyz"). On the cheapest schedule found (*best):
  * each value once, in the first free element of the other half; the moved code scheduled again
  * where, in the order it has, it is no dearer; an improvement kept for the next value.
+ *
+ * Also a value the output register holds for a while ("MADR R0.w" read before the output's w is
+ * written): out of it, the output's element is free for its write earlier. Two moves may gain
+ * only together (a scale out of R0.w, then a scalar into it, beside a DIVSQR R0.xyz): a move the
+ * model finds as cheap is kept too where it takes no new register, and the values are tried once
+ * more after one was; where none of it ends cheaper, the code stays as it was. With intoOutputs,
+ * the second sweep also moves values into a free element of an output register.
  */
-static void ScalarLanesFp(FpState *best, int *bestCost)
+static void ScalarLanesRunFp(FpState *best, int *bestCost, int intoOutputs)
 {
-	int i, n, c, e, rr, nuse, last, cost;
+	int i, n, c, e, rr, nuse, last, cost, ties = 0, again = 0, initCost = *bestCost;
+	FpState init;
 	unsigned long long *lv, *lo;
 	int *use, *useK;
 
 	FpLoadState(best);
+	FpSaveState(&init);
 	n = G.nfucode;
 	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int));
 	useK = use + (n + 1) * 2;
+sweep:
 	for(i = 0; i < n && !G.failed; i++) {
-		int one = 0;
+		int one = 0, top = 0, q;
 
 		FpLoadState(best);
 		if(G.nfucode != n)
 			break;
+		for(q = 0; q < n; q++)		/* the registers the code takes */
+			if(G.fucode[q].dst != RSX_FP_NO_DST && !G.fucode[q].flow &&
+			   FpRegOf(G.fucode[q].dst, G.fucode[q].dstHalf) >= top)
+				top = FpRegOf(G.fucode[q].dst, G.fucode[q].dstHalf) + 1;
 		FpLiveness(lv, lo);
 		{
 			RsxFpInsn *d = &G.fucode[i];
 			int r;
 
-			if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS || ((G.reserved >> d->dst) & 1))
-				continue;
+			if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS)
+				continue;		/* (out of a reserved register too: FpScalarReaders keeps an output's value) */
 			r = d->dst;
 			for(c = 0; !((d->mask >> c) & 1); c++)
 				;
@@ -16378,8 +16413,8 @@ static void ScalarLanesFp(FpState *best, int *bestCost)
 				continue;
 			/* (or a new register, up to six: more slow its lookups) */
 			for(rr = 0; rr <= G.maxTemp && rr < 6 && rr < FP_LIVE_REGS && !one; rr++) {
-				if((G.reserved >> rr) & 1)
-					continue;
+				if(((G.reserved >> rr) & 1) && !(intoOutputs && again))
+					continue;		/* (an output register: in the second sweep, where asked) */
 				for(e = 0; e < 4 && !one; e++) {
 					if((e == 3) == (c == 3) || !FpMovesElement(&G.fucode[i], c, e) ||
 					   !FpElementFree(i, last, rr, e, lv, lo))
@@ -16398,7 +16433,8 @@ static void ScalarLanesFp(FpState *best, int *bestCost)
 					SchedulePassesFp();
 					FpNoColorH0 = 0;
 					cost = FpCodeCost();
-					if(cost < *bestCost) {
+					if(cost < *bestCost || (cost == *bestCost && rr < top)) {
+						ties += cost == *bestCost;
 						FpFreeState(best);
 						FpSaveState(best);
 						*bestCost = cost;
@@ -16409,10 +16445,54 @@ static void ScalarLanesFp(FpState *best, int *bestCost)
 			}
 		}
 	}
+	if(ties && !again && !G.failed && G.nfucode == n) {
+		again = 1;
+		goto sweep;
+	}
+	if(*bestCost == initCost) {
+		FpFreeState(best);			/* nothing cheaper: as it was */
+		FpLoadState(&init);
+		FpSaveState(best);
+	}
+	FpFreeState(&init);
 	FpLoadState(best);
 	free(lv);
 	free(lo);
 	free(use);
+}
+
+/*
+ * The moves of ScalarLanesRunFp, made one after the other, depend on which comes first: a value
+ * moved into the output register (held there before the output's element is written) gains
+ * where other moves have made room for it ("MULR_sat R0.w" beside "DIVSQR R0.xyz" once the scale
+ * left R0.w, in gbuffer_alpha), and a move there taken early keeps a better one from its place.
+ * So two runs from the same code, the second moving into the output registers in its second
+ * sweep; the cheaper kept, the first where they cost the same.
+ */
+static void ScalarLanesFp(FpState *best, int *bestCost)
+{
+	FpState from;
+	int cost = *bestCost;
+
+	FpLoadState(best);
+	FpSaveState(&from);
+	ScalarLanesRunFp(best, bestCost, 0);
+	if(!G.failed) {
+		FpState alt;
+
+		FpLoadState(&from);
+		FpSaveState(&alt);
+		ScalarLanesRunFp(&alt, &cost, 1);
+		if(!G.failed && cost < *bestCost) {
+			FpFreeState(best);
+			FpLoadState(&alt);
+			FpSaveState(best);
+			*bestCost = cost;
+		}
+		FpFreeState(&alt);
+	}
+	FpFreeState(&from);
+	FpLoadState(best);
 }
 
 /* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
