@@ -575,13 +575,13 @@ static void SchedInit(Sched *s)
 		GetPass(s, 0)->used[SCT] = 3;
 }
 
-/* Pass arrays schedules are done with, emptied, for the next ones: a compile starts thousands of
+/* Pass arrays schedules are done with, for the next ones (GetPass empties a pass as it gives it out): a compile starts thousands of
    schedules, and on the PPU each allocation takes a lock. */
 #define NSPARE 32
 static Pass *sparePass[NSPARE];
 static int spareCap[NSPARE], nSpare;
 
-/* Room in s for passes 0..p (the new ones empty). */
+/* Room in s for passes 0..p (what is past npass is not kept: GetPass empties it). */
 static void PassRoom(Sched *s, int p)
 {
 	int cap;
@@ -596,17 +596,15 @@ static void PassRoom(Sched *s, int p)
 	while(cap <= p)
 		cap *= 2;
 	s->pass = (Pass *) realloc(s->pass, cap * sizeof(Pass));
-	memset(s->pass + s->cap, 0, (cap - s->cap) * sizeof(Pass));
 	s->cap = cap;
 }
 
-/* s is done with: its passes go back, emptied (those from npass on are empty already). */
+/* s is done with: its passes go back. */
 static void SchedFree(Sched *s)
 {
 	if(!s->pass)
 		return;
 	if(nSpare < NSPARE) {
-		memset(s->pass, 0, s->npass * sizeof(Pass));
 		sparePass[nSpare] = s->pass;
 		spareCap[nSpare++] = s->cap;
 	} else
@@ -619,19 +617,21 @@ static Pass *GetPass(Sched *s, int p)
 {
 	if(p >= s->cap)
 		PassRoom(s, p);
-	if(p >= s->npass)
+	if(p >= s->npass) {
+		memset(s->pass + s->npass, 0, (p + 1 - s->npass) * sizeof(Pass));	/* (emptied as given out) */
 		s->npass = p + 1;
+	}
 	return &s->pass[p];
 }
 
 static unsigned long long SctReadOf(Sched *s, int p)
 {
-	return p >= 0 && p < s->cap ? s->pass[p].sctRead : 0;
+	return p >= 0 && p < s->npass ? s->pass[p].sctRead : 0;
 }
 
 static unsigned long long ScbFileOf(Sched *s, int p)
 {
-	return p >= 0 && p < s->cap ? s->pass[p].scbFile : 0;
+	return p >= 0 && p < s->npass ? s->pass[p].scbFile : 0;
 }
 
 /* The registers f reads from the register file in pass p: all but those whose every part it
@@ -639,7 +639,7 @@ static unsigned long long ScbFileOf(Sched *s, int p)
 static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 {
 	unsigned long long r = 0;
-	const KeySet *fwd = p < s->cap ? &s->pass[p].fwd : NULL;
+	const KeySet *fwd = p < s->npass ? &s->pass[p].fwd : NULL;
 	unsigned x;
 	int i, w;
 
@@ -968,8 +968,9 @@ static void RunFree(Run *r)
 	free(r->at);
 }
 
-/* to becomes a copy of from (its passes its own). Passes from npass on are empty (only GetPass
-   gives out passes), and so are the register parts from hi on: what neither has stays empty. */
+/* to becomes a copy of from (its passes its own). Passes from npass on are not kept (GetPass
+   empties one as it gives it out); the register parts from hi on are empty: what neither has
+   stays empty. */
 static void SchedCopy(Sched *to, const Sched *from)
 {
 	Pass *pass;
@@ -980,8 +981,6 @@ static void SchedCopy(Sched *to, const Sched *from)
 	pass = to->pass;
 	cap = to->cap;
 	memcpy(pass, from->pass, n * sizeof(Pass));
-	if(to->npass > n)
-		memset(pass + n, 0, (to->npass - n) * sizeof(Pass));
 	memcpy(to->ready, from->ready, from->hi * sizeof(int));
 	if(to->hi > from->hi)
 		memset(to->ready + from->hi, 0, (to->hi - from->hi) * sizeof(int));
