@@ -10,7 +10,7 @@ u32 pad_read()
 	u32 i,btn;
 	u32 pad_alive;
 	padInfo padinfo;
-	padData paddata;
+	static padData paddata;
 
 	sysUtilCheckCallback();
 

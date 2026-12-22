@@ -205,6 +205,8 @@ int main(int argc,const char *argv[])
 	u32 failures = 0;
 	int stopped = 0;
 
+	memset(&paddata, 0, sizeof(paddata));
+
 	log_file = fopen(LOG_PATH,"a");
 
 	logLine("rsxtimestamp started (log: %s)\n",log_file ? LOG_PATH : "stdout only");

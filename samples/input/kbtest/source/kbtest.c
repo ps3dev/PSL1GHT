@@ -309,6 +309,8 @@ int main(int argc, char *argv[]) {
 	padData paddata;
 	s32 status;
 
+	memset(&paddata, 0, sizeof(paddata));
+
 	while(receive_exit_request == 0)
 	{
 		/* Check the pads. */

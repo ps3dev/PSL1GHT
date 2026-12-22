@@ -268,6 +268,8 @@ s32 main(s32 argc, const char* argv[])
 	padInfo padinfo;
 	padData paddata;
 
+	memset(&paddata, 0, sizeof(paddata));
+
 	sysModuleLoad(SYSMODULE_CAMERA);
 	sysModuleLoad(SYSMODULE_JPGDEC);
 	

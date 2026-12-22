@@ -344,6 +344,8 @@ int main(int argc,const char *argv[])
 	padInfo padinfo;
 	padData paddata;
 
+	memset(&paddata, 0, sizeof(paddata));
+
 	printf("rsxtest_spu started...\n");
 
 	initialize();

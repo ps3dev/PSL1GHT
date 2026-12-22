@@ -612,6 +612,8 @@ int main(int argc,const char *argv[])
 	padData paddata;
 	void *host_addr = memalign(HOST_ADDR_ALIGNMENT,HOSTBUFFER_SIZE);
 
+	memset(&paddata, 0, sizeof(paddata));
+
 	printf("rsxtest_cgc started...\n");
 
 	init_screen(host_addr,HOSTBUFFER_SIZE);

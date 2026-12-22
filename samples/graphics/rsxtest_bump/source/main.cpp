@@ -844,6 +844,8 @@ int main(int argc,const char *argv[])
 	f32 time = 0.0f;
 	void *host_addr = memalign(HOST_ADDR_ALIGNMENT,HOSTBUFFER_SIZE);
 
+	memset(&paddata, 0, sizeof(paddata));
+
 	printf("rsxtest_bump started...\n");
 
 	init_screen(host_addr,HOSTBUFFER_SIZE);
