@@ -1147,6 +1147,10 @@ typedef struct BeamState {
 	int rank;				/* where the greedy choices put it among the states (lower first) */
 } BeamState;
 
+/* RsxFpPassOrder: 0 greedy; 1 greedy without the limit of two registers written in a pass (before
+   allocation every value has its own register); 2 the beam, without the limit too, ranking the
+   fewest passes first; 3 the beam ranking the fewest SCT and SCB halves left free in the passes
+   closed first. Each finds orders the others miss. */
 int RsxFpPassOrderMode;
 
 #define BEAM_WIDTH 16
@@ -1182,6 +1186,25 @@ static int BeamReady(Sched *s, const Info *f, int n, const int *preds, const cha
 	return c;
 }
 
+/* The SCT and SCB halves left free in the passes of s before pass upto (those passes are closed:
+   the order places nothing before the pass it reached). */
+static int BeamWaste(const Sched *s, int upto)
+{
+	int p, w = 0, u;
+
+	for(p = 0; p < upto; p++) {
+		if(p >= s->npass) {
+			w += 4;
+			continue;
+		}
+		u = s->pass[p].used[SCT];
+		w += 2 - (u & 1) - (u >> 1 & 1);
+		u = s->pass[p].used[SCB];
+		w += 2 - (u & 1) - (u >> 1 & 1);
+	}
+	return w;
+}
+
 /*
  * RsxFpPassOrder with a beam: at each step the width best partial orders (the fewest passes so
  * far, then the furthest pass reached, then the greedy order's preference) each go on with their
@@ -1190,9 +1213,10 @@ static int BeamReady(Sched *s, const Info *f, int n, const int *preds, const cha
  * free for its input copies).
  */
 static int BeamOrder(const Info *f, int n, const char *edge, const char *waited, const int *height, int width,
-					 int *perm)
+					 int waste, int *perm)
 {
-	int fan = 3, cap = width * fan, nb = 1, nn, i, j, k, t, c, step, *cand, *key, *sc1, *sc2, ok = 0, np;
+	int fan = 3, cap = width * fan, nb = 1, nn, i, j, k, t, c, step, *cand, *key, *sc2, ok = 0, np, cp;
+	long long *sc1;
 	BeamState *cur = (BeamState *) calloc(cap, sizeof(BeamState));
 	BeamState *nxt = (BeamState *) calloc(cap, sizeof(BeamState));
 	BeamState *swap;
@@ -1206,7 +1230,7 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 
 	cand = (int *) malloc((n + 1) * sizeof(int));
 	key = (int *) malloc((n + 1) * sizeof(int));
-	sc1 = (int *) malloc(cap * sizeof(int));
+	sc1 = (long long *) malloc(cap * sizeof(long long));
 	sc2 = (int *) malloc(cap * sizeof(int));
 	for(i = 0; i < cap; i++) {
 		cur[i].perm = (int *) malloc((n + 1) * sizeof(int));
@@ -1243,10 +1267,14 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 					for(i = 0; i < place[k].n; i++)
 						if(place[k].pass + place[k].dp[i] + 1 > np)
 							np = place[k].pass + place[k].dp[i] + 1;
-					sc1[nn] = np * 64 + place[k].pass;
+					cp = place[k].pass;
 					chPlace[nn] = place[k];
 				} else
-					sc1[nn] = np * 64 + b->s.curPass;
+					cp = b->s.curPass;
+				if(waste)
+					sc1[nn] = ((long long) BeamWaste(&b->s, cp) << 40) + ((long long) np << 20) + cp;
+				else
+					sc1[nn] = (long long) np * 64 + cp;
 				chParent[nn] = t;
 				chInsn[nn] = cand[k];
 				chFound[nn] = found[k];
@@ -1322,7 +1350,7 @@ typedef struct BeamMemo {
 	RsxFpInsn *code;
 	char *edge;
 	int *height, *perm;
-	int n, afterFlow, ok;
+	int n, afterFlow, mode, ok;
 } BeamMemo;
 
 static BeamMemo beamMemo[BEAM_MEMO];
@@ -1335,7 +1363,7 @@ static BeamMemo *BeamMemoFind(const RsxFpInsn *code, int n, const char *edge, co
 	for(i = 0; i < BEAM_MEMO; i++) {
 		BeamMemo *m = &beamMemo[i];
 
-		if(m->code && m->n == n && m->afterFlow == afterFlow &&
+		if(m->code && m->n == n && m->afterFlow == afterFlow && m->mode == RsxFpPassOrderMode &&
 		   !memcmp(m->code, code, n * sizeof(RsxFpInsn)) && !memcmp(m->height, height, n * sizeof(int)) &&
 		   !memcmp(m->edge, edge, (size_t) n * n))
 			return m;
@@ -1363,6 +1391,7 @@ static void BeamMemoAdd(const RsxFpInsn *code, int n, const char *edge, const in
 		memcpy(m->perm, perm, n * sizeof(int));
 	m->n = n;
 	m->afterFlow = afterFlow;
+	m->mode = RsxFpPassOrderMode;
 	m->ok = ok;
 }
 
@@ -1398,14 +1427,14 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 			}
 	}
 	beamLoose = RsxFpPassOrderMode != 0;
-	if(RsxFpPassOrderMode == 2) {
+	if(RsxFpPassOrderMode >= 2) {
 		BeamMemo *m = BeamMemoFind(code, n, edge, height);
 		int ok;
 
 		if(m)
 			ok = m->ok;
 		else {
-			ok = BeamOrder(f, n, edge, waited, height, BEAM_WIDTH, perm);
+			ok = BeamOrder(f, n, edge, waited, height, BEAM_WIDTH, RsxFpPassOrderMode == 3, perm);
 			BeamMemoAdd(code, n, edge, height, perm, ok);
 		}
 		if(m && ok)
