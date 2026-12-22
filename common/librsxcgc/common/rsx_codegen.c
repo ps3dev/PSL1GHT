@@ -15572,6 +15572,100 @@ next:
 	return moved;
 }
 
+/* A set instruction's result is 0 or 1 at any precision: the condition it sets is the one its
+   value gives. */
+static int FpSetOp(int op)
+{
+	return op == RSX_FP_SLT || op == RSX_FP_SGE || op == RSX_FP_SLE || op == RSX_FP_SGT || op == RSX_FP_SNE ||
+		   op == RSX_FP_SEQ || op == RSX_FP_SFL || op == RSX_FP_STR;
+}
+
+/*
+ * Fragment programs: a condition loaded again where it still is. An if whose condition an inner
+ * one's test overwrote in the condition register has its value tested again by "MOVC RC.x, R2.y"
+ * (code generation keeps the condition in a register for that). Where the instruction that wrote
+ * R2.y set the condition register's y from that value, and nothing has set that element since,
+ * the tests after the load test y, up to where they end, and the load goes: it took a pass and
+ * held the tests after it back (the reference compiler keeps the two conditions in two
+ * elements). The value itself may then go too (DropDeadResultsFp, after).
+ */
+static int ReuseSavedCCFp(void)
+{
+	int n = G.nfucode, m, t, u, c, sc, r, last, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, lo);
+	for(m = 0; m < n; m++) {
+		const RsxFpInsn *mv = &G.fucode[m];
+		const RsxFpSrc *ms = &mv->src[0];
+		const RsxFpInsn *w;
+		int ok = 1;
+
+		if(mv->flow || mv->op != RSX_FP_MOV || mv->nsrc != 1 || !mv->ccUpdate || mv->dst != RSX_FP_NO_DST ||
+		   mv->cond != RSX_FP_COND_TR || mv->sat || mv->scale || mv->bx2 || !mv->mask || (mv->mask & (mv->mask - 1)) ||
+		   G.fline[m] < 0 || ms->type != RSX_FP_SRC_TEMP || ms->half || ms->neg || ms->abs ||
+		   (r = ms->index) >= FP_LIVE_REGS)
+			continue;
+		for(c = 0; !((mv->mask >> c) & 1); c++)
+			;
+		sc = ms->swz[c];
+		/* the write of the value, in the straight run, which set the condition's element sc from it */
+		for(t = m - 1; t >= 0 && !G.fucode[t].flow && !FpJoins(t + 1) && !(FpWriteMask(t, r) & (1 << sc)); t--)
+			if(FpSetCC(t) & (1 << sc))
+				break;
+		if(t < 0 || G.fucode[t].flow || FpJoins(t + 1))
+			continue;
+		w = &G.fucode[t];
+		if(!w->ccUpdate || w->cond != RSX_FP_COND_TR || w->dstHalf || w->dst != r || !((w->mask >> sc) & 1) ||
+		   !(FpSetOp(w->op) || (w->prec == 0 && mv->prec == 0 && !w->sat)))
+			continue;
+		/* the tests of element c after the load, each testing it alone, up to where it ends; the
+		   element sc unchanged until the last of them */
+		last = -1;
+		for(u = m + 1; u < n && ok; u++) {
+			int tm;
+
+			if(FpJoins(u) || G.fucode[u].flow) {
+				ok = !FP_LIVE_BIT(lv + (size_t) u * FP_LIVE_WORDS, FP_LIVE_CC + c);
+				break;
+			}
+			tm = FpTestedCC(u);
+			if(tm & (1 << c)) {
+				if(tm != 1 << c || G.fline[u] < 0 || !FpSetLineCond(u, G.fucode[u].cond, sc, 1))
+					ok = 0;
+				last = u;
+			}
+			if((FpSetCC(u) & (1 << c)) || !FP_LIVE_BIT(lo + (size_t) u * FP_LIVE_WORDS, FP_LIVE_CC + c))
+				break;
+			if(FpSetCC(u) & (1 << sc))
+				ok = 0;		/* (a test of c after it: sc would no longer hold the condition) */
+		}
+		if(u == n)
+			ok = ok && !FP_LIVE_BIT(lo + (size_t) (n - 1) * FP_LIVE_WORDS, FP_LIVE_CC + c);
+		for(u = t + 1; u < m && ok; u++)
+			if(FpSetCC(u) & (1 << sc))
+				ok = 0;
+		if(!ok || last < 0)
+			continue;
+		for(u = m + 1; u <= last; u++)
+			if(FpTestedCC(u) == 1 << c) {
+				for(t = 0; t < 4; t++)
+					G.fucode[u].ccSwz[t] = (unsigned char) sc;
+				FpSetLineCond(u, G.fucode[u].cond, sc, 0);
+			}
+		gone[m] = 1;
+		any = 1;
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(gone);
+	return any;
+}
+
 /* Fragment programs: removes the instructions gone marks, with their listing lines. */
 static void RemoveFpInsns(const char *gone)
 {
@@ -15970,7 +16064,8 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 	FpFreeState(&pre);
 }
 
-static void AllocateAndScheduleFp(void)
+/* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
+static int AllocateAndScheduleFp(void)
 {
 	FpState start, best;
 	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 5, ntried = 0, t, round;
@@ -16066,6 +16161,7 @@ static void AllocateAndScheduleFp(void)
 	FpFreeState(&start);
 	for(t = 0; t < ntried; t++)
 		free(tried[t]);
+	return bestCost;
 }
 
 /*
@@ -16149,6 +16245,21 @@ static int CheckTex9(SourceLoc *loc)
 	return !(G.tex9 && (psize || clip));
 }
 
+/* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
+   of the code (AllocateAndScheduleFp), or -1. */
+static int FpPipelineFp(void)
+{
+	UncondThenFp();
+	ForwardMovesFp(0);
+	MergeLookupsFp();
+	DropDeadResultsFp();
+	LookupsIntoHalvesFp();
+	HalfReadLookupsFp();
+	CombineScalarsFp();
+	WriteOutputsDirectFp();
+	return AllocateAndScheduleFp();
+}
+
 static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg, int fp)
 {
 	FILE *out = Cg->options.outfd;
@@ -16213,15 +16324,26 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	if(!G.failed && fp) {
 		FoldZeroComparesFp();
 		CompareOperandsFp();
-		UncondThenFp();
-		ForwardMovesFp(0);
-		MergeLookupsFp();
-		DropDeadResultsFp();
-		LookupsIntoHalvesFp();
-		HalfReadLookupsFp();
-		CombineScalarsFp();
-		WriteOutputsDirectFp();
-		AllocateAndScheduleFp();
+		FpState pre, with;
+		int reused, cost, costWith;
+
+		/* with the conditions loaded again where they still are and without: the reloads
+		   that go let the tests after them run sooner, but the condition register then holds
+		   the condition longer, which may keep the scheduler from an order it finds otherwise
+		   (the FXAA shaders: their conditional writes then wait for the end). The cheaper by
+		   the pass model. */
+		FpSaveState(&pre);
+		reused = ReuseSavedCCFp();
+		costWith = FpPipelineFp();
+		if(reused && costWith >= 0 && !G.failed) {
+			FpSaveState(&with);
+			FpLoadState(&pre);
+			cost = FpPipelineFp();
+			if(G.failed || cost < 0 || costWith < cost)
+				FpLoadState(&with);
+			FpFreeState(&with);
+		}
+		FpFreeState(&pre);
 		FenceOutputFp();
 	}
 	if(!G.failed && !fp)
