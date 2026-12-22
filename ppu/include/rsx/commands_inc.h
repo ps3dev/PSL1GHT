@@ -25,7 +25,7 @@ void RSX_FUNC(SetCullFaceEnable)(gcmContextData *context,u32 enable);
 
 /*! \brief Control front-facing polygon rendering.
 \param context Pointer to the context object.
-\param enable Drawing mode. Possible values are:
+\param mode Drawing mode. Possible values are:
  - \ref GCM_POLYGON_MODE_POINT
  - \ref GCM_POLYGON_MODE_LINE
  - \ref GCM_POLYGON_MODE_FILL
@@ -34,7 +34,7 @@ void RSX_FUNC(SetFrontPolygonMode)(gcmContextData *context,u32 mode);
 
 /*! \brief Control back-facing polygon rendering.
 \param context Pointer to the context object.
-\param enable Drawing mode. Possible values are:
+\param mode Drawing mode. Possible values are:
  - \ref GCM_POLYGON_MODE_POINT
  - \ref GCM_POLYGON_MODE_LINE
  - \ref GCM_POLYGON_MODE_FILL
@@ -131,7 +131,7 @@ void RSX_FUNC(SetDepthFormat)(gcmContextData *context,u32 format);
 This function clears the chosen selection of color components, depth and stencil
 values for all pixels in the destination surface. The clear color can be chosen
 using \ref rsxSetClearColor, and the clear value for the depth buffer is set
-using \ref rsxSetClearDepthValue.
+using \ref rsxSetClearDepthStencil.
 
 \param context Pointer to the context object.
 \param clear_mask A selection of components to be cleared. Must be an OR
@@ -229,7 +229,7 @@ void RSX_FUNC(SetReferenceCommand)(gcmContextData *context,u32 ref_value);
 /*! \brief Enqueues a Wait for label command.
 \param context Pointer to the context object.
 \param index Label index
-\param valuie Label value
+\param value Label value
 */
 void RSX_FUNC(SetWaitLabel)(gcmContextData *context,u8 index,u32 value);
 
@@ -585,15 +585,15 @@ range [0,1].
 <table>
 <tr><th>Mode                          </th><th>R<sub>r</sub>                                        </th><th>G<sub>r</sub>                                        </th><th>B<sub>r</sub>                                        </th><th>A<sub>r</sub>                                        </th></tr>
 <tr><td>\ref GCM_FUNC_ADD             </td><td>R<sub>s</sub>s<sub>R</sub>+R<sub>d</sub>d<sub>R</sub></td><td>G<sub>s</sub>s<sub>G</sub>+G<sub>d</sub>d<sub>G</sub></td><td>B<sub>s</sub>s<sub>B</sub>+B<sub>d</sub>d<sub>B</sub></td><td>A<sub>s</sub>s<sub>A</sub>+A<sub>d</sub>d<sub>A</sub></td></tr>
-<tr><td>\ref GCM_MIN                  </td><td>min(R<sub>s</sub>,R<sub>d</sub>)                     </td><td>min(G<sub>s</sub>,G<sub>d</sub>)                     </td><td>min(B<sub>s</sub>,B<sub>d</sub>)                     </td><td>min(A<sub>s</sub>,A<sub>d</sub>)                     </td></tr>
-<tr><td>\ref GCM_MAX                  </td><td>max(R<sub>s</sub>,R<sub>d</sub>)                     </td><td>max(G<sub>s</sub>,G<sub>d</sub>)                     </td><td>max(B<sub>s</sub>,B<sub>d</sub>)                     </td><td>max(A<sub>s</sub>,A<sub>d</sub>)                     </td></tr>
+<tr><td>\ref GCM_FUNC_MIN                  </td><td>min(R<sub>s</sub>,R<sub>d</sub>)                     </td><td>min(G<sub>s</sub>,G<sub>d</sub>)                     </td><td>min(B<sub>s</sub>,B<sub>d</sub>)                     </td><td>min(A<sub>s</sub>,A<sub>d</sub>)                     </td></tr>
+<tr><td>\ref GCM_FUNC_MAX                  </td><td>max(R<sub>s</sub>,R<sub>d</sub>)                     </td><td>max(G<sub>s</sub>,G<sub>d</sub>)                     </td><td>max(B<sub>s</sub>,B<sub>d</sub>)                     </td><td>max(A<sub>s</sub>,A<sub>d</sub>)                     </td></tr>
 <tr><td>\ref GCM_FUNC_SUBTRACT        </td><td>R<sub>s</sub>s<sub>R</sub>-R<sub>d</sub>d<sub>R</sub></td><td>G<sub>s</sub>s<sub>G</sub>-G<sub>d</sub>d<sub>G</sub></td><td>B<sub>s</sub>s<sub>B</sub>-B<sub>d</sub>d<sub>B</sub></td><td>A<sub>s</sub>s<sub>A</sub>-A<sub>d</sub>d<sub>A</sub></td></tr>
 <tr><td>\ref GCM_FUNC_REVERSE_SUBTRACT</td><td>R<sub>d</sub>d<sub>R</sub>-R<sub>s</sub>s<sub>R</sub></td><td>G<sub>d</sub>d<sub>G</sub>-G<sub>s</sub>s<sub>G</sub></td><td>B<sub>d</sub>d<sub>B</sub>-B<sub>s</sub>s<sub>B</sub></td><td>A<sub>d</sub>d<sub>A</sub>-A<sub>s</sub>s<sub>A</sub></td></tr>
 </table>
 
 The results of these equations are clamped to the range [0,1].
 
-The \ref GCM_MIN and \ref GCM_MAX equations are useful for applications that
+The \ref GCM_FUNC_MIN and \ref GCM_FUNC_MAX equations are useful for applications that
 analyze image data (image thresholding against a constant color, for example).
 The \ref GCM_FUNC_ADD equation is useful for antialiasing and transparency,
 among other things.
@@ -603,7 +603,7 @@ to \ref GCM_FUNC_ADD.
 
 \par Notes
 
-The \ref GCM_MIN, and \ref GCM_MAX equations do not use the source or
+The \ref GCM_FUNC_MIN, and \ref GCM_FUNC_MAX equations do not use the source or
 destination factors, only the source and destination colors.
 
 \param context Pointer to the context object

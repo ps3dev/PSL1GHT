@@ -91,13 +91,13 @@ typedef enum
 
 typedef enum
 {
-	PNGDEC_LINE_MODE = 1					/*! \brief LINE mode.<br>Decode the number of lines specified with <i>output_counts</i> at one time. */
+	PNGDEC_LINE_MODE = 1					/*!< \brief LINE mode.<br>Decode the number of lines specified with <i>output_counts</i> at one time. */
 } pngBufferMode;
 
 typedef enum
 {
-	PNGDEC_RECEIVE_EVENT = 0,				/*! \brief Decoder uses \ref spursQueuePopBegin to wait for termination of Disp callback function.<br>Transistion to WAITING state and may be affected by the behavior of other SPU threads. */
-	PNGDEC_TRYRECEIVE_EVENT = 1				/*! \brief Decoder uses \ref spursQueueTryPopBegin to wait for termination of Disp callback function.<br>Since there is no state transistion, it is not affected by the behavior of other SPU threads. */
+	PNGDEC_RECEIVE_EVENT = 0,				/*!< \brief Decoder waits for the Disp callback to finish with a blocking SPURS queue pop (cellSpursQueuePopBegin in Sony's SDK).<br>Transition to WAITING state and may be affected by the behavior of other SPU threads. */
+	PNGDEC_TRYRECEIVE_EVENT = 1				/*!< \brief Decoder waits for the Disp callback to finish with a non-blocking SPURS queue pop (cellSpursQueueTryPopBegin in Sony's SDK).<br>Since there is no state transition, it is not affected by the behavior of other SPU threads. */
 } pngSpuMode;
 
 typedef struct _pngdec_thread_in_param

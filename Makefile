@@ -20,7 +20,9 @@ samples:
 	@$(MAKE) -C samples --no-print-directory
 
 doc:
+	@rm -rf docs
 	@doxygen doxygen.conf
+	@touch docs/.nojekyll
 
 install-ctrl:
 	@[ -d $(PSL1GHT) ] || mkdir -p $(PSL1GHT)
@@ -43,6 +45,5 @@ clean:
 	@$(MAKE) -C spu clean --no-print-directory
 	@$(MAKE) -C common clean --no-print-directory
 	@$(MAKE) -C tools clean --no-print-directory
-	@rm -rf doc
 
-.PHONY: all clean install
+.PHONY: all clean install doc

@@ -1,0 +1,93 @@
+name: Docs
+
+# Builds the Doxygen API reference. Pull requests only check that it builds
+# without warnings; master is also published to
+# https://ps3dev.github.io/PSL1GHT/, which needs the repository setting
+# Settings > Pages > Source to be "GitHub Actions".
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # To update: change both. The checksum is the asset's sha256 on the release page.
+  DOXYGEN_VERSION: 1.18.0
+  DOXYGEN_SHA256: 14fa81bdc34171edb5f1f02b1d60e74802f0439b77fa44e592565d517d72df90
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Install Doxygen
+      run: |
+        set -euo pipefail
+        file="doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 3 -o "$file" \
+          "https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/$file"
+        echo "$DOXYGEN_SHA256  $file" | sha256sum -c -
+        mkdir doxygen
+        tar xzf "$file" -C doxygen --strip-components=1
+        doxygen/bin/doxygen --version
+        echo "$RUNNER_TEMP/doxygen/bin" >> "$GITHUB_PATH"
+
+      # Same settings as `make doc`, but into _site and failing on any warning
+      # (after reporting all of them).
+    - name: Build docs
+      run: |
+        set -euo pipefail
+        {
+          cat doxygen.conf
+          echo
+          echo "OUTPUT_DIRECTORY = ."
+          echo "HTML_OUTPUT      = _site"
+          echo "WARN_AS_ERROR    = FAIL_ON_WARNINGS"
+        } | doxygen -
+        test -f _site/index.html
+
+    - name: Upload docs preview
+      if: github.event_name == 'pull_request'
+      uses: actions/upload-artifact@v7
+      with:
+        name: psl1ght-docs
+        path: _site/
+        retention-days: 7
+        if-no-files-found: error
+
+    - name: Upload Pages artifact
+      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+      uses: actions/upload-pages-artifact@v5
+      with:
+        path: _site/
+
+  deploy:
+    # Never for pull requests, other branches or forks
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/master' &&
+      github.repository == 'ps3dev/PSL1GHT'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+
+    - name: Publish to GitHub Pages
+      id: deployment
+      uses: actions/deploy-pages@v5

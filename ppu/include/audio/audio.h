@@ -98,7 +98,7 @@ typedef struct _audio_port_param
 	*/
 	u64 attrib;
 
-	/*! \Brief Initial volume.
+	/*! \brief Initial volume.
 
 	Valid only if \ref attrib was set to \ref AUDIO_PORT_INITLEVEL.
 

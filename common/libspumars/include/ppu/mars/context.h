@@ -33,13 +33,14 @@ extern "C" {
  * - If 0 is specified, MARS will use the maximum number of MPUs available in
  * the system.
  *
- * \e shared
- * - Specify 1 to share the context with other libraries linked into the
- * application that also utilize MARS.
- * - Specify 0 to create an independent MARS context that is not shared with
- * other libraries linked into the application that also utilize MARS.
- * - Sharing a single MARS context within an application with other libraries
- * will maximize the MARS benefits of MPU utilization.
+ * \e spu_prio
+ * - Priority of the SPU thread group that runs the MARS kernels.
+ *
+ * \e ppu_prio
+ * - Priority of the PPU thread that services MARS host callbacks.
+ *
+ * Each call creates a new, independent context: this port has no shared
+ * context, so libraries that should share MPUs must share the pointer.
  *
  * \note If there are multiple MARS contexts created in the system, then
  * each MARS context will suffer the large over head of MPU context switches.
@@ -47,7 +48,7 @@ extern "C" {
  * \param[out] mars			- address of pointer to MARS context
  * \param[in] num_mpus		- number of mpus requested by MARS context
  * \param[in] spu_prio		- priority of SPU thread group
- * \param[in] ppuPriority	- priority of MARS handler PPU thread
+ * \param[in] ppu_prio		- priority of MARS handler PPU thread
  * \return
  *	MARS_SUCCESS		- successfully created MARS context
  * \n	MARS_ERROR_NULL		- null pointer specified

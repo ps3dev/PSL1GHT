@@ -50,7 +50,7 @@ For each frame to be drawn, the steps are the following:
 
  - Write the pixel data to the buffer which is not being displayed. For
     instance, if buffer 0 is being displayed, write to buffer 1.
- - Push a flip command using \ref, gcmSetFlip specifying the buffer to be
+ - Push a flip command using \ref gcmSetFlip, specifying the buffer to be
     displayed (the one you just updated).
  - Flush the RSX buffer (\ref rsxFlushBuffer).
  - Force the RSX to wait for next flip (\ref gcmSetWaitFlip).

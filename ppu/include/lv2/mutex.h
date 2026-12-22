@@ -74,7 +74,7 @@ s32 sysLwMutexDestroy(sys_lwmutex_t *mutex);
 
 /*! \brief Lock a lightweight mutex.
 \param mutex Pointer to the lightweight mutex structure.
-\param timeout_usec Timeout value in microseconds, or 0 if no timeout is used.
+\param timeout Timeout value in microseconds, or 0 if no timeout is used.
 \return zero if the lightweight mutex was successfully locked,
 nonzero in case of error or if a timeout occured.
 */

@@ -300,14 +300,12 @@ __cmpxchg(volatile void *ptr, u64 oldv, u64 newv,
 #define sysAtomicCompareAndSwap(v, o, n) (cmpxchg(&((v)->counter), (o), (n)))
 #define sysAtomicSwap(v, newv) (xchg(&((v)->counter), newv))
 
-/**
- * atomic_add_unless - add unless the number is a given value
- * @v: pointer of type atomic_t
- * @a: the amount to add to v...
- * @u: ...unless v is equal to u.
- *
- * Atomically adds @a to @v, so long as it was not @u.
- * Returns non-zero if @v was not @u, and zero otherwise.
+/*! \brief Add to an atomic variable unless it holds a given value.
+ * Atomically adds \p a to \p v, so long as it was not \p u.
+ * \param v Pointer to the atomic_t variable.
+ * \param a The amount to add to \p v.
+ * \param u The value of \p v for which nothing is added.
+ * \return Non-zero if \p v was not \p u, and zero otherwise.
  */
 static inline u32 sysAtomicAddUnless(atomic_t *v, u32 a, u32 u)
 {
@@ -532,14 +530,12 @@ static inline u64 sysAtomic64DecIfPositive(atomic64_t *v)
 #define sysAtomic64CompareAndSwap(v, o, n) (cmpxchg(&((v)->counter), (o), (n)))
 #define sysAtomic64Swap(v, newv) (xchg(&((v)->counter), newv))
 
-/**
- * atomic64_add_unless - add unless the number is a given value
- * @v: pointer of type atomic64_t
- * @a: the amount to add to v...
- * @u: ...unless v is equal to u.
- *
- * Atomically adds @a to @v, so u64 as it was not @u.
- * Returns non-zero if @v was not @u, and zero otherwise.
+/*! \brief Add to an atomic variable unless it holds a given value.
+ * Atomically adds \p a to \p v, so long as it was not \p u.
+ * \param v Pointer to the atomic64_t variable.
+ * \param a The amount to add to \p v.
+ * \param u The value of \p v for which nothing is added.
+ * \return Non-zero if \p v was not \p u, and zero otherwise.
  */
 static inline u32 sysAtomic64AddUnless(atomic64_t *v, u64 a, u64 u)
 {
