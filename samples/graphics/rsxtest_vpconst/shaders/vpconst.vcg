@@ -1,0 +1,18 @@
+// One colour out of cols[8], picked by one-hot weights: w0 for elements 0-3, w1 for 4-7.
+// cols is filled with a single rsxSetVertexProgramConstants call.
+void main
+(
+	float4 position : POSITION,
+	float4 w0 : TEXCOORD0,
+	float4 w1 : TEXCOORD1,
+
+	uniform float4 cols[8],
+
+	out float4 oPosition : POSITION,
+	out float4 oColor : COLOR
+)
+{
+	oPosition = position;
+	oColor = w0.x*cols[0] + w0.y*cols[1] + w0.z*cols[2] + w0.w*cols[3] +
+			 w1.x*cols[4] + w1.y*cols[5] + w1.z*cols[6] + w1.w*cols[7];
+}
