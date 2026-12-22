@@ -187,6 +187,7 @@ int main(int argc,const char *argv[])
 
 	init_screen(host_addr,HOST_SIZE);
 	ioPadInit(7);
+	memset(&paddata, 0, sizeof(paddata));
 	atexit(program_exit_callback);
 	sysUtilRegisterCallback(0,sysutil_exit_callback,NULL);
 
