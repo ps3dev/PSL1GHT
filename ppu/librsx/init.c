@@ -34,7 +34,7 @@ void rsxSetupContextData(gcmContextData *context,const u32 *addr,u32 size,gcmCon
 
 	context->begin = (u32*)addr;
 	context->current = (u32*)addr;
-	context->end = (u32*)(addr + alignedSize - 4);
+	context->end = (u32*)((u64)addr + alignedSize - 4);
 	context->callback = (gcmContextCallback)__get_opd32(cb);
 }
 
@@ -61,7 +61,7 @@ void rsxSetDefaultCommandBuffer(gcmContextData **context)
 
 void rsxSetUserCallback(gcmContextCallback cb)
 {
-	sUserContext.callback = cb;
+	sUserContext.callback = (gcmContextCallback)__get_opd32(cb);
 }
 
 u32* rsxGetCurrentBuffer()

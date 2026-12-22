@@ -105,11 +105,47 @@ dynamic memory allocation using \ref rsxMalloc, \ref rsxMemalign and
 */
 s32 rsxInit(gcmContextData **context,u32 cmdSize,u32 ioSize,const void *ioAddress);
 
+/*! \brief Set up a context for a command buffer of your own.
+
+The callback is called as cb(context, count) when a command of count words does not fit before
+the end of the buffer. It must make room for at least count words and return 0, or return
+nonzero to have the command dropped.
+
+The last word of the buffer is kept free, so the callback can always write one more word. To
+start over at the beginning of the buffer, write the jump there with rsxSetJumpCommandUnsafe()
+(rsxSetJumpCommand() checks for room itself and, with the buffer full, calls the callback
+again), set context->current to context->begin, and make sure the new commands do not overwrite
+ones the RSX has not read yet, for example by waiting until its get pointer
+(gcmGetControlRegister()) has passed the jump.
+\param context Pointer to the context to set up
+\param addr Start of the command buffer
+\param size Size of the command buffer, in bytes
+\param cb The callback, as a plain function pointer (it is converted for the RSX library here),
+or NULL if the buffer never fills up.
+*/
 void rsxSetupContextData(gcmContextData *context,const u32 *addr,u32 size,gcmContextCallback cb);
+
+/*! \brief Make a buffer of your own the current command buffer.
+
+Commands go into it from its start; set a function for when it fills up with
+\ref rsxSetUserCallback. \ref rsxSetDefaultCommandBuffer returns to the default one.
+\param context Pointer to receive the address of the buffer's context
+\param addr Start of the command buffer
+\param size Size of the command buffer, in bytes
+*/
 void rsxSetCurrentBuffer(gcmContextData **context,const u32 *addr,u32 size);
+
+/*! \brief Make the default command buffer, the one \ref rsxInit set up, current again.
+\param context Pointer to receive the address of its context
+*/
 void rsxSetDefaultCommandBuffer(gcmContextData **context);
+
+/*! \brief Set the function called when the buffer set by \ref rsxSetCurrentBuffer fills up.
+\param cb Function called as cb(context, count) when a command of count words does not fit before
+the end of the buffer; see \ref rsxSetupContextData for what it must do. Pass the plain function
+pointer: it is converted here, so a pointer already converted with __get_opd32() no longer works.
+*/
 void rsxSetUserCallback(gcmContextCallback cb);
-void rsxSetupContextData(gcmContextData *context,const u32 *addr,u32 size,gcmContextCallback cb);
 
 u32* rsxGetCurrentBuffer();
 

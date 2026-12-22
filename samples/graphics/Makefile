@@ -1,4 +1,4 @@
-TARGETS := blitting cairo rsxtest rsxtest_cgc rsxtest_dl rsxtest_flip rsxtest_spu rsxtest_tile rsxtimestamp rsxtest_bump rsxtest_vpconst videoTest
+TARGETS := blitting cairo rsxtest rsxtest_cgc rsxtest_dl rsxtest_flip rsxtest_spu rsxtest_tile rsxtimestamp rsxtest_bump rsxtest_vpconst rsxtest_userbuf videoTest
 
 .PHONY: all clean $(TARGETS)
 
