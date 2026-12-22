@@ -16223,6 +16223,85 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 	FpFreeState(&pre);
 }
 
+/*
+ * Fragment programs: a value of one element moved to the other half of the ALUs (x, y or z to w,
+ * w to x, y or z), in a free element of a register below the seventh, where the pass model finds
+ * the code then cheaper. x, y and z go to SCT0 and SCB0, w to SCT1 and SCB1: a scalar beside a
+ * vector operation of xyz shares its pass on the other half (as the reference compiler keeps a
+ * scalar in w: "MULR_sat R0.w" beside "DIVSQR R0.xyz"). On the cheapest schedule found (*best):
+ * each value once, in the first free element of the other half; the moved code scheduled again
+ * where, in the order it has, it is no dearer; an improvement kept for the next value.
+ */
+static void ScalarLanesFp(FpState *best, int *bestCost)
+{
+	int i, n, c, e, rr, nuse, last, cost;
+	unsigned long long *lv, *lo;
+	int *use, *useK;
+
+	FpLoadState(best);
+	n = G.nfucode;
+	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int));
+	useK = use + (n + 1) * 2;
+	for(i = 0; i < n && !G.failed; i++) {
+		int one = 0;
+
+		FpLoadState(best);
+		if(G.nfucode != n)
+			break;
+		FpLiveness(lv, lo);
+		{
+			RsxFpInsn *d = &G.fucode[i];
+			int r;
+
+			if(!FpMovableDef(d) || G.fline[i] < 0 || d->dst >= FP_LIVE_REGS || ((G.reserved >> d->dst) & 1))
+				continue;
+			r = d->dst;
+			for(c = 0; !((d->mask >> c) & 1); c++)
+				;
+			nuse = FpScalarReaders(i, r, c, lv, lo, use, useK, &last);
+			if(nuse < 0)
+				continue;
+			/* (or a new register, up to six: more slow its lookups) */
+			for(rr = 0; rr <= G.maxTemp && rr < 6 && rr < FP_LIVE_REGS && !one; rr++) {
+				if((G.reserved >> rr) & 1)
+					continue;
+				for(e = 0; e < 4 && !one; e++) {
+					if((e == 3) == (c == 3) || !FpMovesElement(&G.fucode[i], c, e) ||
+					   !FpElementFree(i, last, rr, e, lv, lo))
+						continue;
+					FpLoadState(best);
+					FpLiveness(lv, lo);
+					nuse = FpScalarReaders(i, r, c, lv, lo, use, useK, &last);
+					FpMoveScalar(G.fucode, i, c, rr, e, use, useK, nuse, 1);
+					one = 1;		/* the first free element only (each try schedules the program) */
+					if(FpCodeCost() > *bestCost) {
+						FpLoadState(best);
+						FpLiveness(lv, lo);
+						continue;		/* worse in the order it has: not scheduled again */
+					}
+					FpNoColorH0 = 1;
+					SchedulePassesFp();
+					FpNoColorH0 = 0;
+					cost = FpCodeCost();
+					if(cost < *bestCost) {
+						FpFreeState(best);
+						FpSaveState(best);
+						*bestCost = cost;
+					}
+					FpLoadState(best);
+					FpLiveness(lv, lo);
+				}
+			}
+		}
+	}
+	FpLoadState(best);
+	free(lv);
+	free(lo);
+	free(use);
+}
+
 /* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
 static int AllocateAndScheduleFp(void)
 {
@@ -16313,6 +16392,8 @@ static int AllocateAndScheduleFp(void)
 	}
 	FpOutputsWhole = 0;
 	FpHalfReads = 0;
+	if(bestCost >= 0 && !G.failed)
+		ScalarLanesFp(&best, &bestCost);
 	if(bestCost >= 0 && !G.failed)
 		FpLoadState(&best);
 	if(bestCost >= 0)
