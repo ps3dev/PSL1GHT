@@ -27,6 +27,7 @@ int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long
    highest height on a tie. perm[k]: the k-th. Returns 0 (perm unset) for code it cannot model:
    flow, or registers beyond the model's. */
 int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *height, int *perm);
+extern int RsxFpPassOrderMode;
 
 /* The positions of source k's swizzle an instruction with op and write mask mask reads (a bit
    mask; all four where it is not sure). */

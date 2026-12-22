@@ -11373,7 +11373,7 @@ static int FpHalfReads;				/* ReallocateTemps: H for values only H precision rea
 static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
 static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
 static int FpOrderRegs;				/* and the registers its colouring takes; */
-static int FpOrderCandRegs[6];		/* those of each order (-1: not coloured, or as an earlier one) */
+static int FpOrderCandRegs[8];		/* those of each order (-1: not coloured, or as an earlier one) */
 
 static void ReallocateTemps(void)
 {
@@ -11848,9 +11848,9 @@ static void ReallocateTemps(void)
 		memcpy(oSrc, srcWeb, n * 3 * sizeof(int));
 		memcpy(oKill, killAt, n * sizeof(int));
 		FpOrderKept = -1;
-		for(cand = 0; cand < 6; cand++)
+		for(cand = 0; cand < 8; cand++)
 			FpOrderCandRegs[cand] = -1;
-		for(cand = 0; cand < 6; cand++) {
+		for(cand = 0; cand < 8; cand++) {
 			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3, 5: the passes'
 			   order (FP_SCHED_PASS) */
 			if(FpOrderOnly >= 0 && cand != FpOrderOnly)
@@ -11861,9 +11861,11 @@ static void ReallocateTemps(void)
 			memcpy(srcWeb, oSrc, n * 3 * sizeof(int));
 			memcpy(killAt, oKill, n * sizeof(int));
 			if(cand != 1) {
-				FpSchedRule = cand == 5 ? FP_SCHED_PASS : cand ? cand - 1 : 0;
+				FpSchedRule = cand >= 5 ? FP_SCHED_PASS : cand ? cand - 1 : 0;
+				RsxFpPassOrderMode = cand - 5 > 0 ? cand - 5 : 0;
 				ScheduleFp(w, nw, dstWeb, srcWeb, killAt);
 				FpSchedRule = 0;
+				RsxFpPassOrderMode = 0;
 				if(cand >= 2 && FpOrderOnly < 0 && !memcmp(G.fucode, bCode, n * sizeof(RsxFpInsn)))
 					continue;		/* the same order as the best so far */
 			}
@@ -16068,9 +16070,9 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 static int AllocateAndScheduleFp(void)
 {
 	FpState start, best;
-	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 5, ntried = 0, t, round;
-	RsxFpInsn *tried[21];
-	int ntriedCode[21], candRegs[6];
+	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 7, ntried = 0, t, round;
+	RsxFpInsn *tried[27];
+	int ntriedCode[27], candRegs[8];
 
 	FpSaveState(&start);
 	/* rounds: as it is; output registers whole; values only H precision reads in H */
@@ -16078,7 +16080,7 @@ static int AllocateAndScheduleFp(void)
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round == 2;
 	if(round)
-		last = 5;
+		last = 7;
 	for(order = -1; order <= last && !G.failed; order++) {
 		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
 						  (candRegs[order] > 8 && candRegs[order] > minRegs)))

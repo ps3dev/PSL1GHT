@@ -562,6 +562,7 @@ typedef struct Place {
 static int afterFlow;
 
 static Pass *GetPass(Sched *s, int p);
+static int beamLoose;
 
 static void SchedInit(Sched *s)
 {
@@ -699,7 +700,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 				ok = alt->fwd ? s->ready[k] == p * 4 + 1 : s->ready[k] <= p * 4 + rs;
 			}
 			if(ok && f->dreg >= 0 && f->dreg < 64)		/* (the hardware's passes write two registers at most) */
-				ok = BitCount(GetPass(s, p)->written | 1ull << f->dreg) <= 2;
+				ok = beamLoose || BitCount(GetPass(s, p)->written | 1ull << f->dreg) <= 2;
 			if(ok && sctReads)
 				ok = BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | f->regs) <= 2;
 			else if(ok && alt->out == SCB && SctReadOf(s, p + 1))
@@ -1138,6 +1139,149 @@ int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b)
 	return passes;
 }
 
+/* RsxFpPassOrder's search: a partial order, its schedule and what is left. */
+typedef struct BeamState {
+	Sched s;
+	int *perm, *preds;
+	char *done;
+	int rank;				/* where the greedy choices put it among the states (lower first) */
+} BeamState;
+
+int RsxFpPassOrderMode;
+
+#define BEAM_WIDTH 16
+
+/* The ready instructions of state b, best first as the greedy order has it, into cand (their
+   number back): an instruction something waits for before one nothing does, then the earliest
+   pass, then the longest chain. */
+static int BeamReady(Sched *s, const Info *f, int n, const int *preds, const char *done, const char *waited,
+					 const int *height, int *cand, int *key)
+{
+	Place pl;
+	int i, j, c = 0, pass, kv;
+
+	for(i = 0; i < n; i++) {
+		if(done[i] || preds[i])
+			continue;
+		if(f[i].skip || !Find(s, (Info *) &f[i], &pl))
+			pass = s->curPass;
+		else
+			pass = pl.pass;
+		kv = (!waited[i]) * 1000000 + pass * 1000 - height[i];
+		for(j = c; j > 0 && key[j - 1] > kv; j--) {
+			key[j] = key[j - 1];
+			cand[j] = cand[j - 1];
+		}
+		key[j] = kv;
+		cand[j] = i;
+		c++;
+	}
+	return c;
+}
+
+/*
+ * RsxFpPassOrder with a beam: at each step the width best partial orders (the fewest passes so
+ * far, then the furthest pass reached, then the greedy order's preference) each go on with their
+ * three best ready instructions. The greedy order fills each pass as it comes; a search finds
+ * where taking a later instruction first leaves room (FXAA: the reference compiler keeps SCT
+ * free for its input copies).
+ */
+static int BeamOrder(const Info *f, int n, const char *edge, const char *waited, const int *height, int width,
+					 int *perm)
+{
+	int fan = 3, cap = width * fan, nb = 1, nn, i, j, k, t, c, step, *cand, *key, *sc1, *sc2, ok = 0;
+	BeamState *cur = (BeamState *) calloc(cap, sizeof(BeamState));
+	BeamState *nxt = (BeamState *) calloc(cap, sizeof(BeamState));
+	Place pl;
+
+	cand = (int *) malloc((n + 1) * sizeof(int));
+	key = (int *) malloc((n + 1) * sizeof(int));
+	sc1 = (int *) malloc(cap * sizeof(int));
+	sc2 = (int *) malloc(cap * sizeof(int));
+	for(i = 0; i < cap; i++) {
+		cur[i].perm = (int *) malloc((n + 1) * sizeof(int));
+		cur[i].preds = (int *) malloc((n + 1) * sizeof(int));
+		cur[i].done = (char *) malloc(n + 1);
+		nxt[i].perm = (int *) malloc((n + 1) * sizeof(int));
+		nxt[i].preds = (int *) malloc((n + 1) * sizeof(int));
+		nxt[i].done = (char *) malloc(n + 1);
+	}
+	SchedInit(&cur[0].s);
+	memset(cur[0].done, 0, n + 1);
+	memset(cur[0].preds, 0, (n + 1) * sizeof(int));
+	for(i = 0; i < n; i++)
+		for(j = 0; j < i; j++)
+			cur[0].preds[i] += edge[j * n + i] != 0;
+	for(step = 0; step < n; step++) {
+		nn = 0;
+		for(t = 0; t < nb; t++) {
+			BeamState *b = &cur[t];
+
+			c = BeamReady(&b->s, f, n, b->preds, b->done, waited, height, cand, key);
+			if(!c)
+				goto out;
+			for(k = 0; k < c && k < fan; k++) {
+				BeamState *d = &nxt[nn];
+				int ii = cand[k];
+
+				/* only an alternative as good as the first in its class (no sink before a non-sink) */
+				if(k && key[k] / 1000000 != key[0] / 1000000)
+					break;
+				SchedCopy(&d->s, &b->s);
+				memcpy(d->perm, b->perm, step * sizeof(int));
+				memcpy(d->preds, b->preds, n * sizeof(int));
+				memcpy(d->done, b->done, n);
+				if(!f[ii].skip && Find(&d->s, (Info *) &f[ii], &pl))
+					Commit(&d->s, (Info *) &f[ii], &pl);
+				d->perm[step] = ii;
+				d->done[ii] = 1;
+				for(i = 0; i < n; i++)
+					d->preds[i] -= edge[ii * n + i] != 0;
+				d->rank = t * fan + k;
+				sc1[nn] = d->s.npass * 64 + d->s.curPass;
+				nn++;
+			}
+		}
+		/* the width best of the nn into cur */
+		for(i = 0; i < nn; i++)
+			sc2[i] = i;
+		for(i = 1; i < nn; i++)
+			for(j = i; j > 0 && (sc1[sc2[j - 1]] > sc1[sc2[j]] ||
+			     (sc1[sc2[j - 1]] == sc1[sc2[j]] && nxt[sc2[j - 1]].rank > nxt[sc2[j]].rank)); j--) {
+				k = sc2[j];
+				sc2[j] = sc2[j - 1];
+				sc2[j - 1] = k;
+			}
+		nb = nn < width ? nn : width;
+		for(i = 0; i < nb; i++) {
+			BeamState x = cur[i];
+
+			cur[i] = nxt[sc2[i]];
+			nxt[sc2[i]] = x;
+		}
+	}
+	memcpy(perm, cur[0].perm, n * sizeof(int));
+	ok = 1;
+out:
+	for(i = 0; i < cap; i++) {
+		SchedFree(&cur[i].s);
+		SchedFree(&nxt[i].s);
+		free(cur[i].perm);
+		free(cur[i].preds);
+		free(cur[i].done);
+		free(nxt[i].perm);
+		free(nxt[i].preds);
+		free(nxt[i].done);
+	}
+	free(cur);
+	free(nxt);
+	free(cand);
+	free(key);
+	free(sc1);
+	free(sc2);
+	return ok;
+}
+
 int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *height, int *perm)
 {
 	Info *f;
@@ -1168,6 +1312,15 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 				preds[i]++;
 				waited[j] = 1;
 			}
+	}
+	beamLoose = RsxFpPassOrderMode != 0;
+	if(RsxFpPassOrderMode == 2 && BeamOrder(f, n, edge, waited, height, BEAM_WIDTH, perm)) {
+		beamLoose = 0;
+		free(f);
+		free(preds);
+		free(done);
+		free(waited);
+		return 1;
 	}
 	SchedInit(&s);
 	for(k = 0; k < n; k++) {
@@ -1202,6 +1355,7 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 			preds[i] -= edge[best * n + i] != 0;
 	}
 	SchedFree(&s);
+	beamLoose = 0;
 	free(f);
 	free(preds);
 	free(done);
