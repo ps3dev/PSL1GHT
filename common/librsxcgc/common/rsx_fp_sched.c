@@ -111,6 +111,10 @@ typedef struct Info {
 	int cc;					/* sets the condition register */
 	int condWrite;			/* writes under a condition (its result does not reach SCB of the pass) */
 	int kill;				/* KIL (Find: never after another instruction on SCB of its pass) */
+	int scbFirst;			/* computes on SCB only as the first on SCB in its pass: an interpolated
+							   input's ("MADR R1.xyz, f[TEX1], R1.z, R1.xyw" on SCB0 then "LG2R R2.x"
+							   on SCB1, but "ADDR R2.x" on SCB0 has "MAXR R0.w, f[TEX5].z, c" wait for
+							   the next pass) */
 	int sctKind;			/* on SCT: SCT_ALU, SCT_COLOR or SCT_LOOKUP */
 	int sctMix;				/* on SCT: SCT_HALF_ALU, SCT_FULL_LOOKUP or 0 */
 	ConstRead konst;		/* the constant elements it reads (ConstClash) */
@@ -342,15 +346,26 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 	}
 	if(input == 'f') {
 		/* an interpolated input: SCT interpolates in the halves its write mask takes ("MAXR
-		   R0.w, f[TEX5].z" on half 1), SCB computes, all of it */
-		int interp = h;
+		   R0.w, f[TEX5].z" on half 1); where SCB computes, in its halves, first on SCB in the
+		   pass (Info.scbFirst), SCT interpolates in the halves of the elements read ("ADDR R1.w,
+		   R0.w, -f[TEX2].x" on SCT0, "MULR R3.zw, f[TEX2].xy, c" too) */
+		int interp = h, read = 0, k, p;
+
+		for(k = 0; k < in->nsrc; k++)
+			if(in->src[k].type == RSX_FP_SRC_INPUT)
+				for(p = 0; p < 4; p++)
+					if((RsxFpReadPositions(op, k, mask) >> p) & 1)
+						read |= 1 << in->src[k].swz[p];
 
 		if(op == RSX_FP_MOV)
 			ALT(f, SCT, 0, SCT, OpHalves(in, mask));
 		else if((op == RSX_FP_ADD && in->src[0].type == RSX_FP_SRC_INPUT) || SctOnly(op))
 			ALT(f, SCT, 0, SCT, interp);
 		else
-			ALT(f, SCB, 0, SCT, interp, SCB, 3);
+		{
+			ALT(f, SCB, 0, SCT, (read & 3 ? 1 : 0) | (read & 12 ? 2 : 0), SCB, h);
+			f->scbFirst = 1;
+		}
 		return;
 	}
 	if(input == 'g' && !SctOnly(op) && op != RSX_FP_MOV) {
@@ -698,6 +713,9 @@ static int Find(Sched *s, const Info *f, Place *best)
 					any = s->ready[f->readKey[j]] == p * 4 + 1;
 				ok = any;
 			}
+			for(i = 0; i < alt->n && ok && f->scbFirst; i++)
+				if(alt->unit[i] == SCB)
+					ok = !GetPass(s, p)->used[SCB];
 			if(ok && f->kill)	/* the hardware's schedules have a KIL wait for the next pass rather than
 								   follow another instruction on SCB ("ADDR R3.w" on SCB1, then "KILR" on
 								   SCB0 a pass later), though one may follow it there ("SLTRC" on SCB1) */
@@ -1125,8 +1143,8 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 	Info *f;
 	Sched s;
 	Place pl, bestPl;
-	int *preds, i, j, k, best, bestPass, pass;
-	char *done;
+	int *preds, i, j, k, best, bestPass, pass, sink, bestSink = 0;
+	char *done, *waited;
 
 	for(i = 0; i < n; i++) {
 		const RsxFpInsn *in = &code[i];
@@ -1142,10 +1160,14 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 	f = (Info *) malloc((n ? n : 1) * sizeof(Info));
 	preds = (int *) calloc(n + 1, sizeof(int));
 	done = (char *) calloc(n + 1, 1);
+	waited = (char *) calloc(n + 1, 1);
 	for(i = 0; i < n; i++) {
 		Analyse(&code[i], &f[i]);
 		for(j = 0; j < i; j++)
-			preds[i] += edge[j * n + i] != 0;
+			if(edge[j * n + i]) {
+				preds[i]++;
+				waited[j] = 1;
+			}
 	}
 	SchedInit(&s);
 	for(k = 0; k < n; k++) {
@@ -1158,10 +1180,16 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 				pass = s.curPass;
 			else
 				pass = pl.pass;
-			if(best < 0 || pass < bestPass || (pass == bestPass && height[i] > height[best])) {
+			/* an instruction nothing waits for only when nothing else is ready: early, it fills a
+			   place at no gain and holds its result longer (an output's write takes the output
+			   register from there) */
+			sink = !waited[i];
+			if(best < 0 || sink < bestSink || (sink == bestSink && (pass < bestPass ||
+			   (pass == bestPass && height[i] > height[best])))) {
 				best = i;
 				bestPass = pass;
 				bestPl = pl;
+				bestSink = sink;
 			}
 		}
 		if(best < 0)
@@ -1177,6 +1205,7 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 	free(f);
 	free(preds);
 	free(done);
+	free(waited);
 	return k == n;
 }
 
