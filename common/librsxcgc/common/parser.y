@@ -201,6 +201,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 %type <sc_expr> equality_expression
 %type <sc_expr> exclusive_OR_expression
 %type <sc_expr> expression
+%type <sc_expr> comma_expression
 %type <sc_expr> expression_list
 %type <sc_expr> inclusive_OR_expression
 %type <sc_expr> initializer
@@ -509,6 +510,8 @@ semantic_declarator:      basic_declarator
 
 basic_declarator:         identifier
                               { $$ = NewDeclNode(Cg->tokenLoc, $1, &CurrentDeclTypeSpecs); }
+                        | TYPEIDENT_SY  /* a type's name for a variable or member ("float3 half", "matrix") */
+                              { $$ = NewDeclNode(Cg->tokenLoc, $1, &CurrentDeclTypeSpecs); }
                         | type_identifier COLONCOLON_SY identifier
                               { $$ = MethodDeclarator(Cg->tokenLoc, $1, $3); }
                         | basic_declarator '[' array_size ']'
@@ -626,6 +629,8 @@ primary_expression:       variable
                         | constant
                         | '(' expression ')'
                               { $$ = $2; }
+                        | '(' comma_expression ')'
+                              { $$ = $2; }
                         | type_specifier '(' expression_list ')'
                               { $$ = NewVectorConstructor(Cg->tokenLoc, $1, $3); }
 ;
@@ -656,6 +661,13 @@ non_empty_argument_list:  expression
                               { $$ = ArgumentList(Cg->tokenLoc, NULL, $1); }
                         | non_empty_argument_list ',' expression
                               { $$ = ArgumentList(Cg->tokenLoc, $1, $3); }
+;
+
+/* "(a, b, c)": the comma operator, its value the last one ("const float3 c = (0.2, 0.2, 0.2);" is 0.2) */
+comma_expression:         expression ',' expression
+                              { $$ = $3; }
+                        | comma_expression ',' expression
+                              { $$ = $3; }
 ;
 
 expression_list:          expression
@@ -854,10 +866,19 @@ balanced_statement:       compound_statement
                         | iteration_statement
                         | if_statement
                         | return_statement
+                        | statement_attribute balanced_statement
+                              { $$ = $2; }
 ;
 
 dangling_statement:       dangling_if
                         | dangling_iteration
+                        | statement_attribute dangling_statement
+                              { $$ = $2; }
+;
+
+/* "[branch] if (...)", "[unroll(4)] for (...)" (Cg 2.0): hints the compiler is free to ignore, as it does */
+statement_attribute:      '[' IDENT_SY ']'
+                        | '[' IDENT_SY '(' INTCONST_SY ')' ']'
 ;
 
 /*********************/
@@ -1028,6 +1049,7 @@ return_statement:         RETURN_SY expression ';'
 /*********/
 
 member_identifier:        identifier
+                        | TYPEIDENT_SY
 ;
 
 scope_identifier:         identifier

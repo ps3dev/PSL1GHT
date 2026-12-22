@@ -291,6 +291,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define WARNING_S_SEMANTICS_AND_BINDING     7008, "non-uniform variable has both semantics and binding \"%s\""
 #define WARNING_S_CANT_BIND_UNIFORM_VAR     7009, "cannot locate default uniform binding for \"%s\""
 #define WARNING_SS_IMPLICIT_CAST            7011, "implicit cast from \"%s\" to \"%s\""
+#define WARNING___TOO_MUCH_DATA_TYPE_FUN    7541, "too much data in type constructor"
 
 // CPP wornings
 #define WARNING___CPP_MACRO_REDEFINED       7101, "Macro %s redefined"

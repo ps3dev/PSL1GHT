@@ -484,6 +484,9 @@ static void ClassifyVar(VarInfo *v)
 				v->hasHome = 1;
 				v->homeKind = RK_INPUT;
 				v->homeIndex = b->conn.regno;
+				/* FOGFRAC: the fog fraction, f[FOGC].y (the reference compiler's binding) */
+				if(G.fp && b->conn.regno == REG_FPIN_FOGC && !strcmp(GetAtomString(atable, b->none.lname), "FOGFRAC"))
+					v->homeComp = 1;
 			} else {
 				v->cls = VC_OUTPUT;
 				v->hasHome = 1;
@@ -9308,6 +9311,351 @@ static expr *StripPrecCasts(expr *e, void *arg1, int arg2)
 	return PostApplyToNodes(StripPrecCast, e, NULL, 0);
 }
 
+/*
+ * An int division by a constant: times its reciprocal rounded up one float ulp. The nearest float
+ * to 1/41 is below it, and 41 * that is 0.99999994, which truncates to 0; rounded up, a * r is
+ * never short of the integer quotient, and stays under the next one for |a| < 2^16 and divisors
+ * to 1024 (checked exhaustively). The reference compiler multiplies by the nearest reciprocal.
+ */
+static expr *IntDivisionByConstant(expr *e)
+{
+	expr *d = e->bin.right;
+	float r[4];
+	int i, n;
+
+	if(d->common.kind != CONST_N || (d->co.op != ICONST_OP && d->co.op != ICONST_V_OP && d->co.op != FCONST_OP &&
+	   d->co.op != FCONST_V_OP))
+		return NULL;
+	n = d->co.op == ICONST_OP || d->co.op == FCONST_OP ? 1 : TypeLen(d->common.type);
+	for(i = 0; i < n; i++) {
+		float v = d->co.op == ICONST_OP || d->co.op == ICONST_V_OP ? (float) d->co.val[i].i : d->co.val[i].f;
+
+		if(v == 0.0f || v != v)
+			return NULL;
+		r[i] = 1.0f / v;
+		r[i] = nextafterf(r[i], r[i] > 0.0f ? INFINITY : -INFINITY);
+	}
+	d = n == 1 ? (expr *) NewFConstNode(FCONST_OP, r[0], TYPE_BASE_FLOAT) :
+				 (expr *) NewFConstNodeV(FCONST_V_OP, r, n, TYPE_BASE_FLOAT);
+	return (expr *) NewBinopSubNode(MUL_OP + (e->bin.op - DIV_OP), e->bin.subop, e->bin.left, d);
+}
+
+/*
+ * An int division ("i / 2", ints held in float registers): the float quotient converted to int,
+ * truncated toward zero as Cg says (-1 / 2 is 0), as the reference compiler computes it.
+ */
+static expr *TruncateIntDivision(expr *e, void *arg1, int arg2)
+{
+	expr *q;
+	int n;
+
+	if(e->common.kind != BINARY_N || (e->bin.op != DIV_OP && e->bin.op != DIV_V_OP && e->bin.op != DIV_SV_OP &&
+	   e->bin.op != DIV_VS_OP) || GetBase(e->common.type) != TYPE_BASE_INT)
+		return e;
+	n = TypeLen(e->common.type);
+	if(!(q = IntDivisionByConstant(e)))
+		q = (expr *) NewBinopSubNode(e->bin.op, e->bin.subop, e->bin.left, e->bin.right);
+	SUBOP_SET_T(q->bin.subop, TYPE_BASE_FLOAT);
+	q->bin.type = GetStandardType(TYPE_BASE_FLOAT, n > 1 ? n : 0, 0);
+	q = (expr *) NewUnopSubNode(n > 1 ? CAST_CV_OP : CAST_CS_OP, n > 1 ? SUBOP_CV(TYPE_BASE_INT, n, TYPE_BASE_FLOAT) :
+								SUBOP_CS(TYPE_BASE_INT, TYPE_BASE_FLOAT), q);
+	q->un.type = e->common.type;
+	return q;
+}
+
+static expr *TruncateIntDivisions(expr *e, void *arg1, int arg2)
+{
+	return e ? PostApplyToNodes(TruncateIntDivision, e, NULL, 0) : e;
+}
+
+/*
+ * "a % b" (ints only, as in the reference compiler): a - b * (a / b), the int division truncating,
+ * so the remainder has the sign of a, as in C. The reference compiler computes b * frac(a / b),
+ * truncated: for a negative it is the floored remainder, and frac's rounding loses whole units
+ * (its 14 % 5 is 3).
+ */
+static expr *ExpandModulo(expr *e, void *arg1, int arg2)
+{
+	int k, n, base;
+	expr *q, *p;
+
+	if(e->common.kind != BINARY_N || e->bin.op < MOD_OP || e->bin.op > MOD_VS_OP)
+		return e;
+	k = e->bin.op - MOD_OP;			/* 0 s % s, 1 v % v, 2 s % v, 3 v % s */
+	n = TypeLen(e->common.type);
+	base = GetBase(e->common.type);
+	q = (expr *) NewBinopSubNode(DIV_OP + k, e->bin.subop, DupExpr(e->bin.left), DupExpr(e->bin.right));
+	q->bin.type = GetStandardType(TYPE_BASE_INT, n > 1 ? n : 0, 0);	/* truncated by TruncateIntDivisions */
+	p = (expr *) NewBinopSubNode(k == 0 ? MUL_OP : k == 3 ? MUL_VS_OP : MUL_V_OP, SUBOP_V(n > 1 ? n : 0, base), q,
+								 e->bin.right);
+	p->bin.type = e->common.type;
+	q = (expr *) NewBinopSubNode(SUB_OP + k, e->bin.subop, e->bin.left, p);
+	q->bin.type = e->common.type;
+	return q;
+}
+
+static expr *ExpandModulos(expr *e, void *arg1, int arg2)
+{
+	return e ? PostApplyToNodes(ExpandModulo, e, NULL, 0) : e;
+}
+
+/* x.<mask>, n components; a swizzle of a swizzle made one. */
+static expr *SwizzleOf(expr *x, int mask, int n)
+{
+	int base = GetBase(x->common.type), m = 0, i;
+	expr *s;
+
+	if(x->common.kind == UNARY_N && x->un.op == SWIZZLE_Z_OP && SUBOP_GET_S2(x->un.subop) >= 1) {
+		for(i = 0; i < n; i++)
+			m |= ((SUBOP_GET_MASK(x->un.subop) >> (((mask >> (i * 2)) & 3) * 2)) & 3) << (i * 2);
+		mask = m;
+		x = x->un.arg;
+	}
+	s = (expr *) NewUnopSubNode(SWIZZLE_Z_OP, SUBOP_Z(mask, n, TypeLen(x->common.type), base), x);
+	s->un.type = GetStandardType(base, n, 0);
+	return s;
+}
+
+/*
+ * "(a - b).xyz", "float3(p - q)": a.xyz - b.xyz, the operation on the components read, computed
+ * straight into its destination (a 3-component output) instead of a whole temp copied from.
+ */
+static expr *NarrowSwizzledOp(expr *e, void *arg1, int arg2)
+{
+	expr *a, *l, *r;
+	int n, m, mask, base;
+
+	if(e->common.kind != UNARY_N || e->un.op != SWIZZLE_Z_OP || (n = SUBOP_GET_S2(e->un.subop)) < 2)
+		return e;
+	a = e->un.arg;
+	if(a->common.kind != BINARY_N || (a->bin.op != ADD_V_OP && a->bin.op != SUB_V_OP && a->bin.op != MUL_V_OP) ||
+	   (m = TypeLen(a->common.type)) <= n || TypeLen(a->bin.left->common.type) != m ||
+	   TypeLen(a->bin.right->common.type) != m)
+		return e;
+	mask = SUBOP_GET_MASK(e->un.subop);
+	base = SUBOP_GET_T(a->bin.subop);
+	l = NarrowSwizzledOp(SwizzleOf(a->bin.left, mask, n), NULL, 0);
+	r = NarrowSwizzledOp(SwizzleOf(a->bin.right, mask, n), NULL, 0);
+	a = (expr *) NewBinopSubNode(a->bin.op, SUBOP_V(n, base), l, r);
+	a->bin.type = GetStandardType(GetBase(e->common.type), n, 0);
+	return a;
+}
+
+static expr *NarrowSwizzledOps(expr *e, void *arg1, int arg2)
+{
+	return PostApplyToNodes(NarrowSwizzledOp, e, NULL, 0);
+}
+
+/*
+ * A uniform the program writes ("ModelMatrix = transpose(ModelMatrix)", "B[0] = p0" on a global
+ * array): a local copy of it takes its place, read from the uniform at the start (one copy per
+ * element of an array), as the reference compiler accepts it. Copies the program overwrites
+ * before reading are dead stores.
+ */
+typedef struct WrittenUniform { Symbol *sym, *copy; struct WrittenUniform *next; } WrittenUniform;
+static WrittenUniform *writtenUniforms;
+
+/* An array of values, not a vector or a matrix (which the types make arrays too). */
+static int IsValueArray(Type *t)
+{
+	int len, len2;
+
+	return IsCategory(t, TYPE_CATEGORY_ARRAY) && !IsVector(t, &len) && !IsMatrix(t, &len, &len2);
+}
+
+static int IsCopyableUniform(Symbol *s)
+{
+	Binding *b;
+	Type *t;
+
+	if(!s || s->kind != VARIABLE_S || s->details.var.consttable || !(b = s->details.var.bind) ||
+	   !(b->none.properties & BIND_UNIFORM) || b->none.kind != BK_REGARRAY)
+		return 0;
+	t = s->type;
+	if(IsValueArray(t))
+		t = t->arr.eltype;
+	return !IsStruct(t) && !IsValueArray(t);
+}
+
+static void NoteWrittenUniform(expr *e)
+{
+	WrittenUniform *w;
+	Symbol *s;
+
+	while(e && ((e->common.kind == UNARY_N && (e->un.op == SWIZZLE_Z_OP || e->un.op == SWIZMAT_Z_OP)) ||
+				(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP)))
+		e = e->common.kind == UNARY_N ? e->un.arg : e->bin.left;
+	if(!e || e->common.kind != SYMB_N || !IsCopyableUniform(s = e->sym.symbol))
+		return;
+	for(w = writtenUniforms; w; w = w->next) {
+		if(w->sym == s)
+			return;
+	}
+	w = (WrittenUniform *) calloc(1, sizeof(WrittenUniform));
+	w->sym = s;
+	w->next = writtenUniforms;
+	writtenUniforms = w;
+}
+
+static expr *FindWrittenUniforms(expr *e, void *arg1, int arg2)
+{
+	if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op))
+		NoteWrittenUniform(e->bin.left);
+	else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op))
+		NoteWrittenUniform(e->tri.arg1);
+	return e;
+}
+
+static expr *FindWrittenUniformsTop(expr *e, void *arg1, int arg2)
+{
+	return e ? PostApplyToNodes(FindWrittenUniforms, e, NULL, 0) : e;
+}
+
+static expr *UseUniformCopy(expr *e, void *arg1, int arg2)
+{
+	WrittenUniform *w;
+
+	if(e->common.kind == SYMB_N) {
+		for(w = writtenUniforms; w; w = w->next) {
+			if(w->sym == e->sym.symbol)
+				return GenSymb(w->copy);
+		}
+	}
+	return e;
+}
+
+static expr *UseUniformCopiesTop(expr *e, void *arg1, int arg2)
+{
+	return e ? PostApplyToNodes(UseUniformCopy, e, NULL, 0) : e;
+}
+
+static stmt *CopyStmt(SourceLoc *loc, expr *dst, expr *src)
+{
+	Type *t = dst->common.type;
+	int base = GetBase(t), len;
+	expr *a;
+
+	dst->common.IsLValue = 1;
+	if(IsScalar(t))
+		a = (expr *) NewBinopSubNode(ASSIGN_OP, SUBOP__(base), dst, src);
+	else if(IsVector(t, &len))
+		a = (expr *) NewBinopSubNode(ASSIGN_V_OP, SUBOP_V(len, base), dst, src);
+	else
+		a = (expr *) NewBinopSubNode(ASSIGN_GEN_OP, SUBOP__(base), dst, src);
+	a->common.type = t;
+	return (stmt *) NewExprStmt(loc, a);
+}
+
+static void CopyWrittenUniforms(Scope *scope, Symbol *program)
+{
+	WrittenUniform *w;
+	stmt *first = NULL, **tail = &first, *st;
+	SourceLoc *loc;
+	int n = 0, i;
+
+	writtenUniforms = NULL;
+	ApplyToTopExpressions(FindWrittenUniformsTop, program->details.fun.statements, NULL, 0);
+	if(!writtenUniforms)
+		return;
+	for(w = writtenUniforms; w; w = w->next)
+		w->copy = DefineVar(&w->sym->loc, scope, GetNumberedAtom("$ucopy", ++n, 4, '\0'), w->sym->type);
+	ApplyToTopExpressions(UseUniformCopiesTop, program->details.fun.statements, NULL, 0);
+	for(w = writtenUniforms; w; w = w->next) {
+		loc = &w->sym->loc;
+		if(IsValueArray(w->sym->type)) {
+			for(i = 0; i < w->sym->type->arr.numels; i++) {
+				st = CopyStmt(loc, NewIndexOperator(loc, GenSymb(w->copy),
+													(expr *) NewIConstNode(ICONST_OP, i, TYPE_BASE_INT)),
+							  NewIndexOperator(loc, GenSymb(w->sym), (expr *) NewIConstNode(ICONST_OP, i, TYPE_BASE_INT)));
+				*tail = st;
+				tail = &st->commonst.next;
+			}
+		} else {
+			st = CopyStmt(loc, GenSymb(w->copy), GenSymb(w->sym));
+			*tail = st;
+			tail = &st->commonst.next;
+		}
+	}
+	*tail = program->details.fun.statements;
+	program->details.fun.statements = first;
+	while(writtenUniforms) {
+		w = writtenUniforms->next;
+		free(writtenUniforms);
+		writtenUniforms = w;
+	}
+}
+
+/*
+ * Samplers left without a texture unit (more declared than the units: unbound, -1) that the
+ * program reads take the unit of one it does not read, as the reference compiler binds only the
+ * samplers a program uses. One read with no unit left to take is an error.
+ */
+static Symbol *usedSamplers[64];
+static int nUsedSamplers;
+
+static int IsSamplerSymbol(Symbol *s)
+{
+	Binding *b;
+
+	return s && s->kind == VARIABLE_S && (b = s->details.var.bind) && b->none.kind == BK_TEXUNIT;
+}
+
+static expr *NoteSampler(expr *e, void *arg1, int arg2)
+{
+	int i;
+
+	if(e->common.kind == SYMB_N && IsSamplerSymbol(e->sym.symbol)) {
+		for(i = 0; i < nUsedSamplers && usedSamplers[i] != e->sym.symbol; i++)
+			;
+		if(i == nUsedSamplers && nUsedSamplers < 64)
+			usedSamplers[nUsedSamplers++] = e->sym.symbol;
+	}
+	return e;
+}
+
+static expr *NoteSamplersTop(expr *e, void *arg1, int arg2)
+{
+	return e ? PostApplyToNodes(NoteSampler, e, NULL, 0) : e;
+}
+
+static Symbol *UnusedSamplerWithUnit(SymbolList *l)
+{
+	int i;
+
+	for(; l; l = l->next) {
+		if(!IsSamplerSymbol(l->symb) || l->symb->details.var.bind->texunit.unitno < 0 ||
+		   RsxFixedRegister(l->symb, "TEXUNIT") >= 0)
+			continue;
+		for(i = 0; i < nUsedSamplers && usedSamplers[i] != l->symb; i++)
+			;
+		if(i == nUsedSamplers)
+			return l->symb;
+	}
+	return NULL;
+}
+
+static void RsxSamplerUnits(Symbol *program)
+{
+	Symbol *s, *from;
+	int i;
+
+	nUsedSamplers = 0;
+	ApplyToTopExpressions(NoteSamplersTop, program->details.fun.statements, NULL, 0);
+	for(i = 0; i < nUsedSamplers; i++) {
+		s = usedSamplers[i];
+		if(s->details.var.bind->texunit.unitno >= 0)
+			continue;
+		if(!(from = UnusedSamplerWithUnit(Cg->theHAL->uniformParam)) &&
+		   !(from = UnusedSamplerWithUnit(Cg->theHAL->uniformGlobal))) {
+			SemanticError(&s->loc, ERROR_S_NO_TEXUNITS_AVAILABLE, GetAtomString(atable, s->name));
+			G.failed = 1;
+			continue;
+		}
+		s->details.var.bind->texunit.unitno = from->details.var.bind->texunit.unitno;
+		from->details.var.bind->texunit.unitno = -1;
+	}
+}
+
 static void LowerDynamicLocalIndexing(Scope *scope, Symbol *program)
 {
 	LocalArray *a, *n;
@@ -9672,6 +10020,11 @@ static void AddUniform(RsxCgBinary *bin, const char *name, const Type *t, const 
 	const Binding *def;
 	int len, len2, i, n, ref;
 
+	if(b && b->none.kind == BK_TEXUNIT && b->texunit.unitno < 0) {
+		RsxCgAddParam(bin, name, semantic, CgTypeOf(t), RSX_CG_UNDEFINED, RSX_CG_UNIFORM, -1, RSX_CG_IN,
+					  paramno, 0);		/* unbound: not read */
+		return;
+	}
 	if(b && b->none.kind == BK_TEXUNIT) {
 		RsxCgAddParam(bin, name, semantic, CgTypeOf(t), RSX_CG_TEXUNIT0 + b->texunit.unitno, RSX_CG_UNIFORM,
 					  -1, RSX_CG_IN, paramno, TexUnitReferenced(b->texunit.unitno));
@@ -14394,7 +14747,7 @@ static void MergeLookupsFp(void)
 				char *line = G.lines[G.fline[j]], *o, *dt, *de, buf[256];
 
 				b->op = RSX_FP_MOV;
-				b->texUnit = -1;
+				b->texUnit = 0;	/* as every instruction that is not a lookup: the encoder takes 0-15 */
 				b->halfOut = 0;
 				b->nsrc = 1;
 				b->src[0].type = RSX_FP_SRC_TEMP;
@@ -17069,6 +17422,13 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	}
 
 	ApplyToTopExpressions(StripPrecCasts, program->details.fun.statements, NULL, 0);
+	ApplyToTopExpressions(ExpandModulos, program->details.fun.statements, NULL, 0);	/* first: its divisions */
+	ApplyToTopExpressions(TruncateIntDivisions, program->details.fun.statements, NULL, 0);
+	RsxSamplerUnits(program);
+	if(G.failed)
+		return 0;
+	ApplyToTopExpressions(NarrowSwizzledOps, program->details.fun.statements, NULL, 0);
+	CopyWrittenUniforms(fScope, program);
 	LowerDynamicLocalIndexing(fScope, program);
 	/* loops that CompileProgram did not unroll become real loops (CollectLoop) */
 	CollectStatements(program->details.fun.statements);

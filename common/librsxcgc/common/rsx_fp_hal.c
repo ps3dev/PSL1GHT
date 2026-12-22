@@ -67,10 +67,17 @@ static SemanticsDescriptor semantics_rsx_fp[] = {
 	{ "FOG", TYPE_BASE_FLOAT, 4, REG_FPIN_FOGC, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "FOGC", TYPE_BASE_FLOAT, 4, REG_FPIN_FOGC, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "FOGCOORD", TYPE_BASE_FLOAT, 4, REG_FPIN_FOGC, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
+	{ "FOGFRAC", TYPE_BASE_FLOAT, 4, REG_FPIN_FOGC, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "TEXCOORD", TYPE_BASE_FLOAT, 4, REG_FPIN_TEX0, 10, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "TEX", TYPE_BASE_FLOAT, 4, REG_FPIN_TEX0, 10, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "FACE", TYPE_BASE_FLOAT, 1, REG_FPIN_FACE, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "VFACE", TYPE_BASE_FLOAT, 1, REG_FPIN_FACE, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
+	/* vertex program outputs that do not reach the fragment program: a structure shared by both
+	   programs may carry them, and only reading one is an error (C5119), as in the reference */
+	{ "BCOL", TYPE_BASE_FLOAT, 4, -1, 2, V2FR_GROUP, SEM_IN | SEM_VARYING | SEM_HIDDEN },
+	{ "PSIZE", TYPE_BASE_FLOAT, 4, -1, 1, V2FR_GROUP, SEM_IN | SEM_VARYING | SEM_HIDDEN },
+	{ "PSIZ", TYPE_BASE_FLOAT, 4, -1, 1, V2FR_GROUP, SEM_IN | SEM_VARYING | SEM_HIDDEN },
+	{ "CLP", TYPE_BASE_FLOAT, 4, -1, 6, V2FR_GROUP, SEM_IN | SEM_VARYING | SEM_HIDDEN },
 
 	// outputs
 	{ "COLOR", TYPE_BASE_FLOAT, 4, REG_FPOUT_COLOR0, 4, FRAG_OUT_GROUP, SEM_OUT | SEM_VARYING },
@@ -164,6 +171,7 @@ static int RegisterNames_rsx_fp(slHAL *fHAL)
 {
 	int i, j, atom;
 	Type *t;
+	char alias[32];
 	SourceLoc dummyLoc = { 0, 0 };
 
 	for(i = 0; i < NUMELS(connectors_rsx_fp); i++) {
@@ -180,6 +188,8 @@ static int RegisterNames_rsx_fp(slHAL *fHAL)
 		t = NewType(samplerTypes[i].base | TYPE_CATEGORY_SCALAR, 1);
 		AddSymbol(&dummyLoc, NULL, atom, t, TYPEDEF_S);
 		SetScalarTypeName(samplerTypes[i].base, atom, t);
+		snprintf(alias, sizeof(alias), "texobj%s", samplerTypes[i].name + 7);	/* the older names: texobj2D */
+		AddSymbol(&dummyLoc, NULL, LookUpAddString(atable, alias), t, TYPEDEF_S);
 	}
 	RsxRegisterPrecisionTypes();
 	return 1;
@@ -314,18 +324,14 @@ static int BindUniformUnbound_rsx_fp(SourceLoc *loc, Symbol *fSymb, Binding *fBi
 		reserved = 1;
 	}
 	if(IsScalar(lType) && IsTexobjBase_rsx_fp(GetBase(lType))) {
-		if(samplers >= RSX_FP_MAX_TEXUNITS) {
-			SemanticError(loc, ERROR_S_NO_TEXUNITS_AVAILABLE, pname);
-			return 0;
-		}
+		/* none left: unbound (-1), as the reference compiler leaves samplers the program does not
+		   use; the code generator gives one it uses the unit of one it does not (RsxSamplerUnits) */
 		fBind->texunit.kind = BK_TEXUNIT;
 		fBind->texunit.unitno = RsxFixedRegister(fSymb, "TEXUNIT");
-		if(fBind->texunit.unitno < 0 &&
-		   (fBind->texunit.unitno = RsxBindFixed(loc, fSymb, -1, 1, unitUsed, RSX_FP_MAX_TEXUNITS)) < 0) {
-			SemanticError(loc, ERROR_S_NO_TEXUNITS_AVAILABLE, pname);
-			return 0;
-		}
-		samplers++;
+		if(fBind->texunit.unitno < 0)
+			fBind->texunit.unitno = samplers < RSX_FP_MAX_TEXUNITS ? RsxBindFixed(loc, fSymb, -1, 1, unitUsed, RSX_FP_MAX_TEXUNITS) : -1;
+		if(fBind->texunit.unitno >= 0)
+			samplers++;
 	} else if((lType->properties & TYPE_CATEGORY_MASK) == TYPE_CATEGORY_STRUCT) {
 		SemanticError(loc, ERROR_S_STRUCT_PARAM_NOT_YET, pname);
 		return 0;
@@ -419,6 +425,13 @@ static int BindVaryingSemantic_rsx_fp(SourceLoc *loc, Symbol *fSymb, int semanti
 		if(len > sem->size) {
 			SemanticError(loc, ERROR_S_SEMANTIC_TYPE_CONFLICT, pname);
 			return 0;
+		}
+		if(sem->properties & SEM_HIDDEN) {
+			fBind->none.kind = BK_CONNECTOR;
+			fBind->conn.rname = semantic;
+			fBind->conn.regno = -1;
+			fBind->none.properties |= BIND_IS_BOUND | BIND_VARYING | BIND_INPUT | BIND_HIDDEN;
+			return 1;
 		}
 		/* COLOR1-3 are R2-R4: R1 holds the depth */
 		reg = FindRegister(IsOutVal ? CID_RSX_FP_OUT_ID : CID_RSX_FP_IN_ID,

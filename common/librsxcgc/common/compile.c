@@ -2520,7 +2520,10 @@ static void lPrintUniformVariableDescription(FILE *out, const char *symbolName, 
                         fprintf(out, ", %d", ii);
                     break;
                 case BK_TEXUNIT:
-                    fprintf(out, " : texunit %d", fBind->texunit.unitno);
+                    if (fBind->texunit.unitno >= 0)
+                        fprintf(out, " : texunit %d", fBind->texunit.unitno);
+                    else
+                        fprintf(out, " : ");    // unbound: the program does not read it
                     break;
                 case BK_NONE:
                     fprintf(out, " : ");

@@ -216,8 +216,12 @@ static int RegisterNames_rsx_vp(slHAL *fHAL)
 		int atom = LookUpAddString(atable, samplerTypes[i].name);
 		Type *t = NewType(samplerTypes[i].base | TYPE_CATEGORY_SCALAR, 1);
 
+		char alias[32];
+
 		AddSymbol(&dummyLoc, NULL, atom, t, TYPEDEF_S);
 		SetScalarTypeName(samplerTypes[i].base, atom, t);
+		snprintf(alias, sizeof(alias), "texobj%s", samplerTypes[i].name + 7);	/* the older names: texobj2D */
+		AddSymbol(&dummyLoc, NULL, LookUpAddString(atable, alias), t, TYPEDEF_S);
 	}
 	RsxRegisterPrecisionTypes();
 
@@ -377,18 +381,14 @@ static int BindUniformUnbound_rsx_vp(SourceLoc *loc, Symbol *fSymb, Binding *fBi
 		reserved = 1;
 	}
 	if(IsScalar(lType) && IsTexobjBase_rsx_vp(GetBase(lType))) {
-		if(samplers >= RSX_VP_MAX_TEXUNITS) {
-			SemanticError(loc, ERROR_S_NO_TEXUNITS_AVAILABLE, pname);
-			return 0;
-		}
+		/* none left: unbound (-1), as the reference compiler leaves samplers the program does not
+		   use; the code generator gives one it uses the unit of one it does not (RsxSamplerUnits) */
 		fBind->texunit.kind = BK_TEXUNIT;
 		fBind->texunit.unitno = RsxFixedRegister(fSymb, "TEXUNIT");
-		if(fBind->texunit.unitno < 0 &&
-		   (fBind->texunit.unitno = RsxBindFixed(loc, fSymb, -1, 1, unitUsed, RSX_VP_MAX_TEXUNITS)) < 0) {
-			SemanticError(loc, ERROR_S_NO_TEXUNITS_AVAILABLE, pname);
-			return 0;
-		}
-		samplers++;
+		if(fBind->texunit.unitno < 0)
+			fBind->texunit.unitno = samplers < RSX_VP_MAX_TEXUNITS ? RsxBindFixed(loc, fSymb, -1, 1, unitUsed, RSX_VP_MAX_TEXUNITS) : -1;
+		if(fBind->texunit.unitno >= 0)
+			samplers++;
 	} else if((lType->properties & TYPE_CATEGORY_MASK) == TYPE_CATEGORY_STRUCT) {
 		SemanticError(loc, ERROR_S_STRUCT_PARAM_NOT_YET, pname);
 		return 0;
