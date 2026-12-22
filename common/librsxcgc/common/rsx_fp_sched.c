@@ -103,6 +103,7 @@ typedef struct Info {
 	int cc;					/* sets the condition register */
 	int sctKind;			/* on SCT: SCT_ALU, SCT_COLOR or SCT_LOOKUP */
 	int sctMix;				/* on SCT: SCT_HALF_ALU, SCT_FULL_LOOKUP or 0 */
+	int scbConst;			/* SCB_CONST_SRC2, SCB_CONST_REG: the constants it reads (ScbConstClash) */
 	int nalts;
 	Alt alt[4];
 	/* reads and writes as lists, in key order, for the model's loops (at most 3 sources of 4
@@ -125,6 +126,21 @@ typedef struct Info {
  */
 #define SCT_HALF_ALU 3
 #define SCT_FULL_LOOKUP 4
+
+/*
+ * In a pass with a lookup, the two instructions on SCB do not read constants this way: one in its
+ * third source, the other with a register ("MADR_sat R2.z, -R1.z, c.x, c.y" and "ADDR R2.x, R2.x,
+ * -c.y" after a lookup: the hardware's schedules put the ADD a pass later); either alone, or with
+ * the other's constant read without a register ("MADR R1.xyz, R0, c.x, c.y; MOVR R0.w, c.z"), they
+ * share it.
+ */
+#define SCB_CONST_SRC2 1	/* reads a constant in its third source */
+#define SCB_CONST_REG 2		/* reads a constant and a register */
+
+static int ScbConstClash(int a, int b)
+{
+	return ((a & SCB_CONST_SRC2) && (b & SCB_CONST_REG)) || ((a & SCB_CONST_REG) && (b & SCB_CONST_SRC2));
+}
 
 #define LANE_Z 1		/* computes a full-precision z */
 #define LANE_W 2		/* reads the w of an interpolated input */
@@ -207,7 +223,9 @@ static int OpHalves(const RsxFpInsn *in, int mask)
 {
 	if(IsScalarFn(in->op))
 		return 2;
-	if(in->op == RSX_FP_DP3 || in->op == RSX_FP_DP4 || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ ||
+	if(in->op == RSX_FP_DP4)
+		return 3;		/* the whole unit, whatever it writes (the hardware's schedules: "SCB0 DP4R R1.z; SCB1 nop") */
+	if(in->op == RSX_FP_DP3 || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ ||
 	   in->op == RSX_FP_KIL)
 		return 1;
 	if(in->op == RSX_FP_DP2 || in->op == RSX_FP_DP2A)
@@ -351,6 +369,15 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	else if(f->sctKind == SCT_ALU && in->prec == 1)
 		f->sctMix = SCT_HALF_ALU;
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
+	{
+		int consts = 0, temps = 0;
+
+		for(k = 0; k < in->nsrc; k++) {
+			consts |= (in->src[k].type == RSX_FP_SRC_CONST) << k;
+			temps |= in->src[k].type == RSX_FP_SRC_TEMP;
+		}
+		f->scbConst = (consts & 4 ? SCB_CONST_SRC2 : 0) | (consts && temps ? SCB_CONST_REG : 0);
+	}
 	if(in->op == RSX_FP_NRM || ((IsPerComponent(in->op) || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) &&
 								(mask & 4) && f->dreg >= 0 && !in->dstHalf && input != 'c'))
 		f->lane |= LANE_Z;
@@ -402,6 +429,8 @@ typedef struct Pass {
 	unsigned long long scbFile;		/* registers SCB ops read from the register file */
 	KeySet fwd;						/* parts SCT, TEX and SRB wrote (SCB reads them without the file) */
 	unsigned long long written;		/* registers written (an H register as its R register): at most two */
+	int scbConst;					/* the SCB instructions' scbConst */
+	int scbClash;					/* they clash: no lookup in the pass (ScbConstClash) */
 } Pass;
 
 typedef struct Sched {
@@ -538,7 +567,11 @@ static int Find(Sched *s, const Info *f, Place *best)
 					ok = !(u->sctKinds & 1 << (f->sctKind == SCT_COLOR ? SCT_ALU : SCT_COLOR));
 				if(ok && alt->unit[i] == SCT && f->sctMix)
 					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
+				if(ok && alt->unit[i] == TEX)
+					ok = !u->scbClash;
 			}
+			if(ok && alt->out == SCB && u->used[TEX])
+				ok = !ScbConstClash(u->scbConst, f->scbConst);
 			for(j = 0; j < f->nReadKeys && ok; j++) {
 				k = f->readKey[j];
 				if(!s->ready[k] && !alt->fwd)
@@ -629,6 +662,10 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 			s->hi = f->writeKey[i] + 1;
 	}
 	u = GetPass(s, p);
+	if(pl->out == SCB) {
+		u->scbClash |= ScbConstClash(u->scbConst, f->scbConst);
+		u->scbConst |= f->scbConst;
+	}
 	if(f->dreg >= 0 && f->dreg < 64)
 		u->written |= 1ull << f->dreg;
 	if(pl->sctReads)
