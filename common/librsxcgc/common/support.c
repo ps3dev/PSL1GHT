@@ -612,14 +612,16 @@ return_stmt *NewReturnStmt(SourceLoc *loc, Scope *fScope, expr *fExpr)
     expr *lExpr;
 
     if (fScope) {
-        while (fScope->level > 2)
-            fScope = fScope->next;
+        while (fScope->level > 2 && fScope->parent)
+            fScope = fScope->parent;    // (the enclosing scope: next is the list of all scopes)
         fScope->HasReturnStmt = 1;
         if (fScope->returnType) {
-            if (fScope->returnType == VoidType) {
+            if (IsVoid(fScope->returnType)) {
                 if (fExpr) {
                     SemanticError(loc, ERROR___VOID_FUN_RETURNS_VALUE);
                 }
+            } else if (!fExpr) {
+                SemanticError(loc, ERROR___RETURN_EXPR_INCOMPAT);
             } else if (fScope->returnType != UndefinedType) {
                 if (ConvertType(fExpr, fScope->returnType, fExpr->common.type, &lExpr, 0, 0)) {
                     fExpr = lExpr;

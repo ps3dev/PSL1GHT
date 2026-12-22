@@ -358,6 +358,96 @@ static expr *CheckForGlobalUniformReferences(expr *fExpr, void *arg1, int arg2)
 } // CheckForGlobalUniformReferences
 
 /*
+ * Early returns. A return before the end of a function skips what follows it, which nothing
+ * after the parser knows: program returns become output assignments (BuildProgramReturnAssignments)
+ * and an inlined function's returns assignments to its result, each path's code running on. So a
+ * statement list is cut after its return, and what follows an if, block or nested list holding a
+ * return goes into it (into both branches of an if, the copy behind a return dropped there): each
+ * path then ends at its one return. A return in a loop body is an error. (A program is lowered
+ * before BuildSemanticStructs appends its output copies, which then follow every path.)
+ */
+static int ContainsReturn(stmt *fStmt)
+{
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        switch (fStmt->commonst.kind) {
+        case RETURN_STMT:
+            return 1;
+        case IF_STMT:
+            if (ContainsReturn(fStmt->ifst.thenstmt) || ContainsReturn(fStmt->ifst.elsestmt))
+                return 1;
+            break;
+        case WHILE_STMT:
+        case DO_STMT:
+            if (ContainsReturn(fStmt->whilest.body))
+                return 1;
+            break;
+        case FOR_STMT:
+            if (ContainsReturn(fStmt->forst.body))
+                return 1;
+            break;
+        case BLOCK_STMT:
+            if (ContainsReturn(fStmt->blockst.body))
+                return 1;
+            break;
+        default:
+            break;
+        }
+    }
+    return 0;
+} // ContainsReturn
+
+stmt *LowerEarlyReturns(stmt *fList)
+{
+    stmt *lStmt, *rest, *prev = NULL;
+
+    for (lStmt = fList; lStmt; prev = lStmt, lStmt = lStmt->commonst.next) {
+        switch (lStmt->commonst.kind) {
+        case RETURN_STMT:
+            lStmt->commonst.next = NULL;        // never runs
+            if (!lStmt->returnst.exp) {         // nothing left to do: gone (a void function)
+                if (prev)
+                    prev->commonst.next = NULL;
+                else
+                    fList = NULL;
+            }
+            return fList;
+        case BLOCK_STMT:
+            if (ContainsReturn(lStmt->blockst.body)) {
+                lStmt->blockst.body = LowerEarlyReturns(ConcatStmts(lStmt->blockst.body, lStmt->commonst.next));
+                lStmt->commonst.next = NULL;
+                return fList;
+            }
+            break;
+        case IF_STMT:
+            if (ContainsReturn(lStmt->ifst.thenstmt) || ContainsReturn(lStmt->ifst.elsestmt)) {
+                rest = lStmt->commonst.next;
+                lStmt->commonst.next = NULL;
+                if (rest) {
+                    lStmt->ifst.thenstmt = ConcatStmts(lStmt->ifst.thenstmt, DuplicateStatementTree(rest));
+                    lStmt->ifst.elsestmt = ConcatStmts(lStmt->ifst.elsestmt, rest);
+                }
+                lStmt->ifst.thenstmt = LowerEarlyReturns(lStmt->ifst.thenstmt);
+                lStmt->ifst.elsestmt = LowerEarlyReturns(lStmt->ifst.elsestmt);
+                return fList;
+            }
+            break;
+        case WHILE_STMT:
+        case DO_STMT:
+            if (ContainsReturn(lStmt->whilest.body))
+                SemanticError(&lStmt->commonst.loc, ERROR___RETURN_NOT_LAST);
+            break;
+        case FOR_STMT:
+            if (ContainsReturn(lStmt->forst.body))
+                SemanticError(&lStmt->commonst.loc, ERROR___RETURN_NOT_LAST);
+            break;
+        default:
+            break;
+        }
+    }
+    return fList;
+} // LowerEarlyReturns
+
+/*
  * CheckForReturnStmts() - Issue an error if a return statement is encountered.
  *
  */
@@ -421,6 +511,8 @@ static int CheckFunctionDefinition(Scope *fScope, Symbol *funSymb, int IsProgram
 
     if (funSymb->flags == NOT_CHECKED) {
         funSymb->flags = BEING_CHECKED;
+        if (!IsProgram)     // (a program's are lowered before its output copies: BuildSemanticStructs)
+            funSymb->details.fun.statements = LowerEarlyReturns(funSymb->details.fun.statements);
         lStmt = funSymb->details.fun.statements;
         CheckParamsAndLocals(funSymb, IsProgram);
         if (IsProgram) {

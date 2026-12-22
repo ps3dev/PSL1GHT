@@ -117,6 +117,7 @@ typedef struct Info {
 	int laneZ;				/* in half 0, takes lane z: writes or reads a z */
 	int sctDiv;				/* on SCT: SCT_DIV, SCT_INTERP, both (a DIV of an input) or 0 */
 	int interp;				/* with SCT_INTERP: the input it interpolates, plus one */
+	int divisor;			/* a DIV or DIVSQ: what it divides by (its divisor element, plus one), or 0 */
 	int nalts;
 	Alt alt[4];
 	/* reads and writes as lists, in key order, for the model's loops (at most 3 sources of 4
@@ -127,7 +128,8 @@ typedef struct Info {
 
 /*
  * A colour input read on SCT shares the unit only with lookups on interpolated coordinates:
- * the hardware's schedules never put it with other work on SCT, and have it wait a pass.
+ * the hardware's schedules never put it with other work on SCT, and have it wait a pass. Not a
+ * projective lookup (TXP): that divides on SCT, and counts as other work.
  */
 #define SCT_ALU 0		/* anything else */
 #define SCT_COLOR 1		/* reads a colour input */
@@ -152,7 +154,8 @@ typedef struct Info {
 #define SCT_INTERP 2
 
 /*
- * In a pass with a lookup or an interpolation, the instructions on SCB read one constant: theirs
+ * In a pass with a lookup, an interpolation or a DIV or DIVSQ ("DIVR R0.x" has "MOVH R0.w,
+ * c[2].w" wait for "MULH R0.xyz, R0.x, c[1].w"), the instructions on SCB read one constant: theirs
  * must agree in the elements both read. "MADR_sat R2.z, -R1.z, {0, 0}.x, {0, 0}.y" and "ADDR R2.x,
  * R2.x, -{0, 1, 2, 0}.y" after a lookup do not (y), and the ADD waits a pass; "SLTR H3.xy, R1,
  * {0.5, 0}.x" and "MULR R2.zw, R1, {0, 2}.y" do. A uniform's elements, which the runtime sets, agree
@@ -173,7 +176,7 @@ static int ConstClash(const ConstRead *a, const ConstRead *b)
 }
 
 #define LANE_Z 1		/* computes a full-precision z */
-#define LANE_W 2		/* reads the w of an interpolated input */
+#define LANE_W 2		/* reads the z or w of an interpolated input */
 #define LANE_WADD 4		/* computes a w on the adder (ADD, MAD, MIN, MAX, the comparisons) */
 
 #define TAIL_BRANCH 2	/* Cost's tail: the code ends before a branch on the condition register */
@@ -334,9 +337,9 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 		return;
 	}
 	if(input == 'f') {
-		/* an interpolated input: SCT interpolates (a copy in the half its write mask takes),
-		   SCB computes, all of it */
-		int interp = mask == 15 ? 3 : 1;
+		/* an interpolated input: SCT interpolates in the halves its write mask takes ("MAXR
+		   R0.w, f[TEX5].z" on half 1), SCB computes, all of it */
+		int interp = h;
 
 		if(op == RSX_FP_MOV)
 			ALT(f, SCT, 0, SCT, OpHalves(in, mask));
@@ -349,7 +352,7 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 	if(input == 'g' && !SctOnly(op) && op != RSX_FP_MOV) {
 		/* SCT interpolates, SCB computes in the halves it takes */
 		ALT(f, SCT, 0, SCT, h);
-		ALT(f, SCB, 0, SCT, mask == 15 ? 3 : 1, SCB, h);
+		ALT(f, SCB, 0, SCT, h, SCB, h);
 		return;
 	}
 	if(input == 'g' || SctOnly(op)) {
@@ -397,14 +400,23 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		for(c = 0; c < 4; c++)
 			if(in->op == RSX_FP_KIL || (mask >> c) & 1)
 				KeyAdd(&f->reads, CC_KEY + in->ccSwz[c]);
-	f->sctKind = input == 'c' ? SCT_COLOR : input && IsLookup(in->op) ? SCT_LOOKUP : SCT_ALU;
+	f->sctKind = input == 'c' ? SCT_COLOR : input && IsLookup(in->op) && in->op != RSX_FP_TXP ? SCT_LOOKUP : SCT_ALU;
 	if(IsLookup(in->op))
 		f->sctMix = in->dst != RSX_FP_NO_DST && !in->dstHalf ? SCT_FULL_LOOKUP : 0;
 	else if(f->sctKind == SCT_ALU && in->prec == 1)
 		f->sctMix = SCT_HALF_ALU;
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
-	if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ)
+	if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) {
+		/* two share SCT only dividing by the same ("DIVSQR R4.xyz, R4, R1.x" and "DIVSQR R4.w,
+		   |R1.x|, R1.x"; "DIVSQR R1.xyz, R1, R1.w" waits for "DIVSQR R0.w, |R4.x|, R4.x") */
+		const RsxFpSrc *d = &in->src[1];
+		int pos = ReadPositions(in->op, 1, mask), e = 0;
+
 		f->sctDiv = SCT_DIV;
+		while(e < 3 && !((pos >> e) & 1))
+			e++;
+		f->divisor = 1 + ((d->type * 64 + d->index) * 2 + d->half) * 4 + d->swz[e];
+	}
 	if((input == 'f' || input == 'g') && in->input != RSX_FP_IN_WPOS && in->input != RSX_FP_IN_FACE) {
 		f->sctDiv |= SCT_INTERP;
 		f->interp = in->input + 1;
@@ -437,7 +449,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 									   : ReadPositions(in->op, k, mask);
 
 			for(p = 0; p < 4 && s->type == RSX_FP_SRC_INPUT; p++)
-				if((pos & (1 << p)) && s->swz[p] == 3)
+				if((pos & (1 << p)) && s->swz[p] >= 2)
 					f->lane |= LANE_W;
 		}
 	}
@@ -463,6 +475,16 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		for(k = 0; k < in->nsrc && !f->laneZ; k++)
 			f->laneZ = (ReadPositions(in->op, k, mask) & 4) != 0;
 	}
+	/* so do a z with a w in half 1 ("MOVR R3.zw, f[TEX0].yx" waits for "MOVR R5.xyz, f[TEX0]" in
+	   half 0) and interpolating the z of an input there ("MAXR R0.w, f[TEX5].z" for "MOVR R0.yz") */
+	if(mask == 12 && !IsScalarFn(in->op) && !IsDot(in->op) && OpHalves(in, mask) == 2)
+		f->zAlone = 1;
+	if((input == 'f' || input == 'g') && !IsLookup(in->op) && OpHalves(in, mask) == 2)
+		for(k = 0; k < in->nsrc; k++)
+			for(c = 0; c < 4; c++)
+				if(in->src[k].type == RSX_FP_SRC_INPUT && ((ReadPositions(in->op, k, mask) >> c) & 1) &&
+				   in->src[k].swz[c] == 2)
+					f->zAlone = 1;
 	if(mask == 4 && !IsScalarFn(in->op) && !IsDot(in->op)) {
 		f->zAlone = 1;
 		UnitOptions(in, f, input, mask, 2);
@@ -489,6 +511,7 @@ typedef struct Pass {
 	int nScbConst;
 	int scbClash;					/* they clash: no lookup or interpolation in the pass (ConstClash) */
 	int sctDivs;					/* the SCT instructions' sctDiv */
+	int divisor;					/* their divisor (Info.divisor), 0 for none */
 	int laneZ[NUNITS];				/* half 0 of the unit takes lane z */
 	int zHalf1[NUNITS];				/* half 1 of the unit computes a z alone */
 	int interp;						/* the input SCT interpolates, plus one, or 0 */
@@ -633,15 +656,16 @@ static int Find(Sched *s, const Info *f, Place *best)
 				if(ok && alt->unit[i] == SCT && f->sctDiv)
 					ok = !((f->sctDiv & SCT_DIV) && (u->sctDivs & SCT_INTERP)) &&
 						 !((f->sctDiv & SCT_INTERP) && (u->sctDivs & SCT_DIV)) &&
-						 !(f->interp && u->interp && u->interp != f->interp);
+						 !(f->interp && u->interp && u->interp != f->interp) &&
+						 !(f->divisor && u->divisor && u->divisor != f->divisor);
 				if(ok && f->zAlone && alt->halves[i] == 2 && (alt->unit[i] == SCT || alt->unit[i] == SCB))
 					ok = !u->laneZ[alt->unit[i]];
 				if(ok && f->laneZ && (alt->halves[i] & 1) && (alt->unit[i] == SCT || alt->unit[i] == SCB))
 					ok = !u->zHalf1[alt->unit[i]];
-				if(ok && (alt->unit[i] == TEX || (alt->unit[i] == SCT && (f->sctDiv & SCT_INTERP))))
+				if(ok && (alt->unit[i] == TEX || (alt->unit[i] == SCT && f->sctDiv)))
 					ok = !u->scbClash;
 			}
-			if(ok && alt->out == SCB && f->konst.mask && (u->used[TEX] || (u->sctDivs & SCT_INTERP)))
+			if(ok && alt->out == SCB && f->konst.mask && (u->used[TEX] || u->sctDivs))
 				for(i = 0; i < u->nScbConst && ok; i++)
 					ok = !ConstClash(&u->scbConst[i], &f->konst);
 			for(j = 0; j < f->nReadKeys && ok; j++) {
@@ -688,8 +712,10 @@ static int Find(Sched *s, const Info *f, Place *best)
 						for(j = 0; j < f->nReadKeys && fresh; j++)
 							if(f->readKey[j] < CC_KEY && (f->readKey[j] >> 3) == rr)
 								fresh = s->ready[f->readKey[j]] == (p - 1) * 4 + Stage[SCB] + 1;
-						if(fresh || BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | (r & -r)) <= 2)
-							extraReg = r & -r;
+						if((fresh || BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | (r & -r)) <= 2) &&
+						   BitCount(ScbFileOf(s, p) | (file & ~(r & -r))) <= 2)
+							extraReg = r & -r;	/* (and SCB reads the other two: "EX2R R4.w, R1.x" on SCB1
+												   has "MADR R2.xyz, R3, R2.x, R0" wait) */
 					}
 				}
 				if(extraReg)
@@ -751,6 +777,8 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		if(pl->unit[i] == SCT) {
 			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind | (f->sctMix ? 1 << f->sctMix : 0);
 			GetPass(s, p + pl->dp[i])->sctDivs |= f->sctDiv;
+			if(f->divisor)
+				GetPass(s, p + pl->dp[i])->divisor = f->divisor;
 			if(f->interp)
 				GetPass(s, p + pl->dp[i])->interp = f->interp;
 		}
@@ -825,6 +853,7 @@ typedef struct Run {
 	const Sched *beforeOf;
 	Place *at;
 	int prevPass, lastI, n, tail;
+	int alone;				/* the last instruction placed is the first: nothing before it */
 	unsigned long long outputs;
 } Run;
 
@@ -838,6 +867,7 @@ static void RunInit(Run *r, int n, int tail, unsigned long long outputs)
 	r->at = (Place *) malloc((n ? n : 1) * sizeof(Place));
 	r->prevPass = 0;
 	r->lastI = -1;
+	r->alone = 0;
 	r->n = n;
 	r->tail = tail;
 	r->outputs = outputs;
@@ -853,11 +883,12 @@ static void RunPlace(Run *r, const Info *g, int i)
 		r->beforeOf = NULL;
 	if(g->skip || !Find(&r->s, g, &pl))
 		return;
-	if(i == r->n - 1 && r->tail && r->tail != TAIL_BRANCH && pl.out == SCT && pl.pass > r->s.curPass &&
-	   g->dreg >= 0 && ((r->outputs >> g->dreg) & 1)) {
+	if(i == r->n - 1 && r->tail && r->tail != TAIL_BRANCH && pl.out == SCT &&
+	   (pl.pass > r->s.curPass || r->lastI < 0) && g->dreg >= 0 && ((r->outputs >> g->dreg) & 1)) {
 		SchedCopy(&r->before, &r->s);
 		r->beforeOf = &r->before;
 	}
+	r->alone = r->lastI < 0;
 	r->prevPass = r->s.curPass;
 	r->lastI = i;
 	r->at[i] = pl;
@@ -961,7 +992,8 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 		const Info *g = &f[order ? order[n - 1] : n - 1];
 		int p = passes - 1;
 
-		if(at[n - 1].out == SCT && at[n - 1].pass > prevPass && g->dreg >= 0 && ((outputs >> g->dreg) & 1)) {
+		if(at[n - 1].out == SCT && (at[n - 1].pass > prevPass || r->alone) && g->dreg >= 0 &&
+		   ((outputs >> g->dreg) & 1)) {
 			/* placed again, behind a FENCB, from where it stood before */
 			Info onScb = *g;
 			int a;
@@ -985,14 +1017,17 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 		}
 		for(i = 0; i < n && !extra; i++) {
 			const Info *h = &f[order ? order[i] : i];
-			int sct = 0;
+			int sct = 0, sctW = 0;
 
 			if(at[i].pass != p)
 				continue;
-			for(j = 0; j < at[i].n; j++)
+			for(j = 0; j < at[i].n; j++) {
 				sct |= at[i].unit[j] == SCT && !at[i].dp[j];
-			extra = sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
-							(h->lane & LANE_W));
+				sctW |= at[i].unit[j] == SCT && (at[i].halves[j] & 2);
+			}
+			extra = (sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
+							 (h->lane & LANE_W))) ||
+					(h->cc && at[i].out == SCT && sctW);
 		}
 		if(!extra)
 			extra = BitCount(ScbFileOf(s, p) | 1) > 2;
