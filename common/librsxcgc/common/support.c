@@ -3572,6 +3572,10 @@ expr *NewVectorConstructor(SourceLoc *loc, Type *fType, expr *fExpr)
             HasError = 1;
         }
     }
+    // The vector has the type written (Cg, as the reference compiler: float2(h, h) is a float2,
+    // not a half2), its elements converted to it
+    if (!HasError && fType && size && nNumeric && Cg->theHAL->IsNumericBase(GetBase(fType)))
+        nbase = GetBase(fType);
     if (!HasError) {
         lExpr = fExpr;
         while (lExpr) {
@@ -3585,6 +3589,9 @@ expr *NewVectorConstructor(SourceLoc *loc, Type *fType, expr *fExpr)
             }
             lExpr = lExpr->bin.right;
         }
+        // one element of the vector's length: that element, converted ("int4(v)" is "(int4) v")
+        if (!fExpr->bin.right && IsVector(fExpr->bin.left->common.type, &vlen) && vlen == len)
+            return fExpr->bin.left;
         result = NewUnopSubNode(VECTOR_V_OP, SUBOP_V(len, nbase), fExpr);
         result->type = GetStandardType(nbase, len, 0);
     }

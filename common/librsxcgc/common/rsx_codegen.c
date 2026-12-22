@@ -177,6 +177,7 @@ typedef struct VarInfo {
 	struct VarInfo *curVer;		/* RenameVersions: version live at the statement being walked */
 	int noRename;				/* a reference node is shared between versions: keep one register */
 	expr *subst;			/* defined once by a cheap pure expression: uses regenerate it */
+	SourceLoc *substLoc;	/* where that definition was (for errors in it) */
 	int sunk;				/* subst: computed where it is read once (SinkSingleUses) */
 	int inLoop;				/* referenced by a statement inside a loop or a branching if */
 	int inRealLoop;			/* referenced by a statement inside a loop */
@@ -1691,6 +1692,7 @@ static void SinkSingleUses(void)
 		if(t < u)
 			continue;
 		x->subst = rhs;
+		x->substLoc = &G.stmts[s]->commonst.loc;
 		x->sunk = 1;
 		G.removed[s] = 1;
 	}
@@ -1938,6 +1940,7 @@ static void PropagateCopies(void)
 		   IsPureLeaf(e->bin.right->bin.right, s) && OnlyTested(x)) {
 			/* "c = a > b" only tested: each test compares again, "a > 0" as MOVC a with GT */
 			x->subst = e->bin.right;
+			x->substLoc = &G.stmts[s]->commonst.loc;
 			G.removed[s] = 1;
 			continue;
 		}
@@ -1949,6 +1952,7 @@ static void PropagateCopies(void)
 				ForwardIntoCtor(x, e->bin.right, s)) &&
 			   SameValueType(x->type, e->bin.right->common.type)) {
 				x->subst = e->bin.right;
+				x->substLoc = &G.stmts[s]->commonst.loc;
 				G.removed[s] = 1;
 			}
 			continue;
@@ -5144,7 +5148,17 @@ static Operand GenLeaf(expr *e)
 
 	if((v = PlainRef(e)) != NULL) {
 		v = Resolve(v);
-		return v->subst ? Gen(v->subst) : OpVar(v);
+		if(v->subst) {
+			SourceLoc *loc = G.loc;
+			Operand o;
+
+			if(v->substLoc)
+				G.loc = v->substLoc;	/* errors in it where it was written */
+			o = Gen(v->subst);
+			G.loc = loc;
+			return o;
+		}
+		return OpVar(v);
 	}
 	switch(e->common.kind) {
 	case CONST_N:
@@ -7036,6 +7050,8 @@ static expr *FreeCastArg(expr *e)
 	return e;
 }
 
+static void GenIntoUnsubst(expr *e, Dest *d);
+
 static void GenVectorConstructor(expr *e, Dest *d)
 {
 	expr *l, *el;
@@ -7097,7 +7113,7 @@ static void GenVectorConstructor(expr *e, Dest *d)
 				sub.comp[sub.len++] = d->comp[pos++];	/* the same value: one write */
 				l = l->bin.right;
 			}
-			GenInto(Unsubst(el), &sub);
+			GenIntoUnsubst(el, &sub);
 			continue;
 		}
 		/* elements read from one register become one MOV ("float4(v.x, v.x, v.y, w)") */
@@ -7517,6 +7533,19 @@ static void GenInto(expr *e, Dest *d)
 	G.prec = prec;
 }
 
+/* GenInto(Unsubst(e), d), errors in what a variable stands for where it was written. */
+static void GenIntoUnsubst(expr *e, Dest *d)
+{
+	SourceLoc *loc = G.loc;
+	VarInfo *v;
+
+	for(; (v = PlainRef(e)) != NULL && (v = Resolve(v))->subst; e = v->subst)
+		if(v->substLoc)
+			G.loc = v->substLoc;
+	GenInto(e, d);
+	G.loc = loc;
+}
+
 static int IsTexLookup(expr *e);
 
 static expr *FreeCastArg(expr *e);
@@ -7557,7 +7586,7 @@ static void GenIntoNode(expr *e, Dest *d)
 	   TypeLen(e->un.arg->common.type) == 1 && IsOpNode(Unsubst(e->un.arg)) && !d->ccTest) {
 		/* "dot(a, b).xxxx": the scalar computed into every component, no copy (also a local
 		   standing for it: "float d = dot(a, b); return d;", an inlined function's result) */
-		GenInto(Unsubst(e->un.arg), d);
+		GenIntoUnsubst(e->un.arg, d);
 		return;
 	}
 	if(FreeCastArg(e) != e && IsOpNode(FreeCastArg(e))) {
@@ -16159,6 +16188,8 @@ static int FpCodeCost(void)
  * gives fewer passes. Not lookups (DropDeadResultsFp), packs, conditional writes or half results.
  * Returns whether any changed.
  */
+static int FpNarrowInputCopies;	/* NarrowDeadFp: only copies of inputs ("MOV R3, f[TEX0]") */
+
 static int NarrowDeadFp(void)
 {
 	int n = G.nfucode, i, c, r, live, any = 0;
@@ -16174,6 +16205,8 @@ static int NarrowDeadFp(void)
 		   in->dstHalf || in->ccUpdate || in->cond != RSX_FP_COND_TR || in->halfOut ||
 		   in->op == RSX_FP_PK4 || in->op == RSX_FP_UP4 || in->op == RSX_FP_PK2 || in->op == RSX_FP_UP2 ||
 		   in->op == RSX_FP_PKB || in->op == RSX_FP_UPB || in->op == RSX_FP_PK16 || in->op == RSX_FP_UP16 || (r = FpRegOf(in->dst, 0)) >= FP_LIVE_REGS)
+			continue;
+		if(FpNarrowInputCopies && (in->op != RSX_FP_MOV || in->src[0].type != RSX_FP_SRC_INPUT))
 			continue;
 		live = 0;
 		for(c = 0; c < 4; c++)
@@ -16356,6 +16389,11 @@ static int AllocateAndScheduleFp(void)
 		ntriedCode[ntried++] = G.nfucode;
 		RemoveSelfMoves();
 		ForwardMovesFp(1);		/* copies in place the registers made ("MOVH H0, |H0|") */
+		/* copies of inputs only of the elements read ("MOVR R4.xy, f[TEX0]"), so that the packing
+		   finds the others free */
+		FpNarrowInputCopies = 1;
+		NarrowDeadFp();
+		FpNarrowInputCopies = 0;
 		PackScalarsFp();
 		PackVectorsFp();
 		PackHalvesFp();
