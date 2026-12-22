@@ -6087,6 +6087,21 @@ static void GenDiv(expr *e, Dest *d)
 			return;
 		}
 	}
+	if(G.fp && TypeLen(e->bin.right->common.type) == 1) {
+		expr *y, *y2;
+
+		if(IsBuiltinCall(Unsubst(e->bin.right), RSX_BI_SQRT, &y, &y2)) {
+			/* x / sqrt(y): DIVSQ x, y, one instruction (DIVSQ divides by the square root of |y|,
+			   as sqrt reads |y|), not the square root ("DIVSQ s, |y|, y") and a DIV by it; the
+			   reference compiler has RSQ and MUL */
+			a = Gen(e->bin.left);
+			b = Gen(y);
+			Emit2("DIVSQ", d, a, Smear(Elem1(b, 0)), SL_DEST);
+			Release(&a);
+			Release(&b);
+			return;
+		}
+	}
 	a = Gen(e->bin.left);
 	if((e->bin.right->common.kind == CONST_N && (n = ConstValues(e->bin.right, val)) > 0) ||
 	   ((n = ConstEval(e->bin.right, val)) > 0 && n == TypeLen(e->bin.right->common.type))) {

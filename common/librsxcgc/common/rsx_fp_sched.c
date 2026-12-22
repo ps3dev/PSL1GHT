@@ -194,6 +194,7 @@ static int ConstClash(const ConstRead *a, const ConstRead *b)
 #define LANE_Z 1		/* computes a full-precision z */
 #define LANE_W 2		/* reads the z or w of an interpolated input */
 #define LANE_WADD 4		/* computes a w on the adder (ADD, MAD, MIN, MAX, the comparisons) */
+#define LANE_COLOR 8	/* reads a colour input */
 
 #define TAIL_BRANCH 2	/* Cost's tail: the code ends before a branch on the condition register */
 
@@ -480,6 +481,8 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		in->op == RSX_FP_SLT || in->op == RSX_FP_SGE || in->op == RSX_FP_SLE || in->op == RSX_FP_SGT ||
 		in->op == RSX_FP_SNE || in->op == RSX_FP_SEQ))
 		f->lane |= LANE_WADD;
+	if(input == 'c')
+		f->lane |= LANE_COLOR;
 	if(input == 'f' || input == 'g') {
 		for(k = 0; k < in->nsrc; k++) {
 			const RsxFpSrc *s = &in->src[k];
@@ -1036,7 +1039,8 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
  * The cycles code takes: its passes, and where it ends the program, one more where the last pass
  * computes a full-precision z on SCT, a w on SCT's adder (ADD, MAD, MIN, MAX or a comparison, of
  * either precision: "ADDR R1.xyw" costs it, "MULR R1.xyw" not), reads the w of an interpolated
- * input on SCT, or has SCB read
+ * input on SCT, copies a colour input through SRB into a temp beside a lookup ("MOVR R1, f[COL0]"
+ * with "TEXR R0.xyz" in the pass; into the output, or with no lookup there, not), or has SCB read
  * more than two registers counting R0 (the output). Which register the z goes to does not matter.
  * A last instruction that RsxFpFinalFence puts behind a FENCB counts on SCB.
  *
@@ -1061,7 +1065,7 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 {
 	Sched *s = &r->s;
 	Place pb, *at = r->at;
-	int i, j, passes, extra = 0, prevPass = r->prevPass, lastI = r->lastI;
+	int i, j, passes, extra = 0, prevPass = r->prevPass, lastI = r->lastI, lookupLast = 0;
 
 	passes = PassCount(s);
 	if(tail == TAIL_BRANCH) {
@@ -1100,6 +1104,9 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 				at[n - 1] = pb;
 			Commit(s, g, &at[n - 1]);
 		}
+		for(i = 0; i < n; i++)
+			for(j = 0; at[i].pass == p && j < at[i].n; j++)
+				lookupLast |= at[i].unit[j] == TEX;
 		for(i = 0; i < n && !extra; i++) {
 			const Info *h = &f[order ? order[i] : i];
 			int sct = 0, sctW = 0;
@@ -1112,7 +1119,9 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 			}
 			extra = (sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
 							 (h->lane & LANE_W))) ||
-					(h->cc && at[i].out == SCT && sctW);
+					(h->cc && at[i].out == SCT && sctW) ||
+					((h->lane & LANE_COLOR) && at[i].out == SRB && h->dreg >= 0 && !((outputs >> h->dreg) & 1) &&
+					 lookupLast);
 		}
 		if(!extra)
 			extra = BitCount(ScbFileOf(s, p) | 1) > 2;
