@@ -2495,6 +2495,15 @@ void RsxFpRenameForget(void)
 	free(renMemo);
 	renMemo = NULL;
 	nRenMemo = 0;
+	/* and BeamOrder's (in the arena too, which goes after this) */
+	for(i = 0; i < BEAM_MEMO; i++) {
+		free(beamMemo[i].code);
+		free(beamMemo[i].edge);
+		free(beamMemo[i].height);
+		free(beamMemo[i].perm);
+	}
+	memset(beamMemo, 0, sizeof(beamMemo));
+	beamMemoNext = 0;
 }
 
 static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,

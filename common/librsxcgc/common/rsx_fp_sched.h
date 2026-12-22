@@ -54,8 +54,8 @@ int RsxFpHalves(const RsxFpInsn *in, int mask);
 int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 					  unsigned char *map);
 
-/* Forgets the results RsxFpRenamePasses keeps for stretches it sees again (at the end of a
-   compilation). */
+/* Forgets the results RsxFpRenamePasses and RsxFpPassOrder keep for code they see again (at the
+   end of a compilation: they are in the arena). */
 void RsxFpRenameForget(void);
 
 /*
