@@ -113,7 +113,7 @@ typedef struct Info {
 	ConstRead konst;		/* the constant elements it reads (ConstClash) */
 	int zAlone;				/* computes a z alone: in half 1, through half 0's lane z */
 	int laneZ;				/* in half 0, takes lane z: writes or reads a z */
-	int sctDiv;				/* on SCT: SCT_DIV, SCT_INTERP or 0 */
+	int sctDiv;				/* on SCT: SCT_DIV, SCT_INTERP, both (a DIV of an input) or 0 */
 	int interp;				/* with SCT_INTERP: the input it interpolates, plus one */
 	int nalts;
 	Alt alt[4];
@@ -142,7 +142,9 @@ typedef struct Info {
  * A DIV or DIVSQ and the interpolation of an input share a unit of SCT: the hardware's schedules
  * never put them in the same pass ("MOVR R2.z, f[TEX0]" on half 1, "DIVR R1.xy" waiting a pass;
  * "DIVSQR R3.w" on half 1, a lookup on interpolated coordinates waiting), nor the
- * interpolations of two inputs ("MOVR R2.z, f[TEX0]; MOVR R3.xyz, f[TEX1]" take two).
+ * interpolations of two inputs ("MOVR R2.z, f[TEX0]; MOVR R3.xyz, f[TEX1]" take two). A DIV of an
+ * input is both: it interpolates too, and with it the pass's SCB instructions read one constant
+ * ("DIVSQR R0.xyz, g[TEX1], R0.x" has "MOVR R0.w, {0, 1}.y" wait for "DP3R R3.x, R0, c.xyz").
  */
 #define SCT_DIV 1
 #define SCT_INTERP 2
@@ -400,8 +402,8 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
 	if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ)
 		f->sctDiv = SCT_DIV;
-	else if((input == 'f' || input == 'g') && in->input != RSX_FP_IN_WPOS && in->input != RSX_FP_IN_FACE) {
-		f->sctDiv = SCT_INTERP;
+	if((input == 'f' || input == 'g') && in->input != RSX_FP_IN_WPOS && in->input != RSX_FP_IN_FACE) {
+		f->sctDiv |= SCT_INTERP;
 		f->interp = in->input + 1;
 	}
 	f->konst.param = in->constParam;
@@ -626,13 +628,14 @@ static int Find(Sched *s, const Info *f, Place *best)
 				if(ok && alt->unit[i] == SCT && f->sctMix)
 					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
 				if(ok && alt->unit[i] == SCT && f->sctDiv)
-					ok = !(u->sctDivs & (f->sctDiv == SCT_DIV ? SCT_INTERP : SCT_DIV)) &&
+					ok = !((f->sctDiv & SCT_DIV) && (u->sctDivs & SCT_INTERP)) &&
+						 !((f->sctDiv & SCT_INTERP) && (u->sctDivs & SCT_DIV)) &&
 						 !(f->interp && u->interp && u->interp != f->interp);
 				if(ok && f->zAlone && alt->halves[i] == 2 && (alt->unit[i] == SCT || alt->unit[i] == SCB))
 					ok = !u->laneZ[alt->unit[i]];
 				if(ok && f->laneZ && (alt->halves[i] & 1) && (alt->unit[i] == SCT || alt->unit[i] == SCB))
 					ok = !u->zHalf1[alt->unit[i]];
-				if(ok && (alt->unit[i] == TEX || (alt->unit[i] == SCT && f->sctDiv == SCT_INTERP)))
+				if(ok && (alt->unit[i] == TEX || (alt->unit[i] == SCT && (f->sctDiv & SCT_INTERP))))
 					ok = !u->scbClash;
 			}
 			if(ok && alt->out == SCB && f->konst.mask && (u->used[TEX] || (u->sctDivs & SCT_INTERP)))
@@ -1082,6 +1085,19 @@ int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long
 /* ListSchedule, ScheduleRenaming: of the instructions placed in the same pass, a lookup first (it
    takes SCT, where what it then pushes aside can often go on SCB of the same pass). */
 static int lookupsFirst;
+
+/*
+ * ScheduleRenaming: of the instructions placed in the same pass (and as lookupsFirst has it),
+ * ORDER_STAGE takes the one in the earliest stage, then the one with the longest chain after it;
+ * ORDER_CHAIN the longest chain first, then the earliest stage; ORDER_CODE the first in the code.
+ * Each wins somewhere: the chain where a value many wait for (a condition, a divider) would
+ * otherwise start late, the code's order where it keeps a register's uses together.
+ */
+#define ORDER_STAGE 0
+#define ORDER_CHAIN 1
+#define ORDER_CODE 2
+
+static int order;
 
 /* Orders n analysed instructions into perm: each time, of the instructions whose predecessors
    have gone, the one the model places earliest (in the earliest stage; with lookupsFirst, a
@@ -1546,28 +1562,6 @@ static void RenInfo(const RenCtx *x, const RsxFpInsn *code, int i, int opening, 
 }
 
 /*
- * -fpsearch (RsxFpSearchSeed): the seed, and the random numbers ScheduleRenaming draws from it
- * while it is not 0. A seed's choices do not depend on what was compiled before.
- */
-static unsigned searchSeed, searchCalls, jitter;
-
-void RsxFpSearchSeed(unsigned seed)
-{
-	searchSeed = seed;
-	searchCalls = 0;
-	jitter = 0;
-}
-
-/* Two bits from the random numbers: 0 one time in four. */
-static int JitterPick(void)
-{
-	jitter = jitter * 1103515245u + 12345u;
-	return (jitter >> 16) & 3;
-}
-
-#define DELAYED 1000		/* added to a candidate's pass: the order takes it a pass later */
-
-/*
  * Schedules and renames at once: instructions wait only for those touching the same value
  * (segment) of a register, the condition register and kills as before, and an instruction that
  * begins a segment issues only when a register is free for it: a movable segment takes the
@@ -1665,8 +1659,8 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 		Place bestPl;
 
 		/* the instructions that can go, then the best of them that leaves the rest able to go:
-		   the earliest pass, a lookup first (lookupsFirst), the earliest stage, the longest
-		   chain after it, the first of equals (whether the rest can go does not depend on which
+		   the earliest pass, a lookup first (lookupsFirst), then as order has it, the first of
+		   equals (whether the rest can go does not depend on which
 		   is best: those that can't are passed over best first) */
 		for(i = 0; i < n; i++) {
 			int opening, c;
@@ -1685,32 +1679,23 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 			cands[nc].pl = pl;
 			nc++;
 		}
-		/* searching: one candidate in four counts as a pass later, and equals go at random */
-		if(jitter)
-			for(ci = 0; ci < nc; ci++)
-				if(JitterPick() == 0)
-					cands[ci].pl.pass += DELAYED;
 		while(nc > 0 && bestI < 0) {
 			int b = 0;
 
 			for(ci = 1; ci < nc; ci++) {
-				Place pc = cands[ci].pl, pb = cands[b].pl;
-				const Place *p = &pc, *q = &pb;
+				const Place *p = &cands[ci].pl, *q = &cands[b].pl;
 				int li = IsLookup(code[cands[ci].i].op), lb = IsLookup(code[cands[b].i].op);
 
-				if(pc.pass >= DELAYED)
-					pc.pass -= DELAYED - 1;
-				if(pb.pass >= DELAYED)
-					pb.pass -= DELAYED - 1;
-				if(jitter && p->pass == q->pass) {
-					if(JitterPick() == 0)
-						b = ci;
-					continue;
-				}
-				if(p->pass < q->pass || (p->pass == q->pass && lookupsFirst && li && !lb) ||
-				   (p->pass == q->pass && (!lookupsFirst || li == lb) &&
-					(p->last < q->last || (p->last == q->last && height[cands[ci].i] > height[cands[b].i]))))
+				if(p->pass < q->pass || (p->pass == q->pass && lookupsFirst && li && !lb))
 					b = ci;
+				else if(p->pass == q->pass && (!lookupsFirst || li == lb)) {
+					int hc = height[cands[ci].i], hb = height[cands[b].i];
+
+					if(order == ORDER_STAGE ? p->last < q->last || (p->last == q->last && hc > hb) :
+					   order == ORDER_CHAIN ? hc > hb || (hc == hb && p->last < q->last) :
+					   cands[ci].i < cands[b].i)
+						b = ci;
+				}
 			}
 			if(cands[b].opening >= 0) {
 				RenCopy(&x, &tmp, &st);
@@ -1724,8 +1709,6 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 			}
 			bestI = cands[b].i;
 			bestPl = cands[b].pl;
-			if(bestPl.pass >= DELAYED)
-				bestPl.pass -= DELAYED;
 			bestSeg = cands[b].opening;
 			bestC = cands[b].c;
 		}
@@ -1968,7 +1951,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	afterFlow = a > 0 && prog[a - 1].flow;
 	LiveOut(prog, n, a, b, fixed, &liveOut);
 	h = MemoHash(code, m, tail, nregs, fixed, &liveOut);
-	if(!searchSeed && (e = MemoFind(h, code, m, tail, nregs, fixed, &liveOut)) != NULL) {
+	if((e = MemoFind(h, code, m, tail, nregs, fixed, &liveOut)) != NULL) {
 		memcpy(perm, e->perm, m * sizeof(int));
 		memcpy(map, e->map, (size_t) m * NREGS);
 		if(e->result == 2)
@@ -1979,7 +1962,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	}
 	if(!renMemo)
 		renMemo = (RenMemo *) malloc(REN_MEMOS * sizeof(RenMemo));
-	e = renMemo && nRenMemo < REN_MEMOS && !searchSeed ? &renMemo[nRenMemo] : NULL;	/* (not a search's) */
+	e = renMemo && nRenMemo < REN_MEMOS ? &renMemo[nRenMemo] : NULL;
 	if(e) {
 		e->code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 		e->perm = (int *) malloc(m * sizeof(int));
@@ -2012,11 +1995,15 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 						unsigned char *map, const KeySet *liveOutIn, int tail)
 {
-	RsxFpInsn *code = prog + a, *renamed;
+	RsxFpInsn *code = prog + a, *renamed, *orig;
 	Info *f;
 	KeySet liveOut = *liveOutIn;
 	Segment *seg;
-	int m = b - a, i, base, result = 0, *perm2, *segOf, *color, nseg, *lsPerm, start;
+	int m = b - a, i, v, base, renamedCost, result = 0, *perm2, *segOf, *color, nseg, *lsPerm, start;
+	/* the renaming schedules tried: lookupsFirst, order */
+	static const int orders[][2] = {
+		{ 0, ORDER_STAGE }, { 1, ORDER_STAGE }, { 0, ORDER_CHAIN }, { 0, ORDER_CODE }, { 1, ORDER_CODE }
+	};
 
 	for(i = 0; i < m; i++)
 		perm[i] = i;
@@ -2042,15 +2029,15 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	color = (int *) malloc((m + 2 * NREGS) * sizeof(int));
 	renamed = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 	nseg = FindSegments(code, m, nregs, fixed, &liveOut, seg, segOf);
-	for(lookupsFirst = 0; lookupsFirst < 2; lookupsFirst++) {
-		RsxFpInsn *orig = lookupsFirst && result == 2 ? NULL : code;
-
-		if(!orig)
-			break;		/* (renamed already: the segments were found on the code before) */
-		jitter = searchSeed ? searchSeed * 2654435761u + ++searchCalls * 40503u : 0;
-		if(ScheduleRenaming(code, m, nregs, fixed, seg, nseg, segOf, perm2, color)) {
+	/* renaming in each order (from the code as it was: the segments were found on it) */
+	orig = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
+	memcpy(orig, code, m * sizeof(RsxFpInsn));
+	for(v = 0; v < (int) (sizeof(orders) / sizeof(orders[0])); v++) {
+		lookupsFirst = orders[v][0];
+		order = orders[v][1];
+		if(ScheduleRenaming(orig, m, nregs, fixed, seg, nseg, segOf, perm2, color)) {
 			SegmentMap(m, segOf, color, map);
-			if(CountRenamed(code, m, map, perm2, renamed, f, tail, fixed) < base) {
+			if(CountRenamed(orig, m, map, perm2, renamed, f, tail, fixed) < base) {
 				base = Cost(f, perm2, m, tail, fixed);
 				memcpy(code, renamed, m * sizeof(RsxFpInsn));
 				memcpy(perm, perm2, m * sizeof(int));
@@ -2059,11 +2046,12 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 		}
 	}
 	lookupsFirst = 0;
-	jitter = 0;
+	order = ORDER_STAGE;
 	/* where the stretch ends the program, single moves: for the last pass's extra cycle, and for
 	   passes the order leaves (elsewhere they cost about as much as they save); from the order
 	   kept, and where nothing was renamed, also from the list schedules' (one that costs as much
 	   as the code's own order can be a move away from one that costs less) */
+	renamedCost = base;
 	if(tail) {
 		for(i = 0; i < m; i++)
 			Analyse(&code[i], &f[i]);
@@ -2083,7 +2071,28 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 					result = 1;
 			}
 		}
+		/* renamed: a list schedule of the code as it was, within a cycle of it before the moves,
+		   can still end cheaper after them */
+		for(start = 0; start < 2 && result == 2; start++) {
+			int c;
+
+			if(start && !memcmp(lsPerm, lsPerm + m, m * sizeof(int)))
+				break;
+			for(i = 0; i < m; i++)
+				Analyse(&orig[i], &f[i]);
+			memcpy(perm2, lsPerm + start * m, m * sizeof(int));
+			if((c = Cost(f, perm2, m, tail, fixed)) > renamedCost + 1)
+				continue;
+			c = MoveUp(orig, f, m, perm2, c, tail, fixed);
+			if(c < base) {
+				base = c;
+				memcpy(perm, perm2, m * sizeof(int));
+				memcpy(code, orig, m * sizeof(RsxFpInsn));
+				result = 1;
+			}
+		}
 	}
+	free(orig);
 	free(lsPerm);
 	afterFlow = 0;
 	free(seg);

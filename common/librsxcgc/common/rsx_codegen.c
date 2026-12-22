@@ -15314,54 +15314,24 @@ static int NarrowDeadFp(void)
 	return any;
 }
 
-/*
- * -fpsearch n: the code of each candidate AllocateAndScheduleFp schedules, as it was before, to
- * schedule again with n seeds (SearchFp). Each has its own: the same code is kept once.
- */
-#define FP_SEARCH_CANDS 24
-
-typedef struct FpSearch {
-	FpState code[FP_SEARCH_CANDS];
-	int noColorH0[FP_SEARCH_CANDS];		/* scheduled with FpNoColorH0 */
-	int cost[FP_SEARCH_CANDS];			/* what scheduling it gave without a seed */
-	int n;
-} FpSearch;
-
-static void SearchKeepFp(FpSearch *search, FpState *pre, int noColorH0, int cost)
-{
-	int i;
-
-	if(!search || search->n == FP_SEARCH_CANDS)
-		return;
-	for(i = 0; i < search->n; i++)
-		if(search->noColorH0[i] == noColorH0 && search->code[i].ncode == pre->ncode &&
-		   !memcmp(search->code[i].code, pre->code, pre->ncode * sizeof(RsxFpInsn)))
-			return;
-	FpLoadState(pre);
-	FpSaveState(&search->code[search->n]);
-	search->noColorH0[search->n] = noColorH0;
-	search->cost[search->n++] = cost;
-}
-
 /* Schedules the code as it is and keeps it in *best if cheaper; with a half colour moved to H0
    (ColorToH0Fp), as the reference compiler has it, also left in R0, kept where the pass model
-   finds that cheaper. With -fpsearch, notes the code in *search. */
-static void ScheduleCandidateFp(FpState *best, int *bestCost, FpSearch *search)
+   finds that cheaper. */
+static void ScheduleCandidateFp(FpState *best, int *bestCost)
 {
 	FpState pre;
-	int cost, h0, first;
+	int cost, h0;
 
 	FpSaveState(&pre);
 	SchedulePassesFp();
 	h0 = FpColorH0Done;
-	first = cost = FpCodeCost();
+	cost = FpCodeCost();
 	if(*bestCost < 0 || cost < *bestCost) {
 		if(*bestCost >= 0)
 			FpFreeState(best);
 		FpSaveState(best);
 		*bestCost = cost;
 	}
-	SearchKeepFp(search, &pre, 0, first);
 	if(h0) {
 		FpLoadState(&pre);
 		FpNoColorH0 = 1;
@@ -15373,42 +15343,8 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost, FpSearch *search)
 			FpSaveState(best);
 			*bestCost = cost;
 		}
-		if(cost < first)
-			SearchKeepFp(search, &pre, 1, cost);
 	}
 	FpFreeState(&pre);
-}
-
-/*
- * -fpsearch n: the candidates whose schedule came within a cycle of the best's, scheduled again
- * with seeds 1 to n (RsxFpSearchSeed): each tie the scheduler breaks at random, and now and then
- * an instruction left for a pass later. A schedule the pass model finds cheaper is kept. The
- * scheduler's fixed tie-breaks, on the best candidate's registers or another's, can miss a pass
- * or two that other choices save; each seed costs about one scheduling of each such candidate.
- */
-static void SearchFp(FpSearch *search, FpState *best, int *bestCost)
-{
-	int s, c, cost;
-
-	for(s = 1; s <= Cg->options.FpSearch && *bestCost >= 0 && !G.failed; s++)
-		for(c = 0; c < search->n; c++) {
-			if(search->cost[c] > *bestCost + 1)
-				continue;
-			FpLoadState(&search->code[c]);
-			RsxFpSearchSeed((unsigned) s);
-			FpNoColorH0 = search->noColorH0[c];
-			SchedulePassesFp();
-			FpNoColorH0 = 0;
-			RsxFpSearchSeed(0);
-			cost = FpCodeCost();
-			if(cost < *bestCost) {
-				FpFreeState(best);
-				FpSaveState(best);
-				*bestCost = cost;
-			}
-		}
-	while(search->n)
-		FpFreeState(&search->code[--search->n]);
 }
 
 static void AllocateAndScheduleFp(void)
@@ -15417,7 +15353,6 @@ static void AllocateAndScheduleFp(void)
 	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 4, ntried = 0, t;
 	RsxFpInsn *tried[12];
 	int ntriedCode[12], candRegs[5];
-	FpSearch *search = Cg->options.FpSearch ? (FpSearch *) calloc(1, sizeof(FpSearch)) : NULL;
 
 	FpSaveState(&start);
 	for(FpOutputsWhole = 0; FpOutputsWhole < 2 && !G.failed; FpOutputsWhole++) {
@@ -15480,22 +15415,18 @@ static void AllocateAndScheduleFp(void)
 					SpreadCCFp(0);
 
 				FpSaveState(&wide);
-				ScheduleCandidateFp(&best, &bestCost, search);
+				ScheduleCandidateFp(&best, &bestCost);
 				/* again with the elements nothing needs not written (NarrowDeadFp) */
 				FpLoadState(&wide);
 				FpFreeState(&wide);
 				if(NarrowDeadFp())
-					ScheduleCandidateFp(&best, &bestCost, search);
+					ScheduleCandidateFp(&best, &bestCost);
 		}
 			FpFreeState(&pre);
 		}
 	}
 	}
 	FpOutputsWhole = 0;
-	if(search) {
-		SearchFp(search, &best, &bestCost);
-		free(search);
-	}
 	if(bestCost >= 0 && !G.failed)
 		FpLoadState(&best);
 	if(bestCost >= 0)
