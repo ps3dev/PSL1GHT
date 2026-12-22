@@ -742,26 +742,27 @@ operations *runtime_ops[TYPE_BASE_LAST_USER+1] = {
 };
 
 
-// round a value to half (S5.10, bias=14) precision
+// round a value to half (S5.10, bias=14) precision: its magnitude, to nearest (the sign put back
+// after, so that negative values round as positive ones do)
 float round_half(double v) {
-    int exp;
-    double mant = frexp(v, &exp);
+    int exp, neg = v < 0;
+    double mant = frexp(fabs(v), &exp);
     int rndm = (int)(mant * 2048 + 0.5);
     if (exp > 17) {
         // overflow -- build the appropriately signed infinity
-        v = ldexp(mant, 500) * 2;
+        v = ldexp(1.0, 500) * 2;
     } else if (exp < -23) {
         // full underflow -- build appropraitely signed zero
-        v = ldexp(mant, -500);
+        v = 0.0;
     } else {
         if (exp < -13) {
-            // underflow -- round more to show denorm
-            rndm >>= -(exp - 13);
-            rndm <<= -(exp - 13);
+            // underflow -- round more to show denorm: -13 - exp bits fewer
+            int k = -13 - exp;
+            rndm = (int)(mant * (2048 >> k) + 0.5) << k;
         }
         v = ldexp(rndm/2048.0, exp);
     }
-    return (float)v;
+    return (float)(neg ? -v : v);
 }
 
 // round/clamp to fixed (signed 2.10) precision
@@ -771,7 +772,7 @@ float round_fixed(double v) {
     int tmp;
     if (v > FIXED_MAX) return FIXED_MAX;
     if (v < FIXED_MIN) return FIXED_MIN;
-    tmp = (int)(v*1024 + 0.5);
+    tmp = (int)floor(v*1024 + 0.5);
     return (float)(tmp/1024.0);
 }
 

@@ -3892,8 +3892,8 @@ static void AddFpUcode(const char *opname, const Dest *d, int nsrc, const Operan
 		cc = 1;
 		op = FpOpcode(name);
 	}
-	if(op < 0 && len >= 2 && (name[len - 1] == 'H' || name[len - 1] == 'X')) {	/* MULH, MULX */
-		prec = name[len - 1] == 'H' ? 1 : 2;
+	if(op < 0 && len >= 2 && (name[len - 1] == 'H' || name[len - 1] == 'X' || name[len - 1] == 'B')) {
+		prec = name[len - 1] == 'H' ? 1 : name[len - 1] == 'X' ? 2 : 3;	/* MULH, MULX, MULB */
 		name[--len] = '\0';
 		op = FpOpcode(name);
 	}
@@ -4001,11 +4001,11 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 
 	if(!WritesSomething(d))
 		return;
-	if(!strcmp(opname, "MOV") && nsrc == 1 && IsSelfCopy(d, &src[0]) && (prec == 0 || d->prec >= 1))
-		return;			/* "x = x * 1": the value is in place already */
+	if(!strcmp(opname, "MOV") && nsrc == 1 && IsSelfCopy(d, &src[0]) && (prec == 0 || (d->prec >= 1 && prec < 2)))
+		return;			/* "x = x * 1": the value is in place already (not a MOVX: it clamps) */
 	if(G.fp && prec && texUnit < 0 && strcmp(opname, "KIL")) {
 		/* MULH, DP3HC: the precision goes before the condition code flag */
-		char p = prec == 1 ? 'H' : 'X';
+		char p = prec == 1 ? 'H' : prec == 2 ? 'X' : 'B';
 
 		len = (int) strlen(opname);
 		if(FpOpcode(opname) >= 0) {
@@ -6248,6 +6248,81 @@ static int SatFoldable(expr *e)
 static Operand GenSparseOperand(expr *e, int skip);
 static expr *LastScalarElement(expr *e);
 
+/* Is e a constant whose every element is v (lim 0), below v (lim -1) or above it (lim 1)? */
+static int ConstAll(expr *e, float v, int lim)
+{
+	float val[MAX_ELEMS];
+	int n = ConstEval(e, val), i;
+
+	for(i = 0; i < n; i++)
+		if(lim == 0 ? val[i] != v : lim < 0 ? !(val[i] < v) : !(val[i] > v))
+			return 0;
+	return n > 0;
+}
+
+/* e, a max or a min, as an X precision instruction into d (see GenBuiltin's RSX_BI_MAX)? */
+static int FixedClamp(expr *e, Dest *d)
+{
+	expr *outer[2], *inner[2], *x, *lo, *hi;
+	float kv[MAX_ELEMS];
+	int io, ii, outerMax, loEnd, hiEnd, loIn, hiIn, r;
+	float lim;
+	Dest td;
+	Operand a, b;
+
+	outerMax = IsBuiltinCall(e, RSX_BI_MAX, &outer[0], &outer[1]);
+	if(!outerMax && !IsBuiltinCall(e, RSX_BI_MIN, &outer[0], &outer[1]))
+		return 0;
+	if(!outer[0] || !outer[1])
+		return 0;
+	for(io = 0; io < 2; io++) {
+		/* max(lo, min(x, hi)) or min(max(x, lo), hi), the bounds constants */
+		if(!IsBuiltinCall(outer[1 - io], outerMax ? RSX_BI_MIN : RSX_BI_MAX, &inner[0], &inner[1]) ||
+		   !inner[0] || !inner[1] || ConstEval(outer[io], kv) <= 0)
+			continue;
+		for(ii = 0; ii < 2; ii++) {
+			x = Unsubst(inner[1 - ii]);
+			if(ConstEval(inner[ii], kv) <= 0 || ConstEval(x, kv) > 0 ||
+			   TypeLen(x->common.type) != TypeLen(e->common.type))
+				continue;
+			lo = outerMax ? outer[io] : inner[ii];
+			hi = outerMax ? inner[ii] : outer[io];
+			for(r = 0; r < 2; r++) {
+				/* X, [-2, 2), or B, [-1, 1] */
+				lim = r ? 1.0f : 2.0f;
+				loEnd = ConstAll(lo, -lim, 0);
+				hiEnd = ConstAll(hi, lim, 0);
+				/* (clamp(x, k, 1) with k at least 0 MAX_SAT, as the reference compiler) */
+				loIn = ConstAll(lo, -lim, 1) && ConstAll(lo, r ? 0.0f : lim, -1);
+				hiIn = ConstAll(hi, -lim, 1) && ConstAll(hi, lim, -1);
+				td = *d;
+				td.prec = r ? 3 : 2;
+				if(loEnd && hiEnd) {
+					/* x itself in X (B) */
+					if(IsOpNode(x) && SatFoldable(x))
+						GenInto(x, &td);
+					else {
+						a = Gen(x);
+						Emit1("MOV", &td, a, SL_DEST);
+						Release(&a);
+					}
+					return 1;
+				}
+				if((loEnd && hiIn) || (hiEnd && loIn)) {
+					/* MINX x, hi or MAXX x, lo (MINB, MAXB) */
+					a = Gen(x);
+					b = Gen(loEnd ? hi : lo);
+					Emit2(loEnd ? "MIN" : "MAX", &td, a, b, SL_DEST);
+					Release(&a);
+					Release(&b);
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
 /* A scalar "[saturate](a * b + c)", "a * b" or "a + c" with plain operands: its form (1 MAD, 2
    MUL, 3 ADD; +4 saturated) and operands; 0 otherwise. */
 static int PairForm(expr *e, expr **f)
@@ -6693,6 +6768,12 @@ static void GenBuiltin(expr *e, Dest *d)
 		Release(&t1);
 		return;
 	case RSX_BI_MAX: case RSX_BI_MIN:
+		/* clamp(x, -2, 2): x computed in fixed point (X), which keeps a result in [-2, 2); clamp(x,
+		   -2, k) with every element of k below 2 MINX x, k, clamp(x, k, 2) with every element of k
+		   above -2 MAXX x, k (the reference compiler: "DIVX R1.xy, R0, R0.z", "MINX R1, R1, 1.5").
+		   The same for [-1, 1] at B precision ("MULB", "MINB R1, R1, 0.5") */
+		if(G.fp && !d->sat && !d->scale && FixedClamp(e, d))
+			return;
 		/* clamp(x, a, 1), max(a, min(x, 1)) with every element of a in [0, 1]: MAX_SAT d, x, a
 		   (the reference compiler) */
 		if(G.fp && op == RSX_BI_MAX && !d->sat && !d->scale) {
@@ -10618,7 +10699,7 @@ static int FpSameInsn(int i, int j, const int *vn, const FpWeb *w)
 		if(memcmp(a->src[k].swz, b->src[k].swz, 4) || a->src[k].neg != b->src[k].neg ||
 		   a->src[k].abs != b->src[k].abs)
 			return 0;
-		if(a->src[k].type == RSX_FP_SRC_INPUT && a->input != b->input)
+		if(a->src[k].type == RSX_FP_SRC_INPUT && (a->input != b->input || a->noPersp != b->noPersp))
 			return 0;
 		if(a->src[k].type == RSX_FP_SRC_CONST &&
 		   (a->constParam != b->constParam || memcmp(a->constVal, b->constVal, sizeof(a->constVal))))
@@ -11697,7 +11778,7 @@ static void ReallocateTemps(void)
 			for(j = i + 1; j < n && !G.fucode[j].flow && G.fline[j] >= 0 && !FpJoins(j); j++) {
 				RsxFpInsn *cj = &G.fucode[j];
 
-				if(!InputCopy(cj, dstWeb[j]) || cj->input != ci->input || cj->prec != ci->prec ||
+				if(!InputCopy(cj, dstWeb[j]) || cj->input != ci->input || cj->noPersp != ci->noPersp || cj->prec != ci->prec ||
 				   defs[WebFind(w, dstWeb[j])] != 1 || WebFind(w, dstWeb[j]) == WebFind(w, dstWeb[i]) ||
 				   !FpDominates(i, j))
 					continue;		/* not one in each arm of an IF (no flow instruction between) */
@@ -12048,7 +12129,7 @@ static void ReallocateTemps(void)
 				l++;
 			snprintf(tail, sizeof(tail), "%s", l);
 			if(G.fp)
-				snprintf(op, buf + sizeof(buf) - op, "f[%s]%s", FpInputName(in->input), tail);
+				snprintf(op, buf + sizeof(buf) - op, "%c[%s]%s", in->noPersp ? 'g' : 'f', FpInputName(in->input), tail);
 			else
 				snprintf(op, buf + sizeof(buf) - op, "v[%d]%s", in->input, tail);
 		}
@@ -13230,7 +13311,7 @@ static void ForwardMovesFp(int inPlaceOnly)
 
 		if(gone[i] || m->flow || m->op != RSX_FP_MOV || m->nsrc != 1 || m->sat || m->scale || m->bx2 ||
 		   m->ccUpdate || m->cond != RSX_FP_COND_TR || m->dst == RSX_FP_NO_DST || G.fline[i] < 0 ||
-		   ms->type != RSX_FP_SRC_TEMP || ms->half != m->dstHalf || m->prec == 2 ||
+		   ms->type != RSX_FP_SRC_TEMP || ms->half != m->dstHalf || m->prec >= 2 ||
 		   (m->prec && !m->dstHalf && !FpHalfValue(i, ms)) ||
 		   FpRegOf(m->dst, m->dstHalf) >= FP_LIVE_REGS)
 			continue;
@@ -13607,7 +13688,7 @@ static void FpSetLineAnySrc(int i, int k)
 	for(b = a; *b && *b != ',' && *b != ';'; b++)
 		;
 	if(s->type == RSX_FP_SRC_INPUT)
-		snprintf(name, sizeof(name), "f[%s]", FpInputName(in->input));
+		snprintf(name, sizeof(name), "%c[%s]", in->noPersp ? 'g' : 'f', FpInputName(in->input));
 	else
 		snprintf(name, sizeof(name), "c[%d]", in->poolReg ? G.firstConst + in->poolReg - 1 : in->constParam);
 	SwizzleText(swz, s->swz);
@@ -14112,7 +14193,7 @@ static void MergeLookupsFp(void)
 				if(!(de = strstr(dt, ", ")))
 					de = dt;
 				snprintf(buf, sizeof(buf), "%.*s%-7s %.*s, R%d;", (int) (o - line), line,
-						 b->prec == 1 ? "MOVH" : b->prec == 2 ? "MOVX" : "MOV", (int) (de - dt), dt, r1);
+						 b->prec == 1 ? "MOVH" : b->prec == 2 ? "MOVX" : b->prec == 3 ? "MOVB" : "MOV", (int) (de - dt), dt, r1);
 				free(G.lines[G.fline[j]]);
 				G.lines[G.fline[j]] = strdup(buf);
 			}
@@ -15214,7 +15295,7 @@ static void WriteOutputsDirectFp(void)
 		const RsxFpSrc *ms = &mv->src[0];
 
 		if(mv->flow || mv->op != RSX_FP_MOV || mv->nsrc != 1 || mv->sat || mv->scale || mv->bx2 || mv->ccUpdate ||
-		   mv->cond != RSX_FP_COND_TR || mv->dst == RSX_FP_NO_DST || mv->dstHalf || mv->prec == 2 ||
+		   mv->cond != RSX_FP_COND_TR || mv->dst == RSX_FP_NO_DST || mv->dstHalf || mv->prec >= 2 ||
 		   G.fline[m] < 0 || inLoop[m] || (od = mv->dst) >= FP_LIVE_REGS || !((G.reserved >> od) & 1) ||
 		   ms->type != RSX_FP_SRC_TEMP || ms->half || ms->neg || ms->abs || (rs = ms->index) >= FP_LIVE_REGS ||
 		   ((G.reserved >> rs) & 1))
@@ -16323,6 +16404,229 @@ static int CheckTex9(SourceLoc *loc)
 	return !(G.tex9 && (psize || clip));
 }
 
+/*
+ * A normalized sum of inputs, each times something else ("normalize(tangent * m.x + bitangent * m.y
+ * + normal * m.z)"), reads its inputs without perspective correction (g[]), as the reference
+ * compiler does: each such read is the input times one positive factor, the same for every input
+ * of the fragment, so the sum is too, which the normalization cancels (see GenDivSq). An
+ * instruction reading g[] computes on SCT without its interpolation.
+ *
+ * The normalization is "DP3 s.x, t, t; DIVSQ d, t, s.x" or "NRM d, t"; t is linear in inputs:
+ * a texture coordinate input (or its copy), a sum (ADD) of linear values, a product (MUL) of one
+ * with something that reads no linear value, or "MAD a, b, c" with one of a and b linear, the
+ * other not, and c linear. Each value in it is read only where it is used in it.
+ */
+#define SUM_MAX 32
+
+static int TexCoordInput(int index)
+{
+	return index >= 4 && index <= 13;		/* TEX0 to TEX9 */
+}
+
+/* The instruction before i that writes R register r last, or -1 (a flow instruction between). */
+static int SumWriter(int i, int r)
+{
+	int j;
+
+	for(j = i - 1; j >= 0; j--) {
+		const RsxFpInsn *J = &G.fucode[j];
+
+		if(J->flow)
+			return -1;
+		if(J->dst != RSX_FP_NO_DST && FpRegOf(J->dst, J->dstHalf) == r)
+			return j;
+	}
+	return -1;
+}
+
+/* Is the value instruction w writes read by instruction u alone (and only through its sources
+   in readers, a bit per source; also by instruction v before u, through its sources in vReaders,
+   without writing it), and dead after u but where u writes it? */
+static int SumOnlyReader(int w, int u, int readers, int v, int vReaders, const unsigned long long *lo)
+{
+	const RsxFpInsn *W = &G.fucode[w], *U = &G.fucode[u];
+	int r = W->dst, j, k, c;
+
+	for(j = w + 1; j < u; j++) {
+		const RsxFpInsn *J = &G.fucode[j];
+
+		if(J->flow || (J->dst != RSX_FP_NO_DST && FpRegOf(J->dst, J->dstHalf) == r))
+			return 0;
+		for(k = 0; k < J->nsrc; k++)
+			if(J->src[k].type == RSX_FP_SRC_TEMP && FpRegOf(J->src[k].index, J->src[k].half) == r &&
+			   !(j == v && ((vReaders >> k) & 1)))
+				return 0;
+	}
+	for(k = 0; k < U->nsrc; k++)
+		if(!((readers >> k) & 1) && U->src[k].type == RSX_FP_SRC_TEMP &&
+		   FpRegOf(U->src[k].index, U->src[k].half) == r)
+			return 0;
+	for(c = 0; c < 4; c++)
+		if(((W->mask >> c) & 1) && !(U->dst == r && !U->dstHalf && ((U->mask >> c) & 1)) &&
+		   FP_LIVE_BIT(lo + (size_t) u * FP_LIVE_WORDS, r * 4 + c))
+			return 0;
+	return 1;
+}
+
+static int SumLinear(int u, int k, const unsigned long long *lo, int *flip, int *nflip, int depth);
+
+/* Is source k of instruction u linear in inputs (see above)? Its input reads go to flip. */
+static int SumLinearSrc(int u, int k, const unsigned long long *lo, int *flip, int *nflip, int depth)
+{
+	const RsxFpInsn *U = &G.fucode[u];
+	const RsxFpSrc *s = &U->src[k];
+	int w, m, c;
+
+	if(s->abs || depth > 16 || *nflip >= SUM_MAX)
+		return 0;
+	if(s->type == RSX_FP_SRC_INPUT) {
+		if(!TexCoordInput(U->input))
+			return 0;
+		flip[(*nflip)++] = u;
+		return 1;
+	}
+	if(s->type != RSX_FP_SRC_TEMP || s->half)
+		return 0;
+	if((w = SumWriter(u, s->index)) < 0)
+		return 0;
+	/* the writer computes every element read */
+	m = 0;
+	for(c = 0; c < 4; c++)
+		if((RsxFpReadPositions(U->op, k, U->mask) >> c) & 1)
+			m |= 1 << s->swz[c];
+	{
+		const RsxFpInsn *W = &G.fucode[w];
+
+		if(W->dstHalf || (m & ~W->mask) || W->cond != RSX_FP_COND_TR || W->ccUpdate || W->sat || W->scale ||
+		   W->bx2 || !SumOnlyReader(w, u, 1 << k, -1, 0, lo))
+			return 0;
+	}
+	return SumLinear(w, -1, lo, flip, nflip, depth + 1);
+}
+
+/* Is the value instruction w writes linear in inputs? */
+static int SumLinear(int w, int unused, const unsigned long long *lo, int *flip, int *nflip, int depth)
+{
+	const RsxFpInsn *W = &G.fucode[w];
+	int a, b;
+
+	(void) unused;
+	switch(W->op) {
+	case RSX_FP_MOV:
+		return SumLinearSrc(w, 0, lo, flip, nflip, depth);
+	case RSX_FP_ADD:
+		return SumLinearSrc(w, 0, lo, flip, nflip, depth) && SumLinearSrc(w, 1, lo, flip, nflip, depth);
+	case RSX_FP_MUL: case RSX_FP_MAD: {
+		int save = *nflip, other, lin;
+
+		for(a = 0; a < 2; a++) {
+			b = 1 - a;
+			*nflip = save;
+			lin = SumLinearSrc(w, a, lo, flip, nflip, depth);
+			if(!lin)
+				continue;
+			/* the other factor: no input (one read is the instruction's g[] too), nothing linear */
+			other = W->src[b].type != RSX_FP_SRC_INPUT;
+			if(other && W->op == RSX_FP_MAD)
+				other = SumLinearSrc(w, 2, lo, flip, nflip, depth);
+			if(other)
+				return 1;
+		}
+		*nflip = save;
+		return 0;
+	}
+	default:
+		return 0;
+	}
+}
+
+static void NormalizedSumsFp(void)
+{
+	int n = G.nfucode, q, k, c, flip[SUM_MAX], nflip;
+	unsigned long long *lv, *lo;
+
+	if(!n)
+		return;
+	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	FpUsefulLiveness(lv, lo);
+	for(q = 0; q < n; q++) {
+		const RsxFpInsn *Q = &G.fucode[q];
+		const RsxFpSrc *ts = &Q->src[0];
+		int p, w, r;
+
+		if(Q->flow || Q->cond != RSX_FP_COND_TR || Q->ccUpdate || (Q->op != RSX_FP_DIVSQ && Q->op != RSX_FP_NRM) ||
+		   ts->type != RSX_FP_SRC_TEMP || ts->abs || ts->half)
+			continue;
+		r = ts->index;
+		if((w = SumWriter(q, r)) < 0)
+			continue;
+		if(Q->op == RSX_FP_DIVSQ) {
+			/* the dot product of t with itself it divides by, between t's writer and it */
+			const RsxFpSrc *ds = &Q->src[1];
+			const RsxFpInsn *P;
+
+			if(ds->type != RSX_FP_SRC_TEMP || ds->neg || ds->abs || ds->half || (p = SumWriter(q, ds->index)) <= w)
+				continue;
+			P = &G.fucode[p];
+			if(P->op != RSX_FP_DP3 || P->cond != RSX_FP_COND_TR || P->ccUpdate || P->sat || P->scale ||
+			   P->dstHalf || P->mask != 1 << ds->swz[0])
+				continue;
+			for(k = 0; k < 2; k++)
+				if(P->src[k].type != RSX_FP_SRC_TEMP || P->src[k].index != r || P->src[k].half ||
+				   P->src[k].abs || P->src[k].neg != ts->neg || memcmp(P->src[k].swz, ts->swz, 3))
+					break;
+			if(k < 2)
+				continue;
+			/* t read by the dot product and the division alone */
+			if(!SumOnlyReader(w, q, 1, p, 3, lo))
+				continue;
+		} else if(!SumOnlyReader(w, q, 1, -1, 0, lo))
+			continue;
+		{
+			const RsxFpInsn *W = &G.fucode[w];
+
+			if(W->dstHalf || W->cond != RSX_FP_COND_TR || W->ccUpdate || W->sat || W->scale || W->bx2)
+				continue;
+		}
+		nflip = 0;
+		if(!SumLinear(w, -1, lo, flip, &nflip, 0))
+			continue;
+		/* only inputs nothing else reads with perspective correction: one read elsewhere keeps
+		   its copy, which the sum's g[] read could not share (measured: a pass more) */
+		{
+			int j, bad = 0;
+
+			for(j = 0; j < n && !bad; j++) {
+				const RsxFpInsn *J = &G.fucode[j];
+
+				if(J->noPersp || J->flow)
+					continue;
+				for(k = 0; k < J->nsrc && !bad; k++)
+					if(J->src[k].type == RSX_FP_SRC_INPUT) {
+						for(c = 0; c < nflip && !(flip[c] == j || G.fucode[flip[c]].input == J->input); c++)
+							;
+						bad = c < nflip && flip[c] != j;
+					}
+			}
+			if(bad)
+				continue;
+		}
+		for(k = 0; k < nflip; k++) {
+			RsxFpInsn *J = &G.fucode[flip[k]];
+
+			if(J->noPersp)
+				continue;
+			J->noPersp = 1;
+			for(c = 0; c < J->nsrc; c++)
+				if(J->src[c].type == RSX_FP_SRC_INPUT && G.fline[flip[k]] >= 0)
+					FpSetLineAnySrc(flip[k], c);
+		}
+	}
+	free(lv);
+	free(lo);
+}
+
 /* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
    of the code (AllocateAndScheduleFp), or -1. */
 static int FpPipelineFp(void)
@@ -16331,6 +16635,7 @@ static int FpPipelineFp(void)
 	ForwardMovesFp(0);
 	MergeLookupsFp();
 	DropDeadResultsFp();
+	NormalizedSumsFp();
 	LookupsIntoHalvesFp();
 	HalfReadLookupsFp();
 	CombineScalarsFp();
