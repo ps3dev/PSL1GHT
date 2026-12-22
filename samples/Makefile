@@ -1,4 +1,4 @@
-TARGETS := audio graphics input network spu sys
+TARGETS := audio graphics input network spu sys video
 
 .PHONY: all clean $(TARGETS)
 

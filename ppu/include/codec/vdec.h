@@ -44,6 +44,9 @@
 #define VDEC_MPEG2_ARI_DAR_16_9			3
 #define VDEC_MPEG2_ARI_DAR_2P21_1		4
 
+/* bytes of closed caption data per field in vdecMPEG2Info and vdecH264Info */
+#define VDEC_CC_DATA_MAX				128
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -147,6 +150,9 @@ typedef struct _vdec_mpeg2_info
 	u32 headerPresentFlags;
 	u32 headerRetentionFlags;
 	bool mpeg1Flag;
+	u8  ccDataLength[2];
+	u8  ccData[2][VDEC_CC_DATA_MAX];
+	u64 reserved[2];
 } vdecMPEG2Info;
 
 typedef struct _vdec_h264_info 
@@ -159,7 +165,7 @@ typedef struct _vdec_h264_info
 	u16 sar_height;
 	u16 sar_width;
 	u8  pic_struct;
-	s8  pic_order_count[2];
+	s16 pic_order_count[2];
 	bool vui_parameters_present_flag;
 	bool frame_mbs_only_flag;
 	bool video_signal_type_present_flag;
@@ -175,6 +181,9 @@ typedef struct _vdec_h264_info
 	bool low_delay_hrd_flag;
 	bool entropy_coding_mode_flag;
 	u16 nalUnitPresentFlags;
+	u8  ccDataLength[2];
+	u8  ccData[2][VDEC_CC_DATA_MAX];
+	u64 reserved[2];
 } vdecH264Info;
 
 typedef u32 (*vdecCallback)(u32 handle,u32 msgtype,u32 msgdata,u32 arg);
