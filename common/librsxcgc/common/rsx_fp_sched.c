@@ -1155,25 +1155,28 @@ int RsxFpPassOrderMode;
    number back): an instruction something waits for before one nothing does, then the earliest
    pass, then the longest chain. */
 static int BeamReady(Sched *s, const Info *f, int n, const int *preds, const char *done, const char *waited,
-					 const int *height, int *cand, int *key)
+					 const int *height, int *cand, int *key, Place *place, char *found)
 {
 	Place pl;
-	int i, j, c = 0, pass, kv;
+	int i, j, c = 0, pass, kv, fd;
 
 	for(i = 0; i < n; i++) {
 		if(done[i] || preds[i])
 			continue;
-		if(f[i].skip || !Find(s, (Info *) &f[i], &pl))
-			pass = s->curPass;
-		else
-			pass = pl.pass;
+		fd = !f[i].skip && Find(s, (Info *) &f[i], &pl);
+		pass = fd ? pl.pass : s->curPass;
 		kv = (!waited[i]) * 1000000 + pass * 1000 - height[i];
 		for(j = c; j > 0 && key[j - 1] > kv; j--) {
 			key[j] = key[j - 1];
 			cand[j] = cand[j - 1];
+			place[j] = place[j - 1];
+			found[j] = found[j - 1];
 		}
 		key[j] = kv;
 		cand[j] = i;
+		found[j] = (char) fd;
+		if(fd)
+			place[j] = pl;
 		c++;
 	}
 	return c;
@@ -1189,10 +1192,17 @@ static int BeamReady(Sched *s, const Info *f, int n, const int *preds, const cha
 static int BeamOrder(const Info *f, int n, const char *edge, const char *waited, const int *height, int width,
 					 int *perm)
 {
-	int fan = 3, cap = width * fan, nb = 1, nn, i, j, k, t, c, step, *cand, *key, *sc1, *sc2, ok = 0;
+	int fan = 3, cap = width * fan, nb = 1, nn, i, j, k, t, c, step, *cand, *key, *sc1, *sc2, ok = 0, np;
 	BeamState *cur = (BeamState *) calloc(cap, sizeof(BeamState));
 	BeamState *nxt = (BeamState *) calloc(cap, sizeof(BeamState));
-	Place pl;
+	BeamState *swap;
+	Place *place = (Place *) malloc((n + 1) * sizeof(Place));
+	char *found = (char *) malloc(n + 1);
+	/* the children of a step: parent, instruction, its place (if found), greedy rank */
+	int *chParent = (int *) malloc(cap * sizeof(int)), *chInsn = (int *) malloc(cap * sizeof(int));
+	int *chRank = (int *) malloc(cap * sizeof(int));
+	char *chFound = (char *) malloc(cap);
+	Place *chPlace = (Place *) malloc(cap * sizeof(Place));
 
 	cand = (int *) malloc((n + 1) * sizeof(int));
 	key = (int *) malloc((n + 1) * sizeof(int));
@@ -1217,28 +1227,30 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 		for(t = 0; t < nb; t++) {
 			BeamState *b = &cur[t];
 
-			c = BeamReady(&b->s, f, n, b->preds, b->done, waited, height, cand, key);
+			c = BeamReady(&b->s, f, n, b->preds, b->done, waited, height, cand, key, place, found);
 			if(!c)
 				goto out;
 			for(k = 0; k < c && k < fan; k++) {
-				BeamState *d = &nxt[nn];
-				int ii = cand[k];
-
 				/* only an alternative as good as the first in its class (no sink before a non-sink) */
 				if(k && key[k] / 1000000 != key[0] / 1000000)
 					break;
-				SchedCopy(&d->s, &b->s);
-				memcpy(d->perm, b->perm, step * sizeof(int));
-				memcpy(d->preds, b->preds, n * sizeof(int));
-				memcpy(d->done, b->done, n);
-				if(!f[ii].skip && Find(&d->s, (Info *) &f[ii], &pl))
-					Commit(&d->s, (Info *) &f[ii], &pl);
-				d->perm[step] = ii;
-				d->done[ii] = 1;
-				for(i = 0; i < n; i++)
-					d->preds[i] -= edge[ii * n + i] != 0;
-				d->rank = t * fan + k;
-				sc1[nn] = d->s.npass * 64 + d->s.curPass;
+				/* its passes and pass after the commit, without making it: Find adds no pass the
+				   searches above did not, Commit those of its place */
+				np = b->s.npass;
+				if(found[k]) {
+					if(place[k].pass + 1 > np)
+						np = place[k].pass + 1;
+					for(i = 0; i < place[k].n; i++)
+						if(place[k].pass + place[k].dp[i] + 1 > np)
+							np = place[k].pass + place[k].dp[i] + 1;
+					sc1[nn] = np * 64 + place[k].pass;
+					chPlace[nn] = place[k];
+				} else
+					sc1[nn] = np * 64 + b->s.curPass;
+				chParent[nn] = t;
+				chInsn[nn] = cand[k];
+				chFound[nn] = found[k];
+				chRank[nn] = t * fan + k;
 				nn++;
 			}
 		}
@@ -1247,18 +1259,31 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 			sc2[i] = i;
 		for(i = 1; i < nn; i++)
 			for(j = i; j > 0 && (sc1[sc2[j - 1]] > sc1[sc2[j]] ||
-			     (sc1[sc2[j - 1]] == sc1[sc2[j]] && nxt[sc2[j - 1]].rank > nxt[sc2[j]].rank)); j--) {
+			     (sc1[sc2[j - 1]] == sc1[sc2[j]] && chRank[sc2[j - 1]] > chRank[sc2[j]])); j--) {
 				k = sc2[j];
 				sc2[j] = sc2[j - 1];
 				sc2[j - 1] = k;
 			}
 		nb = nn < width ? nn : width;
 		for(i = 0; i < nb; i++) {
-			BeamState x = cur[i];
+			BeamState *b = &cur[chParent[sc2[i]]], *d = &nxt[i];
+			int ii = chInsn[sc2[i]];
 
-			cur[i] = nxt[sc2[i]];
-			nxt[sc2[i]] = x;
+			SchedCopy(&d->s, &b->s);
+			memcpy(d->perm, b->perm, step * sizeof(int));
+			memcpy(d->preds, b->preds, n * sizeof(int));
+			memcpy(d->done, b->done, n);
+			if(chFound[sc2[i]])
+				Commit(&d->s, &f[ii], &chPlace[sc2[i]]);
+			d->perm[step] = ii;
+			d->done[ii] = 1;
+			for(j = 0; j < n; j++)
+				d->preds[j] -= edge[ii * n + j] != 0;
+			d->rank = chRank[sc2[i]];
 		}
+		swap = cur;
+		cur = nxt;
+		nxt = swap;
 	}
 	memcpy(perm, cur[0].perm, n * sizeof(int));
 	ok = 1;
@@ -1279,7 +1304,66 @@ out:
 	free(key);
 	free(sc1);
 	free(sc2);
+	free(place);
+	free(found);
+	free(chParent);
+	free(chInsn);
+	free(chRank);
+	free(chFound);
+	free(chPlace);
 	return ok;
+}
+
+/* BeamOrder's last results: the rounds of candidates (AllocateAndScheduleFp) order the same code
+   again. */
+#define BEAM_MEMO 4
+
+typedef struct BeamMemo {
+	RsxFpInsn *code;
+	char *edge;
+	int *height, *perm;
+	int n, afterFlow, ok;
+} BeamMemo;
+
+static BeamMemo beamMemo[BEAM_MEMO];
+static int beamMemoNext;
+
+static BeamMemo *BeamMemoFind(const RsxFpInsn *code, int n, const char *edge, const int *height)
+{
+	int i;
+
+	for(i = 0; i < BEAM_MEMO; i++) {
+		BeamMemo *m = &beamMemo[i];
+
+		if(m->code && m->n == n && m->afterFlow == afterFlow &&
+		   !memcmp(m->code, code, n * sizeof(RsxFpInsn)) && !memcmp(m->height, height, n * sizeof(int)) &&
+		   !memcmp(m->edge, edge, (size_t) n * n))
+			return m;
+	}
+	return NULL;
+}
+
+static void BeamMemoAdd(const RsxFpInsn *code, int n, const char *edge, const int *height, const int *perm, int ok)
+{
+	BeamMemo *m = &beamMemo[beamMemoNext];
+
+	beamMemoNext = (beamMemoNext + 1) % BEAM_MEMO;
+	free(m->code);
+	free(m->edge);
+	free(m->height);
+	free(m->perm);
+	m->code = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
+	m->edge = (char *) malloc((size_t) n * n + 1);
+	m->height = (int *) malloc((n + 1) * sizeof(int));
+	m->perm = (int *) malloc((n + 1) * sizeof(int));
+	memcpy(m->code, code, n * sizeof(RsxFpInsn));
+	memcpy(m->edge, edge, (size_t) n * n);
+	memcpy(m->height, height, n * sizeof(int));
+	if(ok)
+		memcpy(m->perm, perm, n * sizeof(int));
+	m->n = n;
+	m->afterFlow = afterFlow;
+	m->ok = ok;
 }
 
 int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *height, int *perm)
@@ -1314,7 +1398,29 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 			}
 	}
 	beamLoose = RsxFpPassOrderMode != 0;
-	if(RsxFpPassOrderMode == 2 && BeamOrder(f, n, edge, waited, height, BEAM_WIDTH, perm)) {
+	if(RsxFpPassOrderMode == 2) {
+		BeamMemo *m = BeamMemoFind(code, n, edge, height);
+		int ok;
+
+		if(m)
+			ok = m->ok;
+		else {
+			ok = BeamOrder(f, n, edge, waited, height, BEAM_WIDTH, perm);
+			BeamMemoAdd(code, n, edge, height, perm, ok);
+		}
+		if(m && ok)
+			memcpy(perm, m->perm, n * sizeof(int));
+		if(!ok)
+			goto greedy;
+		beamLoose = 0;
+		free(f);
+		free(preds);
+		free(done);
+		free(waited);
+		return 1;
+	}
+greedy:
+	if(0) {
 		beamLoose = 0;
 		free(f);
 		free(preds);
