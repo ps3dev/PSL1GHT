@@ -10459,8 +10459,13 @@ static int FpOldValueDead(int i, int r, int c)
 
 /* Fragment program scheduling rules, which ReallocateTemps tries in turn: FP_SCHED_PARTIAL also
    works towards instructions that only take values closer to their last reads when that beats
-   freeing one far ahead; FP_SCHED_NET counts what a target frees less the value it starts */
-enum { FP_SCHED_PARTIAL = 1, FP_SCHED_NET = 2 };
+   freeing one far ahead; FP_SCHED_NET counts what a target frees less the value it starts;
+   FP_SCHED_PASS orders for the passes instead: the ready instruction with the longest chain of
+   instructions still waiting on it first (a lookup counting two), the order kept whatever its
+   registers (the reference compiler's FXAA starts the long chain through the direction and its
+   lookups early, and leaves the centre's lookup and the contrast test for the passes after) */
+enum { FP_SCHED_PARTIAL = 1, FP_SCHED_NET = 2, FP_SCHED_PASS = 4 };
+static int IsFpLookup(int op);
 static int FpSchedRule;
 
 /* Fragment programs: a full copy of an input register ("MOV R1, f[TEX2]"), unconditional and
@@ -10587,7 +10592,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 {
 	int m = b - a, i, j, k, c, r, g, ng, best, bestScore, peak, origPeak, live, area = 0, origArea = 0;
 	char *edge, *done;
-	int *preds, *perm, *refs, *later, *isLive, gs[4];
+	int *preds, *perm, *refs, *later, *isLive, gs[4], *height = NULL;
 	RsxFpInsn *in, *code;
 	int *lineSlot, *tmp;
 	unsigned *anc = NULL;
@@ -10818,11 +10823,34 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 			}
 		}
 	}
-	for(j = 0; j < m; j++) {
+	if(FpSchedRule & FP_SCHED_PASS) {
+		height = (int *) calloc(m + 1, sizeof(int));
+		for(i = m - 1; i >= 0; i--) {
+			for(k = i + 1; k < m; k++)
+				if(edge[i * m + k] && height[k] > height[i])
+					height[i] = height[k];
+			height[i] += IsFpLookup(G.fucode[a + i].op) ? 2 : 1;
+		}
+	}
+	if(height && RsxFpPassOrder(G.fucode + a, m, edge, height, perm))
+		j = m;		/* (the pass model's order; else the heights alone) */
+	else
+		j = 0;
+	for(; j < m; j++) {
 		int first = -1;
 
 		best = -1;
 		bestScore = 0;
+		if(height) {
+			for(i = 0; i < m; i++)
+				if(!done[i] && !preds[i] && (best < 0 || height[i] > bestScore)) {
+					best = i;
+					bestScore = height[i];
+				}
+			if(best < 0)
+				break;
+			goto chosen;
+		}
 		for(i = 0; i < m; i++) {
 			int score = 0;
 
@@ -10987,6 +11015,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 				}
 			}
 		}
+	chosen:
 		perm[j] = best;
 		done[best] = 1;
 		doneBits[best / 32] |= 1u << (best % 32);
@@ -11011,7 +11040,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	}
 	/* kept if its peak is lower, or as high but clearly less (a tenth) is live over the stretch:
 	   the units only estimate the colouring, so a small gain may be none */
-	if(j == m && (peak < origPeak || (peak == origPeak && area * 10 <= origArea * 9))) {
+	if(j == m && (height || peak < origPeak || (peak == origPeak && area * 10 <= origArea * 9))) {
 		code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 		lineSlot = (int *) malloc(m * sizeof(int));
 		tmp = (int *) malloc(m * 5 * sizeof(int));
@@ -11042,6 +11071,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 		free(lines);
 	}
 	free(edge); free(anc); free(preds); free(done); free(perm); free(refs); free(later); free(isLive);
+	free(height);
 	free(ev);
 	free(evHead);
 	free(evComp);
@@ -11343,7 +11373,7 @@ static int FpHalfReads;				/* ReallocateTemps: H for values only H precision rea
 static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
 static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
 static int FpOrderRegs;				/* and the registers its colouring takes; */
-static int FpOrderCandRegs[5];		/* those of each order (-1: not coloured, or as an earlier one) */
+static int FpOrderCandRegs[6];		/* those of each order (-1: not coloured, or as an earlier one) */
 
 static void ReallocateTemps(void)
 {
@@ -11818,10 +11848,11 @@ static void ReallocateTemps(void)
 		memcpy(oSrc, srcWeb, n * 3 * sizeof(int));
 		memcpy(oKill, killAt, n * sizeof(int));
 		FpOrderKept = -1;
-		for(cand = 0; cand < 5; cand++)
+		for(cand = 0; cand < 6; cand++)
 			FpOrderCandRegs[cand] = -1;
-		for(cand = 0; cand < 5; cand++) {
-			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3 */
+		for(cand = 0; cand < 6; cand++) {
+			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3, 5: the passes'
+			   order (FP_SCHED_PASS) */
 			if(FpOrderOnly >= 0 && cand != FpOrderOnly)
 				continue;
 			memcpy(G.fucode, saved, n * sizeof(RsxFpInsn));
@@ -11830,7 +11861,7 @@ static void ReallocateTemps(void)
 			memcpy(srcWeb, oSrc, n * 3 * sizeof(int));
 			memcpy(killAt, oKill, n * sizeof(int));
 			if(cand != 1) {
-				FpSchedRule = cand ? cand - 1 : 0;
+				FpSchedRule = cand == 5 ? FP_SCHED_PASS : cand ? cand - 1 : 0;
 				ScheduleFp(w, nw, dstWeb, srcWeb, killAt);
 				FpSchedRule = 0;
 				if(cand >= 2 && FpOrderOnly < 0 && !memcmp(G.fucode, bCode, n * sizeof(RsxFpInsn)))
@@ -15942,9 +15973,9 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 static void AllocateAndScheduleFp(void)
 {
 	FpState start, best;
-	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 4, ntried = 0, t, round;
-	RsxFpInsn *tried[18];
-	int ntriedCode[18], candRegs[5];
+	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 5, ntried = 0, t, round;
+	RsxFpInsn *tried[21];
+	int ntriedCode[21], candRegs[6];
 
 	FpSaveState(&start);
 	/* rounds: as it is; output registers whole; values only H precision reads in H */
@@ -15952,7 +15983,7 @@ static void AllocateAndScheduleFp(void)
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round == 2;
 	if(round)
-		last = 4;
+		last = 5;
 	for(order = -1; order <= last && !G.failed; order++) {
 		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
 						  (candRegs[order] > 8 && candRegs[order] > minRegs)))

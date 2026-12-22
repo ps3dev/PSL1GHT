@@ -1120,6 +1120,66 @@ int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b)
 	return passes;
 }
 
+int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *height, int *perm)
+{
+	Info *f;
+	Sched s;
+	Place pl, bestPl;
+	int *preds, i, j, k, best, bestPass, pass;
+	char *done;
+
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &code[i];
+
+		if(in->flow)
+			return 0;
+		if(in->dst != RSX_FP_NO_DST && (in->dstHalf ? in->dst / 2 : in->dst) >= NREGS)
+			return 0;
+		for(k = 0; k < in->nsrc; k++)
+			if(in->src[k].type == RSX_FP_SRC_TEMP && (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) >= NREGS)
+				return 0;
+	}
+	f = (Info *) malloc((n ? n : 1) * sizeof(Info));
+	preds = (int *) calloc(n + 1, sizeof(int));
+	done = (char *) calloc(n + 1, 1);
+	for(i = 0; i < n; i++) {
+		Analyse(&code[i], &f[i]);
+		for(j = 0; j < i; j++)
+			preds[i] += edge[j * n + i] != 0;
+	}
+	SchedInit(&s);
+	for(k = 0; k < n; k++) {
+		best = -1;
+		bestPass = 0;
+		for(i = 0; i < n; i++) {
+			if(done[i] || preds[i])
+				continue;
+			if(f[i].skip || !Find(&s, &f[i], &pl))
+				pass = s.curPass;
+			else
+				pass = pl.pass;
+			if(best < 0 || pass < bestPass || (pass == bestPass && height[i] > height[best])) {
+				best = i;
+				bestPass = pass;
+				bestPl = pl;
+			}
+		}
+		if(best < 0)
+			break;
+		if(!f[best].skip && Find(&s, &f[best], &bestPl))
+			Commit(&s, &f[best], &bestPl);
+		perm[k] = best;
+		done[best] = 1;
+		for(i = 0; i < n; i++)
+			preds[i] -= edge[best * n + i] != 0;
+	}
+	SchedFree(&s);
+	free(f);
+	free(preds);
+	free(done);
+	return k == n;
+}
+
 int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs)
 {
 	Info *f = (Info *) malloc((b > a ? b - a : 1) * sizeof(Info));
