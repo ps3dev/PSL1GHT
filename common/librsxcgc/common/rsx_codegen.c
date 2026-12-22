@@ -15308,6 +15308,10 @@ static int ColorToH0Fp(void)
 	}
 	if(early & ~cover)
 		return 0;		/* an element the colour does not write again after: R0 it stays */
+	for(i = 0; i < 4; i++)
+		if(!((cover >> i) & 1) && ((early >> (i >> 1)) & 1))
+			return 0;		/* an element of H0 left as it is, in an R0 element written early (H0.w is
+							   R0.y's upper half): it would read what is there, not R0.w's 0 */
 	for(i = from; i < n; i++) {
 		RsxFpInsn *in = &G.fucode[i];
 		char *line, *a, *b, buf[256], m[8];
