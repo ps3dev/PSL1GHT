@@ -11285,6 +11285,61 @@ static void CopyPrecision(FpWeb *w, const int *dstWeb, const int *srcWeb)
 	} while(changed);
 }
 
+static int IsFpLookup(int op);
+
+/* 1: a pack instruction, -1: an unpack one, 0: neither. */
+static int FpPackOp(int op)
+{
+	switch(op) {
+	case RSX_FP_PK4: case RSX_FP_PK2: case RSX_FP_PKB: case RSX_FP_PK16:
+		return 1;
+	case RSX_FP_UP4: case RSX_FP_UP2: case RSX_FP_UPB: case RSX_FP_UP16:
+		return -1;
+	}
+	return 0;
+}
+
+/* A group only H precision arithmetic reads (no lookup, KIL or X precision instruction) may be
+   H whatever precision writes it: rounded to fp16 where it is stored, it reads as those
+   instructions round it anyway ("DVSQR H2.xyz" read by ADDH and DP3H, as the reference
+   compiler). Not where a write sets the condition register (that tests the value before
+   rounding), nor in an output register, nor for a packed value (its bits are not a number). */
+static int FpHalfReadsMoved;		/* HalfReadValues: any value it let be H */
+
+static void HalfReadValues(FpWeb *w, int nw, int n, const int *dstWeb, const int *srcWeb)
+{
+	unsigned char *ok = (unsigned char *) malloc(nw ? nw : 1), *read = (unsigned char *) calloc(nw ? nw : 1, 1);
+	int i, k, g;
+
+	memset(ok, 1, nw ? nw : 1);
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow)
+			continue;
+		for(k = 0; k < 3; k++) {
+			if(srcWeb[i * 3 + k] < 0)
+				continue;
+			g = WebFind(w, srcWeb[i * 3 + k]);
+			read[g] = 1;
+			if(in->prec != 1 || IsFpLookup(in->op) || in->op == RSX_FP_KIL || FpPackOp(in->op) < 0)
+				ok[g] = 0;
+		}
+		if(dstWeb[i] >= 0 && (in->ccUpdate || FpPackOp(in->op) > 0))
+			ok[WebFind(w, dstWeb[i])] = 0;
+	}
+	for(i = 0; i < nw; i++) {
+		g = WebFind(w, i);
+		if(ok[g] && read[g] && !((G.reserved >> w[i].reg) & 1) && w[i].hBad) {
+			w[i].hBad = 0;
+			FpHalfReadsMoved = 1;
+		}
+	}
+	free(ok);
+	free(read);
+}
+
+static int FpHalfReads;				/* ReallocateTemps: H for values only H precision reads (HalfReadValues) */
 static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
 static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
 static int FpOrderRegs;				/* and the registers its colouring takes; */
@@ -11480,6 +11535,8 @@ static void ReallocateTemps(void)
 		}
 	}
 	CopyPrecision(w, dstWeb, srcWeb);
+	if(FpHalfReads)
+		HalfReadValues(w, nw, n, dstWeb, srcWeb);
 	/* an output register holds one group, from its first write to the end of the program; a
 	   reserved register the program never writes is kept for all of it */
 	for(r = 0; r < NREG; r++) {
@@ -15590,28 +15647,34 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 static void AllocateAndScheduleFp(void)
 {
 	FpState start, best;
-	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 4, ntried = 0, t;
-	RsxFpInsn *tried[12];
-	int ntriedCode[12], candRegs[5];
+	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 4, ntried = 0, t, round;
+	RsxFpInsn *tried[18];
+	int ntriedCode[18], candRegs[5];
 
 	FpSaveState(&start);
-	for(FpOutputsWhole = 0; FpOutputsWhole < 2 && !G.failed; FpOutputsWhole++) {
-	if(FpOutputsWhole)
+	/* rounds: as it is; output registers whole; values only H precision reads in H */
+	for(round = 0; round < 3 && !G.failed; round++) {
+	FpOutputsWhole = round == 1;
+	FpHalfReads = round == 2;
+	if(round)
 		last = 4;
 	for(order = -1; order <= last && !G.failed; order++) {
 		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
 						  (candRegs[order] > 8 && candRegs[order] > minRegs)))
 			continue;		/* the one the first round kept, or one not coloured or taking too many */
-		if(order >= 0 || FpOutputsWhole)
+		if(order >= 0 || round)
 			FpLoadState(&start);
 		FpOrderOnly = order;
 		FpOrderKept = -1;
+		FpHalfReadsMoved = 0;
 		ReallocateTemps();
 		FpOrderOnly = -1;
 		if(G.failed)
 			break;
+		if(FpHalfReads && !FpHalfReadsMoved)
+			break;		/* no value H precision alone reads (in any order: the groups come before it) */
 		regs = FpOrderRegs;		/* (renaming in the pass scheduler adds none) */
-		if(FpOutputsWhole && regs > baseRegs && regs > 6)
+		if(round && regs > baseRegs && regs > 6)
 			continue;		/* not into the registers that slow the program, for this */
 		if(order < 0) {
 			minRegs = regs;
@@ -15668,6 +15731,7 @@ static void AllocateAndScheduleFp(void)
 	}
 	}
 	FpOutputsWhole = 0;
+	FpHalfReads = 0;
 	if(bestCost >= 0 && !G.failed)
 		FpLoadState(&best);
 	if(bestCost >= 0)

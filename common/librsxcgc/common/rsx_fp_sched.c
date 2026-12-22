@@ -13,7 +13,8 @@
  *     later pass,
  *   - the register reads fit: SCB of one pass and SCT of the next read at most two registers
  *     from the register file between them (a value SCT, TEX or SRB of the same pass wrote reaches
- *     SCB without that); SCB on its own reads two, all its instructions together, and a third
+ *     SCB without that, unless written under a condition: what it left is read from the file,
+ *     "MULH H5(GT.w)" on SCT then "MADH H5(GT.x), ..., H5" on SCB); SCB on its own reads two, all its instructions together, and a third
  *     read of one instruction takes SCT's read in the same pass, or else SCB again in the next
  *     pass.
  * What each kind of instruction takes was measured against the passes the reference tools give
@@ -108,6 +109,7 @@ typedef struct Info {
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
 	int lane;				/* LANE_Z, LANE_W, LANE_WADD: what costs a cycle on SCT of the last pass (Cost) */
 	int cc;					/* sets the condition register */
+	int condWrite;			/* writes under a condition (its result does not reach SCB of the pass) */
 	int sctKind;			/* on SCT: SCT_ALU, SCT_COLOR or SCT_LOOKUP */
 	int sctMix;				/* on SCT: SCT_HALF_ALU, SCT_FULL_LOOKUP or 0 */
 	ConstRead konst;		/* the constant elements it reads (ConstClash) */
@@ -375,6 +377,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		return;
 	}
 	f->cc = in->ccUpdate;
+	f->condWrite = in->cond != RSX_FP_COND_TR;
 	mask = in->op == RSX_FP_KIL ? 15 : in->mask;
 	for(k = 0; k < in->nsrc; k++) {
 		const RsxFpSrc *s = &in->src[k];
@@ -771,7 +774,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		u->sctRead |= f->regs;
 	else if(pl->out == SCB)
 		u->scbFile |= FileRegs(s, f, p);
-	if(pl->out == SCT || pl->out == TEX || pl->out == SRB) {
+	if((pl->out == SCT || pl->out == TEX || pl->out == SRB) && !f->condWrite) {
 		for(i = 0; i < f->nWriteKeys && (k = f->writeKey[i]) < CC_KEY; i++)
 			KeyAdd(&u->fwd, k);
 	}
