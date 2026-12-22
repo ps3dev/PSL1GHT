@@ -13,6 +13,7 @@ include $(PSL1GHT)/ppu_rules
 # TARGET is the name of the output
 # BUILD is the directory where object files & intermediate files will be placed
 # SOURCES is a list of directories containing source code
+# SHADERS is a list of directories containing shaders (.vcg, .fcg)
 # INCLUDES is a list of directories containing extra header files
 #---------------------------------------------------------------------------------
 TARGET		:=	$(notdir $(CURDIR))
@@ -20,6 +21,8 @@ BUILD		:=	build
 SOURCES		:=	source ../debugfont_renderer/source
 DATA		:=	data
 SHADERS		:=	shaders ../debugfont_renderer/shaders
+# directories of shader code the shaders #include <file>, shared with other samples
+SHADERINCLUDES	:=	../shaderlib
 INCLUDES	:=	include ../debugfont_renderer/include
 
 TITLE		:=	RSX Bump Mapping - PSL1GHT
@@ -99,6 +102,11 @@ export INCLUDE	:=	$(foreach dir,$(INCLUDES), -I$(CURDIR)/$(dir)) \
 					$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
 					$(LIBPSL1GHT_INC) \
 					-I$(CURDIR)/$(BUILD)
+
+#---------------------------------------------------------------------------------
+# where rsx-cgc looks for the files shaders #include
+#---------------------------------------------------------------------------------
+export CGCFLAGS	:=	$(foreach dir,$(SHADERINCLUDES), -I$(CURDIR)/$(dir))
 
 #---------------------------------------------------------------------------------
 # build a list of library paths

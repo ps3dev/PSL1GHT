@@ -2,25 +2,12 @@
 // range falloff, Blinn-Phong specular masked by the diffuse map's alpha, and a hemisphere ambient.
 // Lighting is done in linear color: the diffuse map is squared on the way in, and the result goes
 // out through a square root, which approximates the display's gamma of 2.
-
-// One point light. lightCol.w is 1/radius^2: the light reaches nothing beyond its radius.
-float3 pointLight(float3 P,float3 N,float3 V,float3 albedo,float3 specColor,float shininess,
-				  float3 lightPos,float4 lightCol)
-{
-	float3 Lv = lightPos - P;
-	float d2 = dot(Lv,Lv);
-	float3 L = Lv*rsqrt(d2);
-
-	float falloff = saturate(1.0f - d2*lightCol.w);
-	falloff *= falloff;
-
-	float NdotL = saturate(dot(N,L));
-	float3 H = normalize(L + V);
-	// (n+8)/8: the energy-conserving factor of Blinn-Phong, relative to the diffuse term
-	float spec = pow(saturate(dot(N,H)),shininess)*(shininess + 8.0f)*0.125f;
-
-	return lightCol.xyz*(falloff*NdotL)*(albedo + specColor*spec);
-}
+//
+// The lighting and the color conversions are shared shader code from ../shaderlib, which the
+// Makefile gives rsx-cgc with -I (CGCFLAGS): <file> is looked for in the -I directories, and
+// make rebuilds this shader when one of them changes.
+#include <color.cgh>
+#include <lighting.cgh>
 
 void main
 (
@@ -52,7 +39,7 @@ void main
 )
 {
 	float4 base = tex2D(diffuseMap,texcoord);
-	float3 albedo = base.xyz*base.xyz;
+	float3 albedo = toLinear(base.xyz);
 	float3 specColor = Ks*base.w;
 
 	float3 n = tex2D(normalMap,texcoord).xyz*2.0f - 1.0f;
@@ -62,10 +49,10 @@ void main
 	float3 N = normalize(tangent*n.x + binormal*n.y + normal*n.z);
 	float3 V = normalize(eyePosition - worldPos);
 
-	float3 color = albedo*lerp(ambientGround,ambientSky,N.y*0.5f + 0.5f);
+	float3 color = albedo*hemisphereAmbient(N,ambientSky,ambientGround);
 	color += pointLight(worldPos,N,V,albedo,specColor,shininess,lightPos0,lightCol0);
 	color += pointLight(worldPos,N,V,albedo,specColor,shininess,lightPos1,lightCol1);
 	color += pointLight(worldPos,N,V,albedo,specColor,shininess,lightPos2,lightCol2);
 
-	oColor = float4(sqrt(saturate(color)),1.0f);
+	oColor = float4(toDisplay(color),1.0f);
 }

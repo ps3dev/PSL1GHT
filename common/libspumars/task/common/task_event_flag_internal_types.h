@@ -7,7 +7,7 @@
 #define MARS_TASK_EVENT_FLAG_ALIGN			128
 #define MARS_TASK_EVENT_FLAG_ALIGN_MASK		0x7f
 
-struct mars_task_event_flag {
+struct _mars_task_event_flag {
 	uint32_t lock;
 	uint32_t bits;
 	uint8_t direction;

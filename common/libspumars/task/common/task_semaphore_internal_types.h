@@ -7,7 +7,7 @@
 #define MARS_TASK_SEMAPHORE_ALIGN			128
 #define MARS_TASK_SEMAPHORE_ALIGN_MASK		0x7f
 
-struct mars_task_semaphore {
+struct _mars_task_semaphore {
 	uint32_t lock;
 	int32_t count;
 	uint16_t wait_count;

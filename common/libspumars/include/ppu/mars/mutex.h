@@ -21,7 +21,7 @@ extern "C" {
  * \n	MARS_ERROR_NULL		- null pointer is specified
  * \n	MARS_ERROR_MEMORY	- instance not aligned properly
  */
-int mars_mutex_create(uint64_t *mutex_ea);
+int marsMutexCreate(uint64_t *mutex_ea);
 
 /**
  * \ingroup group_mars_mutex
@@ -35,7 +35,7 @@ int mars_mutex_create(uint64_t *mutex_ea);
  * \n	MARS_ERROR_NULL		- null pointer is specified
  * \n	MARS_ERROR_ALIGN	- instance not aligned properly
  */
-int mars_mutex_destroy(uint64_t mutex_ea);
+int marsMutexDestroy(uint64_t mutex_ea);
 
 /**
  * \ingroup group_mars_mutex
@@ -50,7 +50,7 @@ int mars_mutex_destroy(uint64_t mutex_ea);
  * \n	MARS_ERROR_NULL		- null pointer is specified
  * \n	MARS_ERROR_ALIGN	- instance not aligned properly
  */
-int mars_mutex_reset(uint64_t mutex_ea);
+int marsMutexReset(uint64_t mutex_ea);
 
 /**
  * \ingroup group_mars_mutex
@@ -64,7 +64,7 @@ int mars_mutex_reset(uint64_t mutex_ea);
  * \n	MARS_ERROR_NULL		- null pointer is specified
  * \n	MARS_ERROR_ALIGN	- instance not aligned properly
  */
-int mars_mutex_lock(uint64_t mutex_ea);
+int marsMutexLock(uint64_t mutex_ea);
 
 /**
  * \ingroup group_mars_mutex
@@ -79,7 +79,7 @@ int mars_mutex_lock(uint64_t mutex_ea);
  * \n	MARS_ERROR_ALIGN	- instance not aligned properly
  * \n	MARS_ERROR_STATE	- instance not in locked state
  */
-int mars_mutex_unlock(uint64_t mutex_ea);
+int marsMutexUnlock(uint64_t mutex_ea);
 
 /**
  * \ingroup group_mars_mutex
@@ -91,7 +91,7 @@ int mars_mutex_unlock(uint64_t mutex_ea);
  *
  * \note This call should only be used when MARS_ENABLE_DISCRETE_SHARED_MEMORY
  * is enabled. Otherwise, the mutex parameter is ignored and the function
- * behaves the same as \ref mars_mutex_lock.
+ * behaves the same as \ref marsMutexLock.
  *
  * \param[in] mutex_ea		- ea of mutex instance to lock
  * \param[in] mutex		- pointer to local mutex instance
@@ -100,7 +100,7 @@ int mars_mutex_unlock(uint64_t mutex_ea);
  * \n	MARS_ERROR_NULL		- ea is 0 or mutex is NULL
  * \n	MARS_ERROR_ALIGN	- ea or mutex not aligned properly
  */
-int mars_mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex);
+int marsMutexLockGet(uint64_t mutex_ea, marsMutex *mutex);
 
 /**
  * \ingroup group_mars_mutex
@@ -111,7 +111,7 @@ int mars_mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex);
  *
  * \note This call should only be used when MARS_ENABLE_DISCRETE_SHARED_MEMORY
  * is enabled. Otherwise, the mutex parameter is ignored and the function
- * behaves the same as \ref mars_mutex_unlock.
+ * behaves the same as \ref marsMutexUnlock.
  *
  * \param[in] mutex_ea		- ea of mutex instance to unlock
  * \param[in] mutex		- pointer to local mutex instance
@@ -121,7 +121,7 @@ int mars_mutex_lock_get(uint64_t mutex_ea, struct mars_mutex *mutex);
  * \n	MARS_ERROR_ALIGN	- ea or mutex not aligned properly
  * \n	MARS_ERROR_STATE	- instance not in locked state
  */
-int mars_mutex_unlock_put(uint64_t mutex_ea, struct mars_mutex *mutex);
+int marsMutexUnlockPut(uint64_t mutex_ea, marsMutex *mutex);
 
 #ifdef __cplusplus
 	}

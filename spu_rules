@@ -18,7 +18,7 @@ export WM_STACK			?= 0x39e0
 export WM_LDFLAGS		:= -nostdlib \
 						   -Wl,--defsym=__stack=$(WM_STACK) \
 						   -Wl,-Ttext-segment=0x2a00 \
-						   -Wl,--entry,mars_module_entry -Wl,-u,mars_module_entry \
+						   -Wl,--entry,marsModuleEntry -Wl,-u,marsModuleEntry \
 						   -Wl,--gc-sections \
 						   -Wl,--sort-common \
 						   -Wl,--sort-section=alignment \
@@ -30,12 +30,12 @@ export TASK_LDFLAGS 	:= -Wl,-Ttext-segment=0x3a00 -Wl,--gc-sections -Wl,--local-
 						   -L$(PSL1GHT)/spu/lib -Wl,--start-group -lspumarstask -lspumars -lsputhread -Wl,--end-group
 
 # a job of a MARS job queue: linked from LS address 0 with its relocations kept, which
-# mars_job_program_create() moves it to where it runs by; entered at mars_job_main, without start
+# marsJobProgramCreate() moves it to where it runs by; entered at marsJobMain, without start
 # files (the module zeroes bss and loads data for each run). Do not strip a .job file.
 export JOB_CFLAGS		:= -Os -ffast-math -ftree-vectorize -funroll-loops -fschedule-insns
 export JOB_LDFLAGS 		:= -nostartfiles -Wl,-Ttext-segment=0 -Wl,--emit-relocs -Wl,--gc-sections \
 						   -Wl,--local-store=0:0x3FFFF \
-						   -Wl,--entry,mars_job_main -Wl,-u,mars_job_main \
+						   -Wl,--entry,marsJobMain -Wl,-u,marsJobMain \
 						   -L$(PSL1GHT)/spu/lib -Wl,--start-group -lsputhread -Wl,--end-group
 
 PREFIX	:=	spu-

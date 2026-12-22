@@ -1049,7 +1049,10 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
 
     voutType->str.variety = Cg->theHAL->outcid;
 
-    // Append initial and final assignment statements to beginning and end of main:
+    // Append initial and final assignment statements to beginning and end of main (the final
+    // ones after every path: early returns lowered first):
+
+    program->details.fun.statements = LowerEarlyReturns(program->details.fun.statements);
 
     program->details.fun.statements = ConcatStmts(instmts.first, program->details.fun.statements);
     program->details.fun.statements = ConcatStmts(program->details.fun.statements, outstmts.first);

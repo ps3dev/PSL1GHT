@@ -166,7 +166,10 @@ static int CPPdefine()
         token = Cg->currentInput->scan(Cg->currentInput);
     }
     mac.body = NewTokenStream(GetAtomString(atable, name));
-    while (token != '\n') {
+    // a directive on the last line may end the file with no newline: the scanner then returns
+    // 0, and after that the end-of-input source -1, so every loop to the end of a directive
+    // line stops at token <= 0 too
+    while (token != '\n' && token > 0) {
         while (token == '\\') {
             token = Cg->currentInput->scan(Cg->currentInput);
             if (token == '\n')
@@ -174,6 +177,8 @@ static int CPPdefine()
             else
                 RecordToken(mac.body, '\\');
         }
+        if (token <= 0)
+            break;
         RecordToken(mac.body, token);
         token = Cg->currentInput->scan(Cg->currentInput);
     };
@@ -232,16 +237,20 @@ static int CPPif();
 
 /* CPPelse -- skip forward to appropriate spot.  This is actually used
 ** to skip to and #endif after seeing an #else, AND to skip to a #else,
-** #elif, or #endif after a #if/#ifdef/#ifndef/#elif test was false
+** #elif, or #endif after a #if/#ifdef/#ifndef/#elif test was false.
+** token is the current token of the directive's line; '\n' when the caller has read the
+** line to its end, as CPPif has (skipping on to the next newline then would pass over a
+** directive on the very next line).
 */
 
-static int CPPelse(int matchelse)
+static int CPPelse(int matchelse, int token)
 {
     int atom, depth = 0;
-    int token = Cg->currentInput->scan(Cg->currentInput);
     while (token > 0) {
-        while (token != '\n')
+        while (token != '\n' && token > 0)
             token = Cg->currentInput->scan(Cg->currentInput);
+        if (token <= 0)
+            break;
         if ((token = Cg->currentInput->scan(Cg->currentInput)) != '#')
             continue;
         if ((token = Cg->currentInput->scan(Cg->currentInput)) != IDENT_SY)
@@ -417,7 +426,7 @@ static int CPPif() {
     if (token != '\n') {
         SemanticError(Cg->tokenLoc, ERROR___CPP_SYNTAX, "if");
     } else if (!res && !err) {
-        token = CPPelse(1);
+        token = CPPelse(1, token);
     }
     return token;
 } // CPPif
@@ -433,7 +442,7 @@ static int CPPifdef(int defined)
     } else {
         Symbol *s = LookUpSymbol(macros, name);
         if (((s && !s->details.mac.undef) ? 1 : 0) != defined)
-            token = CPPelse(1);
+            token = CPPelse(1, Cg->currentInput->scan(Cg->currentInput));
     }
     return token;
 } // CPPifdef
@@ -441,17 +450,33 @@ static int CPPifdef(int defined)
 static int CPPinclude()
 {
     int tok = Cg->currentInput->scan(Cg->currentInput);
-    int file = 0;
+    int file = 0, quoted = 0;
+    const char *from = GetAtomString(atable, Cg->currentInput->name);
+    char path[4096];
+    FILE *fd;
+
     if (tok == STRCONST_SY) {
         file = yylval.sc_ident;
+        quoted = 1;
     } else if (tok == '<') {
         file = scan_include_name();
     } else {
         SemanticError(Cg->tokenLoc, ERROR___CPP_SYNTAX, "include");
+        file = -1;
     }
-    while (tok != '\n')
+    while (tok != '\n' && tok > 0)
         tok = Cg->currentInput->scan(Cg->currentInput);
-    SetInputFile(GetAtomString(atable, file));
+    if (file < 0)
+        return '\n';
+    fd = OpenIncludeFile(GetAtomString(atable, file), quoted, from, "r", path, sizeof(path));
+    if (!fd) {
+        SemanticError(Cg->tokenLoc, ERROR___CPP_INCLUDE_OPEN, GetAtomString(atable, file));
+        return '\n';
+    }
+    if (!Cg->options.Quiet)
+        fprintf(CgMessageFile(), "%s\n", path);
+    SetInputStream(fd, path);
+    AddDependency(path);
     return '\n';
 } // CPPinclude
 
@@ -606,11 +631,11 @@ void readCPPline(void)
         } else if (yylval.sc_ident == elseAtom) {
             if (!ifdepth)
                 SemanticWarning(Cg->tokenLoc, WARNING___CPP_IF_MISMATCH, "else");
-            token = CPPelse(0);
+            token = CPPelse(0, Cg->currentInput->scan(Cg->currentInput));
         } else if (yylval.sc_ident == elifAtom) {
             if (!ifdepth)
                 SemanticWarning(Cg->tokenLoc, WARNING___CPP_IF_MISMATCH, "elif");
-            token = CPPelse(0);
+            token = CPPelse(0, Cg->currentInput->scan(Cg->currentInput));
         } else if (yylval.sc_ident == endifAtom) {
             if (!ifdepth)
                 SemanticWarning(Cg->tokenLoc, WARNING___CPP_IF_MISMATCH, "endif");
@@ -637,7 +662,7 @@ void readCPPline(void)
     } else if (token == INTCONST_SY) {
         token = CPPline(token);
     }
-    while (token != '\n' && token != 0 /* EOF */) {
+    while (token != '\n' && token > 0 /* EOF: 0, then -1 */) {
         token = Cg->currentInput->scan(Cg->currentInput);
     }
 } // readCPPline

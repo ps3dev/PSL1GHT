@@ -144,6 +144,97 @@ void PrintOptions(int argc, char **argv)
 } // PrintOptions
 
 /*
+ * The #include files the program read (-MD), in the order first read, each once.
+ */
+
+static char **lDeps;
+static int lNumDeps, lMaxDeps;
+
+void AddDependency(const char *path)
+{
+    int i;
+    size_t n;
+
+    if (!Cg->options.DepFileName)
+        return;
+    for (i = 0; i < lNumDeps; i++)
+        if (!strcmp(lDeps[i], path))
+            return;
+    if (lNumDeps == lMaxDeps) {
+        char **more = (realloc)(lDeps, (lMaxDeps ? 2 * lMaxDeps : 16) * sizeof(char *));
+
+        if (!more)
+            return;
+        lDeps = more;
+        lMaxDeps = lMaxDeps ? 2 * lMaxDeps : 16;
+    }
+    n = strlen(path) + 1;
+    if ((lDeps[lNumDeps] = (malloc)(n)))
+        memcpy(lDeps[lNumDeps++], path, n);
+} // AddDependency
+
+/* a file name in a make rule: blanks, # and $ escaped */
+static void lPrintMakeName(FILE *f, const char *name)
+{
+    for (; *name; name++) {
+        if (*name == ' ' || *name == '\t' || *name == '#')
+            fputc('\\', f);
+        else if (*name == '$')
+            fputc('$', f);
+        fputc(*name, f);
+    }
+} // lPrintMakeName
+
+/*
+ * WriteDependencies() - After a compilation without errors, write the -MD file: a make rule
+ *         "program: source includes...", and with -MP an empty rule for each include, so make
+ *         does not stop when one is deleted. Frees the list either way.
+ *
+ *         Returns 0 if the file could not be written.
+ */
+
+int WriteDependencies(void)
+{
+    const char *name = Cg->options.DepFileName;
+    FILE *f;
+    int i, ok = 1;
+
+    if (name && !Cg->errorCount) {
+        if ((f = fopen(name, "w"))) {
+            lPrintMakeName(f, Cg->options.outputFileName);
+            fputc(':', f);
+            if (Cg->options.sourceFileName) {
+                fputc(' ', f);
+                lPrintMakeName(f, Cg->options.sourceFileName);
+            }
+            for (i = 0; i < lNumDeps; i++) {
+                fputs(" \\\n ", f);
+                lPrintMakeName(f, lDeps[i]);
+            }
+            fputc('\n', f);
+            for (i = 0; Cg->options.DepPhony && i < lNumDeps; i++) {
+                fputc('\n', f);
+                lPrintMakeName(f, lDeps[i]);
+                fputs(":\n", f);
+            }
+            ok = !ferror(f);
+            if (fclose(f))
+                ok = 0;
+        } else {
+            ok = 0;
+        }
+        if (!ok)
+            fprintf(CgMessageFile(), OPENSL_TAG ": cannot write dependency file \"%s\"\n", name);
+    }
+    for (i = 0; i < lNumDeps; i++)
+        (free)(lDeps[i]);
+    (free)(lDeps);
+    lDeps = NULL;
+    lNumDeps = lMaxDeps = 0;
+    return ok;
+} // WriteDependencies
+
+/*
  * CloseOutputFiles()
  *
  */
@@ -158,6 +249,12 @@ int CloseOutputFiles(const char *mess)
             FatalError("Error closing output file.");
             return 0;
         }
+        // no program file after errors, so make does not take a program that failed to compile
+        // for one that is up to date. A -MD file stays as the last good compilation wrote it:
+        // it still names the includes, so make tries again when one changes (a rule file gone,
+        // make would take an older program built from it, a .vpo.o, for up to date)
+        if (Cg->errorCount && !Cg->options.outStream && Cg->options.outputFileName)
+            remove(Cg->options.outputFileName);
     }
     if (Cg->options.ListFileOpen) {
         fprintf(Cg->options.listfd, "%s %s\n", Cg->theHAL->comment, mess);

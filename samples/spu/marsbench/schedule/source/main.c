@@ -3,7 +3,7 @@
  *
  * Measures what a task costs from start to end: the PPU schedules it, a kernel finds it, loads the
  * task module and the task, runs it, marks it finished and signals the PPU, which wakes up in
- * mars_task_wait. The tasks save no context, so this is the cost of a run-to-completion task.
+ * marsTaskWait. The tasks save no context, so this is the cost of a run-to-completion task.
  */
 #include "bench.h"
 #include "spu_bin.h"
@@ -13,15 +13,15 @@
 
 static void measure(uint32_t spus)
 {
-	struct mars_context *mars = bench_context(spus);
-	struct mars_task_id ids[TASKS];
-	struct mars_task_args args;
+	marsContext *mars = bench_context(spus);
+	marsTaskId ids[TASKS];
+	marsTaskArgs args;
 	struct bench_stats stats = {0};
 	char config[48];
 	int i, run, round;
 
 	for (i = 0; i < TASKS; i++)
-		BENCH_CHECK(mars_task_create(mars, &ids[i], "schedule", spu_bin, 0));
+		BENCH_CHECK(marsTaskCreate(mars, &ids[i], "schedule", spu_bin, 0));
 
 	for (run = -1; run < BENCH_RUNS; run++) {
 		uint64_t start = bench_now();
@@ -29,12 +29,12 @@ static void measure(uint32_t spus)
 		for (round = 0; round < ROUNDS; round++) {
 			for (i = 0; i < TASKS; i++) {
 				args.type.u32[0] = i;
-				BENCH_CHECK(mars_task_schedule(&ids[i], &args, 0));
+				BENCH_CHECK(marsTaskSchedule(&ids[i], &args, 0));
 			}
 			for (i = 0; i < TASKS; i++) {
 				int32_t exit_code;
 
-				BENCH_CHECK(mars_task_wait(&ids[i], &exit_code));
+				BENCH_CHECK(marsTaskWait(&ids[i], &exit_code));
 				if (exit_code != i) {
 					printf("task %d ended with %d\n", i, (int)exit_code);
 					exit(1);
@@ -46,8 +46,8 @@ static void measure(uint32_t spus)
 	}
 
 	for (i = 0; i < TASKS; i++)
-		BENCH_CHECK(mars_task_destroy(&ids[i]));
-	BENCH_CHECK(mars_context_destroy(mars));
+		BENCH_CHECK(marsTaskDestroy(&ids[i]));
+	BENCH_CHECK(marsContextDestroy(mars));
 
 	sprintf(config, "%u SPU%s, %d tasks", spus, spus == 1 ? "" : "s", TASKS);
 	bench_print(config, &stats, TASKS * ROUNDS, "task");

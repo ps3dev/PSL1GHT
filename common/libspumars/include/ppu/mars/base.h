@@ -17,7 +17,7 @@ extern "C" {
  * \return
  *	void *			- pointer to allocated memory block
  */
-void *mars_malloc(size_t size);
+void *marsMalloc(size_t size);
 
 /**
  * \ingroup group_mars_base
@@ -28,7 +28,7 @@ void *mars_malloc(size_t size);
  * \return
  *	void *			- pointer to re-allocated memory block
  */
-void *mars_realloc(void *ptr, size_t size);
+void *marsRealloc(void *ptr, size_t size);
 
 /**
  * \ingroup group_mars_base
@@ -39,7 +39,7 @@ void *mars_realloc(void *ptr, size_t size);
  * \return
  *	void *			- pointer to allocated memory block
  */
-#define mars_alloca_align(boundary, size)				\
+#define marsAllocaAlign(boundary, size)				\
 	( (void *)( ( (uintptr_t)alloca((size) + (boundary) - 1) +	\
 		      (boundary) - 1) &				\
 		    ~(uintptr_t)((boundary) - 1) ) )
@@ -50,7 +50,7 @@ void *mars_realloc(void *ptr, size_t size);
  *
  * \param[in] ptr		- ptr to memory block to free
  */
-void mars_free(void *ptr);
+void marsFree(void *ptr);
 
 /**
  * \ingroup group_mars_base
@@ -61,7 +61,7 @@ void mars_free(void *ptr);
  * \return
  *	uint64_t		- 64-bit address of allocated memory block
  */
-uint64_t mars_ea_memalign(size_t boundary, size_t size);
+uint64_t marsEaMemalign(size_t boundary, size_t size);
 
 /**
  * \ingroup group_mars_base
@@ -69,7 +69,7 @@ uint64_t mars_ea_memalign(size_t boundary, size_t size);
  *
  * \param[in] ea		- 64-bit address of allocated memory block to free
  */
-void mars_ea_free(uint64_t ea);
+void marsEaFree(uint64_t ea);
 
 /**
  * \ingroup group_mars_base
@@ -79,7 +79,7 @@ void mars_ea_free(uint64_t ea);
  * \param[in] ptr		- pointer to destination
  * \param[in] size		- size of memory block to copy
  */
-void mars_ea_get(uint64_t ea, void *ptr, size_t size);
+void marsEaGet(uint64_t ea, void *ptr, size_t size);
 
 /**
  * \ingroup group_mars_base
@@ -90,7 +90,7 @@ void mars_ea_get(uint64_t ea, void *ptr, size_t size);
  * \return
  *	uint8_t			- 8-bit result, no guarantee that it is loaded atomically
  */
-uint8_t mars_ea_get_uint8(uint64_t ea);
+uint8_t marsEaGetUint8(uint64_t ea);
 
 /**
  * \ingroup group_mars_base
@@ -101,7 +101,7 @@ uint8_t mars_ea_get_uint8(uint64_t ea);
  * \return
  *	uint16_t		- 16-bit result, no guarantee that it is loaded atomically
  */
-uint16_t mars_ea_get_uint16(uint64_t ea);
+uint16_t marsEaGetUint16(uint64_t ea);
 
 /**
  * \ingroup group_mars_base
@@ -113,7 +113,7 @@ uint16_t mars_ea_get_uint16(uint64_t ea);
  *	uint32_t		- 32-bit result
  */
 
-uint32_t mars_ea_get_uint32(uint64_t ea);
+uint32_t marsEaGetUint32(uint64_t ea);
 
 /**
  * \ingroup group_mars_base
@@ -124,7 +124,7 @@ uint32_t mars_ea_get_uint32(uint64_t ea);
  * \return
  *	uint64_t		- 64-bit result, no guarantee that it is loaded atomically
  */
-uint64_t mars_ea_get_uint64(uint64_t ea);
+uint64_t marsEaGetUint64(uint64_t ea);
 
 /**
  * \ingroup group_mars_base
@@ -134,7 +134,7 @@ uint64_t mars_ea_get_uint64(uint64_t ea);
  * \param[in] ptr		- pointer to source
  * \param[in] size		- size of memory block to copy
  */
-void mars_ea_put(uint64_t ea, const void *ptr, size_t size);
+void marsEaPut(uint64_t ea, const void *ptr, size_t size);
 
 /**
  * \ingroup group_mars_base
@@ -143,7 +143,7 @@ void mars_ea_put(uint64_t ea, const void *ptr, size_t size);
  * \param[in] ea		- 64-bit address of destination
  * \param[in] value		- 8-bit value to be stored in shared memory, no guarantee that it is stored atomically
  */
-void mars_ea_put_uint8(uint64_t ea, uint8_t value);
+void marsEaPutUint8(uint64_t ea, uint8_t value);
 
 /**
  * \ingroup group_mars_base
@@ -152,7 +152,7 @@ void mars_ea_put_uint8(uint64_t ea, uint8_t value);
  * \param[in] ea		- 64-bit address of destination
  * \param[in] value		- 16-bit value to be stored in shared memory, no guarantee that it is stored atomically
  */
-void mars_ea_put_uint16(uint64_t ea, uint16_t value);
+void marsEaPutUint16(uint64_t ea, uint16_t value);
 
 /**
  * \ingroup group_mars_base
@@ -161,7 +161,7 @@ void mars_ea_put_uint16(uint64_t ea, uint16_t value);
  * \param[in] ea		- 64-bit address of destination
  * \param[in] value		- 32-bit value to be stored in shared memory
  */
-void mars_ea_put_uint32(uint64_t ea, uint32_t value);
+void marsEaPutUint32(uint64_t ea, uint32_t value);
 
 /**
  * \ingroup group_mars_base
@@ -170,7 +170,7 @@ void mars_ea_put_uint32(uint64_t ea, uint32_t value);
  * \param[in] ea		- 64-bit address of destination
  * \param[in] value		- 64-bit value to be stored in shared memory, no guarantee that it is stored atomically
  */
-void mars_ea_put_uint64(uint64_t ea, uint64_t value);
+void marsEaPutUint64(uint64_t ea, uint64_t value);
 
 /**
  * \ingroup group_mars_base
@@ -182,56 +182,56 @@ void mars_ea_put_uint64(uint64_t ea, uint64_t value);
  * \return
  *	uint64_t		- 64-bit address of memory block
  */
-uint64_t mars_ea_map(void *ptr, size_t size);
+uint64_t marsEaMap(void *ptr, size_t size);
 
 /**
  * \ingroup group_mars_base
- * \brief <b>[host]</b> Disable data access enabled by mars_ea_map
+ * \brief <b>[host]</b> Disable data access enabled by marsEaMap
  *
  * \param[in] ea		- 64-bit address of memory block
  * \param[in] size		- size of memory block
  */
-void mars_ea_unmap(uint64_t ea, size_t size);
+void marsEaUnmap(uint64_t ea, size_t size);
 
 /* test_cond:
  *	MARS_SUCCESS: the condition is satisfied
  *	<0: the condition is not satisfied
  *	>0: error code
  */
-int mars_ea_cond_wait(uint64_t watch_point_ea,
-		      int (*test_cond)(uint32_t , void *),
-		      void *test_cond_param);
+int marsEaCondWait(uint64_t watch_point_ea,
+		   int (*test_cond)(uint32_t , void *),
+		   void *test_cond_param);
 
 /*
- * mars_ea_cond_wait in two steps: mars_ea_cond_spin watches the value for a short time and returns
- * <0 if test_cond still fails, mars_ea_cond_sleep sleeps until a signal makes test_cond pass.
+ * marsEaCondWait in two steps: marsEaCondSpin watches the value for a short time and returns
+ * <0 if test_cond still fails, marsEaCondSleep sleeps until a signal makes test_cond pass.
  */
-int mars_ea_cond_spin(uint64_t watch_point_ea,
-		      int (*test_cond)(uint32_t , void *),
-		      void *test_cond_param);
-int mars_ea_cond_sleep(uint64_t watch_point_ea,
-		       int (*test_cond)(uint32_t , void *),
-		       void *test_cond_param);
+int marsEaCondSpin(uint64_t watch_point_ea,
+		   int (*test_cond)(uint32_t , void *),
+		   void *test_cond_param);
+int marsEaCondSleep(uint64_t watch_point_ea,
+		    int (*test_cond)(uint32_t , void *),
+		    void *test_cond_param);
 
-/* mars_ea_cond_sleep that gives up after usec microseconds: then it returns <0 */
-int mars_ea_cond_sleep_timeout(uint64_t watch_point_ea,
-			       int (*test_cond)(uint32_t , void *),
-			       void *test_cond_param, uint64_t usec);
+/* marsEaCondSleep that gives up after usec microseconds: then it returns <0 */
+int marsEaCondSleepTimeout(uint64_t watch_point_ea,
+			   int (*test_cond)(uint32_t , void *),
+			   void *test_cond_param, uint64_t usec);
 
-int mars_ea_cond_signal(uint64_t watch_point_ea, int broadcast);
+int marsEaCondSignal(uint64_t watch_point_ea, int broadcast);
 
 #ifdef MARS_ENABLE_DISCRETE_SHARED_MEMORY
-#  define mars_ea_work_area_get(ea, boundary, size) mars_alloca_align(boundary, size)
+#  define marsEaWorkAreaGet(ea, boundary, size) marsAllocaAlign(boundary, size)
 #else /* !MARS_ENABLE_DISCRETE_SHARED_MEMORY */
 	/* work area is unnecessary for non-discrete shared memory model */
-#  define mars_ea_work_area_get(ea, boundary, size) mars_ea_to_ptr(ea)
+#  define marsEaWorkAreaGet(ea, boundary, size) marsEaToPtr(ea)
 #endif /* !MARS_ENABLE_DISCRETE_SHARED_MEMORY */
 
 /**
  * \ingroup group_mars_base
  * \brief <b>[host]</b> Memory barrier
  */
-void mars_ea_sync(void);
+void marsEaSync(void);
 
 /**
  * \ingroup group_mars_base
@@ -241,7 +241,7 @@ void mars_ea_sync(void);
  * \return
  *	void *			- pointer value
  */
-static inline void *mars_ea_to_ptr(uint64_t ea)
+static inline void *marsEaToPtr(uint64_t ea)
 {
 	return (void *)(uintptr_t)ea;
 }
@@ -254,7 +254,7 @@ static inline void *mars_ea_to_ptr(uint64_t ea)
  * \return
  *	uint64_t		- 64-bit address
  */
-static inline uint64_t mars_ptr_to_ea(const void *ptr)
+static inline uint64_t marsPtrToEa(const void *ptr)
 {
 	return (uint64_t)(const uintptr_t)ptr;
 }
@@ -268,7 +268,7 @@ static inline uint64_t mars_ptr_to_ea(const void *ptr)
  * \return
  *	uint32_t		- 32-bit tick counter value
  */
-uint32_t mars_get_ticks(void);
+uint32_t marsGetTicks(void);
 
 #ifdef __cplusplus
 	}

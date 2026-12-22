@@ -22,7 +22,7 @@
  * The job queue lives in main memory, one cache line per party that writes it, so that a
  * module's lock-line reservation on one is not lost to writes meant for another:
  *
- *   config	written once by mars_jq_create(), read by everyone
+ *   config	written once by marsJqCreate(), read by everyone
  *   tail	submitters claim commands here
  *   head	modules take commands here, and say when they are idle or the host waits for room
  *   group	jobs of each group that finished, for barriers, and modules waiting for them
@@ -92,7 +92,7 @@ struct mars_jq_config {
 	uint64_t mars_context_ea;
 	uint64_t ring_ea;
 	uint32_t depth;
-	uint32_t program_area;	/* mars_jq_params.program_area */
+	uint32_t program_area;	/* marsJqParams.program_area */
 	uint8_t num_spus;
 	uint8_t jobs_per_take;
 	uint8_t flags;			/* MARS_JQ_FLAG_* */
@@ -103,7 +103,7 @@ struct mars_jq_config {
 	uint64_t copies_ea;		/* the descriptor copies, or 0 for none */
 	uint32_t copy_count;
 	uint32_t copy_stride;	/* bytes from one copy to the next, a multiple of 128 */
-	uint32_t copy_size;		/* mars_jq_params.copy_size */
+	uint32_t copy_size;		/* marsJqParams.copy_size */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
 struct mars_jq_tail {
@@ -163,7 +163,7 @@ struct mars_jq_fence {
 	uint32_t done;			/* jobs finished: the watch point of waiting host threads */
 	uint32_t submitted;		/* jobs submitted with the fence */
 	uint64_t sleep;			/* MARS_JQ_FENCE_SLEEP(): host threads asleep on done, and for what */
-	uint32_t failed;		/* of done, jobs that failed: mars_job_fail(), or not run */
+	uint32_t failed;		/* of done, jobs that failed: marsJobFail(), or not run */
 	int32_t error;			/* what the first of them failed with: read with failed, at once */
 	uint32_t pad[26];
 } __attribute__((aligned(MARS_JQ_FENCE_ALIGN)));
@@ -192,7 +192,7 @@ struct mars_jq_context {
 
 /*
  * A job program: its image is the program's loadable segments, linked from LS address 0 and
- * relocated to base, MARS_JQ_LS_PROGRAM and the offset given to mars_job_program_create(), in
+ * relocated to base, MARS_JQ_LS_PROGRAM and the offset given to marsJobProgramCreate(), in
  * the allocation after this header. The first text_size bytes are never written by the job,
  * so a module that still holds them loads only the rest. bss_size bytes after the image are
  * zeroed before each run.
@@ -205,7 +205,7 @@ struct mars_job_program {
 	uint32_t image_size;	/* multiple of 16 */
 	uint32_t text_size;		/* multiple of 16, at most image_size */
 	uint32_t bss_size;		/* multiple of 16 */
-	uint32_t entry;			/* LS address of mars_job_main */
+	uint32_t entry;			/* LS address of marsJobMain */
 	uint32_t base;			/* LS address the image is loaded at, a multiple of 128 */
 	uint32_t stamp;			/* when it was made: tells programs made at one address apart */
 	uint8_t pad[MARS_JOB_PROGRAM_HEADER_SIZE - sizeof(uint64_t) - 6 * sizeof(uint32_t)];
@@ -255,8 +255,8 @@ static inline uint32_t mars_jq_ls_programs(const struct mars_job_program *progra
 /* what a job takes of LS from MARS_JQ_LS_PROGRAM on: a module runs only jobs it fits in */
 static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *program,
 					   uint32_t program_area,
-					   const struct mars_job_header *header,
-					   const struct mars_job_dma *ro)
+					   const marsJobHeader *header,
+					   const marsJobDma *ro)
 {
 	uint32_t i, need;
 
@@ -280,10 +280,10 @@ static inline uint32_t mars_jq_ls_job_need(const struct mars_job_program *progra
  * with its program, whose header it has where it can read it: on the host in place, on an SPU
  * a copy in LS.
  */
-static inline int mars_jq_job_check(const struct mars_job *job)
+static inline int mars_jq_job_check(const marsJob *job)
 {
-	const struct mars_job_header *header = &job->header;
-	const struct mars_job_dma *dma = MARS_JOB_DMA(job);
+	const marsJobHeader *header = &job->header;
+	const marsJobDma *dma = MARS_JOB_DMA(job);
 	uint32_t i, in_size = 0;
 
 	if (header->size < MARS_JOB_SIZE_MIN || header->size > MARS_JOB_SIZE_MAX ||
@@ -297,7 +297,7 @@ static inline int mars_jq_job_check(const struct mars_job *job)
 		return MARS_ERROR_FORMAT;
 	if (header->num_ro > MARS_JOB_RO_MAX)
 		return MARS_ERROR_FORMAT;
-	if (MARS_JOB_HEADER_SIZE + sizeof(struct mars_job_dma) *
+	if (MARS_JOB_HEADER_SIZE + sizeof(marsJobDma) *
 	    (header->num_in + header->num_ro) > header->size)
 		return MARS_ERROR_FORMAT;
 	if ((header->in_size | header->out_size | header->scratch_size | header->stack_size) & 0xf)

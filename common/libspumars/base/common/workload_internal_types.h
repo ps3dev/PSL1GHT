@@ -138,7 +138,7 @@ struct mars_workload_queue_block {
 struct mars_workload_queue {
 	struct mars_workload_queue_header header;
 	struct mars_workload_queue_block block[MARS_WORKLOAD_NUM_BLOCKS];
-	struct mars_workload_context context[MARS_WORKLOAD_MAX];
+	marsWorkloadContext context[MARS_WORKLOAD_MAX];
 } __attribute__((aligned(MARS_WORKLOAD_QUEUE_ALIGN)));
 
 /* mars workload module structure */
@@ -156,7 +156,7 @@ struct mars_workload_module {
 
 /* mars workload callback structure */
 struct mars_workload_callback {
-	struct mars_callback_args callback_args;
+	marsCallbackArgs callback_args;
 	uint64_t callback_ea;
 	uint32_t callback_ret;
 	uint32_t pad;

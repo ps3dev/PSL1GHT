@@ -7,7 +7,7 @@
 #define MARS_TASK_BARRIER_ALIGN				128
 #define MARS_TASK_BARRIER_ALIGN_MASK		0x7f
 
-struct mars_task_barrier {
+struct _mars_task_barrier {
 	uint32_t lock;
 	uint32_t total;
 	uint32_t notified_count;

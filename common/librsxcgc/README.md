@@ -13,7 +13,7 @@ sources in `common/`:
 ## Where the sources come from
 
 `common/` is a copy of the compiler's sources from <https://github.com/shagkur/cgcomp-v2>, commit
-`2af4df1`. Develop there and copy the result here; don't change the copies. Not copied: the
+`531addc`. Develop there and copy the result here; don't change the copies. Not copied: the
 tests, the encoder test tool `rsxvpasm.c`, the sample shaders and the build files.
 
 Two of the files are generated and copied as they are, so that no build here needs bison or a

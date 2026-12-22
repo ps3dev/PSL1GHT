@@ -1,0 +1,18 @@
+// Shared shader code for the samples (see rsxtest_bump): conversions between the display's
+// colors and linear ones, taking the display's gamma as 2. Light adds up in linear color.
+#ifndef SHADERLIB_COLOR_CGH
+#define SHADERLIB_COLOR_CGH
+
+// a color from a texture or a uniform, as the display shows it, to linear
+float3 toLinear(float3 c)
+{
+	return c*c;
+}
+
+// a linear color back to the display's
+float3 toDisplay(float3 c)
+{
+	return sqrt(saturate(c));
+}
+
+#endif

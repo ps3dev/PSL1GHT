@@ -1,8 +1,8 @@
 /*
  * MARS benchmark: PPU threads wait on a task's event flag and push into a task queue it keeps full.
  *
- * Covers the two host waits the other benchmarks never reach: mars_task_event_flag_wait on an
- * MPU_TO_HOST event flag, and mars_task_queue_push into a full HOST_TO_MPU queue. A host thread
+ * Covers the two host waits the other benchmarks never reach: marsTaskEventFlagWait on an
+ * MPU_TO_HOST event flag, and marsTaskQueuePush into a full HOST_TO_MPU queue. A host thread
  * watches the value for up to 20 us, then counts itself in the event flag or queue and sleeps,
  * and only the task's signal wakes it. The task answers after a delay: with none, the watch
  * mostly sees the answer; with 100 us, every wait sleeps; with delays from 0 to 40 us, the
@@ -66,18 +66,18 @@ static void waiter_main(void *arg)
 
 	for (round = 0; round < w->rounds && !ret; round++) {
 		if (w->test == TEST_EVENT_FLAG) {
-			ret = mars_task_event_flag_wait(w->to_host, bit,
-							MARS_TASK_EVENT_FLAG_MASK_OR, &bits);
+			ret = marsTaskEventFlagWait(w->to_host, bit,
+						    MARS_TASK_EVENT_FLAG_MASK_OR, &bits);
 			if (!ret && !(bits & bit))
 				ret = -1;
 			if (!ret)
-				ret = mars_task_event_flag_clear(w->to_host, bit);
+				ret = marsTaskEventFlagClear(w->to_host, bit);
 			if (!ret)
-				ret = mars_task_event_flag_set(w->to_task, bit);
+				ret = marsTaskEventFlagSet(w->to_task, bit);
 		} else {
 			msg[0] = w->thread;
 			msg[1] = round;
-			ret = mars_task_queue_push(w->to_host, msg);
+			ret = marsTaskQueuePush(w->to_host, msg);
 		}
 	}
 
@@ -91,9 +91,9 @@ static void waiter_main(void *arg)
 static void measure(int test, int threads, int delay)
 {
 	static const char *const delays[] = { "0 us", "0-40 us", "100 us" };
-	struct mars_context *mars = bench_context(1);
-	struct mars_task_id id;
-	struct mars_task_args args;
+	marsContext *mars = bench_context(1);
+	marsTaskId id;
+	marsTaskArgs args;
 	struct waiter waiters[THREADS_MAX];
 	sys_ppu_thread_t tids[THREADS_MAX];
 	struct bench_stats stats = {0};
@@ -103,19 +103,19 @@ static void measure(int test, int threads, int delay)
 	int i, run;
 
 	if (test == TEST_EVENT_FLAG) {
-		BENCH_CHECK(mars_task_event_flag_create(mars, &to_host,
-							MARS_TASK_EVENT_FLAG_MPU_TO_HOST,
-							MARS_TASK_EVENT_FLAG_CLEAR_MANUAL));
-		BENCH_CHECK(mars_task_event_flag_create(mars, &to_task,
-							MARS_TASK_EVENT_FLAG_HOST_TO_MPU,
-							MARS_TASK_EVENT_FLAG_CLEAR_AUTO));
+		BENCH_CHECK(marsTaskEventFlagCreate(mars, &to_host,
+						    MARS_TASK_EVENT_FLAG_MPU_TO_HOST,
+						    MARS_TASK_EVENT_FLAG_CLEAR_MANUAL));
+		BENCH_CHECK(marsTaskEventFlagCreate(mars, &to_task,
+						    MARS_TASK_EVENT_FLAG_HOST_TO_MPU,
+						    MARS_TASK_EVENT_FLAG_CLEAR_AUTO));
 	} else {
 		/* one entry: every push after the first waits for the task to pop */
-		BENCH_CHECK(mars_task_queue_create(mars, &to_host, 16, 1,
-						   MARS_TASK_QUEUE_HOST_TO_MPU));
+		BENCH_CHECK(marsTaskQueueCreate(mars, &to_host, 16, 1,
+						MARS_TASK_QUEUE_HOST_TO_MPU));
 	}
-	BENCH_CHECK(mars_task_create(mars, &id, "host_wait", spu_bin,
-				     MARS_TASK_CONTEXT_SAVE_SIZE_MAX));
+	BENCH_CHECK(marsTaskCreate(mars, &id, "host_wait", spu_bin,
+				   MARS_TASK_CONTEXT_SAVE_SIZE_MAX));
 
 	memset(&args, 0, sizeof(args));
 	args.type.u64[0] = to_host;
@@ -130,7 +130,7 @@ static void measure(int test, int threads, int delay)
 		uint64_t start = bench_now();
 		int32_t exit_code;
 
-		BENCH_CHECK(mars_task_schedule(&id, &args, 0));
+		BENCH_CHECK(marsTaskSchedule(&id, &args, 0));
 
 		for (i = 0; i < threads; i++) {
 			waiters[i] = (struct waiter){ test, i, rounds, to_host, to_task, 0 };
@@ -146,7 +146,7 @@ static void measure(int test, int threads, int delay)
 				exit(1);
 		}
 
-		BENCH_CHECK(mars_task_wait(&id, &exit_code));
+		BENCH_CHECK(marsTaskWait(&id, &exit_code));
 		if (exit_code != threads * rounds) {
 			printf("task ended with %d, not %d\n", (int)exit_code, threads * rounds);
 			exit(1);
@@ -155,14 +155,14 @@ static void measure(int test, int threads, int delay)
 		bench_add(&stats, run, bench_now() - start);
 	}
 
-	BENCH_CHECK(mars_task_destroy(&id));
+	BENCH_CHECK(marsTaskDestroy(&id));
 	if (test == TEST_EVENT_FLAG) {
-		BENCH_CHECK(mars_task_event_flag_destroy(to_host));
-		BENCH_CHECK(mars_task_event_flag_destroy(to_task));
+		BENCH_CHECK(marsTaskEventFlagDestroy(to_host));
+		BENCH_CHECK(marsTaskEventFlagDestroy(to_task));
 	} else {
-		BENCH_CHECK(mars_task_queue_destroy(to_host));
+		BENCH_CHECK(marsTaskQueueDestroy(to_host));
 	}
-	BENCH_CHECK(mars_context_destroy(mars));
+	BENCH_CHECK(marsContextDestroy(mars));
 
 	sprintf(config, "%s, %d thread%s, %s", test == TEST_EVENT_FLAG ? "event flag" : "full queue",
 		threads, threads == 1 ? "" : "s", delays[delay]);

@@ -54,6 +54,7 @@ typedef struct InlineFunData_Rec InlineFunData;
 stmt *ExpandInlineFunctionCalls(Scope *fscope, stmt *body, InlineFunData *fFunData);
 int ResolveInterfaceCalls(Scope *fScope, stmt *body, int final);
 void ResetInlineState(void);
+stmt *DuplicateStatementTree(stmt *fStmt);
 
 
 

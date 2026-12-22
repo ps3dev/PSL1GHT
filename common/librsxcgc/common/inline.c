@@ -72,7 +72,7 @@ static void AddComment(InlineFunData *fFunData, SourceLoc *loc, const char *str)
     AppendStatements(&fFunData->statements, lStmt);
 } // AddComment
 
-static stmt *DuplicateStatementTree(stmt *fStmt)
+stmt *DuplicateStatementTree(stmt *fStmt)
 {
     stmt *lStmt, *mStmt, *nStmt, *pStmt, *headStmt, *lastStmt;
     expr *lExpr;

@@ -59,6 +59,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define ERROR___CPP_MACRO_EOF                106, "Unexpected EOF in macro argument list"
 #define ERROR___CPP_MACRO_TOOMANY            107, "Too many arguments to macro %s"
 #define ERROR___CPP_MACRO_TOOFEW             108, "Not enough arguments to macro %s"
+#define ERROR___CPP_INCLUDE_OPEN             109, "Can't open include file \"%s\""
 #define ERROR___CPP_PASTE                    111, "Paste of \"%s\" and \"%s\" does not generate a valid token"
 
 // Scanner errors

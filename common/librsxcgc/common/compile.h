@@ -74,6 +74,11 @@ typedef struct Options_Rec{
     int NoStdlib;
     int AllowLongPrograms;
     int PositionInvariant;
+    int MinRegisterCount;       // -regcount: fragment programs declare at least this many registers
+    int argc;                   // The command line, for its -I directories (OpenIncludeFile)
+    char **argv;
+    const char *DepFileName;    // -MD/-MF: write the #include files the program reads here, for make
+    int DepPhony;               // -MP: and a target of its own for each of them
     int BinaryOutput;           // Write the profile's binary program instead of assembly text
     // Tools:
     int Tokenize;
@@ -120,6 +125,8 @@ int OpenOutputFile(void);
 int OpenListFile(void);
 void PrintOptions(int argc, char **argv);
 int CloseOutputFiles(const char *mess);
+void AddDependency(const char *path);
+int WriteDependencies(void);
 FILE *CgMessageFile(void);
 
 int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope);

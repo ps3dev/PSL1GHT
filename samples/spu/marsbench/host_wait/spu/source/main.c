@@ -23,13 +23,13 @@ static void delay(int pattern, uint32_t round, uint32_t ticks_per_us)
 		return;
 	us = pattern == DELAY_MIXED ? round * 7 % 41 : 100;
 
-	start = mars_task_get_ticks();
-	while (mars_task_get_ticks() - start < us * ticks_per_us)
+	start = marsTaskGetTicks();
+	while (marsTaskGetTicks() - start < us * ticks_per_us)
 		;
 }
 
 /* answer every PPU thread rounds times, and return how many answers that were */
-int mars_task_main(const struct mars_task_args *task_args)
+int marsTaskMain(const marsTaskArgs *task_args)
 {
 	uint64_t to_host = task_args->type.u64[0];
 	uint64_t to_task = task_args->type.u64[1];
@@ -47,10 +47,10 @@ int mars_task_main(const struct mars_task_args *task_args)
 		/* wake every thread with its bit, and wait until all of them answered */
 		for (i = 0; i < rounds; i++) {
 			delay(pattern, i, ticks_per_us);
-			if (mars_task_event_flag_set(to_host, all))
+			if (marsTaskEventFlagSet(to_host, all))
 				return -1;
-			if (mars_task_event_flag_wait(to_task, all, MARS_TASK_EVENT_FLAG_MASK_AND,
-						      &bits))
+			if (marsTaskEventFlagWait(to_task, all, MARS_TASK_EVENT_FLAG_MASK_AND,
+						  &bits))
 				return -2;
 		}
 		return threads * rounds;
@@ -59,7 +59,7 @@ int mars_task_main(const struct mars_task_args *task_args)
 	/* pop each thread's messages, which must come in the order it pushed them */
 	for (i = 0; i < threads * rounds; i++) {
 		delay(pattern, i, ticks_per_us);
-		if (mars_task_queue_pop(to_host, msg))
+		if (marsTaskQueuePop(to_host, msg))
 			return -1;
 		if (msg[0] >= threads || msg[1] != next[msg[0]])
 			return -2;

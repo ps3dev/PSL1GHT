@@ -14,7 +14,7 @@
 
 /*
  * Jobs that fail: what their fences count, and the first error they keep. A job fails by
- * mars_job_fail(), and with MARS_ERROR_LIMIT when the module cannot fit it and does not run it.
+ * marsJobFail(), and with MARS_ERROR_LIMIT when the module cannot fit it and does not run it.
  */
 #define ORDER_JOBS			64
 #define SPREAD_JOBS			300
@@ -35,7 +35,7 @@ static void expect_failed(const char *what, uint64_t fence, uint32_t count, int3
 {
 	uint32_t got_count;
 	int32_t got_error;
-	int ret = mars_jq_fence_failed(fence, &got_count, &got_error);
+	int ret = marsJqFenceFailed(fence, &got_count, &got_error);
 
 	if (ret != MARS_SUCCESS || got_count != count || got_error != error) {
 		printf("  FAIL %s: %u failed with %d (%d), not %u with %d\n", what, got_count,
@@ -52,10 +52,10 @@ static void expect_failed(const char *what, uint64_t fence, uint32_t count, int3
  */
 static void test_failed_order(struct jqtest_ro *ro)
 {
-	struct mars_jq_params params = { .num_spus = 1, .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX };
+	marsJqParams params = { .num_spus = 1, .jobs_per_take = MARS_JQ_JOBS_PER_TAKE_MAX };
 	uint32_t *in = words_alloc(ORDER_JOBS + 16), *out = words_alloc(ORDER_JOBS + 16);
 	struct jqtest_job *jobs = jobs_alloc(ORDER_JOBS + 16);
-	struct mars_jq_id jq;
+	marsJqId jq;
 	uint64_t fence, after;
 	uint32_t j;
 
@@ -63,9 +63,9 @@ static void test_failed_order(struct jqtest_ro *ro)
 	ro->scale = 181;
 	memset(out, 0, (ORDER_JOBS + 16) * JQTEST_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "failed in order", &params));
-	CHECK(mars_jq_fence_create(&fence));
-	CHECK(mars_jq_fence_create(&after));
+	CHECK(marsJqCreate(mars, &jq, "failed in order", &params));
+	CHECK(marsJqFenceCreate(&fence));
+	CHECK(marsJqFenceCreate(&after));
 
 	for (j = 0; j < ORDER_JOBS + 16; j++) {
 		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
@@ -75,19 +75,19 @@ static void test_failed_order(struct jqtest_ro *ro)
 			set_fail(&jobs[j], 0);
 	}
 	for (j = 0; j < ORDER_JOBS + 16; j++)
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0,
-				     j < ORDER_JOBS ? fence : after, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[j], 0,
+				   j < ORDER_JOBS ? fence : after, 0));
 
-	CHECK(mars_jq_fence_wait(fence));
-	CHECK(mars_jq_fence_wait(after));
+	CHECK(marsJqFenceWait(fence));
+	CHECK(marsJqFenceWait(after));
 	expect_failed("a fence counts the jobs that failed, and keeps the first error", fence,
 		      ORDER_JOBS / 8, 103);
 	expect_failed("jobs after failed ones on a fence of their own do not fail", after, 0, 0);
 	verify("jobs that failed computed all the same", in, out, ORDER_JOBS + 16, 181, 0);
 
-	CHECK(mars_jq_destroy(&jq));
-	mars_jq_fence_destroy(after);
-	mars_jq_fence_destroy(fence);
+	CHECK(marsJqDestroy(&jq));
+	marsJqFenceDestroy(after);
+	marsJqFenceDestroy(fence);
 	free(jobs);
 	free(out);
 	free(in);
@@ -98,7 +98,7 @@ static void test_failed_spread(struct jqtest_ro *ro)
 {
 	uint32_t *in = words_alloc(SPREAD_JOBS), *out = words_alloc(SPREAD_JOBS);
 	struct jqtest_job *jobs = jobs_alloc(SPREAD_JOBS);
-	struct mars_jq_id jq;
+	marsJqId jq;
 	uint32_t j, count;
 	int32_t error;
 	uint64_t fence;
@@ -107,17 +107,17 @@ static void test_failed_spread(struct jqtest_ro *ro)
 	ro->scale = 193;
 	memset(out, 0, SPREAD_JOBS * JQTEST_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_jq_create(mars, &jq, "failed spread", NULL));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJqCreate(mars, &jq, "failed spread", NULL));
+	CHECK(marsJqFenceCreate(&fence));
 	for (j = 0; j < SPREAD_JOBS; j++) {
 		job_init(&jobs[j], in + j * JQTEST_WORDS, out + j * JQTEST_WORDS, ro, j);
 		if (j % 3 == 0)
 			set_fail(&jobs[j], 1000 + j);
-		CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[j], 0, fence, 0));
+		CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[j], 0, fence, 0));
 	}
-	CHECK(mars_jq_fence_wait(fence));
+	CHECK(marsJqFenceWait(fence));
 
-	CHECK(mars_jq_fence_failed(fence, &count, &error));
+	CHECK(marsJqFenceFailed(fence, &count, &error));
 	if (count != SPREAD_JOBS / 3 || error < 1000 || error >= 1000 + SPREAD_JOBS ||
 	    (error - 1000) % 3) {
 		printf("  FAIL jobs failing on every SPU: %u failed with %d, not %u with one of "
@@ -128,8 +128,8 @@ static void test_failed_spread(struct jqtest_ro *ro)
 		       error);
 	verify("jobs on every SPU, some failed", in, out, SPREAD_JOBS, 193, 0);
 
-	CHECK(mars_jq_destroy(&jq));
-	mars_jq_fence_destroy(fence);
+	CHECK(marsJqDestroy(&jq));
+	marsJqFenceDestroy(fence);
 	free(jobs);
 	free(out);
 	free(in);
@@ -141,12 +141,12 @@ static void test_failed_spread(struct jqtest_ro *ro)
  */
 static void test_failed_unrun(struct jqtest_ro *ro)
 {
-	struct mars_jq_params params = { .num_spus = 1 };
+	marsJqParams params = { .num_spus = 1 };
 	uint32_t *in = words_alloc(3), *out = words_alloc(3);
 	uint32_t *line = memalign(128, HOLD_LINE_WORDS * sizeof(uint32_t));
 	struct jqtest_job *jobs = jobs_alloc(3);
 	uint32_t *bss, bss_was;
-	struct mars_jq_id jq;
+	marsJqId jq;
 	uint64_t fence, grown;
 
 	fill(in, 3, 197);
@@ -154,12 +154,12 @@ static void test_failed_unrun(struct jqtest_ro *ro)
 	memset(out, 0, 3 * JQTEST_WORDS * sizeof(uint32_t));
 	memset(line, 0, HOLD_LINE_WORDS * sizeof(uint32_t));
 
-	CHECK(mars_job_program_create(job_bin, job_bin_size, &grown));
-	CHECK(mars_jq_create(mars, &jq, "failed unrun", &params));
-	CHECK(mars_jq_fence_create(&fence));
+	CHECK(marsJobProgramCreate(job_bin, job_bin_size, &grown));
+	CHECK(marsJqCreate(mars, &jq, "failed unrun", &params));
+	CHECK(marsJqFenceCreate(&fence));
 
 	hold_init(&jobs[0], in, line, ro);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[0], 0, 0, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[0], 0, 0, 0));
 	if (!hold_wait_started(line)) {
 		printf("  FAIL a job not run: the hold did not start\n");
 		failures++;
@@ -169,16 +169,16 @@ static void test_failed_unrun(struct jqtest_ro *ro)
 	job_init(&jobs[1], in + JQTEST_WORDS, out + JQTEST_WORDS, ro, 1);
 	jobs[1].header.program_ea = grown;
 	job_init(&jobs[2], in + 2 * JQTEST_WORDS, out + 2 * JQTEST_WORDS, ro, 2);
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[1], 0, fence, 0));
-	CHECK(mars_jq_submit(&jq, (struct mars_job *)&jobs[2], 0, fence, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[1], 0, fence, 0));
+	CHECK(marsJqSubmit(&jq, (marsJob *)&jobs[2], 0, fence, 0));
 
-	bss = (uint32_t *)mars_ea_to_ptr(grown) + PROGRAM_BSS_WORD;
+	bss = (uint32_t *)marsEaToPtr(grown) + PROGRAM_BSS_WORD;
 	bss_was = *bss;
 	*bss = MARS_JOB_LS_MAX;
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	hold_release(line);
 
-	if (mars_jq_fence_wait_timeout(fence, 2000000) != MARS_SUCCESS) {
+	if (marsJqFenceWaitTimeout(fence, 2000000) != MARS_SUCCESS) {
 		printf("  FAIL a job not run: jobs did not finish in 2 s\n");
 		failures++;
 	} else {
@@ -193,9 +193,9 @@ static void test_failed_unrun(struct jqtest_ro *ro)
 	}
 	*bss = bss_was;
 
-	CHECK(mars_jq_destroy(&jq));
-	mars_jq_fence_destroy(fence);
-	mars_job_program_destroy(grown);
+	CHECK(marsJqDestroy(&jq));
+	marsJqFenceDestroy(fence);
+	marsJobProgramDestroy(grown);
 	free(jobs);
 	free(line);
 	free(out);
@@ -208,16 +208,16 @@ static void test_failed_refused(void)
 	int32_t error;
 	uint64_t fence;
 
-	CHECK(mars_jq_fence_create(&fence));
-	expect("mars_jq_fence_failed refuses no fence", mars_jq_fence_failed(0, &count, &error),
+	CHECK(marsJqFenceCreate(&fence));
+	expect("marsJqFenceFailed refuses no fence", marsJqFenceFailed(0, &count, &error),
 	       MARS_ERROR_NULL);
-	expect("mars_jq_fence_failed refuses a fence not aligned",
-	       mars_jq_fence_failed(fence + 8, &count, &error), MARS_ERROR_ALIGN);
-	expect("mars_jq_fence_failed refuses no count", mars_jq_fence_failed(fence, 0, &error),
+	expect("marsJqFenceFailed refuses a fence not aligned",
+	       marsJqFenceFailed(fence + 8, &count, &error), MARS_ERROR_ALIGN);
+	expect("marsJqFenceFailed refuses no count", marsJqFenceFailed(fence, 0, &error),
 	       MARS_ERROR_NULL);
-	expect("mars_jq_fence_failed takes no error", mars_jq_fence_failed(fence, &count, 0),
+	expect("marsJqFenceFailed takes no error", marsJqFenceFailed(fence, &count, 0),
 	       MARS_SUCCESS);
-	mars_jq_fence_destroy(fence);
+	marsJqFenceDestroy(fence);
 }
 
 void test_failed(void)

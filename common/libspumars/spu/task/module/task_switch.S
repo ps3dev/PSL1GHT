@@ -23,10 +23,10 @@ __work_stack:
 
 .text
 
-/* void mars_module_main(void) */
-.global mars_module_main
-.type	mars_module_main, @function
-mars_module_main:
+/* void marsModuleMain(void) */
+.global marsModuleMain
+.type	marsModuleMain, @function
+marsModuleMain:
 	stqd	$LR, 16($SP)			/* save link register */
 	stqd	$SP, -32($SP)			/* save back chain */
 	ai	$SP, $SP, -32			/* push stack frame */
@@ -38,7 +38,7 @@ mars_module_main:
 	lqd	$LR, 16($SP)			/* restore link register */
 	bi	$LR				/* return */
 
-.size	mars_module_main, .-mars_module_main
+.size	marsModuleMain, .-marsModuleMain
 
 
 /* void task_exit(void) */
@@ -50,7 +50,7 @@ task_exit:
 	ai	$SP, $SP, -32			/* push stack frame */
 
 	lqa	$SP, __module_stack		/* restore module stack */
-	br	mars_module_workload_finish	/* module finish (no return) */
+	br	marsModuleWorkloadFinish	/* module finish (no return) */
 
 .size	task_exit, .-task_exit
 
@@ -83,8 +83,8 @@ task_save:
 	brsl	$LR, __task_save		/* call task save body */
 
 	lqa	$2, __work_stack		/* restore func param */
-	brz	$2, mars_module_workload_yield	/* module yield (no return) */
-	br	mars_module_workload_wait	/* module wait (no return) */
+	brz	$2, marsModuleWorkloadYield	/* module yield (no return) */
+	br	marsModuleWorkloadWait	/* module wait (no return) */
 
 .size	task_save, .-task_save
 

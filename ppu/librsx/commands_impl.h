@@ -689,6 +689,11 @@ void RSX_FUNC(UpdateFragmentProgramLocation)(gcmContextData *context,u32 offset,
 	RSX_CONTEXT_CURRENT_END(2);
 }
 
+void RSX_FUNC(SetUpdateFragmentProgramParameter)(gcmContextData *context,u32 offset,u32 location)
+{
+	RSX_FUNC(UpdateFragmentProgramLocation)(context,offset,location);
+}
+
 void RSX_FUNC(SetFragmentProgramControl)(gcmContextData *context,const rsxFragmentProgram *program,u8 allowTex,u8 reserved0,u8 reserved1)
 {
 	u32 fpcontrol = __rsxFragmentProgramControl(program) | ((allowTex<<15)&0x00008000);
@@ -1730,15 +1735,15 @@ void RSX_FUNC(SetPointSize)(gcmContextData *context,f32 size)
 	RSX_CONTEXT_CURRENT_END(2);
 }
 
-static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferData)(gcmContextData *context,u32 dstOffset,u32 dstPitch,u32 srcOffset,u32 srcPitch,u32 bytesPerRow,u32 rowCount)
+static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferData)(gcmContextData *context,u32 dstOffset,s32 dstPitch,u32 srcOffset,s32 srcPitch,u32 bytesPerRow,u32 rowCount)
 {
 	const s32 MIN_PITCH = -32768;
-	const s32 MAX_PITCH =  32768;
+	const s32 MAX_PITCH =  32767;
 	const s32 MAX_ROWS = 0x7ff;
 	const u32 MAX_LINES = 0x3fffff;
 	u32 colCount, rows, cols;
 
-	if (srcPitch == bytesPerRow && dstPitch == bytesPerRow) {
+	if (srcPitch == (s32)bytesPerRow && dstPitch == (s32)bytesPerRow) {
 		bytesPerRow *= rowCount;
 		rowCount = 1;
 		srcPitch = 0;
@@ -1746,7 +1751,8 @@ static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferD
 	}
 
 	if (srcPitch < MIN_PITCH || srcPitch > MAX_PITCH || dstPitch < MIN_PITCH || dstPitch > MAX_PITCH) {
-		while (--rowCount >= 0) {
+		// a pitch the engine cannot take: one row at a time
+		for (;rowCount > 0;rowCount--) {
 			for (colCount=bytesPerRow;colCount > 0;colCount-=cols) {
 				cols = (colCount > MAX_LINES) ? MAX_LINES : colCount;
 
@@ -1762,6 +1768,9 @@ static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferD
 				RSX_CONTEXT_CURRENTP[8] = 0;
 				RSX_CONTEXT_CURRENT_END(9);
 			}
+
+			srcOffset += srcPitch;
+			dstOffset += dstPitch;
 		}
 	} else {
 		for (;rowCount > 0;rowCount-=rows) {
@@ -1791,7 +1800,7 @@ static inline __attribute__((always_inline)) void RSX_FUNC_INTERNAL(SetTransferD
 
 }
 
-void RSX_FUNC(SetTransferData)(gcmContextData *context,u8 mode,u32 dst,u32 outpitch,u32 src,u32 inpitch,u32 linelength,u32 linecount)
+void RSX_FUNC(SetTransferData)(gcmContextData *context,u8 mode,u32 dst,s32 outpitch,u32 src,s32 inpitch,u32 linelength,u32 linecount)
 {
 	RSX_CONTEXT_CURRENT_BEGIN(3);
 	RSX_CONTEXT_CURRENTP[0] = RSX_SUBCHANNEL_METHOD(1,NV_MEMORY_TO_MEMORY_FORMAT_DMA_BUFFER_IN,2);
@@ -1879,11 +1888,11 @@ void RSX_FUNC(SetTransferImage)(gcmContextData *context,u8 mode,u32 dstOffset,u3
 			RSX_CONTEXT_CURRENTP[0] = RSX_SUBCHANNEL_METHOD(3,NV04_CONTEXT_SURFACES_2D_OFFSET_DESTIN,1);
 			RSX_CONTEXT_CURRENTP[1] = destinOffset;
 			RSX_CONTEXT_CURRENTP[2] = RSX_SUBCHANNEL_METHOD(3,NV04_CONTEXT_SURFACES_2D_FORMAT,2);
-			RSX_CONTEXT_CURRENTP[3] = (bytesPerPixel==4) ? NV04_CONTEXT_SURFACES_2D_FORMAT_A8R8G8B8 : ((bytesPerPixel==2) ? NV04_CONTEXT_SURFACES_2D_FORMAT_X1R5G5B5_X1R5G5B5 : 0);
+			RSX_CONTEXT_CURRENTP[3] = (bytesPerPixel==4) ? NV04_CONTEXT_SURFACES_2D_FORMAT_A8R8G8B8 : ((bytesPerPixel==2) ? NV04_CONTEXT_SURFACES_2D_FORMAT_R5G6B5 : 0);
 			RSX_CONTEXT_CURRENTP[4] = ((dstPitch << 16) | dstPitch);
 			RSX_CONTEXT_CURRENTP[5] = RSX_SUBCHANNEL_METHOD(6,NV01_IMAGE_FROM_CPU_OPERATION,9);
 			RSX_CONTEXT_CURRENTP[6] = GCM_TRANSFER_CONVERSION_TRUNCATE;
-			RSX_CONTEXT_CURRENTP[7] = (bytesPerPixel==4) ? NV01_IMAGE_FROM_CPU_COLOR_FORMAT_A8R8G8B8 : ((bytesPerPixel==2) ? NV01_IMAGE_FROM_CPU_COLOR_FORMAT_A1R5G5B5 : 0);
+			RSX_CONTEXT_CURRENTP[7] = (bytesPerPixel==4) ? NV03_SCALED_IMAGE_FROM_MEMORY_COLOR_FORMAT_A8R8G8B8 : ((bytesPerPixel==2) ? NV03_SCALED_IMAGE_FROM_MEMORY_COLOR_FORMAT_R5G6B5 : 0);
 			RSX_CONTEXT_CURRENTP[8] = GCM_TRANSFER_OPERATION_SRCCOPY;
 			RSX_CONTEXT_CURRENTP[9] = (((y - dstTop) << 16) | (x - dstLeft));
 			RSX_CONTEXT_CURRENTP[10] = ((dstBltHeight << 16) | dstBltWidth);
