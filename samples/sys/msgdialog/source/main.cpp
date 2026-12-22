@@ -91,7 +91,7 @@ int main(int argc,char *argv[])
 	msgDialogAbort();
 
 	// OK dialog type
-	dialogType = (msgType)(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_OK);
+	dialogType = (msgType)(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_OK);
 	if(dialog_action==1)
 		msgDialogOpen2(dialogType,"Your answer was YES",dialog_handler,NULL,NULL);
 	else
