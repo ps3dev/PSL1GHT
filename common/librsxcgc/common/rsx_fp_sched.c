@@ -161,6 +161,9 @@ typedef struct Info {
  * R2.x, -{0, 1, 2, 0}.y" after a lookup do not (y), and the ADD waits a pass; "SLTR H3.xy, R1,
  * {0.5, 0}.x" and "MULR R2.zw, R1, {0, 2}.y" do. A uniform's elements, which the runtime sets, agree
  * only with the same uniform's. Without either, SCB's instructions read two.
+ *
+ * SCT's instructions computing there read one constant in any pass: "MADR R3.xyz, R2.z, c[2].xyz,
+ * R3" on SCT0 has "MOVR R3.w, c[10].x" go to SCB1 rather than SCT1.
  */
 static int ConstClash(const ConstRead *a, const ConstRead *b)
 {
@@ -388,7 +391,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		const RsxFpSrc *s = &in->src[k];
 
 		if(s->type == RSX_FP_SRC_INPUT)
-			input = in->input == RSX_FP_IN_COL0 || in->input == RSX_FP_IN_COL1 ? 'c' : in->noPersp ? 'g' : 'f';
+			input = in->input == RSX_FP_IN_COL0 || in->input == RSX_FP_IN_COL1 || in->input == RSX_FP_IN_FOGC ? 'c' : in->noPersp ? 'g' : 'f';
 		else if(s->type == RSX_FP_SRC_TEMP) {
 			int pos = ReadPositions(in->op, k, mask);
 
@@ -512,6 +515,8 @@ typedef struct Pass {
 	ConstRead scbConst[2];			/* the SCB instructions' constants */
 	int nScbConst;
 	int scbClash;					/* they clash: no lookup or interpolation in the pass (ConstClash) */
+	ConstRead sctConst;				/* the constant an instruction computing on SCT reads */
+	int nSctConst;
 	int sctDivs;					/* the SCT instructions' sctDiv */
 	int divisor;					/* their divisor (Info.divisor), 0 for none */
 	int laneZ[NUNITS];				/* half 0 of the unit takes lane z */
@@ -667,6 +672,8 @@ static int Find(Sched *s, const Info *f, Place *best)
 				if(ok && (alt->unit[i] == TEX || (alt->unit[i] == SCT && f->sctDiv)))
 					ok = !u->scbClash;
 			}
+			if(ok && alt->out == SCT && f->konst.mask && u->nSctConst)
+				ok = !ConstClash(&u->sctConst, &f->konst);
 			if(ok && alt->out == SCB && f->konst.mask && (u->used[TEX] || u->sctDivs))
 				for(i = 0; i < u->nScbConst && ok; i++)
 					ok = !ConstClash(&u->scbConst[i], &f->konst);
@@ -800,6 +807,10 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 			u->scbClash |= ConstClash(&u->scbConst[i], &f->konst);
 		if(u->nScbConst < 2)
 			u->scbConst[u->nScbConst++] = f->konst;
+	}
+	if(pl->out == SCT && f->konst.mask && !u->nSctConst) {
+		u->sctConst = f->konst;
+		u->nSctConst = 1;
 	}
 	if(f->dreg >= 0 && f->dreg < 64)
 		u->written |= 1ull << f->dreg;
