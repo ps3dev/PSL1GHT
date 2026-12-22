@@ -110,6 +110,7 @@ typedef struct Info {
 	int lane;				/* LANE_Z, LANE_W, LANE_WADD: what costs a cycle on SCT of the last pass (Cost) */
 	int cc;					/* sets the condition register */
 	int condWrite;			/* writes under a condition (its result does not reach SCB of the pass) */
+	int kill;				/* KIL (Find: never after another instruction on SCB of its pass) */
 	int sctKind;			/* on SCT: SCT_ALU, SCT_COLOR or SCT_LOOKUP */
 	int sctMix;				/* on SCT: SCT_HALF_ALU, SCT_FULL_LOOKUP or 0 */
 	ConstRead konst;		/* the constant elements it reads (ConstClash) */
@@ -296,7 +297,7 @@ static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int
 /* The ways an instruction may issue, for the halves h it takes in an ALU. */
 static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h)
 {
-	int op = in->op, mods = in->sat || in->scale;
+	int op = in->op, mods = in->sat;
 
 	if(IsLookup(op)) {
 		/* coordinates from a register: TEX alone, reading what SCT of the same pass computed, or
@@ -381,6 +382,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	}
 	f->cc = in->ccUpdate;
 	f->condWrite = in->cond != RSX_FP_COND_TR;
+	f->kill = in->op == RSX_FP_KIL;
 	mask = in->op == RSX_FP_KIL ? 15 : in->mask;
 	for(k = 0; k < in->nsrc; k++) {
 		const RsxFpSrc *s = &in->src[k];
@@ -689,6 +691,10 @@ static int Find(Sched *s, const Info *f, Place *best)
 					any = s->ready[f->readKey[j]] == p * 4 + 1;
 				ok = any;
 			}
+			if(ok && f->kill)	/* the hardware's schedules have a KIL wait for the next pass rather than
+								   follow another instruction on SCB ("ADDR R3.w" on SCB1, then "KILR" on
+								   SCB0 a pass later), though one may follow it there ("SLTRC" on SCB1) */
+				ok = !GetPass(s, p)->used[SCB];
 			rp = p;
 			extra = twoPass = 0;
 			if(ok && alt->out == SCB && BitCount(f->regs) >= 3 && BitCount(FileRegs(s, f, p)) >= 3) {
