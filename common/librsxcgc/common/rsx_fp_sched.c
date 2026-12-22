@@ -1546,6 +1546,28 @@ static void RenInfo(const RenCtx *x, const RsxFpInsn *code, int i, int opening, 
 }
 
 /*
+ * -fpsearch (RsxFpSearchSeed): the seed, and the random numbers ScheduleRenaming draws from it
+ * while it is not 0. A seed's choices do not depend on what was compiled before.
+ */
+static unsigned searchSeed, searchCalls, jitter;
+
+void RsxFpSearchSeed(unsigned seed)
+{
+	searchSeed = seed;
+	searchCalls = 0;
+	jitter = 0;
+}
+
+/* Two bits from the random numbers: 0 one time in four. */
+static int JitterPick(void)
+{
+	jitter = jitter * 1103515245u + 12345u;
+	return (jitter >> 16) & 3;
+}
+
+#define DELAYED 1000		/* added to a candidate's pass: the order takes it a pass later */
+
+/*
  * Schedules and renames at once: instructions wait only for those touching the same value
  * (segment) of a register, the condition register and kills as before, and an instruction that
  * begins a segment issues only when a register is free for it: a movable segment takes the
@@ -1663,13 +1685,28 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 			cands[nc].pl = pl;
 			nc++;
 		}
+		/* searching: one candidate in four counts as a pass later, and equals go at random */
+		if(jitter)
+			for(ci = 0; ci < nc; ci++)
+				if(JitterPick() == 0)
+					cands[ci].pl.pass += DELAYED;
 		while(nc > 0 && bestI < 0) {
 			int b = 0;
 
 			for(ci = 1; ci < nc; ci++) {
-				const Place *p = &cands[ci].pl, *q = &cands[b].pl;
+				Place pc = cands[ci].pl, pb = cands[b].pl;
+				const Place *p = &pc, *q = &pb;
 				int li = IsLookup(code[cands[ci].i].op), lb = IsLookup(code[cands[b].i].op);
 
+				if(pc.pass >= DELAYED)
+					pc.pass -= DELAYED - 1;
+				if(pb.pass >= DELAYED)
+					pb.pass -= DELAYED - 1;
+				if(jitter && p->pass == q->pass) {
+					if(JitterPick() == 0)
+						b = ci;
+					continue;
+				}
 				if(p->pass < q->pass || (p->pass == q->pass && lookupsFirst && li && !lb) ||
 				   (p->pass == q->pass && (!lookupsFirst || li == lb) &&
 					(p->last < q->last || (p->last == q->last && height[cands[ci].i] > height[cands[b].i]))))
@@ -1687,6 +1724,8 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 			}
 			bestI = cands[b].i;
 			bestPl = cands[b].pl;
+			if(bestPl.pass >= DELAYED)
+				bestPl.pass -= DELAYED;
 			bestSeg = cands[b].opening;
 			bestC = cands[b].c;
 		}
@@ -1929,7 +1968,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	afterFlow = a > 0 && prog[a - 1].flow;
 	LiveOut(prog, n, a, b, fixed, &liveOut);
 	h = MemoHash(code, m, tail, nregs, fixed, &liveOut);
-	if((e = MemoFind(h, code, m, tail, nregs, fixed, &liveOut)) != NULL) {
+	if(!searchSeed && (e = MemoFind(h, code, m, tail, nregs, fixed, &liveOut)) != NULL) {
 		memcpy(perm, e->perm, m * sizeof(int));
 		memcpy(map, e->map, (size_t) m * NREGS);
 		if(e->result == 2)
@@ -1940,7 +1979,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	}
 	if(!renMemo)
 		renMemo = (RenMemo *) malloc(REN_MEMOS * sizeof(RenMemo));
-	e = renMemo && nRenMemo < REN_MEMOS ? &renMemo[nRenMemo] : NULL;
+	e = renMemo && nRenMemo < REN_MEMOS && !searchSeed ? &renMemo[nRenMemo] : NULL;	/* (not a search's) */
 	if(e) {
 		e->code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 		e->perm = (int *) malloc(m * sizeof(int));
@@ -2008,6 +2047,7 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 
 		if(!orig)
 			break;		/* (renamed already: the segments were found on the code before) */
+		jitter = searchSeed ? searchSeed * 2654435761u + ++searchCalls * 40503u : 0;
 		if(ScheduleRenaming(code, m, nregs, fixed, seg, nseg, segOf, perm2, color)) {
 			SegmentMap(m, segOf, color, map);
 			if(CountRenamed(code, m, map, perm2, renamed, f, tail, fixed) < base) {
@@ -2019,6 +2059,7 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 		}
 	}
 	lookupsFirst = 0;
+	jitter = 0;
 	/* where the stretch ends the program, single moves: for the last pass's extra cycle, and for
 	   passes the order leaves (elsewhere they cost about as much as they save); from the order
 	   kept, and where nothing was renamed, also from the list schedules' (one that costs as much

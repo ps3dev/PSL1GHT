@@ -52,6 +52,8 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
                FILE *listStream);
 void CgcFreeState(void);
 
+#define CG_FP_SEARCH_MAX 1000
+
 typedef struct Options_Rec{
     const char *profileString;
     const char *entryName;
@@ -75,6 +77,8 @@ typedef struct Options_Rec{
     int AllowLongPrograms;
     int PositionInvariant;
     int MinRegisterCount;       // -regcount: fragment programs declare at least this many registers
+    int FpSearch;               // -fpsearch: fragment programs scheduled again with this many seeds
+                                //   (at most CG_FP_SEARCH_MAX)
     int argc;                   // The command line, for its -I directories (OpenIncludeFile)
     char **argv;
     const char *DepFileName;    // -MD/-MF: write the #include files the program reads here, for make

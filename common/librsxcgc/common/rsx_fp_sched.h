@@ -51,6 +51,11 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
    compilation). */
 void RsxFpRenameForget(void);
 
+/* -fpsearch: with a seed other than 0, RsxFpRenamePasses schedules each stretch anew (not from
+   the results it keeps) and breaks ties at random from the seed, sometimes taking an instruction
+   a pass later than it could go; 0 schedules as before. The same seed gives the same choices. */
+void RsxFpSearchSeed(unsigned seed);
+
 /*
  * Should a FENCB go before the last of n straight-line instructions? Where the last writes an
  * output register (outputs: one bit per R register) and would issue on SCT of the last pass, the

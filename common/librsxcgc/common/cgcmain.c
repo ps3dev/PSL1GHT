@@ -510,6 +510,8 @@ void PrintHelp()
     fprintf(CgMessageFile(), "        ofile is removed and the rule file kept as it was\n");
     fprintf(CgMessageFile(), "  -regcount n  rsx_fp: declare at least n registers (default 2). A program drawn into\n");
     fprintf(CgMessageFile(), "        n - 1 render targets needs n: COLOR1-COLOR3 are exported from R2-R4\n");
+    fprintf(CgMessageFile(), "  -fpsearch n  rsx_fp: schedule again n times (1 to %d), breaking ties at random, and\n", CG_FP_SEARCH_MAX);
+    fprintf(CgMessageFile(), "        keep what takes fewer passes. Slower to compile: about n times the scheduling\n");
 #if defined(CGC_DEBUG_THE_COMPILER)
     fprintf(CgMessageFile(), "           [-atom] [-scan] [-tree] [-node] [-final] [-trap] [-comments] [-cdbg0]\n");
 #endif
@@ -573,6 +575,19 @@ int CommandLineArgs(int argc, char **argv, int pass)
                         return 0;
                     }
                     Cg->options.MinRegisterCount = (int) n;
+                }
+            } else if (!strcmp(argv[ii], "-fpsearch")) {
+                ii++;
+                if (pass == 0) {
+                    char *end = NULL;
+                    long n = ii < argc ? strtol(argv[ii], &end, 10) : 0;
+
+                    if (ii >= argc || end == argv[ii] || *end || n < 1 || n > CG_FP_SEARCH_MAX) {
+                        fprintf(CgMessageFile(), OPENSL_TAG ": \"-fpsearch\" needs a count from 1 to %d\n",
+                                CG_FP_SEARCH_MAX);
+                        return 0;
+                    }
+                    Cg->options.FpSearch = (int) n;
                 }
             } else if (!strcmp(argv[ii], "-MD")) {
                 lDepWanted = 1;
