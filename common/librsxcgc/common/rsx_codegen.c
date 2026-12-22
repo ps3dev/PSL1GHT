@@ -5414,6 +5414,7 @@ static Operand GenWithScale(expr *e, int code)
  * a or b ("MAX_M4"), and one MAD remains. Fragment programs.
  */
 static int ProductReadsInput(expr *e);
+static int GenOneMinusMul(expr *e, Dest *d);
 static int GenScaledMad(expr *m, expr *z, Dest *d, int isSub, int mulFirst)
 {
 	expr *f[4];
@@ -5911,6 +5912,44 @@ static int ScaleCode(float k)
 	if(k == 0.25f) return 6;
 	if(k == 0.125f) return 7;
 	return 0;
+}
+
+/*
+ * Fragment programs: "(1 - a) * b" as one MAD, b - a * b ("MADR R1.xy, -|R2.yx|, R0.zw, R0.zw",
+ * as the reference compiler has the octahedral normal encoding's (1 - abs(p.yx)) * s), not
+ * an ADD and a MUL after it: one instruction less on the way, and on SCB as well as SCT.
+ */
+static int GenOneMinusMul(expr *e, Dest *d)
+{
+	int n = TypeLen(e->common.type), i;
+	float kv[MAX_ELEMS], kf[MAX_ELEMS];
+	expr *one = NULL, *f = NULL;
+	Operand a, b;
+
+	if(!G.fp)
+		return 0;
+	for(i = 0; i < 2; i++) {
+		one = Unsubst(i ? e->bin.right : e->bin.left);
+		f = i ? e->bin.left : e->bin.right;
+		if(one->common.kind == BINARY_N && (one->bin.op == SUB_OP || one->bin.op == SUB_V_OP ||
+			one->bin.op == SUB_SV_OP) && TypeLen(one->bin.right->common.type) == n &&
+		   (TypeLen(f->common.type) == n || TypeLen(f->common.type) == 1) &&
+		   ConstEval(one->bin.left, kv) >= 1 && kv[0] == 1.0f &&
+		   (ConstEval(one->bin.left, kv) == 1 || (kv[1] == 1.0f && (n < 3 || kv[2] == 1.0f) && (n < 4 || kv[3] == 1.0f))) &&
+		   ConstEval(f, kf) <= 0)
+			break;
+	}
+	if(i == 2)
+		return 0;
+	a = Gen(one->bin.right);
+	b = Gen(f);
+	if(TypeLen(f->common.type) == 1)
+		b = Smear(b);
+	a.neg = !a.neg;
+	Emit3("MAD", d, a, b, b);
+	Release(&a);
+	Release(&b);
+	return 1;
 }
 
 /* For "x * 1", "1 * x", "x / 1" (sign 1) or the same with -1 (sign -1): x; else NULL. The 1
@@ -7558,7 +7597,8 @@ static void GenOp(expr *e, Dest *d)
 	case BINARY_N:
 		switch(e->bin.op) {
 		case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP:
-			if(GenByOne(e, d) || GenScaled(e, d) || GenDivSq(e, d) || GenMulRcp(e, d))
+			if(GenByOne(e, d) || GenScaled(e, d) || GenDivSq(e, d) || GenMulRcp(e, d) ||
+			   GenOneMinusMul(e, d))
 				return;
 			GenCompare(e, d, "MUL");
 			return;
@@ -10566,7 +10606,7 @@ static int WriteFpBinary(FILE *out, Symbol *program)
    lookup into one then need not wait for temps there) */
 static int FpOutputsWhole;
 
-typedef struct FpWeb { int parent, start, end, startDef, comps, color, hBad, hsel, units, reg, pref, shared, joined; } FpWeb;
+typedef struct FpWeb { int parent, start, end, startDef, comps, color, hBad, hsel, units, reg, pref, shared, joined, coloured; } FpWeb;
 
 /* The 16-bit units of an R register a value of the given components takes, as R or as H half
    hsel. */
@@ -11397,6 +11437,13 @@ static void ScheduleFp(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt)
 	free(boundary);
 }
 
+/* ColourGroups: a value tries first the registers of the values an instruction reads beside it.
+   An instruction reading three registers takes a second read slot in its pass; with a value in
+   a free part of another's register it reads two ("MADR R4.zw, -R3.xyxy, R3.zwzw, R4.xyxy", the
+   direction written over the step sizes read up to then, as the reference compiler has FXAA's
+   lookup coordinates) */
+static int FpCoRead;
+
 /* Fragment programs: lifetimes of the groups in the code's current order, then a register (or
    half register) for each. Returns the registers used, or -1 if they do not fit. */
 static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
@@ -11517,13 +11564,40 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 		memmove(order + j + 1, order + j, (i - j) * sizeof(int));
 		order[j++] = g;
 	}
+	for(i = 0; i < nw; i++)
+		w[i].coloured = 0;
+	for(i = 0; i < k; i++)
+		w[order[i]].coloured = 1;
 	for(i = k; i < ng; i++) {
 		static const int tryR[] = { -1, 2 }, tryH[] = { 0, 1, -1, 2 };
 		const int *try = w[g = order[i]].hBad ? tryR : tryH;
-		int h = -1, t, units = 0;
+		int h = -1, t, units = 0, co[8], nco = 0, x, y;
 
-		for(r = w[g].pref >= 0 ? -1 : 0; r < NREG; r++) {
-			int rr = r < 0 ? w[g].pref : r;
+		/* FpCoRead: first the registers of values an instruction reads beside this one (the
+		   output registers hold nothing else) */
+		for(x = 0; FpCoRead && x < n && nco < 8; x++) {
+			if(G.fucode[x].flow)
+				continue;
+			for(y = 0; y < 3 && (srcWeb[x * 3 + y] < 0 || WebFind(w, srcWeb[x * 3 + y]) != g); y++)
+				;
+			if(y == 3)
+				continue;
+			for(y = 0; y < 3 && nco < 8; y++) {
+				int o = srcWeb[x * 3 + y] >= 0 ? WebFind(w, srcWeb[x * 3 + y]) : -1, z;
+
+				if(o < 0 || o == g || !w[o].coloured || ((G.reserved >> w[o].color) & 1))
+					continue;
+				for(z = 0; z < nco && co[z] != w[o].color; z++)
+					;
+				if(z == nco)
+					co[nco++] = w[o].color;
+			}
+		}
+		for(r = -1 - nco; r < NREG; r++) {
+			int rr = r < -1 ? co[-2 - r] : r < 0 ? w[g].pref : r;
+
+			if(r == -1 && w[g].pref < 0)
+				continue;
 
 			for(t = 0; (h = try[t]) != 2; t++) {
 				if(h >= 0 && (r < 0 || 2 * rr + h >= RSX_FP_MAX_HALF_TEMPS))
@@ -11552,6 +11626,7 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 		w[g].color = r;
 		w[g].hsel = h;
 		w[g].units = units;
+		w[g].coloured = 1;
 		if(r + 1 > maxTemp)
 			maxTemp = r + 1;
 	}
@@ -16107,6 +16182,8 @@ static int ColorToH0Fp(void)
 	return 1;
 }
 
+static int FpExtraRegs;		/* registers the pass scheduler may rename into beyond those the code uses */
+
 static void SchedulePassesFp(void)
 {
 	char *boundary;
@@ -16155,7 +16232,9 @@ static void SchedulePassesFp(void)
 			continue;
 		perm = (int *) malloc(m * sizeof(int));
 		map = (unsigned char *) malloc((size_t) m * RSX_FP_SCHED_NREGS);
-		how = RsxFpRenamePasses(G.fucode, G.nfucode, a, b, nregs, (unsigned long long) G.reserved, perm, map);
+		how = RsxFpRenamePasses(G.fucode, G.nfucode, a, b,
+								nregs + FpExtraRegs <= RSX_FP_SCHED_NREGS ? nregs + FpExtraRegs : RSX_FP_SCHED_NREGS,
+								(unsigned long long) G.reserved, perm, map);
 		if(how == 2) {
 			for(k = 0; k < m; k++)
 				RenameLineRegs(G.fline[a + k], map + (size_t) k * RSX_FP_SCHED_NREGS);
@@ -16354,6 +16433,21 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 			*bestCost = cost;
 		}
 	}
+	/* again with a register more to move values into: a value the allocation left where it ties
+	   the order down (a result written over a register still read) finds a free one; kept where
+	   the model finds it cheaper, the register it adds counted */
+	{
+		FpLoadState(&pre);
+		FpExtraRegs = 1;
+		SchedulePassesFp();
+		FpExtraRegs = 0;
+		cost = FpCodeCost();
+		if(cost < *bestCost) {
+			FpFreeState(best);
+			FpSaveState(best);
+			*bestCost = cost;
+		}
+	}
 	FpFreeState(&pre);
 }
 
@@ -16498,16 +16592,22 @@ static void ScalarLanesFp(FpState *best, int *bestCost)
 /* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
 static int AllocateAndScheduleFp(void)
 {
-	FpState start, best;
-	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
+	FpState start, best, bestCR, *bp = &best;
+	int order, cost, bestCost = -1, bestCostCR = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
 	RsxFpInsn *tried[30];
 	int ntriedCode[30], candRegs[9];
 
 	FpSaveState(&start);
-	/* rounds: as it is; output registers whole; values only H precision reads in H */
-	for(round = 0; round < 3 && !G.failed; round++) {
+	/* rounds: as it is; output registers whole; values only H precision reads in H; that and
+	   values into registers read beside them (FpCoRead), its cheapest kept apart (bestCR) */
+	for(round = 0; round < 4 && !G.failed; round++) {
 	FpOutputsWhole = round == 1;
-	FpHalfReads = round == 2;
+	FpHalfReads = round >= 2;
+	FpCoRead = round == 3;
+	if(FpCoRead) {
+		bp = &bestCR;
+		bc = &bestCostCR;
+	}
 	if(round)
 		last = 8;
 	for(order = -1; order <= last && !G.failed; order++) {
@@ -16577,12 +16677,12 @@ static int AllocateAndScheduleFp(void)
 					SpreadCCFp(0);
 
 				FpSaveState(&wide);
-				ScheduleCandidateFp(&best, &bestCost);
+				ScheduleCandidateFp(bp, bc);
 				/* again with the elements nothing needs not written (NarrowDeadFp) */
 				FpLoadState(&wide);
 				FpFreeState(&wide);
 				if(NarrowDeadFp())
-					ScheduleCandidateFp(&best, &bestCost);
+					ScheduleCandidateFp(bp, bc);
 		}
 			FpFreeState(&pre);
 		}
@@ -16590,8 +16690,20 @@ static int AllocateAndScheduleFp(void)
 	}
 	FpOutputsWhole = 0;
 	FpHalfReads = 0;
+	FpCoRead = 0;
 	if(bestCost >= 0 && !G.failed)
 		ScalarLanesFp(&best, &bestCost);
+	if(bestCostCR >= 0 && !G.failed) {
+		ScalarLanesFp(&bestCR, &bestCostCR);
+		if(bestCost < 0 || bestCostCR < bestCost) {
+			if(bestCost >= 0)
+				FpFreeState(&best);
+			best = bestCR;
+			bestCost = bestCostCR;
+		} else
+			FpFreeState(&bestCR);
+	} else if(bestCostCR >= 0)
+		FpFreeState(&bestCR);
 	if(bestCost >= 0 && !G.failed)
 		FpLoadState(&best);
 	if(bestCost >= 0)
