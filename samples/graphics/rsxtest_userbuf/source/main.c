@@ -96,8 +96,12 @@ int main(int argc,const char *argv[])
 	rsxSetupContextData(&own,buffer,BUF_BYTES,wrap_callback);
 	words = (u32)(own.end - own.begin);
 	printf("  context->end is %u words after begin (expected %u)\n",words,BUF_WORDS - 1);
-	if(words!=BUF_WORDS - 1) errors++;
-	errors += fill_and_check("rsxSetupContextData",&own);
+	if(words!=BUF_WORDS - 1) {
+		// filling it would write far past the buffer
+		printf("rsxSetupContextData: FAIL (buffer not filled)\n");
+		errors++;
+	} else
+		errors += fill_and_check("rsxSetupContextData",&own);
 
 	// rsxSetCurrentBuffer with rsxSetUserCallback: the callback must be callable
 	printf("rsxSetCurrentBuffer/rsxSetUserCallback: start\n");
