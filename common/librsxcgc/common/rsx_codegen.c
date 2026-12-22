@@ -11373,7 +11373,7 @@ static int FpHalfReads;				/* ReallocateTemps: H for values only H precision rea
 static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
 static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
 static int FpOrderRegs;				/* and the registers its colouring takes; */
-static int FpOrderCandRegs[8];		/* those of each order (-1: not coloured, or as an earlier one) */
+static int FpOrderCandRegs[9];		/* those of each order (-1: not coloured, or as an earlier one) */
 
 static void ReallocateTemps(void)
 {
@@ -11848,11 +11848,11 @@ static void ReallocateTemps(void)
 		memcpy(oSrc, srcWeb, n * 3 * sizeof(int));
 		memcpy(oKill, killAt, n * sizeof(int));
 		FpOrderKept = -1;
-		for(cand = 0; cand < 8; cand++)
+		for(cand = 0; cand < 9; cand++)
 			FpOrderCandRegs[cand] = -1;
-		for(cand = 0; cand < 8; cand++) {
+		for(cand = 0; cand < 9; cand++) {
 			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3, 5: the passes'
-			   order (FP_SCHED_PASS) */
+			   order (FP_SCHED_PASS), 6..8: that as RsxFpPassOrderMode 1..3 has it */
 			if(FpOrderOnly >= 0 && cand != FpOrderOnly)
 				continue;
 			memcpy(G.fucode, saved, n * sizeof(RsxFpInsn));
@@ -16070,9 +16070,9 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 static int AllocateAndScheduleFp(void)
 {
 	FpState start, best;
-	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 7, ntried = 0, t, round;
-	RsxFpInsn *tried[27];
-	int ntriedCode[27], candRegs[8];
+	int order, cost, bestCost = -1, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
+	RsxFpInsn *tried[30];
+	int ntriedCode[30], candRegs[9];
 
 	FpSaveState(&start);
 	/* rounds: as it is; output registers whole; values only H precision reads in H */
@@ -16080,7 +16080,7 @@ static int AllocateAndScheduleFp(void)
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round == 2;
 	if(round)
-		last = 7;
+		last = 8;
 	for(order = -1; order <= last && !G.failed; order++) {
 		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
 						  (candRegs[order] > 8 && candRegs[order] > minRegs)))
