@@ -50,7 +50,6 @@ static const int Stage[NUNITS] = { 0, 1, 2, 1 };
 typedef struct { unsigned w[KEY_WORDS]; } KeySet;
 
 static void KeyAdd(KeySet *s, int k) { s->w[k >> 5] |= 1u << (k & 31); }
-static int KeyHas(const KeySet *s, int k) { return (s->w[k >> 5] >> (k & 31)) & 1; }
 
 /* The first key of s from k on, -1 if none: loops over the few keys an instruction touches. */
 static int NextKey(const KeySet *s, int k)
@@ -129,6 +128,8 @@ typedef struct Info {
 	   elements of two parts and 4 condition elements; 4 elements of two parts and 4) */
 	unsigned short readKey[32], writeKey[16];
 	int nReadKeys, nWriteKeys;
+	unsigned char readWord[32];		/* the words of reads with a register part in them (FileRegs) */
+	int nReadWords;
 } Info;
 
 /*
@@ -515,6 +516,9 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	}
 	for(c = NextKey(&f->reads, 0); c >= 0 && f->nReadKeys < 32; c = NextKey(&f->reads, c + 1))
 		f->readKey[f->nReadKeys++] = (unsigned short) c;
+	for(c = 0; c < CC_KEY / 32; c++)
+		if(f->reads.w[c])
+			f->readWord[f->nReadWords++] = (unsigned char) c;
 	for(c = NextKey(&f->writes, 0); c >= 0 && f->nWriteKeys < 16; c = NextKey(&f->writes, c + 1))
 		f->writeKey[f->nWriteKeys++] = (unsigned short) c;
 }
@@ -636,17 +640,35 @@ static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 {
 	unsigned long long r = 0;
 	const KeySet *fwd = p < s->cap ? &s->pass[p].fwd : NULL;
-	int i, k;
+	unsigned x;
+	int i, w;
 
-	for(i = 0; i < f->nReadKeys && (k = f->readKey[i]) < CC_KEY; i++)
-		if(!(fwd && KeyHas(fwd, k)))
-			r |= 1ull << (k >> 3);
+	/* (a word holds the 8 parts of 4 registers) */
+	for(i = 0; i < f->nReadWords; i++) {
+		w = f->readWord[i];
+		x = f->reads.w[w] & ~(fwd ? fwd->w[w] : 0);
+		if(x & 0xff)
+			r |= 1ull << (w * 4);
+		if(x & 0xff00)
+			r |= 1ull << (w * 4 + 1);
+		if(x & 0xff0000)
+			r |= 1ull << (w * 4 + 2);
+		if(x & 0xff000000u)
+			r |= 1ull << (w * 4 + 3);
+	}
 	return r;
 }
 
 static int Find(Sched *s, const Info *f, Place *best)
 {
-	int a, i, j, k, found = 0;
+	int a, i, j, k, found = 0, lastReady = 0, p0;
+
+	/* the latest any part it reads is there: no pass before the one that has it can take it,
+	   but where it takes them forwarded (the loop below finds no other pass, and GetPass adds
+	   none the pass found does not) */
+	for(j = 0; j < f->nReadKeys; j++)
+		if(s->ready[f->readKey[j]] > lastReady)
+			lastReady = s->ready[f->readKey[j]];
 
 	for(a = 0; a < f->nalts; a++) {
 		const Alt *alt = &f->alt[a];
@@ -663,9 +685,15 @@ static int Find(Sched *s, const Info *f, Place *best)
 			sctReads |= alt->unit[i] == SCT && (alt->out == TEX || alt->out == SRB) && !alt->fwd && f->regs;
 		}
 		rs = (alt->out == TEX || alt->out == SRB) && !alt->fwd ? first : Stage[alt->out];
-		for(p = s->curPass;; p++) {
+		p0 = s->curPass;
+		if(!alt->fwd && lastReady > p0 * 4 + rs)
+			p0 = (lastReady - rs + 3) / 4;
+		for(p = p0;; p++) {
 			Pass *u;
+			unsigned long long file = 0;
+			int fileDone = 0;
 
+#define FILE_REGS() (fileDone ? file : (fileDone = 1, file = FileRegs(s, f, p)))
 			if(p == s->curPass && key < s->curStage)
 				continue;
 			u = GetPass(s, p);
@@ -693,20 +721,20 @@ static int Find(Sched *s, const Info *f, Place *best)
 			if(ok && alt->out == SCB && f->konst.mask && (u->used[TEX] || u->sctDivs))
 				for(i = 0; i < u->nScbConst && ok; i++)
 					ok = !ConstClash(&u->scbConst[i], &f->konst);
-			for(j = 0; j < f->nReadKeys && ok; j++) {
+			/* (from p0 on every part is there in time, but where it is forwarded: then every part
+			   read from SCT of the pass) */
+			for(j = 0; j < f->nReadKeys && ok && alt->fwd; j++) {
 				k = f->readKey[j];
-				if(!s->ready[k] && !alt->fwd)
-					continue;		/* (forwarding needs every part read from SCT of the pass) */
-				ok = alt->fwd ? s->ready[k] == p * 4 + 1 : s->ready[k] <= p * 4 + rs;
+				ok = s->ready[k] == p * 4 + 1;
 			}
 			if(ok && f->dreg >= 0 && f->dreg < 64)		/* (the hardware's passes write two registers at most) */
 				ok = beamLoose || BitCount(GetPass(s, p)->written | 1ull << f->dreg) <= 2;
 			if(ok && sctReads)
 				ok = BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | f->regs) <= 2;
 			else if(ok && alt->out == SCB && SctReadOf(s, p + 1))
-				ok = BitCount(ScbFileOf(s, p) | FileRegs(s, f, p) | SctReadOf(s, p + 1)) <= 2;
-			if(ok && alt->out == SCB && BitCount(FileRegs(s, f, p)) < 3)
-				ok = BitCount(ScbFileOf(s, p) | FileRegs(s, f, p)) <= 2;	/* SCB's two, between its instructions */
+				ok = BitCount(ScbFileOf(s, p) | FILE_REGS() | SctReadOf(s, p + 1)) <= 2;
+			if(ok && alt->out == SCB && BitCount(FILE_REGS()) < 3)
+				ok = BitCount(ScbFileOf(s, p) | FILE_REGS()) <= 2;	/* SCB's two, between its instructions */
 			if(ok && alt->fwd) {
 				int any = 0;
 
@@ -723,7 +751,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 				ok = !GetPass(s, p)->used[SCB];
 			rp = p;
 			extra = twoPass = 0;
-			if(ok && alt->out == SCB && BitCount(f->regs) >= 3 && BitCount(FileRegs(s, f, p)) >= 3) {
+			if(ok && alt->out == SCB && BitCount(f->regs) >= 3 && BitCount(FILE_REGS()) >= 3) {
 				int hb = 0;
 
 				for(i = 0; i < alt->n; i++)
@@ -734,8 +762,9 @@ static int Find(Sched *s, const Info *f, Place *best)
 				if(!u->used[SCT]) {
 					/* the third read takes SCT, which with SCB of the pass before reads two registers
 					   at most from the file: one SCB of the pass before wrote comes without it */
-					unsigned long long file = FileRegs(s, f, p), r;
+					unsigned long long r;
 
+					(void) FILE_REGS();
 					for(r = file; r && !extraReg; r &= r - 1) {
 						int fresh = 1, rr = 0;
 
@@ -760,6 +789,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 			}
 			if(ok || (alt->fwd && p > s->curPass + 1))
 				break;
+#undef FILE_REGS
 		}
 		if(!ok)
 			continue;
@@ -1161,26 +1191,21 @@ int RsxFpPassOrderMode;
 static int BeamReady(Sched *s, const Info *f, int n, const int *preds, const char *done, const char *waited,
 					 const int *height, int *cand, int *key, Place *place, char *found)
 {
-	Place pl;
 	int i, j, c = 0, pass, kv, fd;
 
 	for(i = 0; i < n; i++) {
 		if(done[i] || preds[i])
 			continue;
-		fd = !f[i].skip && Find(s, (Info *) &f[i], &pl);
-		pass = fd ? pl.pass : s->curPass;
+		fd = !f[i].skip && Find(s, (Info *) &f[i], &place[i]);
+		pass = fd ? place[i].pass : s->curPass;
 		kv = (!waited[i]) * 1000000 + pass * 1000 - height[i];
 		for(j = c; j > 0 && key[j - 1] > kv; j--) {
 			key[j] = key[j - 1];
 			cand[j] = cand[j - 1];
-			place[j] = place[j - 1];
-			found[j] = found[j - 1];
 		}
 		key[j] = kv;
 		cand[j] = i;
-		found[j] = (char) fd;
-		if(fd)
-			place[j] = pl;
+		found[i] = (char) fd;
 		c++;
 	}
 	return c;
@@ -1261,14 +1286,14 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 				/* its passes and pass after the commit, without making it: Find adds no pass the
 				   searches above did not, Commit those of its place */
 				np = b->s.npass;
-				if(found[k]) {
-					if(place[k].pass + 1 > np)
-						np = place[k].pass + 1;
-					for(i = 0; i < place[k].n; i++)
-						if(place[k].pass + place[k].dp[i] + 1 > np)
-							np = place[k].pass + place[k].dp[i] + 1;
-					cp = place[k].pass;
-					chPlace[nn] = place[k];
+				if(found[cand[k]]) {
+					if(place[cand[k]].pass + 1 > np)
+						np = place[cand[k]].pass + 1;
+					for(i = 0; i < place[cand[k]].n; i++)
+						if(place[cand[k]].pass + place[cand[k]].dp[i] + 1 > np)
+							np = place[cand[k]].pass + place[cand[k]].dp[i] + 1;
+					cp = place[cand[k]].pass;
+					chPlace[nn] = place[cand[k]];
 				} else
 					cp = b->s.curPass;
 				if(waste)
@@ -1277,7 +1302,7 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 					sc1[nn] = (long long) np * 64 + cp;
 				chParent[nn] = t;
 				chInsn[nn] = cand[k];
-				chFound[nn] = found[k];
+				chFound[nn] = found[cand[k]];
 				chRank[nn] = t * fan + k;
 				nn++;
 			}
@@ -2068,8 +2093,8 @@ static int RenCompletes(const RenCtx *x, RenState *st, int step)
 
 	for(; step < x->n; step++) {
 		for(i = 0; i < x->n; i++)
-			if((o = RenOpening(x, st, i, &c)) > -2)
-				break;
+			if(!st->done[i] && !st->preds[i] && (o = RenOpening(x, st, i, &c)) > -2)
+				break;		/* (the first test RenOpening's, without the call) */
 		if(i == x->n)
 			return 0;
 		RenApply(x, st, i, o, c, step);
@@ -2212,7 +2237,7 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 		for(i = 0; i < n; i++) {
 			int opening, c;
 
-			if((opening = RenOpening(&x, &st, i, &c)) == -2)
+			if(st.done[i] || st.preds[i] || (opening = RenOpening(&x, &st, i, &c)) == -2)
 				continue;
 			RenInfo(&x, code, i, opening, c, st.color, map, infoOf, infoMap, have);
 			if(infoOf[i].skip || !Find(&s, &infoOf[i], &pl)) {
