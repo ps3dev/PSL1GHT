@@ -505,7 +505,7 @@ int
 main_loop_iterate ()
 {
   padInfo padinfo;
-  padData paddata;
+  static padData paddata;
   int i;
   rsxBuffer *buffer = &buffers[currentBuffer];
 

@@ -39,6 +39,8 @@ int main(int argc, char *argv[]) {
 	padInfo padinfo;
 	padData paddata;
 	
+	memset(&paddata, 0, sizeof(paddata));
+
 	fprintf(stdout, "Starting Pad Test.\n");
     /*  Get port number from the command line, and
         set to default port if no arguments were supplied  */

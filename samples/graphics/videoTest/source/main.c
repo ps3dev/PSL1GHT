@@ -43,6 +43,8 @@ int main(s32 argc, const char* argv[])
   u16 height;
   int i;
 	
+  memset(&paddata, 0, sizeof(paddata));
+
   /* Allocate a 1Mb buffer, alligned to a 1Mb boundary                          
    * to be our shared IO memory with the RSX. */
   host_addr = memalign (1024*1024, HOST_SIZE);

@@ -282,6 +282,8 @@ int main(int argc, const char *argv[])
     int i;
     s32 camera_error;
 
+    memset(&paddata, 0, sizeof(paddata));
+
     (void)argc;
     (void)argv;
 

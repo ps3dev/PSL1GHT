@@ -43,6 +43,8 @@ int main(int argc,char *argv[])
 	char *threadname = "myThread";
 	void *threadarg = (void*)0x1337;
 
+	memset(&paddata, 0, sizeof(paddata));
+
 	ioPadInit(7);
 
 	ret = sysThreadCreate(&id,thread_start,threadarg,prio,stacksize,THREAD_JOINABLE,threadname);
