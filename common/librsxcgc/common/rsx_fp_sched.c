@@ -119,7 +119,7 @@ typedef struct Info {
 	ConstRead konst;		/* the constant elements it reads (ConstClash) */
 	int zAlone;				/* computes a z alone: in half 1, through half 0's lane z */
 	int laneZ;				/* in half 0, takes lane z: writes or reads a z */
-	int sctDiv;				/* on SCT: SCT_DIV, SCT_INTERP, both (a DIV of an input) or 0 */
+	int sctDiv;				/* on SCT: SCT_DIV, SCT_INTERP, both (a DIV of an input), SCT_REG_LOOKUP or 0 */
 	int interp;				/* with SCT_INTERP: the input it interpolates, plus one */
 	int divisor;			/* a DIV or DIVSQ: what it divides by (its divisor element, plus one), or 0 */
 	int nalts;
@@ -158,6 +158,13 @@ typedef struct Info {
  */
 #define SCT_DIV 1
 #define SCT_INTERP 2
+
+/*
+ * Nor a lookup on coordinates in a register and the interpolation of an input: "TXPR R0.x, R0"
+ * waits a pass for "MOVR R5.w, f[TEX5].w" on half 1, and no schedule of the hardware's has them
+ * in one (lookups on interpolated coordinates do share it, as above).
+ */
+#define SCT_REG_LOOKUP 4
 
 /*
  * In a pass with a lookup, an interpolation or a DIV or DIVSQ ("DIVR R0.x" has "MOVH R0.w,
@@ -438,6 +445,8 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 			e++;
 		f->divisor = 1 + ((d->type * 64 + d->index) * 2 + d->half) * 4 + d->swz[e];
 	}
+	if(IsLookup(in->op) && !input)
+		f->sctDiv |= SCT_REG_LOOKUP;
 	if((input == 'f' || input == 'g') && in->input != RSX_FP_IN_WPOS && in->input != RSX_FP_IN_FACE) {
 		f->sctDiv |= SCT_INTERP;
 		f->interp = in->input + 1;
@@ -497,10 +506,12 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 			f->laneZ = (ReadPositions(in->op, k, mask) & 4) != 0;
 	}
 	/* so do a z with a w in half 1 ("MOVR R3.zw, f[TEX0].yx" waits for "MOVR R5.xyz, f[TEX0]" in
-	   half 0) and interpolating the z of an input there ("MAXR R0.w, f[TEX5].z" for "MOVR R0.yz") */
+	   half 0) and interpolating the z of an input there ("MAXR R0.w, f[TEX5].z" for "MOVR R0.yz"),
+	   whatever half computes ("MULR R1.y, R5.y, f[TEX5].z" interpolates on SCT1 and waits for
+	   "DP3R R5.x" on SCT0) */
 	if(mask == 12 && !IsScalarFn(in->op) && !IsDot(in->op) && OpHalves(in, mask) == 2)
 		f->zAlone = 1;
-	if((input == 'f' || input == 'g') && !IsLookup(in->op) && OpHalves(in, mask) == 2)
+	if((input == 'f' || input == 'g') && !IsLookup(in->op))
 		for(k = 0; k < in->nsrc; k++)
 			for(c = 0; c < 4; c++)
 				if(in->src[k].type == RSX_FP_SRC_INPUT && ((ReadPositions(in->op, k, mask) >> c) & 1) &&
@@ -706,7 +717,8 @@ static int Find(Sched *s, const Info *f, Place *best)
 					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
 				if(ok && alt->unit[i] == SCT && f->sctDiv)
 					ok = !((f->sctDiv & SCT_DIV) && (u->sctDivs & SCT_INTERP)) &&
-						 !((f->sctDiv & SCT_INTERP) && (u->sctDivs & SCT_DIV)) &&
+						 !((f->sctDiv & SCT_INTERP) && (u->sctDivs & (SCT_DIV | SCT_REG_LOOKUP))) &&
+						 !((f->sctDiv & SCT_REG_LOOKUP) && (u->sctDivs & SCT_INTERP)) &&
 						 !(f->interp && u->interp && u->interp != f->interp) &&
 						 !(f->divisor && u->divisor && u->divisor != f->divisor);
 				if(ok && f->zAlone && alt->halves[i] == 2 && (alt->unit[i] == SCT || alt->unit[i] == SCB))
