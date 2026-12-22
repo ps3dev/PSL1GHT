@@ -1630,7 +1630,7 @@ static void SinkSingleUses(void)
 {
 	VarInfo *x;
 	expr *e, *rhs;
-	int s, t, u;
+	int s, t, u, halfMad;
 
 	for(s = 0; s < G.nstmts; s++) {
 		e = StmtExpr(s);
@@ -1651,7 +1651,12 @@ static void SinkSingleUses(void)
 								   into all of what it is broadcast to */
 		if(u <= s || G.removed[u] || G.info[u].depth > 0 || TypeLen(rhs->common.type) < 1)
 			continue;
-		if(!(IsOpNode(rhs) && (IsSameUnqualifiedType(x->type, rhs->common.type) ||
+		/* a product stored in a half, read once as an addend ("half4 c = 0.2 * s; c = 1 - c"):
+		   one MAD there, at the precision of the instruction reading it ("MADH -s, 0.2, 1", as
+		   the reference compiler) */
+		halfMad = G.fp && IsTypeBase(x->type, TYPE_BASE_HALF) && IsMulNode(rhs) &&
+				  SameValueType(x->type, rhs->common.type) && AddendUse(StmtExpr(u), x);
+		if(!(IsOpNode(rhs) && (IsSameUnqualifiedType(x->type, rhs->common.type) || halfMad ||
 							   (SameValueType(x->type, rhs->common.type) && IsTexLookup(rhs)))) &&
 		   !(G.fp && HalfOfLookup(x, rhs) && SameValueType(x->type, rhs->common.type)))
 			continue;
@@ -1663,7 +1668,7 @@ static void SinkSingleUses(void)
 			expr *eu = StmtExpr(u), *et;
 			VarInfo *w;
 
-			if(!eu || G.info[u].kind != SK_STMT || !IsSameUnqualifiedType(x->type, rhs->common.type) ||
+			if(!eu || G.info[u].kind != SK_STMT || (!IsSameUnqualifiedType(x->type, rhs->common.type) && !halfMad) ||
 			   eu->common.kind != BINARY_N || !IsAssignOp(eu->bin.op) ||
 			   !((SatFoldable(rhs) && (ScaledUse(eu, x) == 1 || (ScaledUse(eu, x) == 2 && IsMulNode(rhs)))) ||
 				 (IsMulNode(rhs) && AddendUse(eu, x)) ||
@@ -2377,6 +2382,25 @@ static void FoldConstExprs(expr **pe)
 				return;
 			}
 		}
+	}
+	/* k * a + k * b, k * a - k * b (k the same constant): k * (a + b), the sum of products a sum
+	   scaled once, as the reference compiler computes it ("0.2 * t0 + ... + 0.2 * t4": four ADDs
+	   and one MUL, the MUL then free to join a subtraction from it, "1 - 0.2 * s" one MAD) */
+	if(IsAddSub(e, &sub) && TypeLen(e->bin.left->common.type) == n && TypeLen(e->bin.right->common.type) == n &&
+	   IsMul(e->bin.left) && IsMul(e->bin.right) && SplitConstSide(e->bin.left, n, &x, k1, &s1) &&
+	   SplitConstSide(e->bin.right, n, &y, k2, &s2) && TypeLen(x->common.type) == n &&
+	   TypeLen(y->common.type) == n && !memcmp(k1, k2, n * sizeof(float))) {
+		int base = GetBase(e->common.type);
+		expr *sum, *m;
+
+		sum = (expr *) NewBinopSubNode(n == 1 ? (sub ? SUB_OP : ADD_OP) : (sub ? SUB_V_OP : ADD_V_OP),
+									   n == 1 ? SUBOP_S(base) : SUBOP_V(n, base), x, y);
+		sum->bin.type = e->common.type;
+		m = (expr *) NewBinopSubNode(n == 1 ? MUL_OP : MUL_V_OP, n == 1 ? SUBOP_S(base) : SUBOP_V(n, base),
+									 ConstNodeOf(e, k1, n), sum);
+		m->bin.type = e->common.type;
+		*pe = m;
+		return;
 	}
 	/* texCUBE(s, normalize(v)): texCUBE(s, v), the cube face and the place on it depending only
 	   on the direction, as the reference compiler drops the normalize (also through a variable
@@ -5527,6 +5551,23 @@ static int RsqrtDotFactor(expr *m)
 	return 0;
 }
 
+static Operand GenSparseOperand(expr *e, int skip);
+
+/* An operand of an instruction computing element by element into d: a four-element constructor
+   without the elements d does not write ("a * b + float4(k.xyz, 0)" into .xyz: c[k] itself, as the
+   reference compiler, not a copy with its w). */
+static Operand GenElemwiseOperand(expr *e, const Dest *d)
+{
+	int skip = 0, i;
+
+	if(!G.fp || d->len != 4 || TypeLen(e->common.type) != 4)
+		return Gen(e);
+	for(i = 0; i < 4; i++)
+		if(d->comp[i] < 0)
+			skip |= 1 << i;
+	return skip && skip != 15 ? GenSparseOperand(e, skip) : Gen(e);
+}
+
 static void GenAddSub(expr *e, Dest *d, int isSub)
 {
 	Operand a, b, c;
@@ -5641,20 +5682,20 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 	if(IsMulNode(l)) {								/* x*y + z, x*y - z */
 		a = Gen(l->bin.left);
 		b = Gen(l->bin.right);
-		c = Gen(r);
+		c = GenElemwiseOperand(r, d);
 		if(isSub)
 			c.neg = !c.neg;
 		Emit3("MAD", d, a, b, c);
 	} else if(IsMulNode(r)) {						/* z + x*y, z - x*y */
-		c = Gen(l);
+		c = GenElemwiseOperand(l, d);
 		a = Gen(r->bin.left);
 		b = Gen(r->bin.right);
 		if(isSub)
 			a.neg = !a.neg;
 		Emit3("MAD", d, a, b, c);
 	} else {
-		a = Gen(l);
-		b = Gen(r);
+		a = GenElemwiseOperand(l, d);
+		b = GenElemwiseOperand(r, d);
 		if(isSub)
 			b.neg = !b.neg;
 		Emit2("ADD", d, a, b, SL_DEST);
@@ -6652,6 +6693,41 @@ static void GenBuiltin(expr *e, Dest *d)
 		Release(&t1);
 		return;
 	case RSX_BI_MAX: case RSX_BI_MIN:
+		/* clamp(x, a, 1), max(a, min(x, 1)) with every element of a in [0, 1]: MAX_SAT d, x, a
+		   (the reference compiler) */
+		if(G.fp && op == RSX_BI_MAX && !d->sat && !d->scale) {
+			int k, j, ok, nl, nh;
+			float lv[MAX_ELEMS], hv[MAX_ELEMS];
+			expr *x0, *x1, *x = NULL;
+
+			for(k = 0; k < 2 && !x; k++) {
+				if(!IsBuiltinCall(args[1 - k], RSX_BI_MIN, &x0, &x1) || !x0 || !x1 ||
+				   !(nl = ConstEval(args[k], lv)))
+					continue;
+				for(ok = 1, j = 0; j < nl; j++)
+					if(!(lv[j] >= 0.0f && lv[j] <= 1.0f))
+						ok = 0;
+				for(j = 0; j < 2 && ok && !x; j++)
+					if((nh = ConstEval(j ? x0 : x1, hv)) != 0) {
+						int i2;
+
+						for(i2 = 0; i2 < nh && hv[i2] == 1.0f; i2++)
+							;
+						if(i2 == nh)
+							x = j ? x1 : x0;
+					}
+				if(x) {
+					td = *d;
+					td.sat = 1;
+					a = Gen(x);
+					b = Gen(args[k]);
+					Emit2("MAX", &td, a, b, SL_DEST);
+					Release(&a);
+					Release(&b);
+					return;
+				}
+			}
+		}
 		if(GenScalarPair(args[0], args[1], &a)) {	/* both in one temp: t.x, t.y */
 			b = Elem1(a, 1);
 			a = Elem1(a, 0);
