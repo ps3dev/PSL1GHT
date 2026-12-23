@@ -52,6 +52,6 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 int CheckFunctionDefinitions(SourceLoc *loc, Scope *fScope, Symbol *program);
 void CheckConnectorUsageMain(Symbol *program, stmt *fStmt);
 expr *CheckForHiddenVaryingReferences(expr *fExpr, void *arg1, int arg2);
-stmt *LowerEarlyReturns(stmt *fList);
+stmt *LowerEarlyReturns(stmt *fList, Scope *fScope);
 
 #endif // __CHECK_H

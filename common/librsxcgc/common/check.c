@@ -365,6 +365,11 @@ static expr *CheckForGlobalUniformReferences(expr *fExpr, void *arg1, int arg2)
  * return goes into it (into both branches of an if, the copy behind a return dropped there): each
  * path then ends at its one return. A return in a loop body is an error. (A program is lowered
  * before BuildSemanticStructs appends its output copies, which then follow every path.)
+ *
+ * Where both branches of such an if have a path running past their end ("if (a) { if (b)
+ * return; x; }" with no else), the copies would both stay, each computed under its own
+ * condition once the ifs are flattened: there a flag set at the end of each branch says the
+ * function goes on, and what follows runs once, under "if (flag)".
  */
 static int ContainsReturn(stmt *fStmt)
 {
@@ -396,9 +401,40 @@ static int ContainsReturn(stmt *fStmt)
     return 0;
 } // ContainsReturn
 
-stmt *LowerEarlyReturns(stmt *fList)
+/*
+ * FallsThrough() - Some path through fStmt reaches its end (none if a return ends every one).
+ */
+static int FallsThrough(stmt *fStmt)
 {
-    stmt *lStmt, *rest, *prev = NULL;
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        switch (fStmt->commonst.kind) {
+        case RETURN_STMT:
+            return 0;
+        case IF_STMT:
+            if (!FallsThrough(fStmt->ifst.thenstmt) && !FallsThrough(fStmt->ifst.elsestmt))
+                return 0;
+            break;
+        case BLOCK_STMT:
+            if (!FallsThrough(fStmt->blockst.body))
+                return 0;
+            break;
+        default:
+            break;
+        }
+    }
+    return 1;
+} // FallsThrough
+
+static stmt *SetFlagStmt(SourceLoc *loc, Symbol *flag, int value)
+{
+    return NewSimpleAssignmentStmt(loc, (expr *) NewSymbNode(VARIABLE_OP, flag),
+                                   (expr *) NewBConstNode(BCONST_OP, value, TYPE_BASE_BOOLEAN), 0);
+} // SetFlagStmt
+
+stmt *LowerEarlyReturns(stmt *fList, Scope *fScope)
+{
+    stmt *lStmt, *rest, *prev = NULL, *guard;
+    Symbol *flag;
 
     for (lStmt = fList; lStmt; prev = lStmt, lStmt = lStmt->commonst.next) {
         switch (lStmt->commonst.kind) {
@@ -413,7 +449,7 @@ stmt *LowerEarlyReturns(stmt *fList)
             return fList;
         case BLOCK_STMT:
             if (ContainsReturn(lStmt->blockst.body)) {
-                lStmt->blockst.body = LowerEarlyReturns(ConcatStmts(lStmt->blockst.body, lStmt->commonst.next));
+                lStmt->blockst.body = LowerEarlyReturns(ConcatStmts(lStmt->blockst.body, lStmt->commonst.next), fScope);
                 lStmt->commonst.next = NULL;
                 return fList;
             }
@@ -422,12 +458,29 @@ stmt *LowerEarlyReturns(stmt *fList)
             if (ContainsReturn(lStmt->ifst.thenstmt) || ContainsReturn(lStmt->ifst.elsestmt)) {
                 rest = lStmt->commonst.next;
                 lStmt->commonst.next = NULL;
+                if (rest && fScope && FallsThrough(lStmt->ifst.thenstmt) && FallsThrough(lStmt->ifst.elsestmt)) {
+                    flag = UniqueSymbol(fScope, BooleanType, VARIABLE_S);
+                    lStmt->ifst.thenstmt = ConcatStmts(lStmt->ifst.thenstmt, SetFlagStmt(&lStmt->commonst.loc, flag, 1));
+                    lStmt->ifst.elsestmt = ConcatStmts(lStmt->ifst.elsestmt, SetFlagStmt(&lStmt->commonst.loc, flag, 1));
+                    lStmt->ifst.thenstmt = LowerEarlyReturns(lStmt->ifst.thenstmt, fScope);
+                    lStmt->ifst.elsestmt = LowerEarlyReturns(lStmt->ifst.elsestmt, fScope);
+                    guard = (stmt *) NewIfStmt(&lStmt->commonst.loc, (expr *) NewSymbNode(VARIABLE_OP, flag),
+                                               LowerEarlyReturns(rest, fScope), NULL);
+                    lStmt->commonst.next = guard;
+                    rest = SetFlagStmt(&lStmt->commonst.loc, flag, 0);
+                    rest->commonst.next = lStmt;
+                    if (prev)
+                        prev->commonst.next = rest;
+                    else
+                        fList = rest;
+                    return fList;
+                }
                 if (rest) {
                     lStmt->ifst.thenstmt = ConcatStmts(lStmt->ifst.thenstmt, DuplicateStatementTree(rest));
                     lStmt->ifst.elsestmt = ConcatStmts(lStmt->ifst.elsestmt, rest);
                 }
-                lStmt->ifst.thenstmt = LowerEarlyReturns(lStmt->ifst.thenstmt);
-                lStmt->ifst.elsestmt = LowerEarlyReturns(lStmt->ifst.elsestmt);
+                lStmt->ifst.thenstmt = LowerEarlyReturns(lStmt->ifst.thenstmt, fScope);
+                lStmt->ifst.elsestmt = LowerEarlyReturns(lStmt->ifst.elsestmt, fScope);
                 return fList;
             }
             break;
@@ -512,7 +565,8 @@ static int CheckFunctionDefinition(Scope *fScope, Symbol *funSymb, int IsProgram
     if (funSymb->flags == NOT_CHECKED) {
         funSymb->flags = BEING_CHECKED;
         if (!IsProgram)     // (a program's are lowered before its output copies: BuildSemanticStructs)
-            funSymb->details.fun.statements = LowerEarlyReturns(funSymb->details.fun.statements);
+            funSymb->details.fun.statements = LowerEarlyReturns(funSymb->details.fun.statements,
+                                                                funSymb->details.fun.locals);
         lStmt = funSymb->details.fun.statements;
         CheckParamsAndLocals(funSymb, IsProgram);
         if (IsProgram) {
