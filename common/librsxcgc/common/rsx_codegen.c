@@ -865,7 +865,7 @@ static void RenameVersions(void)
 		G.renameConflict = 0;
 		for(s = 0; s < G.nstmts; s++) {
 			G.renameInLoop = G.info[s].depth > 0;
-			if(G.stmts[s]->commonst.kind == EXPR_STMT)
+			if(!G.removed[s] && G.stmts[s]->commonst.kind == EXPR_STMT)
 				RenameExpr(G.stmts[s]->exprst.exp);
 		}
 		G.renameInLoop = 0;
@@ -915,6 +915,7 @@ static int StmtReads(expr *e, VarInfo *v)
 #define MAX_GUARDS 8
 
 static int ConstEval(expr *e, float *val);
+static int ConstIndex(expr *e, int *idx);
 
 /* Is the value of c at statement s a constant ("$if1_1 = b" with "b = false" before)? Such a
    condition is folded later: writes under it that read their variable are left as they are,
@@ -957,11 +958,23 @@ static void UncondLocalWrites(void)
 	for(s = 0; s < G.nstmts; s++) {
 		e = StmtExpr(s);
 		if(!e || G.info[s].kind != SK_STMT || e->common.kind != TRINARY_N ||
-		   (e->tri.op != ASSIGN_COND_OP && e->tri.op != ASSIGN_COND_SV_OP))
+		   (e->tri.op != ASSIGN_COND_OP && e->tri.op != ASSIGN_COND_SV_OP && e->tri.op != ASSIGN_COND_GEN_OP))
 			continue;
 		x = PlainRefBase(e->tri.arg1);
-		if(!x || x->cls != VC_LOCAL || x->nregs != 1 || (len = TypeLen(x->type)) < 1 || len > 4 ||
-		   !CondVar(e->tri.arg2, &c, &neg) || c == x || ReadsVar(e->tri.arg2, x) ||
+		if(x && x->nregs == 1 && e->tri.op != ASSIGN_COND_GEN_OP) {
+			if((len = TypeLen(x->type)) < 1 || len > 4)
+				continue;
+		} else if(x && e->tri.op == ASSIGN_COND_GEN_OP) {
+			if(!IsMatrix(x->type, &len, &i))
+				continue;		/* a matrix copied as a whole */
+		} else if(e->tri.op != ASSIGN_COND_GEN_OP && e->tri.arg1->common.kind == BINARY_N &&
+				  e->tri.arg1->bin.op == ARRAY_INDEX_OP && ConstIndex(e->tri.arg1->bin.right, &i) &&
+				  (x = PlainRefBase(e->tri.arg1->bin.left)) != NULL && IsMatrix(x->type, &len, &i)) {
+			/* a row of a matrix ("m[1]@@(c) = r"): only that row changes where c is false */
+		} else {
+			continue;
+		}
+		if(!x || x->cls != VC_LOCAL || !CondVar(e->tri.arg2, &c, &neg) || c == x || ReadsVar(e->tri.arg2, x) ||
 		   (ReadsVar(e->tri.arg3, x) && ConstAt(c, s)))
 			continue;
 		ng = 1;
@@ -1019,9 +1032,237 @@ static void UncondLocalWrites(void)
 		}
 		if(seen)
 			continue;
-		G.stmts[s]->exprst.exp = (expr *) NewBinopSubNode(e->tri.op == ASSIGN_COND_OP ? ASSIGN_OP : ASSIGN_V_OP,
+		G.stmts[s]->exprst.exp = (expr *) NewBinopSubNode(e->tri.op == ASSIGN_COND_OP ? ASSIGN_OP :
+														   e->tri.op == ASSIGN_COND_GEN_OP ? ASSIGN_GEN_OP : ASSIGN_V_OP,
 														   e->tri.subop, e->tri.arg1, e->tri.arg3);
 		G.stmts[s]->exprst.exp->bin.type = e->tri.type;
+	}
+}
+
+/*
+ * A local matrix x written whole or row by row and read only by a conditional copy "m@@(c) = x"
+ * is written into m there instead: "x[k] = e" becomes "m[k]@@(c) = e", and the copy goes. An
+ * inlined function's result reaches a matrix assigned in both branches of a flattened if so
+ * ("m = w * B[i]" in one branch: the function's local, then its return value, then m), where
+ * PropagateCopies cannot alias m, which has two writes. Only straight-line statements outside
+ * loops from x's first write to the copy, none of which reads or writes m or changes c. (A plain
+ * copy "m = x" starts a version of m that PropagateCopies aliases to x; written row by row, m
+ * would continue the version before it.)
+ */
+static int Assigns(expr *e, VarInfo *v);
+
+static int SameValueType(Type *a, Type *b);
+static int StmtMentions(int u, VarInfo *v)
+{
+	stmt *st = G.stmts[u];
+	expr *e;
+
+	if(G.removed[u])
+		return 0;
+	if((e = StmtExpr(u)) != NULL)
+		return ReadsVar(e, v) || Assigns(e, v);
+	if(st->commonst.kind == DISCARD_STMT)
+		return ReadsVar(st->discardst.cond, v);
+	if(st->commonst.kind == RETURN_STMT)
+		return st->returnst.exp && ReadsVar(st->returnst.exp, v);
+	return st->commonst.kind != COMMENT_STMT;
+}
+
+/* "x = e" or "x[k] = e" with k constant: the statement's lvalue, row index -1 for the whole. */
+static int MatrixWriteOf(expr *e, VarInfo *x, int *row)
+{
+	expr *l;
+
+	if(!e || e->common.kind != BINARY_N || !IsAssignOp(e->bin.op) || e->bin.op == ASSIGN_MASKED_KV_OP)
+		return 0;
+	l = e->bin.left;
+	if(e->bin.op == ASSIGN_GEN_OP && PlainRefBase(l) == x) {
+		*row = -1;
+		return 1;
+	}
+	return e->bin.op != ASSIGN_GEN_OP && l->common.kind == BINARY_N && l->bin.op == ARRAY_INDEX_OP &&
+		   PlainRefBase(l->bin.left) == x && ConstIndex(l->bin.right, row);
+}
+
+static void CoalesceMatrixCopies(void)
+{
+	VarInfo *x, *m, *c;
+	expr *e, *f, *lhs, *rhs, *cond, *mref;
+	int t, u, first, row, neg, len, len2, mlen, mlen2, ok, again = 1;
+
+	while(again)
+	for(again = 0, t = 0; t < G.nstmts; t++) {
+		e = StmtExpr(t);
+		if(!e || G.info[t].kind != SK_STMT || G.info[t].depth > 0)
+			continue;
+		if(e->common.kind != TRINARY_N || e->tri.op != ASSIGN_COND_GEN_OP || !CondVar(e->tri.arg2, &c, &neg))
+			continue;
+		lhs = e->tri.arg1;
+		rhs = e->tri.arg3;
+		cond = e->tri.arg2;
+		m = PlainRefBase(lhs);
+		x = PlainRefBase(rhs);
+		if(!m || !x || m == x || c == x || c == m || m->cls != VC_LOCAL || x->cls != VC_LOCAL ||
+		   !IsMatrix(m->type, &mlen, &mlen2) || !IsMatrix(x->type, &len, &len2) || len != mlen || len2 != mlen2)
+			continue;
+		/* x: no mention after the copy, written only by whole or row writes before it, read nowhere */
+		ok = 1;
+		for(u = t + 1; u < G.nstmts && ok; u++)
+			ok = !StmtMentions(u, x);
+		first = -1;
+		for(u = 0; u < t && ok; u++) {
+			if(!StmtMentions(u, x))
+				continue;
+			f = StmtExpr(u);
+			if(G.info[u].kind != SK_STMT || G.info[u].depth > 0 || !MatrixWriteOf(f, x, &row) ||
+			   ReadsVar(f->bin.right, x) || (row >= 0 && ReadsVar(f->bin.left->bin.right, x))) {
+				ok = 0;
+				break;
+			}
+			if(first < 0)
+				first = u;
+		}
+		if(!ok || first < 0)
+			continue;
+		/* from the first write to the copy: straight line, m untouched, c unchanged */
+		for(u = first; u < t && ok; u++) {
+			if(G.removed[u])
+				continue;
+			if(G.info[u].kind != SK_STMT || G.info[u].depth > 0 || !StmtExpr(u) || StmtMentions(u, m) ||
+			   (c && Assigns(StmtExpr(u), c)))
+				ok = 0;
+		}
+		if(!ok)
+			continue;
+		mref = PlainRefBase(lhs) == m ? lhs : NULL;
+		for(u = first; u < t; u++) {
+			f = StmtExpr(u);
+			if(!f || !MatrixWriteOf(f, x, &row))
+				continue;
+			if(row < 0) {
+				f->bin.left = DupNode(mref);
+			} else {
+				f->bin.left = DupNode(f->bin.left);		/* lvalue nodes may be shared */
+				f->bin.left->bin.left = DupNode(mref);
+			}
+			{
+				int op = f->bin.op == ASSIGN_GEN_OP ? ASSIGN_COND_GEN_OP :
+						 f->bin.op == ASSIGN_V_OP ? ASSIGN_COND_SV_OP : ASSIGN_COND_OP;
+				expr *n = (expr *) NewTriopSubNode(op, f->bin.subop, f->bin.left, DupExpr(cond), f->bin.right);
+
+				n->tri.type = f->bin.type;
+				G.stmts[u]->exprst.exp = n;
+			}
+		}
+		G.removed[t] = 1;
+		again = 1;			/* x's whole write may be such a copy in its turn */
+	}
+}
+
+/*
+ * "x = e; ...; m[k]@@(c) = x" with x a local written and read only there (one register) and m a
+ * local matrix: e is written into the row where it is computed, "m[k]@@(c) = e", and the copy
+ * goes (after CoalesceMatrixCopies, the rows of an inlined function's matrix result). Only
+ * straight-line statements outside loops between them, none of which mentions m or changes c.
+ * (A plain "m[k] = x" is left to ForwardMatrixRows, which reads a constant row where it is used.)
+ */
+static void CoalesceRowCopies(void)
+{
+	VarInfo *x, *m, *c;
+	expr *e, *f, *lhs, **rhsp;
+	int s, t, u, k, neg, len, len2, ok;
+
+	for(u = 0; u < G.nstmts; u++) {
+		e = StmtExpr(u);
+		if(!e || G.info[u].kind != SK_STMT || G.info[u].depth > 0)
+			continue;
+		if(e->common.kind != TRINARY_N || (e->tri.op != ASSIGN_COND_OP && e->tri.op != ASSIGN_COND_SV_OP) ||
+		   !CondVar(e->tri.arg2, &c, &neg))
+			continue;
+		lhs = e->tri.arg1;
+		rhsp = &e->tri.arg3;
+		if(lhs->common.kind != BINARY_N || lhs->bin.op != ARRAY_INDEX_OP || !ConstIndex(lhs->bin.right, &k) ||
+		   !(m = PlainRefBase(lhs->bin.left)) || m->cls != VC_LOCAL || !IsMatrix(m->type, &len, &len2) ||
+		   !(x = PlainRefBase(*rhsp)) || x == m || x == c || x->cls != VC_LOCAL || x->nregs != 1 ||
+		   !SameValueType(x->type, (*rhsp)->common.type) || TypeLen(x->type) != len)
+			continue;
+		ok = 1;
+		s = -1;
+		for(t = 0; t < G.nstmts && ok; t++) {
+			if(t == u || !StmtMentions(t, x))
+				continue;
+			f = StmtExpr(t);
+			if(s >= 0 || t > u || !f || f->common.kind != BINARY_N || (f->bin.op != ASSIGN_OP && f->bin.op != ASSIGN_V_OP) ||
+			   PlainRefBase(f->bin.left) != x || ReadsVar(f->bin.right, x) || !SameValueType(x->type, f->bin.right->common.type))
+				ok = 0;
+			else
+				s = t;
+		}
+		if(!ok || s < 0 || G.info[s].kind != SK_STMT || G.info[s].depth > 0)
+			continue;
+		for(t = s + 1; t < u && ok; t++) {
+			if(G.removed[t])
+				continue;
+			if(G.info[t].kind != SK_STMT || G.info[t].depth > 0 || !StmtExpr(t) || StmtMentions(t, m) ||
+			   (c && Assigns(StmtExpr(t), c)))
+				ok = 0;
+		}
+		if(!ok || (c && Assigns(StmtExpr(s), c)))
+			continue;
+		*rhsp = StmtExpr(s)->bin.right;
+		G.stmts[s]->exprst.exp = e;
+		G.removed[u] = 1;
+	}
+}
+
+/*
+ * Vertex programs: "x = y; ... x.w = 1" with y a variable (vs_skinmesh's "localPosition.w = 1.0f",
+ * a copy of an input, before mul) as "x = float4(y.xyz, 1)": the dots of a mul applied to x
+ * become DPH y.xyz (HomogeneousPart, MarkHomogeneousPoints), with no copy of y and no write of
+ * w. Only straight-line statements outside loops between the two, none of which mentions x.
+ */
+static VarInfo *WrittenComps(expr *e, int *mask);
+static expr *SwizzleOf(expr *x, int mask, int n);
+
+static void FoldPointW(void)
+{
+	VarInfo *x, *w;
+	expr *e, *f, *y, *list, *one, *ctor;
+	float val[4];
+	int s, t, mask, n;
+
+	for(s = 0; !G.fp && s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || G.info[s].kind != SK_STMT || G.info[s].depth > 0 || e->common.kind != BINARY_N ||
+		   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) || !(x = PlainRefBase(e->bin.left)) ||
+		   x->cls != VC_LOCAL || x->nregs != 1 || TypeLen(x->type) != 4 || GetBase(x->type) != TYPE_BASE_FLOAT ||
+		   TypeLen((y = e->bin.right)->common.type) != 4 || GetBase(y->common.type) != TYPE_BASE_FLOAT ||
+		   !PlainRefBase(y) || PlainRefBase(y) == x)
+			continue;			/* a value computed into x is better left: its w is not computed */
+		for(t = s + 1; t < G.nstmts; t++) {
+			if(G.removed[t])
+				continue;
+			if(G.info[t].kind != SK_STMT || G.info[t].depth > 0 || !(f = StmtExpr(t)))
+				break;
+			if(f->common.kind == BINARY_N && (w = WrittenComps(f, &mask)) == x && mask == 8 &&
+			   !ReadsVar(f->bin.right, x) && (n = ConstEval(f->bin.right, val)) >= 1 &&
+			   val[n == 4 ? 3 : 0] == 1.0f && (n == 1 || n == 4))
+				break;
+			if(StmtMentions(t, x)) {
+				t = G.nstmts;
+				break;
+			}
+		}
+		if(t >= G.nstmts || G.removed[t] || G.info[t].kind != SK_STMT || !(f = StmtExpr(t)) ||
+		   f->common.kind != BINARY_N || WrittenComps(f, &mask) != x || mask != 8)
+			continue;
+		one = (expr *) NewFConstNode(FCONST_OP, 1.0f, TYPE_BASE_FLOAT);
+		list = GenExprList(NULL, SwizzleOf(y, 0 | (1 << 2) | (2 << 4), 3), GetStandardType(TYPE_BASE_FLOAT, 3, 0));
+		list = GenExprList(list, one, one->common.type);
+		ctor = (expr *) NewUnopSubNode(VECTOR_V_OP, SUBOP_V(4, TYPE_BASE_FLOAT), list);
+		ctor->un.type = GetStandardType(TYPE_BASE_FLOAT, 4, 0);
+		e->bin.right = ctor;			/* the same type: the assignment stays as it is */
+		G.removed[t] = 1;
 	}
 }
 
@@ -4548,15 +4789,53 @@ static int SetLineCC(int l)
 }
 
 /*
- * Fragment programs: if the instruction just emitted wrote c (element i in component i), it
- * sets CC as well ("DP3C R1.x" instead of "DP3 R1.x; MOVC RC.x, R1.x").
+ * If the instruction just emitted wrote c (element i in component i), it sets CC as well ("DP3C
+ * R1.x" instead of "DP3 R1.x; MOVC RC.x, R1.x"). Vertex programs: one of the vector unit alone
+ * ("MULC R2.w" for an early return's flag, as the reference compiler's "MULC RC.y, R1.x, R1.y").
  */
+static int SetCCAtProducerVp(const Operand *c)
+{
+	RsxVpInsn *in;
+	int i, need = 0;
+
+	if(c->kind != RK_TEMP || c->neg || c->abs || c->rel || !G.nucode || G.lastLine != G.nlines - 1 ||
+	   G.uline[G.nucode - 1] != G.lastLine)
+		return 0;
+	in = &G.ucode[G.nucode - 1];
+	if(in->ccUpdate || in->ccTest || in->scaOp != RSX_SCA_NOP || in->vecOp == RSX_VEC_NOP ||
+	   in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA ||
+	   in->vecOp == RSX_VEC_TXL || in->vec.temp != c->index || in->vec.out != RSX_VP_NO_REG)
+		return 0;
+	if(c->len == 1) {
+		need = 1 << c->swz[0];
+	} else {
+		for(i = 0; i < c->len; i++) {
+			if(c->swz[i] != i)
+				return 0;
+			need |= 1 << i;
+		}
+	}
+	if((in->vec.mask & need) != need)
+		return 0;
+	if(!SetLineCC(G.lastLine))
+		return 0;
+	in->ccUpdate = 1;
+	in->ccReg = 0;
+	G.ccOp = *c;
+	G.ccOp.owned = 0;
+	G.ccValid = 1;
+	G.ccBase = G.ccOpBase = c->len == 1 ? c->swz[0] : 0;
+	return 1;
+}
+
 static int SetCCAtProducer(const Operand *c)
 {
 	RsxFpInsn *in;
 	int i, need = 0;
 
-	if(!G.fp || c->kind != RK_TEMP || c->neg || c->abs || G.lastFp < 0 || G.lastFp != G.nfucode - 1 ||
+	if(!G.fp)
+		return SetCCAtProducerVp(c);
+	if(c->kind != RK_TEMP || c->neg || c->abs || G.lastFp < 0 || G.lastFp != G.nfucode - 1 ||
 	   G.lastLine != G.nlines - 1)
 		return 0;
 	in = &G.fucode[G.lastFp];
@@ -4881,6 +5160,16 @@ static int GenAddress(expr *index, int scale, int *offset)
 		}
 	}
 
+	/* "V[k]" with V a vector and k constant, as "V.k" (vs_skinmesh's "boneIndex[0]"): the bone
+	   indices then share one MUL and one ARL (below) */
+	if(index->common.kind == BINARY_N && index->bin.op == ARRAY_INDEX_OP && ConstIndex(index->bin.right, &k) &&
+	   (n = TypeLen(index->bin.left->common.type)) >= 2 && n <= 4 && k >= 0 && k < n) {
+		expr *sw = (expr *) NewUnopSubNode(SWIZZLE_Z_OP, SUBOP_Z(k, 0, n, GetBase(index->bin.left->common.type)),
+										   index->bin.left);
+
+		sw->un.type = index->bin.type;
+		index = sw;
+	}
 	snprintf(key, sizeof(key), "s%d:", scale);
 	keyed = IndexKey(index, key);
 	if(keyed) {
@@ -18736,6 +19025,9 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	G.removed = (char *) calloc(G.nstmts + 1, 1);
 
 	UncondLocalWrites();
+	CoalesceMatrixCopies();
+	CoalesceRowCopies();
+	FoldPointW();
 	RenameVersions();
 	CountRefs();
 	PropagateCopies();
