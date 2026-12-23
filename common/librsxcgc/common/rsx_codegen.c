@@ -11368,7 +11368,9 @@ static int WriteFpBinary(FILE *out, Symbol *program)
    lookup into one then need not wait for temps there) */
 static int FpOutputsWhole;
 
-typedef struct FpWeb { int parent, start, end, startDef, comps, color, hBad, hsel, units, reg, pref, shared, joined, coloured; } FpWeb;
+typedef struct FpWeb { int parent, start, end, startDef, comps, color, hBad, hsel, units, reg, pref, shared, joined, coloured;
+					   int perm[4], permuted, partner;
+					   int es[4], ee[4], edef[4];	/* each element's lifetime (FpElementLives) */ } FpWeb;
 
 /* The 16-bit units of an R register a value of the given components takes, as R or as H half
    hsel. */
@@ -11411,6 +11413,12 @@ static int NewWeb(FpWeb *w, int *n, int i, int def, int comp, int reg)
 	w[*n].units = 0;
 	w[*n].pref = -1;
 	w[*n].shared = w[*n].joined = 0;
+	w[*n].perm[0] = 0;
+	w[*n].perm[1] = 1;
+	w[*n].perm[2] = 2;
+	w[*n].perm[3] = 3;
+	w[*n].permuted = 0;
+	w[*n].partner = -1;
 	return (*n)++;
 }
 
@@ -12206,13 +12214,153 @@ static void ScheduleFp(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt)
    lookup coordinates) */
 static int FpCoRead;
 
+static int FpMovesElement(const RsxFpInsn *in, int c, int e);
+static void FpSetLineSwz(int i, int k);
+static void FpSetLineDst(int i);
+
+/* FpCoRead: can every write of group g put its elements where perm says (element c to perm[c]),
+   its sources following (a per-element operation, a dot product or a scalar one), the readers'
+   swizzles then following the value? Not an output's group, nor written with a condition, nor
+   updating the condition register. */
+static int FpGroupMovesTo(FpWeb *w, int g, const int *dstWeb, const int *perm)
+{
+	int i, c, any = 0;
+
+	if((G.reserved >> w[g].reg) & 1 || w[g].pref >= 0)
+		return 0;
+	for(i = 0; i < G.nfucode; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow || dstWeb[i] < 0 || WebFind(w, dstWeb[i]) != g)
+			continue;
+		if(in->ccUpdate || in->cond != RSX_FP_COND_TR || in->halfOut || G.fline[i] < 0)
+			return 0;
+		switch(in->op) {
+		case RSX_FP_MOV: case RSX_FP_MUL: case RSX_FP_ADD: case RSX_FP_MAD: case RSX_FP_MIN: case RSX_FP_MAX:
+		case RSX_FP_SLT: case RSX_FP_SGE: case RSX_FP_SLE: case RSX_FP_SGT: case RSX_FP_SNE: case RSX_FP_SEQ:
+		case RSX_FP_FRC: case RSX_FP_FLR: case RSX_FP_LRP: case RSX_FP_DIV: case RSX_FP_DIVSQ:
+		case RSX_FP_DP2: case RSX_FP_DP3: case RSX_FP_DP4: case RSX_FP_DP2A:
+		case RSX_FP_RCP: case RSX_FP_RSQ: case RSX_FP_EX2: case RSX_FP_LG2: case RSX_FP_SIN: case RSX_FP_COS:
+			break;
+		default:
+			return 0;
+		}
+		for(c = 0; c < 4; c++)
+			if(((in->mask >> c) & 1) && !FpMovesElement(in, c, perm[c]))
+				return 0;
+		any = 1;
+	}
+	return any;
+}
+
+static int BitCount(int m)
+{
+	int c = 0;
+
+	for(; m; m &= m - 1)
+		c++;
+	return c;
+}
+
+/* Do groups a and b live at once (one's last read the instruction whose write starts the other's
+   life does not count)? */
+static int FpGroupsMeet(const FpWeb *a, const FpWeb *b)
+{
+	return a->end >= b->start && b->end >= a->start && !(a->end == b->start && b->startDef) &&
+		   !(b->end == a->start && a->startDef);
+}
+
+/* FpElementLives (the FpCoRead round): lifetimes per element, an element counting as read only
+   where an instruction's result needs it (a source's other swizzle positions name it in vain). */
+static int FpElementLives;
+
+/* The element of group a (its elements' map perm, as R or H half hsel) in 16-bit unit u. */
+static int FpElementAt(const FpWeb *a, const int *perm, int hsel, int u)
+{
+	int t = hsel < 0 ? u >> 1 : u & 3, c;
+
+	for(c = 0; c < 4; c++)
+		if(((a->comps >> c) & 1) && perm[c] == t)
+			return c;
+	return -1;
+}
+
+/* Do group o (coloured) and group g, in units gunits as R or H half ghsel, elements where gperm
+   says, live at once in a unit they share? */
+static int FpGroupsClash(const FpWeb *o, const FpWeb *g, int gunits, int ghsel, const int *gperm)
+{
+	int u, a, b;
+
+	if(!(o->units & gunits))
+		return 0;
+	if(!FpElementLives || !FpGroupsMeet(o, g))
+		return FpGroupsMeet(o, g);
+	for(u = 0; u < 16; u++) {
+		if(!(((o->units & gunits) >> u) & 1))
+			continue;
+		a = FpElementAt(o, o->perm, o->hsel, u);
+		b = FpElementAt(g, gperm, ghsel, u);
+		if(a < 0 || b < 0)
+			return 1;
+		if(o->es[a] > o->ee[a] || g->es[b] > g->ee[b])
+			continue;		/* an element nothing reads or writes */
+		if(o->ee[a] >= g->es[b] && g->ee[b] >= o->es[a] && !(o->ee[a] == g->es[b] && g->edef[b]) &&
+		   !(g->ee[b] == o->es[a] && o->edef[a]))
+			return 1;
+	}
+	return 0;
+}
+
+/* FpCoRead: group g in R register rr, among the first ncol groups of order coloured, and away from
+   the units avoid of group other (-1: none): its elements where they are, else (its writes able to
+   compute elsewhere, FpGroupMovesTo) in other free ones. Returns whether it fits; *perm, *units:
+   where. */
+static int FpPlaceR(FpWeb *w, const int *order, int ncol, int g, int rr, const int *dstWeb, int other,
+					int *perm, int *units)
+{
+	int cs[4], nc = 0, m, e, c, used, j, moved;
+
+	for(c = 0; c < 4; c++)
+		if((w[g].comps >> c) & 1)
+			cs[nc++] = c;
+	for(m = 0; m < 256 && !(m >> (2 * nc)); m++) {
+		for(c = 0; c < 4; c++)
+			perm[c] = c;
+		/* m = 0 first: its own elements (each to itself is tried as the first map) */
+		for(e = 0, used = 0, moved = 0; e < nc; e++) {
+			int to = (cs[e] + ((m >> (2 * e)) & 3)) & 3;
+
+			perm[cs[e]] = to;
+			if((used >> to) & 1)
+				break;
+			used |= 1 << to;
+			moved |= to != cs[e];
+		}
+		if(e < nc)
+			continue;
+		*units = WebUnits(used, -1);
+		if(other >= 0 && FpGroupsClash(&w[other], &w[g], *units, -1, perm))
+			continue;
+		for(j = 0; j < ncol; j++) {
+			const FpWeb *o = &w[order[j]];
+
+			if(o->color == rr && FpGroupsClash(o, &w[g], *units, -1, perm))
+				break;
+		}
+		if(j < ncol || (moved && !FpGroupMovesTo(w, g, dstWeb, perm)))
+			continue;
+		return 1;
+	}
+	return 0;
+}
+
 /* Fragment programs: lifetimes of the groups in the code's current order, then a register (or
    half register) for each. Returns the registers used, or -1 if they do not fit. */
 static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
 {
 	enum { NREG = RSX_FP_MAX_TEMPS };
 	RsxFpInsn *in;
-	int n = G.nfucode, i, j, k, c, r, a, b, changed, g, ng, maxTemp;
+	int n = G.nfucode, i, j, k, c, r, a, b, changed, g, ng, maxTemp, x0;
 
 	/* lifetimes, in the scheduled order: a group starting with an unconditional write that does
 	   not also read it may share a register with one whose last read is that instruction */
@@ -12220,12 +12368,19 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 		w[i].start = n + 1;
 		w[i].end = -1;
 		w[i].startDef = 0;
+		for(c = 0; c < 4; c++) {
+			w[i].es[c] = n + 1;
+			w[i].ee[c] = -1;
+			w[i].edef[c] = 0;
+		}
 	}
 	for(i = 0; i < n; i++) {
 		in = &G.fucode[i];
 		if(in->flow)
 			continue;
 		for(k = 0; k < in->nsrc; k++) {
+			int pos;
+
 			if(srcWeb[i * 3 + k] < 0)
 				continue;
 			g = WebFind(w, srcWeb[i * 3 + k]);
@@ -12235,6 +12390,18 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 			}
 			if(i > w[g].end)
 				w[g].end = i;
+			pos = in->src[k].half ? 15 : RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : in->mask);
+			for(a = 0; a < 4; a++) {
+				if(!((pos >> a) & 1))
+					continue;
+				c = in->src[k].swz[a];
+				if(i < w[g].es[c]) {
+					w[g].es[c] = i;
+					w[g].edef[c] = 0;
+				}
+				if(i > w[g].ee[c])
+					w[g].ee[c] = i;
+			}
 		}
 		if(dstWeb[i] >= 0) {
 			g = WebFind(w, dstWeb[i]);
@@ -12244,6 +12411,16 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 			}
 			if(i > w[g].end)
 				w[g].end = i;
+			for(c = 0; c < 4; c++) {
+				if(!((in->mask >> c) & 1))
+					continue;
+				if(i < w[g].es[c]) {
+					w[g].es[c] = i;
+					w[g].edef[c] = killAt[i];
+				}
+				if(i > w[g].ee[c])
+					w[g].ee[c] = i;
+			}
 		}
 	}
 	for(i = 0; i < nw; i++) {
@@ -12254,6 +12431,16 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 			w[i].startDef = 0;
 		}
 		w[i].end = n;		/* an output lives to the end */
+	}
+	/* an output's elements live as it does */
+	for(i = 0; i < nw; i++) {
+		if(WebFind(w, i) != i || !((G.reserved >> w[i].reg) & 1))
+			continue;
+		for(c = 0; c < 4; c++) {
+			w[i].es[c] = w[i].start;
+			w[i].ee[c] = w[i].end;
+			w[i].edef[c] = w[i].startDef;
+		}
 	}
 	do {
 		changed = 0;
@@ -12274,6 +12461,11 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 				if(w[j].end < b) {
 					w[j].end = b;
 					changed = 1;
+				}
+				for(c = 0; c < 4; c++) {		/* (every element the loop's: simpler) */
+					w[j].es[c] = w[j].start;
+					w[j].ee[c] = w[j].end;
+					w[j].edef[c] = w[j].startDef;
 				}
 			}
 		}
@@ -12326,14 +12518,85 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 		memmove(order + j + 1, order + j, (i - j) * sizeof(int));
 		order[j++] = g;
 	}
-	for(i = 0; i < nw; i++)
+	for(i = 0; i < nw; i++) {
 		w[i].coloured = 0;
+		w[i].permuted = 0;
+		for(c = 0; c < 4; c++)
+			w[i].perm[c] = c;
+	}
 	for(i = 0; i < k; i++)
 		w[order[i]].coloured = 1;
+	/* FpCoRead: partners, two of the three values an instruction reads that fit in one register
+	   together; the first coloured takes a register the other fits in too, and both go there */
+	for(i = 0; i < nw; i++)
+		w[i].partner = -1;
+	if(FpCoRead && G.fp) {
+		for(x0 = 0; x0 < n; x0++) {
+			int s[3], p, q;
+
+			if(G.fucode[x0].flow)
+				continue;
+			for(p = 0; p < 3; p++) {
+				s[p] = srcWeb[x0 * 3 + p] >= 0 ? WebFind(w, srcWeb[x0 * 3 + p]) : -1;
+				if(s[p] < 0 || ((G.reserved >> w[s[p]].reg) & 1))
+					break;
+			}
+			if(p < 3 || s[0] == s[1] || s[0] == s[2] || s[1] == s[2])
+				continue;
+			for(p = 0; p < 3; p++)
+				for(q = p + 1; q < 3; q++)
+					if(w[s[p]].partner < 0 && w[s[q]].partner < 0 &&
+					   BitCount(w[s[p]].comps) + BitCount(w[s[q]].comps) <= 4) {
+						w[s[p]].partner = s[q];
+						w[s[q]].partner = s[p];
+					}
+		}
+	}
 	for(i = k; i < ng; i++) {
 		static const int tryR[] = { -1, 2 }, tryH[] = { 0, 1, -1, 2 };
 		const int *try = w[g = order[i]].hBad ? tryR : tryH;
 		int h = -1, t, units = 0, co[8], nco = 0, x, y;
+
+		if(w[g].coloured)
+			continue;		/* placed with its partner */
+		if(FpCoRead && G.fp && w[g].partner >= 0 && !w[w[g].partner].coloured) {
+			int p = w[g].partner, pg[4], pp[4], ug, up, rr;
+
+			for(rr = 0; rr < NREG; rr++) {
+				if((G.reserved >> rr) & 1)
+					continue;
+				if(!FpPlaceR(w, order, i, g, rr, dstWeb, -1, pg, &ug))
+					continue;
+				w[g].units = ug;		/* (for the partner's test) */
+				w[g].hsel = -1;
+				memcpy(w[g].perm, pg, sizeof(pg));
+				if(FpPlaceR(w, order, i, p, rr, dstWeb, g, pp, &up))
+					break;
+				for(c = 0; c < 4; c++)
+					w[g].perm[c] = c;
+			}
+			if(rr < NREG) {
+				for(j = i + 1; order[j] != p; j++)
+					;
+				memmove(order + i + 2, order + i + 1, (j - i - 1) * sizeof(int));
+				order[i + 1] = p;
+				w[g].color = w[p].color = rr;
+				w[g].hsel = w[p].hsel = -1;
+				w[g].units = ug;
+				w[p].units = up;
+				memcpy(w[g].perm, pg, sizeof(pg));
+				memcpy(w[p].perm, pp, sizeof(pp));
+				for(c = 0; c < 4; c++) {
+					w[g].permuted |= pg[c] != c;
+					w[p].permuted |= pp[c] != c;
+				}
+				w[g].coloured = w[p].coloured = 1;
+				if(rr + 1 > maxTemp)
+					maxTemp = rr + 1;
+				i++;		/* the partner is placed */
+				continue;
+			}
+		}
 
 		/* FpCoRead: first the registers of values an instruction reads beside this one (the
 		   output registers hold nothing else) */
@@ -12370,9 +12633,7 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 
 					/* overlapping lifetimes, unless one's last read is the instruction whose
 					   write starts the other */
-					if(o->color == rr && (o->units & units) && o->end >= w[g].start &&
-					   w[g].end >= o->start && !(o->end == w[g].start && w[g].startDef) &&
-					   !(w[g].end == o->start && o->startDef))
+					if(o->color == rr && FpGroupsClash(o, &w[g], units, h, w[g].perm))
 						break;
 				}
 				if(j == i)
@@ -12381,6 +12642,46 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 			if(h < 2) {
 				r = rr;
 				break;
+			}
+			/* a register read beside it, the value not fitting where its elements are: in
+			   other free elements of it, where its writes can compute there */
+			if(r < -1 && G.fp && !w[g].hBad) {
+				int perm[4], m, e, cs[4], nc = 0, used, pc;
+
+				for(c = 0; c < 4; c++)
+					if((w[g].comps >> c) & 1)
+						cs[nc++] = c;
+				for(m = 0; m < 256 && h == 2; m++) {
+					if(m >> (2 * nc))
+						break;
+					for(c = 0; c < 4; c++)
+						perm[c] = c;
+					for(e = 0, used = 0, pc = 0; e < nc; e++) {
+						perm[cs[e]] = (m >> (2 * e)) & 3;
+						if((used >> perm[cs[e]]) & 1)
+							break;
+						used |= 1 << perm[cs[e]];
+						pc |= perm[cs[e]] != cs[e];
+					}
+					if(e < nc || !pc)
+						continue;
+					units = WebUnits(used, -1);
+					for(j = 0; j < i; j++) {
+						FpWeb *o = &w[order[j]];
+
+						if(o->color == rr && FpGroupsClash(o, &w[g], units, -1, perm))
+							break;
+					}
+					if(j < i || !FpGroupMovesTo(w, g, dstWeb, perm))
+						continue;
+					h = -1;
+					memcpy(w[g].perm, perm, sizeof(perm));
+					w[g].permuted = 1;
+				}
+				if(h < 2) {
+					r = rr;
+					break;
+				}
 			}
 		}
 		if(r == NREG)
@@ -13105,6 +13406,38 @@ static void ReallocateTemps(void)
 		if(newDst >= 0) {
 			in->dst = newDst;
 			in->dstHalf = dstH;
+		}
+		/* values in other elements (ColourGroups, FpCoRead): the write's elements and the sources
+		   computing them follow, and every read of the value */
+		if(dstWeb[i] >= 0 && w[WebFind(w, dstWeb[i])].permuted) {
+			const int *perm = w[WebFind(w, dstWeb[i])].perm;
+			RsxFpSrc old[3];
+			int newMask = 0;
+
+			memcpy(old, in->src, sizeof(old));
+			for(c = 0; c < 4; c++) {
+				if(!((in->mask >> c) & 1))
+					continue;
+				newMask |= 1 << perm[c];
+				for(k = 0; k < in->nsrc; k++)
+					if(RsxFpReadPositions(in->op, k, 1 << c) == 1 << c)
+						in->src[k].swz[perm[c]] = old[k].swz[c];
+			}
+			in->mask = newMask;
+			for(k = 0; k < in->nsrc; k++)
+				if(memcmp(old[k].swz, in->src[k].swz, 4))
+					FpSetLineSwz(i, k);
+			FpSetLineDst(i);
+		}
+		for(k = 0; k < in->nsrc; k++) {
+			FpWeb *o;
+
+			if(srcWeb[i * 3 + k] < 0 || !(o = &w[WebFind(w, srcWeb[i * 3 + k])])->permuted)
+				continue;
+			for(c = 0; c < 4; c++)
+				if((o->comps >> in->src[k].swz[c]) & 1)
+					in->src[k].swz[c] = (unsigned char) o->perm[in->src[k].swz[c]];
+			FpSetLineSwz(i, k);
 		}
 		if(in->op == RSX_FP_MOV && in->prec && srcWeb[i * 3] >= 0 && !in->dstHalf && !in->src[0].half &&
 		   in->src[0].index == in->dst &&
@@ -17354,21 +17687,24 @@ static void ScalarLanesFp(FpState *best, int *bestCost)
 /* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
 static int AllocateAndScheduleFp(void)
 {
-	FpState start, best, bestCR, *bp = &best;
-	int order, cost, bestCost = -1, bestCostCR = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
-	RsxFpInsn *tried[30];
-	int ntriedCode[30], candRegs[9];
+	FpState start, best, bestCR, bestEL, *bp = &best;
+	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
+	RsxFpInsn *tried[60];
+	int ntriedCode[60], candRegs[9];
 
 	FpSaveState(&start);
 	/* rounds: as it is; output registers whole; values only H precision reads in H; that and
-	   values into registers read beside them (FpCoRead), its cheapest kept apart (bestCR) */
-	for(round = 0; round < 4 && !G.failed; round++) {
+	   values into registers read beside them (FpCoRead), its cheapest kept apart (bestCR); that
+	   with each element's own lifetime (FpElementLives), kept apart too (bestEL): each the
+	   scalar lanes (ScalarLanesFp) of its cheapest, then the cheapest of all */
+	for(round = 0; round < 5 && !G.failed; round++) {
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round >= 2;
-	FpCoRead = round == 3;
+	FpCoRead = round >= 3;
+	FpElementLives = round == 4;
 	if(FpCoRead) {
-		bp = &bestCR;
-		bc = &bestCostCR;
+		bp = FpElementLives ? &bestEL : &bestCR;
+		bc = FpElementLives ? &bestCostEL : &bestCostCR;
 	}
 	if(round)
 		last = 8;
@@ -17381,6 +17717,13 @@ static int AllocateAndScheduleFp(void)
 		FpOrderOnly = order;
 		FpOrderKept = -1;
 		FpHalfReadsMoved = 0;
+		if(FpCoRead) {
+			/* input copies only as wide as they are read before the colouring: their groups then
+			   leave room beside them for values read with them */
+			FpNarrowInputCopies = 1;
+			NarrowDeadFp();
+			FpNarrowInputCopies = 0;
+		}
 		ReallocateTemps();
 		FpOrderOnly = -1;
 		if(G.failed)
@@ -17452,7 +17795,7 @@ static int AllocateAndScheduleFp(void)
 	}
 	FpOutputsWhole = 0;
 	FpHalfReads = 0;
-	FpCoRead = 0;
+	FpCoRead = FpElementLives = 0;
 	if(bestCost >= 0 && !G.failed)
 		ScalarLanesFp(&best, &bestCost);
 	if(bestCostCR >= 0 && !G.failed) {
@@ -17466,6 +17809,17 @@ static int AllocateAndScheduleFp(void)
 			FpFreeState(&bestCR);
 	} else if(bestCostCR >= 0)
 		FpFreeState(&bestCR);
+	if(bestCostEL >= 0 && !G.failed) {
+		ScalarLanesFp(&bestEL, &bestCostEL);
+		if(bestCost < 0 || bestCostEL < bestCost) {
+			if(bestCost >= 0)
+				FpFreeState(&best);
+			best = bestEL;
+			bestCost = bestCostEL;
+		} else
+			FpFreeState(&bestEL);
+	} else if(bestCostEL >= 0)
+		FpFreeState(&bestEL);
 	if(bestCost >= 0 && !G.failed)
 		FpLoadState(&best);
 	if(bestCost >= 0)
