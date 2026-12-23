@@ -12213,6 +12213,8 @@ static void ScheduleFp(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt)
    direction written over the step sizes read up to then, as the reference compiler has FXAA's
    lookup coordinates) */
 static int FpCoRead;
+static int FpCoWindow;		/* FpCoRead: also the registers instructions this near its readers read */
+static int FpCoHalves;		/* FpCoRead: values moved to other elements in H halves too */
 
 static int FpMovesElement(const RsxFpInsn *in, int c, int e);
 static void FpSetLineSwz(int i, int k);
@@ -12618,6 +12620,32 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 					co[nco++] = w[o].color;
 			}
 		}
+		/* then those of values the instructions next to its readers read (FpCoWindow): those
+		   share its readers' passes, and the read budget of SCB and the SCT after it */
+		for(x = 0; FpCoRead && FpCoWindow && x < n && nco < 8; x++) {
+			int x2;
+
+			if(G.fucode[x].flow)
+				continue;
+			for(y = 0; y < 3 && (srcWeb[x * 3 + y] < 0 || WebFind(w, srcWeb[x * 3 + y]) != g); y++)
+				;
+			if(y == 3)
+				continue;
+			for(x2 = x - FpCoWindow; x2 <= x + FpCoWindow && nco < 8; x2++) {
+				if(x2 < 0 || x2 >= n || x2 == x || G.fucode[x2].flow)
+					continue;
+				for(y = 0; y < 3 && nco < 8; y++) {
+					int o = srcWeb[x2 * 3 + y] >= 0 ? WebFind(w, srcWeb[x2 * 3 + y]) : -1, z;
+
+					if(o < 0 || o == g || !w[o].coloured || ((G.reserved >> w[o].color) & 1))
+						continue;
+					for(z = 0; z < nco && co[z] != w[o].color; z++)
+						;
+					if(z == nco)
+						co[nco++] = w[o].color;
+				}
+			}
+		}
 		for(r = -1 - nco; r < NREG; r++) {
 			int rr = r < -1 ? co[-2 - r] : r < 0 ? w[g].pref : r;
 
@@ -12651,13 +12679,19 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 				for(c = 0; c < 4; c++)
 					if((w[g].comps >> c) & 1)
 						cs[nc++] = c;
-				for(m = 0; m < 256 && h == 2; m++) {
-					if(m >> (2 * nc))
-						break;
+				for(m = 0; m < 256 * 3 && h == 2; m++) {
+					int hh = m / 256 - 1;		/* R, then each H half (FpCoHalves) */
+
+					if((m & 255) >> (2 * nc)) {
+						m |= 255;
+						continue;
+					}
+					if(hh >= 0 && (!FpCoHalves || 2 * rr + hh >= RSX_FP_MAX_HALF_TEMPS))
+						continue;
 					for(c = 0; c < 4; c++)
 						perm[c] = c;
 					for(e = 0, used = 0, pc = 0; e < nc; e++) {
-						perm[cs[e]] = (m >> (2 * e)) & 3;
+						perm[cs[e]] = ((m & 255) >> (2 * e)) & 3;
 						if((used >> perm[cs[e]]) & 1)
 							break;
 						used |= 1 << perm[cs[e]];
@@ -12665,16 +12699,16 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 					}
 					if(e < nc || !pc)
 						continue;
-					units = WebUnits(used, -1);
+					units = WebUnits(used, hh);
 					for(j = 0; j < i; j++) {
 						FpWeb *o = &w[order[j]];
 
-						if(o->color == rr && FpGroupsClash(o, &w[g], units, -1, perm))
+						if(o->color == rr && FpGroupsClash(o, &w[g], units, hh, perm))
 							break;
 					}
 					if(j < i || !FpGroupMovesTo(w, g, dstWeb, perm))
 						continue;
-					h = -1;
+					h = hh;
 					memcpy(w[g].perm, perm, sizeof(perm));
 					w[g].permuted = 1;
 				}
@@ -17687,24 +17721,28 @@ static void ScalarLanesFp(FpState *best, int *bestCost)
 /* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
 static int AllocateAndScheduleFp(void)
 {
-	FpState start, best, bestCR, bestEL, *bp = &best;
-	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
-	RsxFpInsn *tried[60];
-	int ntriedCode[60], candRegs[9];
+	FpState start, best, bestCR, bestEL, bestPK, *bp = &best;
+	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, bestCostPK = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
+	RsxFpInsn *tried[70];
+	int ntriedCode[70], candRegs[9];
 
 	FpSaveState(&start);
 	/* rounds: as it is; output registers whole; values only H precision reads in H; that and
 	   values into registers read beside them (FpCoRead), its cheapest kept apart (bestCR); that
-	   with each element's own lifetime (FpElementLives), kept apart too (bestEL): each the
-	   scalar lanes (ScalarLanesFp) of its cheapest, then the cheapest of all */
-	for(round = 0; round < 5 && !G.failed; round++) {
+	   with each element's own lifetime (FpElementLives), kept apart too (bestEL); that with the
+	   registers read next to a value's readers too, values moved within H halves as well
+	   (FpCoWindow, FpCoHalves), kept apart too (bestPK): each the scalar lanes (ScalarLanesFp) of
+	   its cheapest, then the cheapest of all */
+	for(round = 0; round < 6 && !G.failed; round++) {
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round >= 2;
 	FpCoRead = round >= 3;
-	FpElementLives = round == 4;
+	FpElementLives = round >= 4;
+	FpCoWindow = round == 5 ? 1 : 0;
+	FpCoHalves = round == 5;
 	if(FpCoRead) {
-		bp = FpElementLives ? &bestEL : &bestCR;
-		bc = FpElementLives ? &bestCostEL : &bestCostCR;
+		bp = round == 5 ? &bestPK : FpElementLives ? &bestEL : &bestCR;
+		bc = round == 5 ? &bestCostPK : FpElementLives ? &bestCostEL : &bestCostCR;
 	}
 	if(round)
 		last = 8;
@@ -17795,7 +17833,7 @@ static int AllocateAndScheduleFp(void)
 	}
 	FpOutputsWhole = 0;
 	FpHalfReads = 0;
-	FpCoRead = FpElementLives = 0;
+	FpCoRead = FpElementLives = FpCoWindow = FpCoHalves = 0;
 	if(bestCost >= 0 && !G.failed)
 		ScalarLanesFp(&best, &bestCost);
 	if(bestCostCR >= 0 && !G.failed) {
@@ -17820,6 +17858,17 @@ static int AllocateAndScheduleFp(void)
 			FpFreeState(&bestEL);
 	} else if(bestCostEL >= 0)
 		FpFreeState(&bestEL);
+	if(bestCostPK >= 0 && !G.failed) {
+		ScalarLanesFp(&bestPK, &bestCostPK);
+		if(bestCost < 0 || bestCostPK < bestCost) {
+			if(bestCost >= 0)
+				FpFreeState(&best);
+			best = bestPK;
+			bestCost = bestCostPK;
+		} else
+			FpFreeState(&bestPK);
+	} else if(bestCostPK >= 0)
+		FpFreeState(&bestPK);
 	if(bestCost >= 0 && !G.failed)
 		FpLoadState(&best);
 	if(bestCost >= 0)
