@@ -11006,6 +11006,101 @@ static int VpRename(int pool)
 	return ok;
 }
 
+/* Do a and b read the same sources in the same way (the slots op reads)? */
+static int SameVpSources(const RsxVpInsn *a, const RsxVpInsn *b)
+{
+	int slots = RsxVpSlots(a), i;
+
+	for(i = 0; i < 3; i++) {
+		const RsxVpSrc *x = &a->src[i], *y = &b->src[i];
+
+		if(!(slots & (1 << i)))
+			continue;
+		if(x->type != y->type || x->index != y->index || memcmp(x->swz, y->swz, 4) || x->neg != y->neg ||
+		   x->abs != y->abs || x->rel != y->rel || (x->rel && (x->addrReg != y->addrReg || x->addrSwz != y->addrSwz)))
+			return 0;
+	}
+	return 1;
+}
+
+/* A vector op alone that writes one register, a temp or an output, and no condition. */
+static int VpSingleWrite(const RsxVpInsn *in)
+{
+	return in->vecOp != RSX_VEC_NOP && in->scaOp == RSX_SCA_NOP && in->vecOp != RSX_VEC_ARL &&
+		   in->vecOp != RSX_VEC_ARR && in->vecOp != RSX_VEC_ARA && in->vecOp != RSX_VEC_TXL && !in->ccUpdate &&
+		   !in->ccTest && (in->vec.temp == RSX_VP_NO_REG) != (in->vec.out == RSX_VP_NO_REG) && in->vec.out < 16;
+}
+
+/*
+ * A value written to a temp and to an output by two instructions, written by one with both
+ * destinations ("MOV o[0].xy R1.xy, v[0]", as the reference compiler does): the same operation
+ * of the same sources into a temp and into an output, or an output's MOV of a temp right as it
+ * was computed ("MUL R0, ...; MOV o[1], R0"), in the same components. Programs without branches.
+ */
+static void JoinOutputWritesVp(void)
+{
+	RsxVpInsn *c = G.ucode;
+	VpUse *rd, *wr, wo;
+	int n = G.nucode, i, j, k, ok, any = 1;
+
+	for(i = 0; i < n; i++)
+		if(c[i].scaOp == RSX_SCA_BRI || c[i].scaOp == RSX_SCA_BRB || c[i].scaOp == RSX_SCA_CAL ||
+		   c[i].scaOp == RSX_SCA_RET || c[i].scaOp == RSX_SCA_PUSHA || c[i].scaOp == RSX_SCA_POPA)
+			return;
+	rd = (VpUse *) malloc((n + 1) * sizeof(VpUse));
+	wr = (VpUse *) malloc((n + 1) * sizeof(VpUse));
+	while(any) {
+		any = 0;
+		n = G.nucode;
+		for(i = 0; i < n; i++)
+			VpUses(&c[i], &rd[i], &wr[i]);
+		for(i = 0; i < n && !any; i++) {
+			if(!VpSingleWrite(&c[i]))
+				continue;
+			for(j = i + 1; j < n && !any; j++) {
+				int iTemp = c[i].vec.temp != RSX_VP_NO_REG, same, copy = 0;
+
+				if(!VpSingleWrite(&c[j]) || c[j].vec.mask != c[i].vec.mask || c[j].sat != c[i].sat ||
+				   (c[j].vec.temp != RSX_VP_NO_REG) == iTemp)
+					continue;
+				same = c[j].vecOp == c[i].vecOp && SameVpSources(&c[i], &c[j]) && !UsesMeet(&wr[i], &rd[j]);
+				if(!same && iTemp && c[j].vecOp == RSX_VEC_MOV && c[j].src[0].type == RSX_SRC_TEMP &&
+				   c[j].src[0].index == c[i].vec.temp && !c[j].src[0].neg && !c[j].src[0].abs) {
+					copy = 1;
+					for(k = 0; k < 4; k++)
+						if(((c[j].vec.mask >> k) & 1) && c[j].src[0].swz[k] != k)
+							copy = 0;
+				}
+				if(!same && !copy)
+					continue;
+				/* between them: the sources of j kept, the components written kept (the temp's also
+				   unread where its write moves earlier) */
+				memset(&wo, 0, sizeof(wo));
+				wo.o = iTemp ? wr[j].o : wr[i].o;
+				ok = 1;
+				for(k = i + 1; k < j && ok; k++) {
+					if(UsesMeet(&wr[k], &wo) || (!copy && UsesMeet(&wr[k], &rd[j])) ||
+					   (copy && UsesMeet(&wr[k], &wr[i])) ||
+					   (!iTemp && (UsesMeet(&wr[k], &wr[j]) || UsesMeet(&rd[k], &wr[j]))))
+						ok = 0;
+				}
+				if(!ok)
+					continue;
+				if(iTemp)
+					c[i].vec.out = c[j].vec.out;
+				else
+					c[i].vec.temp = c[j].vec.temp;
+				memmove(&c[j], &c[j + 1], (n - j - 1) * sizeof(RsxVpInsn));
+				memmove(&G.uline[j], &G.uline[j + 1], (n - j - 1) * sizeof(int));
+				G.nucode--;
+				any = 1;
+			}
+		}
+	}
+	free(rd);
+	free(wr);
+}
+
 /* Pairs the units (PairUnits), in a program without branches also after renaming the temps with a
    few more registers (VpRename), and keeps the program with fewest instructions. */
 static void PairRenamed(void)
@@ -11081,6 +11176,7 @@ static int WriteBinary(FILE *out, Symbol *program)
 		Internal("program without instructions");
 		return 0;
 	}
+	JoinOutputWritesVp();
 	PairRenamed();
 	G.ucode[G.nucode - 1].last = 1;
 	words = (unsigned int *) malloc((unsigned) G.nucode * RSX_VP_UCODE_WORDS * sizeof(unsigned int));
