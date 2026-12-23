@@ -198,6 +198,15 @@ static int ConstValue(expr *e, double *val)
 
 /********************************* Which variables are constant *********************************/
 
+/* A literal, through casts and negation ("int n = 4;" assigns (int) 4): a value that does not
+   depend on when the assignment runs, unlike one read from another variable. */
+static int IsLiteral(expr *e)
+{
+	while(e && e->common.kind == UNARY_N && (e->un.op == NEG_OP || e->un.op == CAST_CS_OP))
+		e = e->un.arg;
+	return e && e->common.kind == CONST_N;
+}
+
 static expr *NoteAssignment(expr *e, void *arg1, int arg2)
 {
 	UnrollSym *u;
@@ -209,7 +218,7 @@ static expr *NoteAssignment(expr *e, void *arg1, int arg2)
 		u->defs++;
 		u->isConst = 0;
 		if(u->defs == 1 && e->common.kind == BINARY_N && e->bin.op == ASSIGN_OP &&
-		   IsVar(e->bin.left, s) && e->bin.right->common.kind == CONST_N &&
+		   IsVar(e->bin.left, s) && IsLiteral(e->bin.right) &&
 		   ConstValue(e->bin.right, &v))
 		{
 			u->isConst = 1;

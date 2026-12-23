@@ -1973,6 +1973,177 @@ static void PropagateCopies(void)
 	}
 }
 
+/*
+ * A local matrix (or array) written only row by row, "m[0] = a; m[1] = b; ...", each row once by
+ * a value that keeps from there on (a uniform's element, a variable not written again: see
+ * IsPureLeaf), and read only as rows with a constant index after they are written: each read
+ * "m[k]" becomes the row's value. The copies go; "float4x3 P = { a, b, c, d }; mul(t, P)" with
+ * a..d uniforms reads the uniforms, as the reference compiler does, instead of a register each
+ * one is copied to. (PropagateCopies forwards whole variables only.)
+ */
+#define MAX_FWD_ROWS 16
+
+static int fwdBad;
+static expr *SwizzleOf(expr *x, int mask, int n);
+
+/* e with the reads of x's rows replaced (replace) or checked: fwdBad set where x is read whole,
+   by a dynamic index, before its row is written or after nothing wrote it. */
+static expr *ForwardRowsIn(expr *e, VarInfo *x, expr **rows, const int *rowStmt, int s, int replace)
+{
+	VarInfo *v;
+	expr *r;
+	int k;
+
+	if(!e || fwdBad)
+		return e;
+	if((v = PlainRef(e)) != NULL) {
+		if(Resolve(v) == x)
+			fwdBad = 1;
+		else if(Resolve(v)->subst && ReadsVar(Resolve(v)->subst, x))
+			fwdBad = 1;
+		return e;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		/* "m._m10_m11_m12_m13" (mul(m, v) reads its rows so): elements of one row, that row's value */
+		if(e->un.op == SWIZMAT_Z_OP && (v = PlainRef(e->un.arg)) != NULL && Resolve(v) == x) {
+			int mask = SUBOP_GET_MASK16(e->un.subop), n = SUBOP_GET_T2(e->un.subop), i, row, m = 0, len;
+
+			row = (mask >> 2) & 3;
+			if(n < 2 || row >= MAX_FWD_ROWS || !rows[row] || rowStmt[row] >= s) {
+				fwdBad = 1;
+				return e;
+			}
+			for(i = 0; i < n; i++) {
+				if(((mask >> (i * 4 + 2)) & 3) != row) {
+					fwdBad = 1;
+					return e;
+				}
+				m |= ((mask >> (i * 4)) & 3) << (i * 2);
+			}
+			if(!replace)
+				return e;
+			len = TypeLen(rows[row]->common.type);
+			for(i = 0; i < n && ((m >> (i * 2)) & 3) == i; i++)
+				;
+			return i == n && n == len ? rows[row] : SwizzleOf(rows[row], m, n);
+		}
+		r = ForwardRowsIn(e->un.arg, x, rows, rowStmt, s, replace);
+		if(replace)
+			e->un.arg = r;
+		return e;
+	case BINARY_N:
+		if(e->bin.op == ARRAY_INDEX_OP && (v = PlainRef(e->bin.left)) != NULL && Resolve(v) == x) {
+			if(!ConstIndex(e->bin.right, &k) || k < 0 || k >= MAX_FWD_ROWS || !rows[k] || rowStmt[k] >= s) {
+				fwdBad = 1;
+				return e;
+			}
+			return replace ? rows[k] : e;
+		}
+		r = ForwardRowsIn(e->bin.left, x, rows, rowStmt, s, replace);
+		if(replace)
+			e->bin.left = r;
+		r = ForwardRowsIn(e->bin.right, x, rows, rowStmt, s, replace);
+		if(replace)
+			e->bin.right = r;
+		return e;
+	case TRINARY_N:
+		r = ForwardRowsIn(e->tri.arg1, x, rows, rowStmt, s, replace);
+		if(replace)
+			e->tri.arg1 = r;
+		r = ForwardRowsIn(e->tri.arg2, x, rows, rowStmt, s, replace);
+		if(replace)
+			e->tri.arg2 = r;
+		r = ForwardRowsIn(e->tri.arg3, x, rows, rowStmt, s, replace);
+		if(replace)
+			e->tri.arg3 = r;
+		return e;
+	default:
+		return e;
+	}
+}
+
+static int ForwardMatrixRows(void)
+{
+	VarInfo *x, *y;
+	expr *e, *l, *rows[MAX_FWD_ROWS];
+	int s, t, k, n, rowStmt[MAX_FWD_ROWS], any = 0;
+
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || e->common.kind != BINARY_N || G.info[s].kind != SK_STMT ||
+		   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP && e->bin.op != ASSIGN_GEN_OP))
+			continue;
+		l = e->bin.left;
+		if(l->common.kind != BINARY_N || l->bin.op != ARRAY_INDEX_OP || !(x = PlainRef(l->bin.left)))
+			continue;
+		x = Resolve(x);
+		if(x->cls != VC_LOCAL || x->alias || x->subst || x->inLoop || !IsArray(x->type) ||
+		   x->type->arr.numels > MAX_FWD_ROWS || x->defs != x->type->arr.numels)
+			continue;
+		/* its row writes: x->defs of them from s on, each "x[k] = value that keeps" */
+		n = x->type->arr.numels;
+		for(k = 0; k < n; k++) {
+			rows[k] = NULL;
+			rowStmt[k] = G.nstmts;
+		}
+		for(t = s, k = 0; t < G.nstmts && k < x->defs; t++) {
+			expr *f = StmtExpr(t), *fl;
+			int idx;
+
+			if(!f || f->common.kind != BINARY_N || !IsAssignOp(f->bin.op) || Resolve(LValueBase(f->bin.left)) != x)
+				continue;
+			fl = f->bin.left;
+			if(G.info[t].kind != SK_STMT || G.info[t].depth > 0 || f->bin.op == ASSIGN_MASKED_KV_OP ||
+			   fl->common.kind != BINARY_N || fl->bin.op != ARRAY_INDEX_OP || PlainRef(fl->bin.left) == NULL ||
+			   !ConstIndex(fl->bin.right, &idx) || idx < 0 || idx >= n || rows[idx] ||
+			   !IsPureLeaf(f->bin.right, t) || !SameValueType(x->type->arr.eltype, f->bin.right->common.type))
+				break;
+			rows[idx] = f->bin.right;
+			rowStmt[idx] = t;
+			k++;
+		}
+		if(k < x->defs)
+			continue;
+		/* every other mention of x reads a written row */
+		fwdBad = 0;
+		for(t = 0; t < G.nstmts && !fwdBad; t++) {
+			if(G.removed[t])
+				continue;
+			if(G.stmts[t]->commonst.kind != EXPR_STMT) {
+				fwdBad = 1;		/* (not expected: the passes see expression statements) */
+				break;
+			}
+			if(!(e = StmtExpr(t)))
+				continue;
+			for(k = 0; k < n && rowStmt[k] != t; k++)
+				;
+			if(k < n) {
+				ForwardRowsIn(e->bin.right, x, rows, rowStmt, t, 0);
+				continue;
+			}
+			ForwardRowsIn(e, x, rows, rowStmt, t, 0);
+		}
+		for(y = G.vars; y && !fwdBad; y = y->next)
+			if(y->subst && ReadsVar(y->subst, x))
+				fwdBad = 1;
+		if(fwdBad)
+			continue;
+		for(t = 0; t < G.nstmts; t++) {
+			if(!(e = StmtExpr(t)))
+				continue;
+			for(k = 0; k < n && rowStmt[k] != t; k++)
+				;
+			if(k < n)
+				G.removed[t] = 1;
+			else
+				G.stmts[t]->exprst.exp = ForwardRowsIn(e, x, rows, rowStmt, t, 1);
+		}
+		any = 1;
+	}
+	return any;
+}
+
 static int ConstValues(expr *e, float *val);
 
 /* The value of a scalar condition made of literals, substituted variables, !, &&, || and
@@ -4577,6 +4748,13 @@ static int IsIntegralValue(expr *e, int depth)
 		switch(e->bin.op) {
 		case ADD_OP: case ADD_V_OP: case SUB_OP: case SUB_V_OP: case MUL_OP: case MUL_V_OP:
 			return IsIntegralValue(e->bin.left, depth + 1) && IsIntegralValue(e->bin.right, depth + 1);
+		case MOD_OP: case MOD_V_OP:
+			return 1;
+		case FUN_BUILTIN_OP: {
+			expr *a0, *a1;
+
+			return IsBuiltinCall(e, RSX_BI_FLOOR, &a0, &a1);	/* "int s = floor(x * 5)" */
+		}
 		default:
 			return 0;
 		}
@@ -5073,8 +5251,8 @@ static int CastNeedsCode(expr *e)
 
 	if(to == TYPE_BASE_BOOLEAN)
 		return from != TYPE_BASE_BOOLEAN;
-	if(to == TYPE_BASE_INT || to == TYPE_BASE_CINT)
-		return IsFloatLikeBase(from);
+	if(to == TYPE_BASE_INT || to == TYPE_BASE_CINT)		/* a whole number already: as it is */
+		return IsFloatLikeBase(from) && !IsIntegralValue(e->un.arg, 0);
 	return 0;
 }
 
@@ -7588,6 +7766,97 @@ static void GenCast(expr *e, Dest *d)
 	Release(&s);
 }
 
+/*
+ * "a % b", b a literal (see ModuloConstant), ints: |a| % |b| with the sign of a, a read once.
+ * |b| a power of two: |b| * frac(|a| / |b|), exact; otherwise |a| - |b| * floor(|a| * r), r the
+ * reciprocal rounded up one ulp (see IntDivisionByConstant), vertex programs always. The sign:
+ * fragment programs negate where a < 0 (the CC set from a), as the conversion to int does;
+ * vertex programs multiply by SSG a. The reference compiler's b * frac(a / b) is right only for a >= 0 and a power of two.
+ */
+static int ModuloConstant(expr *b, float *val);
+
+static void GenModulo(expr *e, Dest *d)
+{
+	Operand a, f, t, s;
+	Dest td;
+	float bv[4], k[4], m[4], nm[4];
+	int i, n, nb, pow2 = 1, t1, t2, e2;
+
+	nb = ModuloConstant(e->bin.right, bv);
+	a = Gen(e->bin.left);
+	n = a.len;
+	for(i = 0; i < n; i++) {
+		m[i] = fabsf(bv[nb == 1 ? 0 : i]);
+		nm[i] = -m[i];
+		k[i] = 1.0f / m[i];
+		if(frexpf(m[i], &e2) != 0.5f)
+			pow2 = 0;
+	}
+	if(!G.fp)
+		pow2 = 0;	/* SSG for the sign: the floor form is an instruction shorter, exact as well */
+	if(!pow2)
+		for(i = 0; i < n; i++)
+			k[i] = nextafterf(k[i], INFINITY);
+	t1 = NewTemp();
+	f = a;
+	f.abs = 1;
+	f.neg = 0;
+	td = DestTemp(t1, n);
+	Emit2("MUL", &td, f, OpConst(k, n), SL_DEST);		/* |a| / |b| */
+	t = OpTemp(t1, n);
+	t.owned = 0;
+	if(pow2) {
+		Emit1("FRC", &td, t, SL_DEST);
+	} else {
+		Emit1("FLR", &td, t, SL_DEST);
+		t.neg = 1;
+		Emit3("MAD", &td, t, OpConst(m, n), f);			/* |a| - |b| * floor */
+		t.neg = 0;
+		for(i = 0; i < n; i++) {
+			m[i] = 1.0f;
+			nm[i] = -1.0f;
+		}
+	}
+	if(!G.fp) {
+		t2 = NewTemp();
+		td = DestTemp(t2, n);
+		Emit1("SSG", &td, a, SL_DEST);
+		s = OpTemp(t2, n);
+		Emit2("MUL", d, t, s, SL_DEST);
+		Release(&s);
+	} else {
+		if(d->cond || d->ccTest) {		/* two writes: the second must not be conditional twice */
+			t2 = NewTemp();
+			td = DestTemp(t2, n);
+		} else {
+			t2 = -1;
+			td = *d;
+		}
+		SetCC(a);
+		if(pow2)
+			Emit2("MUL", &td, t, OpConst(m, n), SL_DEST);
+		else
+			Emit1("MOV", &td, t, SL_DEST);
+		G.ccCond = CC_LT;
+		td = CondDest(td, n);
+		if(pow2) {
+			Emit2("MUL", &td, t, OpConst(nm, n), SL_DEST);
+		} else {
+			t.neg = 1;
+			Emit1("MOV", &td, t, SL_DEST);
+			t.neg = 0;
+		}
+		if(t2 >= 0) {
+			s = OpTemp(t2, n);
+			Emit1("MOV", d, s, SL_DEST);
+			Release(&s);
+		}
+	}
+	t.owned = 1;
+	Release(&t);
+	Release(&a);
+}
+
 /* Evaluates an instruction-producing expression with its final result written to d. */
 static void GenOp(expr *e, Dest *d)
 {
@@ -7636,6 +7905,9 @@ static void GenOp(expr *e, Dest *d)
 			if(GenByOne(e, d) || GenScaled(e, d))
 				return;
 			GenDiv(e, d);
+			return;
+		case MOD_OP: case MOD_V_OP:		/* by a literal: the others are expanded (ExpandModulo) */
+			GenModulo(e, d);
 			return;
 		case LT_OP: case LT_V_OP: case LT_SV_OP: case LT_VS_OP:
 			GenCompare(e, d, "SLT");
@@ -9368,18 +9640,44 @@ static expr *TruncateIntDivisions(expr *e, void *arg1, int arg2)
 	return e ? PostApplyToNodes(TruncateIntDivision, e, NULL, 0) : e;
 }
 
+/* The divisor of "a % b" when it is a literal (a scalar or vector constant, negated or cast): its
+   values, n of them, or 0. GenModulo computes those; ExpandModulo the others. */
+static int ModuloConstant(expr *b, float *val)
+{
+	int i, n, neg = 0;
+
+	while(b->common.kind == UNARY_N && (b->un.op == NEG_OP || b->un.op == NEG_V_OP || b->un.op == CAST_CS_OP ||
+										b->un.op == CAST_CV_OP)) {
+		neg ^= b->un.op == NEG_OP || b->un.op == NEG_V_OP;
+		b = b->un.arg;
+	}
+	if(b->common.kind != CONST_N || (b->co.op != ICONST_OP && b->co.op != ICONST_V_OP && b->co.op != FCONST_OP &&
+	   b->co.op != FCONST_V_OP))
+		return 0;
+	n = b->co.op == ICONST_OP || b->co.op == FCONST_OP ? 1 : TypeLen(b->common.type);
+	for(i = 0; i < n; i++) {
+		val[i] = b->co.op == ICONST_OP || b->co.op == ICONST_V_OP ? (float) b->co.val[i].i : b->co.val[i].f;
+		if(neg)
+			val[i] = -val[i];
+		if(val[i] == 0.0f || val[i] != val[i])
+			return 0;
+	}
+	return n;
+}
+
 /*
  * "a % b" (ints only, as in the reference compiler): a - b * (a / b), the int division truncating,
  * so the remainder has the sign of a, as in C. The reference compiler computes b * frac(a / b),
  * truncated: for a negative it is the floored remainder, and frac's rounding loses whole units
- * (its 14 % 5 is 3).
+ * (its 14 % 5 is 3). A constant divisor is left to GenModulo, which reads a once.
  */
 static expr *ExpandModulo(expr *e, void *arg1, int arg2)
 {
 	int k, n, base;
 	expr *q, *p;
+	float val[4];
 
-	if(e->common.kind != BINARY_N || e->bin.op < MOD_OP || e->bin.op > MOD_VS_OP)
+	if(e->common.kind != BINARY_N || e->bin.op < MOD_OP || e->bin.op > MOD_VS_OP || ModuloConstant(e->bin.right, val))
 		return e;
 	k = e->bin.op - MOD_OP;			/* 0 s % s, 1 v % v, 2 s % v, 3 v % s */
 	n = TypeLen(e->common.type);
@@ -17446,6 +17744,10 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		CountRefs();
 		PropagateCopies();
 		FoldConstConds();
+	}
+	if(ForwardMatrixRows()) {
+		CountRefs();
+		PropagateCopies();
 	}
 	if(fp)
 		MergeKills();
