@@ -17538,6 +17538,7 @@ static int NarrowDeadFp(void)
 /* Schedules the code as it is and keeps it in *best if cheaper; with a half colour moved to H0
    (ColorToH0Fp), as the reference compiler has it, also left in R0, kept where the pass model
    finds that cheaper. */
+static int FpVariantRegCap;	/* > 0: a candidate taking more registers is not kept (InputReadCopiesFp) */
 static void ScheduleCandidateFp(FpState *best, int *bestCost)
 {
 	FpState pre;
@@ -17547,6 +17548,8 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 	SchedulePassesFp();
 	h0 = FpColorH0Done;
 	cost = FpCodeCost();
+	if(FpVariantRegCap > 0 && FpUnusedTemp() > FpVariantRegCap)
+		cost = 1 << 30;
 	if(*bestCost < 0 || cost < *bestCost) {
 		if(*bestCost >= 0)
 			FpFreeState(best);
@@ -17559,6 +17562,8 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 		SchedulePassesFp();
 		FpNoColorH0 = 0;
 		cost = FpCodeCost();
+		if(FpVariantRegCap > 0 && FpUnusedTemp() > FpVariantRegCap)
+			cost = 1 << 30;
 		if(cost < *bestCost) {
 			FpFreeState(best);
 			FpSaveState(best);
@@ -17574,6 +17579,8 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 		SchedulePassesFp();
 		FpExtraRegs = 0;
 		cost = FpCodeCost();
+		if(FpVariantRegCap > 0 && FpUnusedTemp() > FpVariantRegCap)
+			cost = 1 << 30;
 		if(cost < *bestCost) {
 			FpFreeState(best);
 			FpSaveState(best);
@@ -17825,6 +17832,130 @@ static int InputElementsFromCopyFp(void)
 	return any;
 }
 
+/*
+ * Fragment programs: an element of an input with perspective correction an instruction reads
+ * itself ("MUL R1.y, R1.y, f[TEX5].z", the shininess in lit()'s chain) gets a copy of its own,
+ * "MOV R3.w, f[TEX5].z", in the element of a register (of those the program has) free from the
+ * earliest point before the reader, and the reader reads the copy. An instruction reading f[]
+ * takes SCT's interpolation in its pass: the copy may go to an earlier pass that has room, the
+ * reader then sharing its pass (the reference compiler copies such inputs early). Not in
+ * programs that branch. On the registers allocated: AllocateAndScheduleFp schedules the code both
+ * ways. Returns whether any read changed.
+ */
+static int InputReadCopiesFp(void)
+{
+	int n = G.nfucode, i, k, p, t, r, e, any = 0, nregs = FpUnusedTemp();
+	unsigned long long *lv, *lo;
+
+	for(i = 0; i < n; i++)
+		if(G.fucode[i].flow || G.fline[i] < 0)
+			return 0;
+	if(nregs < 0)
+		nregs = G.maxTemp;
+	lv = (unsigned long long *) malloc(((size_t) n + 2) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	lo = (unsigned long long *) malloc(((size_t) n + 2) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	FpLiveness(lv, lo);
+	for(i = 0; i < G.nfucode; i++) {
+		RsxFpInsn *in = &G.fucode[i];
+		int ce = -1, bestR = -1, bestE = -1, bestFrom = 1 << 30;
+
+		if(in->op == RSX_FP_MOV || in->op == RSX_FP_KIL || IsFpLookup(in->op) || in->noPersp)
+			continue;
+		for(k = 0; k < in->nsrc; k++)
+			if(in->src[k].type == RSX_FP_SRC_INPUT)
+				break;
+		if(k == in->nsrc)
+			continue;
+		{
+			int pos = RsxFpReadPositions(in->op, k, in->mask);
+
+			for(p = 0; p < 4; p++)
+				if((pos >> p) & 1) {
+					if(ce >= 0 && in->src[k].swz[p] != ce)
+						break;
+					ce = in->src[k].swz[p];
+				}
+			if(p < 4 || ce < 0)
+				continue;		/* (one element only) */
+		}
+		/* the element free from the earliest point up to i */
+		for(r = 0; r < nregs && r < FP_LIVE_REGS; r++) {
+			if((G.reserved >> r) & 1)
+				continue;
+			for(e = 0; e < 4; e++) {
+				int from = 0;
+
+				if(FP_LIVE_BIT(lv + i * FP_LIVE_WORDS, r * 4 + e))
+					continue;
+				for(t = i - 1; t >= 0; t--)
+					if(FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + e) || FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + e) ||
+					   ((FpWriteMask(t, r) | FpReadMask(t, r)) >> e & 1)) {
+						from = t + 1;
+						break;
+					}
+				if(from < bestFrom) {
+					bestFrom = from;
+					bestR = r;
+					bestE = e;
+				}
+			}
+		}
+		if(bestR < 0)
+			continue;
+		{
+			/* the copy goes in at bestFrom, with a listing line before that instruction's */
+			RsxFpInsn cp, *nw;
+			int line = G.fline[bestFrom], c;
+			char buf[96], *text;
+			static const char xyzw[] = "xyzw";
+
+			RsxFpInitInsn(&cp);
+			cp.op = RSX_FP_MOV;
+			cp.dst = bestR;
+			cp.mask = 1 << bestE;
+			cp.nsrc = 1;
+			cp.src[0].type = RSX_FP_SRC_INPUT;
+			for(c = 0; c < 4; c++)
+				cp.src[0].swz[c] = (unsigned char) ce;
+			cp.input = in->input;
+			cp.noPersp = 0;
+			nw = NewFpInsn();		/* (may move the code: in is stale after this) */
+			(void) nw;
+			memmove(&G.fucode[bestFrom + 1], &G.fucode[bestFrom], (size_t) (G.nfucode - 1 - bestFrom) * sizeof(RsxFpInsn));
+			memmove(&G.fline[bestFrom + 1], &G.fline[bestFrom], (size_t) (G.nfucode - 1 - bestFrom) * sizeof(int));
+			G.fucode[bestFrom] = cp;
+			snprintf(buf, sizeof(buf), "MOV     R%d.%c, f[%s].%c;", bestR, xyzw[bestE], FpInputName(cp.input), xyzw[ce]);
+			Line(buf);
+			text = G.lines[G.nlines - 1];
+			memmove(G.lines + line + 1, G.lines + line, (G.nlines - 1 - line) * sizeof(char *));
+			G.lines[line] = text;
+			for(t = 0; t < G.nfucode; t++)
+				if(t != bestFrom && G.fline[t] >= line)
+					G.fline[t]++;
+			G.fline[bestFrom] = line;
+			CountInsn();
+			i++;
+			in = &G.fucode[i];
+			in->src[k].type = RSX_FP_SRC_TEMP;
+			in->src[k].index = bestR;
+			in->src[k].half = 0;
+			for(c = 0; c < 4; c++)
+				in->src[k].swz[c] = (unsigned char) bestE;
+			FpSetLineSrc(i, k);
+			any = 1;
+			n = G.nfucode;
+			free(lv);
+			free(lo);
+			lv = (unsigned long long *) malloc(((size_t) n + 2) * FP_LIVE_WORDS * sizeof(unsigned long long));
+			lo = (unsigned long long *) malloc(((size_t) n + 2) * FP_LIVE_WORDS * sizeof(unsigned long long));
+			FpLiveness(lv, lo);
+		}
+	}
+	free(lv);
+	free(lo);
+	return any;
+}
+
 /* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
 static int AllocateAndScheduleFp(void)
 {
@@ -17908,15 +18039,26 @@ static int AllocateAndScheduleFp(void)
 		FpState asIs;
 		int variant;
 
-		/* as it is, then with input elements read from a copy of the input (InputElementsFromCopyFp) */
+		/* as it is, then with input elements read from a copy of the input (InputElementsFromCopyFp),
+		   then with an input element read by an instruction copied for it (InputReadCopiesFp), then
+		   with both */
 		FpSaveState(&asIs);
-		for(variant = 0; variant < 2 && !G.failed; variant++) {
+		for(variant = 0; variant < 4 && !G.failed; variant++) {
 		if(variant) {
+			if((variant & 2) && round)
+				break;		/* (the copies only in the first round: compile time) */
 			FpLoadState(&asIs);
-			if(!InputElementsFromCopyFp())
-				break;
-			ForwardMovesFp(0);
+			if(variant & 1) {
+				if(!InputElementsFromCopyFp())
+					continue;
+				ForwardMovesFp(0);
+			}
+			if((variant & 2) && !InputReadCopiesFp())
+				continue;
 		}
+		/* (the copies' candidates not into more registers than the fewest an order took, or six:
+		   the model misses what more registers cost there, nucleus_lit_spot_nm) */
+		FpVariantRegCap = variant & 2 ? (minRegs > 6 ? minRegs : 6) : 0;
 		PackScalarsFp();
 		PackVectorsFp();
 		PackHalvesFp();
@@ -17950,6 +18092,7 @@ static int AllocateAndScheduleFp(void)
 			FpFreeState(&pre);
 		}
 		}
+		FpVariantRegCap = 0;
 		FpFreeState(&asIs);
 		}
 	}
