@@ -5842,6 +5842,13 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 		GenInto(r, d);
 		return;
 	}
+	if(isSub && (IsZeroConst(l) || IsZeroValue(l)) && TypeLen(r->common.type) == n) {
+		a = Gen(r);		/* 0 - x: -x ("r = 0; r.x -= a") */
+		a.neg = !a.neg;
+		Emit1("MOV", d, a, SL_DEST);
+		Release(&a);
+		return;
+	}
 	if((x = Squared(r)) != NULL || (!isSub && (x = Squared(l)) != NULL)) {
 		c = Gen(x == Squared(r) ? l : r);		/* z +- pow(x, 2): MAD +-x, x, z */
 		a = Gen(x);
@@ -6111,7 +6118,10 @@ static int GenDivSq(expr *e, Dest *d)
 		if(!(p0 && p1 && Resolve(p0) == Resolve(p1)) && u0 != u1)
 			continue;				/* the square root must be of a sum of squares */
 		a = Gen(v);
+		/* (not a colour: DIVSQ reading g[COL0] takes SCT in two passes, the colour's in the first;
+		   one copy, read by the dot product and the divide, as the reference compiler has it) */
 		if(a.kind == RK_INPUT && !a.rel && TypeLen(u0->common.type) >= 2 && TypeLen(u0->common.type) <= 4 &&
+		   !(a.index >= REG_FPIN_COL0 && a.index <= REG_FPIN_FOGC) &&
 		   InputRoot(u0) && !DotOfInputUsed(InputRoot(u0))) {
 			Operand c0 = Gen(u0), c1 = Gen(u1);
 			Dest td;
@@ -10015,12 +10025,105 @@ static void RsxSamplerUnits(Symbol *program)
 	}
 }
 
+/* The statements writing part of each variable: an element, a row ("x[1] = ...", "x[0].yz = ...")
+   (SplitWholeCopy) */
+typedef struct WriteCount { Symbol *sym; int n; } WriteCount;
+static WriteCount *writeCounts;
+static int nwriteCounts, maxwriteCounts;
+
+static int WritesOf(Symbol *sym)
+{
+	int i;
+
+	for(i = 0; i < nwriteCounts; i++) {
+		if(writeCounts[i].sym == sym)
+			return writeCounts[i].n;
+	}
+	return 0;
+}
+
+static expr *CountWritesTop(expr *e, void *arg1, int arg2)
+{
+	expr *l;
+	int i, op;
+
+	if(e->common.kind == BINARY_N && (IsAssignOp(op = e->bin.op) || op == ASSIGNMINUS_OP ||
+		op == ASSIGNMOD_OP || op == ASSIGNPLUS_OP || op == ASSIGNSLASH_OP || op == ASSIGNSTAR_OP))
+		l = e->bin.left;
+	else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op))
+		l = e->tri.arg1;
+	else
+		return e;
+	if(l->common.kind == SYMB_N)
+		return e;		/* written whole */
+	for(;;) {		/* the variable written: "x[k].yz", "s.m[1]" */
+		if(l->common.kind == UNARY_N && (l->un.op == SWIZZLE_Z_OP || l->un.op == SWIZMAT_Z_OP))
+			l = l->un.arg;
+		else if(l->common.kind == BINARY_N && (l->bin.op == ARRAY_INDEX_OP || l->bin.op == MEMBER_SELECTOR_OP))
+			l = l->bin.left;
+		else
+			break;
+	}
+	if(l->common.kind != SYMB_N || l->sym.op != VARIABLE_OP)
+		return e;
+	for(i = 0; i < nwriteCounts && writeCounts[i].sym != l->sym.symbol; i++)
+		;
+	if(i == nwriteCounts) {
+		if(nwriteCounts == maxwriteCounts) {
+			maxwriteCounts = maxwriteCounts ? maxwriteCounts * 2 : 32;
+			writeCounts = (WriteCount *) realloc(writeCounts, maxwriteCounts * sizeof(WriteCount));
+		}
+		writeCounts[nwriteCounts].sym = l->sym.symbol;
+		writeCounts[nwriteCounts++].n = 0;
+	}
+	writeCounts[i].n++;
+	return e;
+}
+
+/* "L = M" with L a local matrix or array of vectors and M a variable of its type: one assignment
+   a row ("L[k] = M[k]"), so that L, used as a whole no more, becomes a variable a row and each row
+   is a copy of its own (forwarded where it keeps its value: "float4x4 L = M; L[1] += a;" reads
+   M's other rows as the reference compiler does). Where part of L is written, or of M (a local
+   split in its turn: mul's copy of L); a copy that is only ever written whole is left whole:
+   PropagateCopies forwards it. */
+static stmt *SplitWholeCopy(stmt *st, void *arg1, int arg2)
+{
+	StmtList list;
+	expr *e, *l, *r;
+	Type *t;
+	int k, len;
+
+	if(!st || st->commonst.kind != EXPR_STMT || !(e = st->exprst.exp) || e->common.kind != BINARY_N ||
+	   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_GEN_OP))
+		return st;
+	l = e->bin.left;
+	r = e->bin.right;
+	t = l->common.type;
+	if(l->common.kind != SYMB_N || l->sym.op != VARIABLE_OP || r->common.kind != SYMB_N ||
+	   r->sym.op != VARIABLE_OP || !t || !IsArray(t) || IsVector(t, &len) || t->arr.numels > 16 ||
+	   !(IsVector(t->arr.eltype, &len) || IsScalar(t->arr.eltype)) ||
+	   GetDomain(l->sym.symbol->type) == TYPE_DOMAIN_UNIFORM || !IsSameUnqualifiedType(t, r->common.type) ||
+	   (!WritesOf(l->sym.symbol) && !WritesOf(r->sym.symbol)))
+		return st;
+	list.first = list.last = NULL;
+	for(k = 0; k < t->arr.numels; k++)
+		AppendStatements(&list, NewSimpleAssignmentStmt(&st->commonst.loc, ElementRef(l, k), ElementRef(r, k), 0));
+	return list.first;
+}
+
 static void LowerDynamicLocalIndexing(Scope *scope, Symbol *program)
 {
 	LocalArray *a, *n;
 
 	dynScope = scope;
 	dynTemps = 0;
+	nwriteCounts = 0;
+	ApplyToTopExpressions(CountWritesTop, program->details.fun.statements, NULL, 0);
+	program->details.fun.statements =
+		PreApplyToStatements(SplitWholeCopy, program->details.fun.statements, NULL, 0);
+	free(writeCounts);
+	writeCounts = NULL;
+	nwriteCounts = maxwriteCounts = 0;
 	program->details.fun.statements =
 		PreApplyToStatements(LowerDynStmt, program->details.fun.statements, NULL, 0);
 	localArrays = NULL;
@@ -17850,7 +17953,7 @@ static int InputElementsFromCopyFp(void)
 	for(i = 0; i < n; i++) {
 		RsxFpInsn *p = &G.fucode[i];
 		const RsxFpSrc *ps = &p->src[0];
-		int need = 0, r = -1;
+		int need = 0, r = -1, rm = 0, cp;
 
 		if(p->flow || p->op != RSX_FP_MOV || p->nsrc != 1 || p->sat || p->scale || p->bx2 || p->ccUpdate ||
 		   p->cond != RSX_FP_COND_TR || p->dst == RSX_FP_NO_DST || G.fline[i] < 0 ||
@@ -17864,11 +17967,11 @@ static int InputElementsFromCopyFp(void)
 			const RsxFpInsn *f = &G.fucode[c];
 
 			if(c == i || f->flow || f->op != RSX_FP_MOV || f->nsrc != 1 || f->sat || f->scale || f->bx2 ||
-			   f->ccUpdate || f->cond != RSX_FP_COND_TR || f->dst == RSX_FP_NO_DST || f->dstHalf || f->halfOut ||
+			   f->ccUpdate || f->cond != RSX_FP_COND_TR || f->dst == RSX_FP_NO_DST || f->halfOut ||
 			   G.fline[c] < 0 || f->src[0].type != RSX_FP_SRC_INPUT || f->src[0].neg || f->src[0].abs ||
 			   f->input != p->input || f->noPersp != p->noPersp || (f->mask & need) != need ||
 			   (f->prec && f->prec > p->prec) || ((G.reserved >> f->dst) & 1) ||
-			   FpRegOf(f->dst, 0) >= FP_LIVE_REGS)
+			   FpRegOf(f->dst, f->dstHalf) >= FP_LIVE_REGS)
 				continue;
 			for(k = 0; k < 4 && (!((f->mask >> k) & 1) || f->src[0].swz[k] == k); k++)
 				;
@@ -17876,7 +17979,13 @@ static int InputElementsFromCopyFp(void)
 				continue;
 			a = c < i ? c : i;
 			b = c < i ? i : c;
-			r = FpRegOf(f->dst, 0);
+			r = FpRegOf(f->dst, f->dstHalf);
+			/* the copy's elements as elements of its R register (an H copy, "MOVH H2, f[TEX1]",
+			   holds half of R1) */
+			rm = 0;
+			for(k = 0; k < 4; k++)
+				if((f->mask >> k) & 1)
+					rm |= 1 << (f->dstHalf ? (f->dst & 1) * 2 + (k >> 1) : k);
 			for(t = a + 1; t <= b; t++)
 				if(G.fucode[t].flow || FpJoins(t) || G.fline[t] < 0)
 					break;
@@ -17886,9 +17995,9 @@ static int InputElementsFromCopyFp(void)
 			}
 			/* nothing in between writes the elements (nor, where the copy moves up, reads them) */
 			for(t = a + 1; t < b; t++)
-				if((FpWriteMask(t, r) & f->mask) || (c > i && (FpReadMask(t, r) & f->mask)))
+				if((FpWriteMask(t, r) & rm) || (c > i && (FpReadMask(t, r) & rm)))
 					break;
-			if(t < b || (c > i && ((FpReadMask(i, r) | FpWriteMask(i, r)) & f->mask))) {
+			if(t < b || (c > i && ((FpReadMask(i, r) | FpWriteMask(i, r)) & rm))) {
 				r = -1;
 				continue;
 			}
@@ -17896,6 +18005,7 @@ static int InputElementsFromCopyFp(void)
 		}
 		if(r < 0 || c >= n)
 			continue;
+		cp = c > i ? i : c;		/* where the copy is after the move */
 		if(c > i) {
 			/* the copy moves up to i, the code and its listing lines between one down */
 			RsxFpInsn mv = G.fucode[c];
@@ -17930,8 +18040,8 @@ static int InputElementsFromCopyFp(void)
 			p = &G.fucode[i];
 		}
 		p->src[0].type = RSX_FP_SRC_TEMP;
-		p->src[0].index = G.fucode[c > i ? i - 1 : c].dst;
-		p->src[0].half = 0;
+		p->src[0].index = G.fucode[cp].dst;
+		p->src[0].half = G.fucode[cp].dstHalf;
 		FpSetLineAnySrc(i, 0);
 		any = 1;
 	}
