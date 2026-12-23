@@ -25,10 +25,9 @@ export LD		?=	$(PREFIX)gcc
 export STRIP	:=	$(PREFIX)strip
 export OBJCOPY	:=	$(PREFIX)objcopy
 
-#use dependencies when user has defined a place to put them into
-ifneq (,$(DEPSDIR))
-	DEPSOPT		=	-MMD -MP -MF $(DEPSDIR)/$*.d
-endif
+#use dependencies when user has defined a place to put them into (looked up when a file is
+#compiled, so DEPSDIR may be set after this file is included)
+DEPSOPT			=	$(if $(DEPSDIR),-MMD -MP -MF $(DEPSDIR)/$*.d)
 
 UNAME			:=	$(shell uname -s)
 
