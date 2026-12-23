@@ -617,7 +617,7 @@ float3 refract(float3 i, float3 n, float eta)
     float cosi = dot(-i, n);
     float cost2 = 1.0 - eta * eta * (1.0 - cosi * cosi);
     float3 t = eta * i + (eta * cosi - sqrt(abs(cost2))) * n;
-    return cost2 > 0 ? t : float3(0, 0, 0);
+    return t * (float)(cost2 > 0);
 }
 // standard functions the instruction sets lack, from the usual approximations
 float step(float a, float x) { return (float)(x >= a); }
