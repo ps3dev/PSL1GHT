@@ -17706,7 +17706,9 @@ static int FpCodeCost(void)
  * outside loops and in output registers too ("MAD R0.xyz" for an R0 whose w is written again
  * before anything reads it). A narrower instruction may leave the other half of its pass free; it
  * may also tie the scheduler down, so AllocateAndScheduleFp keeps it only where the pass model
- * gives fewer passes. Not lookups (DropDeadResultsFp), packs, conditional writes or half results.
+ * gives fewer passes. Not lookups (DropDeadResultsFp), packs or half results; a conditional write
+ * too ("MUL R0(NE.x), R0, R1" for "if(k) c *= t; c.w = 1": an element dead after it is dead
+ * whether it writes or not).
  * Returns whether any changed.
  */
 static int FpNarrowInputCopies;	/* NarrowDeadFp: only copies of inputs ("MOV R3, f[TEX0]") */
@@ -17723,7 +17725,7 @@ static int NarrowDeadFp(void)
 		const unsigned long long *out = lo + (size_t) i * FP_LIVE_WORDS;
 
 		if(in->flow || in->op == RSX_FP_KIL || IsFpLookup(in->op) || G.fline[i] < 0 || in->dst == RSX_FP_NO_DST ||
-		   in->dstHalf || in->ccUpdate || in->cond != RSX_FP_COND_TR || in->halfOut ||
+		   in->dstHalf || in->ccUpdate || in->halfOut ||
 		   in->op == RSX_FP_PK4 || in->op == RSX_FP_UP4 || in->op == RSX_FP_PK2 || in->op == RSX_FP_UP2 ||
 		   in->op == RSX_FP_PKB || in->op == RSX_FP_UPB || in->op == RSX_FP_PK16 || in->op == RSX_FP_UP16 || (r = FpRegOf(in->dst, 0)) >= FP_LIVE_REGS)
 			continue;

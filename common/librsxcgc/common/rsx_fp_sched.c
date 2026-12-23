@@ -167,12 +167,15 @@ typedef struct Info {
 #define SCT_REG_LOOKUP 4
 
 /*
- * In a pass with a lookup, an interpolation or a DIV or DIVSQ ("DIVR R0.x" has "MOVH R0.w,
- * c[2].w" wait for "MULH R0.xyz, R0.x, c[1].w"), the instructions on SCB read one constant: theirs
- * must agree in the elements both read. "MADR_sat R2.z, -R1.z, {0, 0}.x, {0, 0}.y" and "ADDR R2.x,
- * R2.x, -{0, 1, 2, 0}.y" after a lookup do not (y), and the ADD waits a pass; "SLTR H3.xy, R1,
- * {0.5, 0}.x" and "MULR R2.zw, R1, {0, 2}.y" do. A uniform's elements, which the runtime sets, agree
- * only with the same uniform's. Without either, SCB's instructions read two.
+ * The instructions on SCB read one constant: theirs must agree in the elements both read ("DIVR
+ * R0.x" has "MOVH R0.w, c[2].w" wait for "MULH R0.xyz, R0.x, c[1].w"; "MULH H0.xyz, H0, c[0]"
+ * with "MOVH H0.w, {1}.x" in a pass without a lookup puts the MOV a pass later). "MADR_sat R2.z,
+ * -R1.z, {0, 0}.x, {0, 0}.y" and "ADDR R2.x, R2.x, -{0, 1, 2, 0}.y" after a lookup do not (y), and
+ * the ADD waits a pass; "SLTR H3.xy, R1, {0.5, 0}.x" and "MULR R2.zw, R1, {0, 2}.y" do. A uniform's
+ * elements, which the runtime sets, agree only with the same uniform's (the pass oracle compares
+ * the values in the binary, a uniform's default too: one left 0 agrees with a literal 0 there,
+ * not on the hardware). No schedule of the reference compiler's has two SCB constants that
+ * disagree, nor a uniform beside another constant there.
  *
  * SCT's instructions computing there read one constant in any pass: "MADR R3.xyz, R2.z, c[2].xyz,
  * R3" on SCT0 has "MOVR R3.w, c[10].x" go to SCB1 rather than SCT1.
@@ -741,7 +744,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 			}
 			if(ok && alt->out == SCT && f->konst.mask && u->nSctConst)
 				ok = !ConstClash(&u->sctConst, &f->konst);
-			if(ok && alt->out == SCB && f->konst.mask && (u->used[TEX] || u->sctDivs))
+			if(ok && alt->out == SCB && f->konst.mask)
 				for(i = 0; i < u->nScbConst && ok; i++)
 					ok = !ConstClash(&u->scbConst[i], &f->konst);
 			/* (from p0 on every part is there in time, but where it is forwarded: then every part
