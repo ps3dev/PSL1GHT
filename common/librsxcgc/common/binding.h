@@ -124,6 +124,8 @@ typedef struct BindingConstDefault_Rec {
     int rname;          // HW Register name
     int regno;          // Profile specific HW register number
     float val[4];       // Values
+    float *all;         // BK_DEFAULT: every register's value, 4 floats each (NULL: val only)
+    int nall;           // registers in all
 } BindingConstDefault;
 
 typedef struct BindingSemantic_Rec {

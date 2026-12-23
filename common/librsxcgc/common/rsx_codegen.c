@@ -10310,12 +10310,21 @@ static void NoteParamReg(RsxCgBinary *bin, int reg)
 		G.paramReg[bin->nparams - 1] = reg;
 }
 
-static void AddUniform(RsxCgBinary *bin, const char *name, const Type *t, const Binding *b, int reg,
-					   int paramno, const char *semantic, int defaultName)
+/* Sets the default value of record p from dv (4 floats), if there is one. */
+static void SetDefault(RsxCgParam *p, const float *dv)
+{
+	if(dv) {
+		p->hasDefault = 1;
+		memcpy(p->defaultValue, dv, sizeof(p->defaultValue));
+	}
+}
+
+/* dv: the default value, 4 floats a register (NULL: none), ndv registers of it. */
+static void AddUniformDef(RsxCgBinary *bin, const char *name, const Type *t, const Binding *b, int reg,
+						  int paramno, const char *semantic, const float *dv, int ndv)
 {
 	char sub[512];
 	RsxCgParam *p;
-	const Binding *def;
 	int len, len2, i, n, ref;
 
 	if(b && b->none.kind == BK_TEXUNIT && b->texunit.unitno < 0) {
@@ -10338,7 +10347,8 @@ static void AddUniform(RsxCgBinary *bin, const char *name, const Type *t, const 
 		n = RegsForType(t->arr.eltype);
 		for(i = 0; i < t->arr.numels; i++) {
 			snprintf(sub, sizeof(sub), "%s[%d]", name, i);
-			AddUniform(bin, sub, t->arr.eltype, b, reg + i * n, paramno, NULL, 0);
+			AddUniformDef(bin, sub, t->arr.eltype, b, reg + i * n, paramno, NULL,
+						  dv && (i + 1) * n <= ndv ? dv + i * n * 4 : NULL, n);
 		}
 		return;
 	}
@@ -10352,24 +10362,39 @@ static void AddUniform(RsxCgBinary *bin, const char *name, const Type *t, const 
 		p = RsxCgAddParam(bin, name, semantic, CgUniformTypeOf(t), ref ? RSX_CG_C : RSX_CG_UNDEFINED,
 						  RSX_CG_UNIFORM, ref ? reg : -1, RSX_CG_IN, paramno, ref);
 	}
-	if(defaultName && (def = DefaultBinding(defaultName)) != NULL && !IsMatrix(t, &len, &len2)) {
-		p->hasDefault = 1;
-		for(i = 0; i < 4; i++)
-			p->defaultValue[i] = i < def->constdef.size ? def->constdef.val[i] : 0.0f;
-	}
+	if(!IsMatrix(t, &len, &len2))
+		SetDefault(p, dv);
 	if(IsMatrix(t, &len, &len2)) {
 		for(i = 0; i < len2; i++) {
 			snprintf(sub, sizeof(sub), "%s[%d]", name, i);
 			ref = ConstReferenced(reg + i, 1);
 			if(G.fp) {
-				RsxCgAddParam(bin, sub, NULL, CgFloatVector(len), RSX_CG_UNDEFINED, RSX_CG_UNIFORM, -1,
-							  RSX_CG_IN, paramno, ref);
+				p = RsxCgAddParam(bin, sub, NULL, CgFloatVector(len), RSX_CG_UNDEFINED, RSX_CG_UNIFORM, -1,
+								  RSX_CG_IN, paramno, ref);
 				NoteParamReg(bin, reg + i);
 			} else {
-				RsxCgAddParam(bin, sub, NULL, CgFloatVector(len), ref ? RSX_CG_C : RSX_CG_UNDEFINED,
-							  RSX_CG_UNIFORM, ref ? reg + i : -1, RSX_CG_IN, paramno, ref);
+				p = RsxCgAddParam(bin, sub, NULL, CgFloatVector(len), ref ? RSX_CG_C : RSX_CG_UNDEFINED,
+								  RSX_CG_UNIFORM, ref ? reg + i : -1, RSX_CG_IN, paramno, ref);
 			}
+			SetDefault(p, dv && i < ndv ? dv + i * 4 : NULL);
 		}
+	}
+}
+
+static void AddUniform(RsxCgBinary *bin, const char *name, const Type *t, const Binding *b, int reg,
+					   int paramno, const char *semantic, int defaultName)
+{
+	const Binding *def = defaultName ? DefaultBinding(defaultName) : NULL;
+	float one[4];
+	int i;
+
+	if(def && !def->constdef.all) {		/* (one register's worth) */
+		for(i = 0; i < 4; i++)
+			one[i] = i < def->constdef.size ? def->constdef.val[i] : 0.0f;
+		AddUniformDef(bin, name, t, b, reg, paramno, semantic, one, 1);
+	} else {
+		AddUniformDef(bin, name, t, b, reg, paramno, semantic, def ? def->constdef.all : NULL,
+					  def ? def->constdef.nall : 0);
 	}
 }
 

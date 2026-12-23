@@ -102,6 +102,8 @@ Binding *NewConstDefaultBinding(int gname, int sname, int count, int rname, int 
     lBind->constdef.size = count;
     lBind->constdef.rname = rname;
     lBind->constdef.regno = regno;
+    lBind->constdef.all = NULL;
+    lBind->constdef.nall = 0;
     for (ii = 0; ii < count; ii++)
         lBind->constdef.val[ii] = fval[ii];
     return lBind;

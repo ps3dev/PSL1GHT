@@ -1472,8 +1472,10 @@ stmt *Init_Declarator(SourceLoc *loc, Scope *fScope, decl *fDecl, expr *fExpr)
                         break;
                     case TYPE_CATEGORY_SCALAR:
                         assert(fExpr->common.kind == BINARY_N && fExpr->bin.op == EXPR_LIST_OP);
-                        if ((GetQualifiers(lType) & TYPE_QUALIFIER_CONST) && !IsParam && !IsUniform) {
-                            // Remember the value, for array sizes and SubstituteConstScalars
+                        if ((GetQualifiers(lType) & TYPE_QUALIFIER_CONST) && !IsParam && !IsUniform &&
+                            (!IsGlobal || IsStatic)) {
+                            // Remember the value, for array sizes and SubstituteConstScalars (a
+                            // global const that is not static is a parameter, its value the default)
                             lSymb->details.var.constinit = ConstantValue(fExpr->bin.left);
                             if (lSymb->details.var.constinit)
                                 lSymb->properties &= ~SYMB_NEEDS_BINDING;   // not a parameter
@@ -1505,13 +1507,13 @@ stmt *Init_Declarator(SourceLoc *loc, Scope *fScope, decl *fDecl, expr *fExpr)
                             // An array of scalars or vectors: { e0, e1, ... }
                             rExpr = fExpr->bin.left->un.arg;
                             if ((GetQualifiers(lType) & TYPE_QUALIFIER_CONST) && !IsParam && !IsUniform &&
-                                (lExpr = lConstantTable(rExpr)) != NULL) {
+                                (!IsGlobal || IsStatic) && (lExpr = lConstantTable(rExpr)) != NULL) {
                                 // A table: constant indices fold to its elements, the code
                                 // generator places it in constant registers
                                 lSymb->details.var.consttable = lExpr;
                                 lSymb->properties &= ~SYMB_NEEDS_BINDING;   // not a parameter
                             } else if (DontAssign) {
-                                SemanticError(loc, ERROR___ARRAY2_INIT_NOT_DONE);
+                                lSymb->details.var.init = fExpr;    // a parameter's default value
                             } else {
                                 lStmt = lElementAssignments(loc, lSymb, rExpr);
                             }

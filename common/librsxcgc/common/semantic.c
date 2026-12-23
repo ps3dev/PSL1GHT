@@ -52,87 +52,125 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "slglobals.h"
 
 /*
- * GetVectorConst()
- *
+ * lFlattenConst() - The scalars of an initializer in order ({ {1, 2}, 3 } and float3(1, 2, 3)
+ * alike), at most max of them. Returns how many, -1 if a part is not constant. Each element is
+ * folded on its own: FoldConstants of a list of lists keeps only the first list's first elements.
  */
 
-static void GetVectorConst(float *fVal, expr *fExpr)
+static int lFlattenConst(expr *fExpr, float *fVal, int n, int max)
 {
-    int Oops = 0;
     constant *pconst;
-    binary *pbin;
-    unary *pun;
-    int ii;
+    int ii, count;
 
-    for (ii = 0; ii < 4; ii++)
-        fVal[ii] = 0.0f;
-    if (fExpr) {
-        switch (fExpr->common.kind) {
-        case UNARY_N:
-            pun = (unary *) fExpr;
-            switch (pun->op) {
-            //case FCONST_V_OP:
-            //    for (ii = 0; ii < SUBOP_GET_S1(pun->subop); ii++)
-            //        fVal[ii] = 1.1f;
-            //    break;
-            case VECTOR_V_OP:
-                Oops = 2;
-                break;
-            default:
-                Oops = 1;
-                break;
-            }
+    if (!fExpr)
+        return n;
+    if (fExpr->common.kind != CONST_N && !(fExpr->common.kind == BINARY_N && fExpr->bin.op == EXPR_LIST_OP) &&
+        !(fExpr->common.kind == UNARY_N && fExpr->un.op == VECTOR_V_OP))
+        fExpr = FoldConstants(fExpr);
+    switch (fExpr->common.kind) {
+    case CONST_N:
+        pconst = (constant *) fExpr;
+        switch (pconst->op) {
+        case FCONST_V_OP: case HCONST_V_OP: case XCONST_V_OP:
+        case ICONST_V_OP: case BCONST_V_OP:
+            count = SUBOP_GET_S1(pconst->subop);
             break;
-        case BINARY_N:
-            pbin = (binary *) fExpr;
-            switch (pbin->op) {
-            case EXPR_LIST_OP:
-                if (pbin->right == NULL &&
-                    pbin->left->common.kind == CONST_N)
-                {
-                    pconst = (constant *) pbin->left;
-                    switch (pconst->op) {
-                    case FCONST_V_OP:
-                    case HCONST_V_OP:
-                    case XCONST_V_OP:
-                        for (ii = 0; ii < SUBOP_GET_S1(pconst->subop); ii++)
-                            fVal[ii] = pconst->val[ii].f;
-                        break;
-                    case ICONST_V_OP:
-                    case BCONST_V_OP:
-                        for (ii = 0; ii < SUBOP_GET_S1(pconst->subop); ii++)
-                            fVal[ii] = (float) pconst->val[ii].i;
-                        break;
-                    case FCONST_OP:
-                    case HCONST_OP:
-                    case XCONST_OP:
-                        fVal[0] = pconst->val[0].f;
-                        break;
-                    case ICONST_OP:
-                    case BCONST_OP:
-                        fVal[0] = (float) pconst->val[0].i;
-                        break;
-                    default:
-                        Oops = 4;
-                        break;
-                    }
-                } else {
-                    Oops = 3;
-                }
-                break;
-            default:
-                Oops = 1;
-                break;
-            }
+        case FCONST_OP: case HCONST_OP: case XCONST_OP:
+        case ICONST_OP: case BCONST_OP:
+            count = 1;
             break;
         default:
-            Oops = 1;
-            break;
+            return -1;
         }
+        for (ii = 0; ii < count; ii++) {
+            if (n >= max)
+                return -1;
+            switch (pconst->op) {
+            case ICONST_V_OP: case BCONST_V_OP: case ICONST_OP: case BCONST_OP:
+                fVal[n++] = (float) pconst->val[ii].i;
+                break;
+            default:
+                fVal[n++] = pconst->val[ii].f;
+                break;
+            }
+        }
+        return n;
+    case BINARY_N:
+        if (fExpr->bin.op != EXPR_LIST_OP)
+            return -1;
+        n = lFlattenConst(fExpr->bin.left, fVal, n, max);
+        return n < 0 ? n : lFlattenConst(fExpr->bin.right, fVal, n, max);
+    case UNARY_N:
+        if (fExpr->un.op != VECTOR_V_OP)
+            return -1;
+        return lFlattenConst(fExpr->un.arg, fVal, n, max);
+    default:
+        return -1;
     }
-    if (Oops)
-        SemanticWarning(Cg->tokenLoc, 9999, "*** GetVectorConst() not finished ***");
-} // GetVectorConst
+} // lFlattenConst
+
+/*
+ * lLayOutConst() - Places the scalars flat[*fPos..] by fType's registers into fOut (4 floats a
+ * register, from register *fReg on): a scalar or vector takes one, a matrix one a row, an array its
+ * elements in turn. Returns 0 if the type is one it does not lay out.
+ */
+
+static int lLayOutConst(Type *fType, const float *flat, int nflat, int *fPos, float *fOut, int *fReg,
+                        int maxRegs)
+{
+    int ii, jj, len, len2;
+
+    if (GetCategory(fType) == TYPE_CATEGORY_SCALAR) {
+        len = len2 = 1;
+    } else if (IsMatrix(fType, &len, &len2)) {
+        ;
+    } else if (IsVector(fType, &len)) {
+        len2 = 1;
+    } else if (GetCategory(fType) == TYPE_CATEGORY_ARRAY) {
+        for (ii = 0; ii < fType->arr.numels; ii++) {
+            if (!lLayOutConst(fType->arr.eltype, flat, nflat, fPos, fOut, fReg, maxRegs))
+                return 0;
+        }
+        return 1;
+    } else {
+        return 0;
+    }
+    for (jj = 0; jj < len2; jj++, (*fReg)++) {
+        if (*fReg >= maxRegs)
+            return 0;
+        for (ii = 0; ii < 4; ii++)
+            fOut[*fReg * 4 + ii] = ii < len && *fPos < nflat ? flat[(*fPos)++] : 0.0f;
+    }
+    return 1;
+} // lLayOutConst
+
+/*
+ * lAddDefault() - Records the default value of uniform fSymb from its initializer: every register
+ * of it, an array's elements and a matrix's rows included.
+ */
+
+#define MAX_DEFAULT_REGS 256
+
+static void lAddDefault(Symbol *fSymb)
+{
+    float flat[MAX_DEFAULT_REGS * 4], regval[MAX_DEFAULT_REGS * 4], *all;
+    int nflat, pos = 0, regs = 0;
+    Binding *lBind;
+
+    nflat = lFlattenConst(fSymb->details.var.init, flat, 0, MAX_DEFAULT_REGS * 4);
+    if (nflat < 0 || !lLayOutConst(fSymb->type, flat, nflat, &pos, regval, &regs, MAX_DEFAULT_REGS) || !regs) {
+        SemanticWarning(&fSymb->loc, 9999, "default value of \"%s\" not recorded: not a constant, or too large",
+                        GetAtomString(atable, fSymb->name));
+        return;
+    }
+    all = (float *) malloc(regs * 4 * sizeof(float));
+    memcpy(all, regval, regs * 4 * sizeof(float));
+    lBind = NewConstDefaultBinding(0, fSymb->name, 4, 0, 0, all);
+    lBind->constdef.kind = BK_DEFAULT;
+    lBind->constdef.all = all;
+    lBind->constdef.nall = regs;
+    AddDefaultBinding(lBind);
+} // lAddDefault
 
 /*
  * lNewUniformSemantic() - Add an entry to the uniform semantic table.
@@ -866,7 +904,6 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
     StmtList instmts, outstmts;
     Binding *lBind;
     int IsOutParam;
-    float lVal[4];
     stmt *lStmt;
 
     // Define pseudo type structs for semantics:
@@ -915,13 +952,8 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
             case TYPE_CATEGORY_SCALAR:
             case TYPE_CATEGORY_ARRAY:
             case TYPE_CATEGORY_STRUCT:
-                if (lBindUniformVariable(formal, program->name, 1) && formal->details.var.init) {
-                    formal->details.var.init = FoldConstants(formal->details.var.init);
-                    GetVectorConst(lVal, formal->details.var.init);
-                    lBind = NewConstDefaultBinding(0, formal->name, 4, 0, 0, lVal);
-                    lBind->constdef.kind = BK_DEFAULT;
-                    AddDefaultBinding(lBind);
-                }
+                if (lBindUniformVariable(formal, program->name, 1) && formal->details.var.init)
+                    lAddDefault(formal);
                 break;
             default:
                 SemanticError(&formal->loc, ERROR_S_ILLEGAL_PARAM_TO_MAIN,
@@ -1062,21 +1094,13 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
 
 void BindDefaultSemantic(Symbol *lSymb, int category, int gname)
 {
-    Binding *lBind;
-    float lVal[4];
-
     switch (category) {
     case TYPE_CATEGORY_SCALAR:
     case TYPE_CATEGORY_ARRAY:
     case TYPE_CATEGORY_STRUCT:
         gname = 0;
-        if (lBindUniformVariable(lSymb, gname, 0) && lSymb->details.var.init) {
-            lSymb->details.var.init = FoldConstants(lSymb->details.var.init);
-            GetVectorConst(lVal, lSymb->details.var.init);
-            lBind = NewConstDefaultBinding(0, lSymb->name, 4, 0, 0, lVal);
-            lBind->constdef.kind = BK_DEFAULT;
-            AddDefaultBinding(lBind);
-        }
+        if (lBindUniformVariable(lSymb, gname, 0) && lSymb->details.var.init)
+            lAddDefault(lSymb);
         break;
     default:
         SemanticError(&lSymb->loc, ERROR_S_NON_STATIC_GLOBAL_TYPE_ERR,

@@ -2802,8 +2802,14 @@ static void lOutputDefaultBindings(FILE *out, slHAL *fHAL)
             if (lBind->constdef.gname)
                 fprintf(out, " %s.", GetAtomString(atable, lBind->constdef.gname));
             fprintf(out, "%s =", GetAtomString(atable, lBind->constdef.lname));
-            for (ii = 0; ii < lBind->constdef.size; ii++)
-                fprintf(out, " %.7g", lBind->constdef.val[ii]);
+            if (lBind->constdef.all && lBind->constdef.nall > 1) {
+                // every register of an array or matrix, a comma between them
+                for (ii = 0; ii < lBind->constdef.nall * 4; ii++)
+                    fprintf(out, "%s %.7g", ii && !(ii & 3) ? "," : "", lBind->constdef.all[ii]);
+            } else {
+                for (ii = 0; ii < lBind->constdef.size; ii++)
+                    fprintf(out, " %.7g", lBind->constdef.val[ii]);
+            }
             fprintf(out, "\n");
         }
         lBindList = lBindList->next;
