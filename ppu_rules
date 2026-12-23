@@ -170,9 +170,7 @@ endef
 # rsx-cgc also writes the files a shader #includes to $(DEPSDIR)/foo.vpo.d (foo.fpo.d), the
 # names a project's DEPENDS := $(OFILES:.o=.d) gives, so editing an include rebuilds the
 # shaders that read it. A shader that fails to compile leaves no .vpo/.fpo behind.
-ifneq (,$(DEPSDIR))
-CGCDEPSOPT	=	-MD -MP -MF $(DEPSDIR)/$(notdir $@).d
-endif
+CGCDEPSOPT	=	$(if $(DEPSDIR),-MD -MP -MF $(DEPSDIR)/$(notdir $@).d)
 
 %.vpo: %.vcg
 	$(VERB) echo $(notdir $<)
