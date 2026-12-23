@@ -14661,8 +14661,6 @@ static void ForwardMovesFp(int inPlaceOnly)
 			if(k < 4)
 				continue;
 		}
-		else if((G.reserved >> FpRegOf(m->dst, m->dstHalf)) & 1)
-			continue;
 		d = m->dst;
 		sr = ms->index;
 		for(k = 0; k < 4; k++)
@@ -14762,6 +14760,11 @@ static void ForwardMovesFp(int inPlaceOnly)
 			}
 		}
 		if(!ok || !nuse)
+			continue;
+		/* a copy into an output register: only where all of it is written over before the end
+		   (else the copy may be what the program outputs) */
+		if(FpRegOf(m->dst, m->dstHalf) != FpRegOf(ms->index, ms->half) &&
+		   ((G.reserved >> FpRegOf(m->dst, m->dstHalf)) & 1) && (live || condOver))
 			continue;
 		if(live) {
 			/* what is left of the copy: read nowhere after */
@@ -17718,6 +17721,110 @@ static void ScalarLanesFp(FpState *best, int *bestCost)
 	FpLoadState(best);
 }
 
+/*
+ * Fragment programs: a copy of elements of an input ("MOV R0.xyz, -f[TEX0].z", a constructor
+ * "float3(d, d, d)" of d = -viewPos.z) reads them from a plain copy of that input instead
+ * ("MOV R2.xyz, f[TEX0]", for viewPos itself), which then comes first: moved up where nothing in
+ * between touches its elements. ForwardMovesFp then forwards the copy into its readers ("SGE R0.xyz,
+ * -R2.z, c"), as the reference compiler has it: an instruction reading f[] takes SCT's
+ * interpolation in its pass, and the input is interpolated once. On the registers allocated:
+ * AllocateAndScheduleFp schedules the code both ways. Returns whether any copy changed.
+ */
+static int InputElementsFromCopyFp(void)
+{
+	int n = G.nfucode, i, c, t, k, a, b, any = 0;
+
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *p = &G.fucode[i];
+		const RsxFpSrc *ps = &p->src[0];
+		int need = 0, r = -1;
+
+		if(p->flow || p->op != RSX_FP_MOV || p->nsrc != 1 || p->sat || p->scale || p->bx2 || p->ccUpdate ||
+		   p->cond != RSX_FP_COND_TR || p->dst == RSX_FP_NO_DST || G.fline[i] < 0 ||
+		   ps->type != RSX_FP_SRC_INPUT)
+			continue;
+		for(k = 0; k < 4; k++)
+			if((p->mask >> k) & 1)
+				need |= 1 << ps->swz[k];
+		/* a plain copy of the same input holding those elements, in the same straight run */
+		for(c = 0; c < n; c++) {
+			const RsxFpInsn *f = &G.fucode[c];
+
+			if(c == i || f->flow || f->op != RSX_FP_MOV || f->nsrc != 1 || f->sat || f->scale || f->bx2 ||
+			   f->ccUpdate || f->cond != RSX_FP_COND_TR || f->dst == RSX_FP_NO_DST || f->dstHalf || f->halfOut ||
+			   G.fline[c] < 0 || f->src[0].type != RSX_FP_SRC_INPUT || f->src[0].neg || f->src[0].abs ||
+			   f->input != p->input || f->noPersp != p->noPersp || (f->mask & need) != need ||
+			   (f->prec && f->prec > p->prec) || ((G.reserved >> f->dst) & 1) ||
+			   FpRegOf(f->dst, 0) >= FP_LIVE_REGS)
+				continue;
+			for(k = 0; k < 4 && (!((f->mask >> k) & 1) || f->src[0].swz[k] == k); k++)
+				;
+			if(k < 4)
+				continue;
+			a = c < i ? c : i;
+			b = c < i ? i : c;
+			r = FpRegOf(f->dst, 0);
+			for(t = a + 1; t <= b; t++)
+				if(G.fucode[t].flow || FpJoins(t) || G.fline[t] < 0)
+					break;
+			if(t <= b) {
+				r = -1;
+				continue;
+			}
+			/* nothing in between writes the elements (nor, where the copy moves up, reads them) */
+			for(t = a + 1; t < b; t++)
+				if((FpWriteMask(t, r) & f->mask) || (c > i && (FpReadMask(t, r) & f->mask)))
+					break;
+			if(t < b || (c > i && ((FpReadMask(i, r) | FpWriteMask(i, r)) & f->mask))) {
+				r = -1;
+				continue;
+			}
+			break;
+		}
+		if(r < 0 || c >= n)
+			continue;
+		if(c > i) {
+			/* the copy moves up to i, the code and its listing lines between one down */
+			RsxFpInsn mv = G.fucode[c];
+			char *text = G.lines[G.fline[c]];
+			int *ln = (int *) malloc((size_t) (c - i + 1) * sizeof(int)), m, x, y;
+			char **tx = (char **) malloc((size_t) (c - i + 1) * sizeof(char *));
+
+			for(t = i; t <= c; t++) {
+				ln[t - i] = G.fline[t];
+				tx[t - i] = G.lines[G.fline[t]];
+			}
+			/* the lines in ascending order, then given out again in the new code order */
+			m = c - i + 1;
+			for(x = 1; x < m; x++)
+				for(y = x; y > 0 && ln[y] < ln[y - 1]; y--) {
+					int tl = ln[y];
+
+					ln[y] = ln[y - 1];
+					ln[y - 1] = tl;
+				}
+			memmove(&G.fucode[i + 1], &G.fucode[i], (size_t) (c - i) * sizeof(RsxFpInsn));
+			G.fucode[i] = mv;
+			memmove(&tx[1], &tx[0], (size_t) (c - i) * sizeof(char *));
+			tx[0] = text;
+			for(t = i; t <= c; t++) {
+				G.fline[t] = ln[t - i];
+				G.lines[ln[t - i]] = tx[t - i];
+			}
+			free(ln);
+			free(tx);
+			i++;		/* (the element copy, one down) */
+			p = &G.fucode[i];
+		}
+		p->src[0].type = RSX_FP_SRC_TEMP;
+		p->src[0].index = G.fucode[c > i ? i - 1 : c].dst;
+		p->src[0].half = 0;
+		FpSetLineAnySrc(i, 0);
+		any = 1;
+	}
+	return any;
+}
+
 /* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
 static int AllocateAndScheduleFp(void)
 {
@@ -17797,6 +17904,19 @@ static int AllocateAndScheduleFp(void)
 		FpNarrowInputCopies = 1;
 		NarrowDeadFp();
 		FpNarrowInputCopies = 0;
+		{
+		FpState asIs;
+		int variant;
+
+		/* as it is, then with input elements read from a copy of the input (InputElementsFromCopyFp) */
+		FpSaveState(&asIs);
+		for(variant = 0; variant < 2 && !G.failed; variant++) {
+		if(variant) {
+			FpLoadState(&asIs);
+			if(!InputElementsFromCopyFp())
+				break;
+			ForwardMovesFp(0);
+		}
 		PackScalarsFp();
 		PackVectorsFp();
 		PackHalvesFp();
@@ -17828,6 +17948,9 @@ static int AllocateAndScheduleFp(void)
 					ScheduleCandidateFp(bp, bc);
 		}
 			FpFreeState(&pre);
+		}
+		}
+		FpFreeState(&asIs);
 		}
 	}
 	}
