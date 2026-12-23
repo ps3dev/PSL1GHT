@@ -263,6 +263,7 @@ static struct {
 	TempMask copyValid;
 	TempMask copyOut;				/* fragment programs: copies held by the temp of an output */
 	TempMask copyHalf;				/* of those, rounded to half (read only by a half copy) */
+	TempMask copyNoPersp;			/* copies of an input without perspective correction (g[]) */
 	/* fragment programs */
 	int fp;
 	TempMask reserved;				/* temps holding outputs, never allocated */
@@ -3822,6 +3823,7 @@ static int HeldCopyPrec(const Operand *o, int half)
 
 	for(t = 0; t < MAX_TEMPS && !o->rel; t++) {
 		if((G.copyValid & TBIT(t)) && G.copyKind[t] == o->kind && G.copyIndex[t] == o->index &&
+		   (o->kind != RK_INPUT || !(G.copyNoPersp & TBIT(t)) == !o->noPersp) &&
 		   (half || !(G.copyHalf & TBIT(t))) &&
 		   !(G.tempMask & TBIT(t)) && (!(G.busyMask & TBIT(t)) || (G.copyOut & TBIT(t))))
 			return t;
@@ -3865,6 +3867,10 @@ static void CopySource(Operand *o, Operand *copies, int *ncopies)
 		G.copyValid |= TBIT(t);
 		G.copyOut &= ~TBIT(t);
 		G.copyHalf &= ~TBIT(t);
+		if(o->kind == RK_INPUT && o->noPersp)		/* (a g[] copy serves g[] reads only) */
+			G.copyNoPersp |= TBIT(t);
+		else
+			G.copyNoPersp &= ~TBIT(t);
 	}
 	o->kind = RK_TEMP;
 	o->index = t;
@@ -4325,6 +4331,7 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 		G.copyIndex[d->index] = s[0].index;
 		G.copyValid |= TBIT(d->index);
 		G.copyOut |= TBIT(d->index);
+		G.copyNoPersp &= ~TBIT(d->index);		/* (FpOutputCopy: f[] only) */
 		if(prec)
 			G.copyHalf |= TBIT(d->index);
 		else
@@ -13052,6 +13059,7 @@ static void ReallocateTemps(void)
 	RsxFpInsn *saved, *orig;
 	char **savedLines, **origLines;
 	int nw = 0, n = G.nfucode, i, j, k, c, r, a, b, kill, changed, g, ng, *vn, *defWeb;
+	int endWeb[12], endWas[12], nends;
 	char buf[512], *l, *q, *same, *dirty;
 
 	for(i = 0; i < n; i++) {
@@ -13152,7 +13160,9 @@ static void ReallocateTemps(void)
 			srcWeb[i * 3 + k] = -1;
 		if(in->flow)
 			continue;
-		/* reads: every component the swizzle names */
+		/* reads: every component the swizzle names (the ends they move kept, for a computation
+		   found the same as an earlier one below: it goes, and its reads with it) */
+		nends = 0;
 		for(k = 0; k < in->nsrc; k++) {
 			if(in->src[k].type != RSX_FP_SRC_TEMP)
 				continue;
@@ -13161,6 +13171,8 @@ static void ReallocateTemps(void)
 				c = in->src[k].swz[j];
 				if(cur[r][c] < 0)
 					cur[r][c] = NewWeb(w, &nw, i, 0, c, r);
+				endWeb[nends] = cur[r][c];
+				endWas[nends++] = w[cur[r][c]].end;
 				w[cur[r][c]].end = i;
 				if(srcWeb[i * 3 + k] < 0)
 					srcWeb[i * 3 + k] = cur[r][c];
@@ -13203,6 +13215,11 @@ static void ReallocateTemps(void)
 				same[i] = 1;
 				for(k = 0; k < in->nsrc; k++)
 					srcWeb[i * 3 + k] = -1;
+				while(nends > 0) {
+					nends--;
+					if(w[endWeb[nends]].start < i)		/* (one it made itself stays) */
+						w[endWeb[nends]].end = endWas[nends];
+				}
 				continue;
 			}
 		}
