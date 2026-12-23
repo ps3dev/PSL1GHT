@@ -3871,13 +3871,63 @@ static void CopySource(Operand *o, Operand *copies, int *ncopies)
 	copies[(*ncopies)++] = OpTemp(t, 4);
 }
 
+static int ConstIndex(expr *e, int *idx);
+
+/* Reads of constant register reg in e: of a uniform there (through the values substituted for
+   variables), an array element only by a constant index. */
+static int ConstRegReads(expr *e, int reg)
+{
+	VarInfo *v;
+	int idx, n;
+
+	if(!e)
+		return 0;
+	if(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP && (v = PlainRef(e->bin.left)) != NULL &&
+	   (v = Resolve(v))->cls == VC_UNIFORM && IsArray(v->type) && !IsVector(v->type, &n) &&
+	   !IsMatrix(v->type, &n, &idx)) {
+		if(!v->hasHome || v->homeKind != RK_CONST || !ConstIndex(e->bin.right, &idx))
+			return ConstRegReads(e->bin.right, reg);
+		n = RegsForType(v->type->arr.eltype);
+		return v->homeIndex + idx * n <= reg && reg < v->homeIndex + (idx + 1) * n;
+	}
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(v->subst)
+			return ConstRegReads(v->subst, reg);
+		return v->cls == VC_UNIFORM && v->hasHome && v->homeKind == RK_CONST && v->homeIndex <= reg &&
+			   reg < v->homeIndex + RegsForType(v->type);
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		return ConstRegReads(e->un.arg, reg);
+	case BINARY_N:
+		return ConstRegReads(e->bin.left, reg) + ConstRegReads(e->bin.right, reg);
+	case TRINARY_N:
+		return ConstRegReads(e->tri.arg1, reg) + ConstRegReads(e->tri.arg2, reg) +
+			   ConstRegReads(e->tri.arg3, reg);
+	default:
+		return 0;
+	}
+}
+
+/* Reads of uniform register reg in the statement being generated (all of it) and those after it,
+   stopping at limit. */
+static int ConstRegReadsAhead(int reg, int limit)
+{
+	int s, n = 0;
+
+	for(s = G.cur; s < G.nstmts && n < limit; s++)
+		n += ConstRegReads(StmtExpr(s), reg);
+	return n;
+}
+
 static int FpOutputCopy(const char *opname, const Dest *d, int nsrc, const Operand *s);
 
 /* shared: the source that may read the same input as source 0 (TXL and TXB's level or bias,
    "TXLR R0, f[TEX0], f[TEX0].w" as the reference compiler has it), else -1 */
 static void Legalize(int nsrc, Operand *src, Operand *copies, int *ncopies, int shared)
 {
-	int i, j, clash;
+	int i, j, k = 0, clash;
 
 	*ncopies = 0;
 	MergeLiterals(nsrc, src);
@@ -3896,10 +3946,21 @@ static void Legalize(int nsrc, Operand *src, Operand *copies, int *ncopies, int 
 			if(src[j].kind == src[i].kind && (src[j].index != src[i].index || src[j].rel != src[i].rel ||
 											   (src[i].rel && src[j].addrComp != src[i].addrComp) ||
 											   (G.fp && src[i].kind == RK_INPUT && !(i == shared && j == 0) &&
-												!(src[i].noPersp && src[j].noPersp))))
-				clash = 1;
+												!(src[i].noPersp && src[j].noPersp)))) {
+				clash++;
+				k = j;
+			}
 		}
-		if(clash)
+		/* of two constants, the one whose copy is held already, else a literal register rather
+		   than a uniform read once or twice more: the literals of neighbouring instructions share
+		   a register ("MOV R0.xyz, c[463].yxzy" for K[i].w * W[i], i = 0..2, as the reference
+		   compiler has it), while a uniform read by many is better copied once (the saturation
+		   matrix of the eyetoy sample, K in each element) */
+		if(clash == 1 && !G.fp && src[i].kind == RK_CONST && !src[i].rel && !src[k].rel &&
+		   (HeldCopy(&src[i]) < MAX_TEMPS ? 0 : HeldCopy(&src[k]) < MAX_TEMPS ? 1 :
+			IsLiteral(&src[k]) && !IsLiteral(&src[i]) && ConstRegReadsAhead(src[i].index, 3) < 3))
+			CopySource(&src[k], copies, ncopies);
+		else if(clash)
 			CopySource(&src[i], copies, ncopies);
 	}
 }
@@ -11265,25 +11326,45 @@ static int FpInputComps(const RsxFpInsn *in, int k)
 	return comps;
 }
 
-/* The fragment program header, from the registers the microcode reads and writes. */
-static void FpProgramHeader(RsxCgFpHeader *h)
+/* The R registers the fragment microcode reads or writes: one past the highest (Hn is half of
+   R(n/2)). The header has it, and the listing's TEMP declarations: G.maxTemp is from before the
+   registers were allocated again, which may take one more. */
+static int FpTempsUsed(void)
 {
-	unsigned int notOnly2D = 0;
-	int i, k, regs = 2, tex;
+	int i, k, regs = 0;
 
-	memset(h, 0, sizeof(*h));
 	for(i = 0; i < G.nfucode; i++) {
 		const RsxFpInsn *in = &G.fucode[i];
 
 		if(in->flow)
 			continue;
-		/* Hn is half of R(n/2) */
 		if(in->dst != RSX_FP_NO_DST && (in->dstHalf ? in->dst / 2 : in->dst) + 1 > regs)
 			regs = (in->dstHalf ? in->dst / 2 : in->dst) + 1;
 		for(k = 0; k < in->nsrc; k++) {
 			if(in->src[k].type == RSX_FP_SRC_TEMP &&
 			   (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) + 1 > regs)
 				regs = (in->src[k].half ? in->src[k].index / 2 : in->src[k].index) + 1;
+		}
+	}
+	return regs;
+}
+
+/* The fragment program header, from the registers the microcode reads and writes. */
+static void FpProgramHeader(RsxCgFpHeader *h)
+{
+	unsigned int notOnly2D = 0;
+	int i, k, regs, tex;
+
+	memset(h, 0, sizeof(*h));
+	regs = FpTempsUsed();
+	if(regs < 2)
+		regs = 2;
+	for(i = 0; i < G.nfucode; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow)
+			continue;
+		for(k = 0; k < in->nsrc; k++) {
 			if(in->src[k].type != RSX_FP_SRC_INPUT)
 				continue;
 			switch(in->input) {
@@ -18619,6 +18700,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		return i;
 	}
 	OutputBindings(out, hal, program);
+	if(fp && FpTempsUsed() > G.maxTemp)
+		G.maxTemp = FpTempsUsed();
 	for(i = 0; i < G.maxTemp || (fp && i < Cg->options.MinRegisterCount); i++)
 		fprintf(out, "TEMP R%d;\n", i);
 	if(!fp)
