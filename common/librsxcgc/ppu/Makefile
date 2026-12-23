@@ -7,6 +7,8 @@ ifeq ($(strip $(PSL1GHT)),)
 $(error "Please set PSL1GHT in your environment. export PSL1GHT=<path>")
 endif
 
+include	$(PSL1GHT)/ppu_rules
+
 BUILD		:=	build
 
 #---------------------------------------------------------------------------------
@@ -26,9 +28,6 @@ export DEPSDIR		:=	$(DEPS)/$(PLATFORM)
 #---------------------------------------------------------------------------------
 endif
 #---------------------------------------------------------------------------------
-
-# after DEPSDIR: base_rules writes dependency files only if it is set when included
-include	$(PSL1GHT)/ppu_rules
 
 LIBRARY		:= $(LIBDIR)/librsxcgc
 

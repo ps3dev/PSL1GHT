@@ -86,8 +86,8 @@ lib: $(LIBRARY).a
 #---------------------------------------------------------------------------------
 
 libexport.o: libexport.c
-	@$(CC) $(DEPSOPT) -S -m32 $(INCLUDE) $< -o libexport.S
-	@$(CC) $(DEPSOPT) -c libexport.S -o $@
+	@$(CC) -S -m32 $(INCLUDE) $< -o libexport.S
+	@$(CC) -c libexport.S -o $@
 
 sprx.o: exports.o libexport.o
 		@$(LD) -r exports.o libexport.o -o $@
