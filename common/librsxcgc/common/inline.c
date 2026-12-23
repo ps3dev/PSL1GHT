@@ -539,7 +539,10 @@ static int IsStdlibCall(expr *fExpr, const char *name)
 /*
  * A local matrix assigned "T = transpose(M)" once, with M a variable the program never writes,
  * used only as the matrix of "mul(T, v)" or "mul(v, T)": those read M as the transposed mul does
- * ("float4x4 T = transpose(M); oT = mul(T, p) + mul(T, q)"), and T is left unused.
+ * ("float4x4 T = transpose(M); oT = mul(T, p) + mul(T, q)"), and T is left unused. Also a matrix
+ * transposed in place, "M = transpose(M)" (a uniform, in the samples' vertex lighting), where
+ * that is the program's first mention of M, outside any loop or if: the assignment goes, and the
+ * muls after it read M as it was.
  *
  * The same for a product, "T = mul(M, M2)" with M and M2 variables the program never writes:
  * each "mul(T, v)" becomes "mul(M, mul(M2, v))" (ReassociateMul), as long as that is shorter
@@ -547,6 +550,7 @@ static int IsStdlibCall(expr *fExpr, const char *name)
  */
 
 #define MAX_TRANSPOSED 8
+#define MAX_SWAPS 32
 #define MAX_PRODUCT_USES 3
 
 typedef struct TransposedVars_Rec {
@@ -556,6 +560,11 @@ typedef struct TransposedVars_Rec {
     expr *assign[MAX_TRANSPOSED];
     int bad[MAX_TRANSPOSED];
     int uses[MAX_TRANSPOSED];       // a product's uses as the matrix of a mul
+    int seen[MAX_TRANSPOSED];       // CheckTransposedUses has passed the assignment
+    int mentions[MAX_TRANSPOSED];   // M in place: its reads after the assignment (all in muls)
+    int swaps[MAX_TRANSPOSED];      // M in place: the muls TransposedSwap turned
+    struct { expr *call; Symbol *fun; expr *a, *b; int i; } swapped[MAX_SWAPS];
+    int nswapped;                   // (to turn back where not all were)
     int inLoop;                     // CheckTransposedUses is in a loop
 } TransposedVars;
 
@@ -664,9 +673,37 @@ static expr *FindTransposedVars(expr *fExpr, void *arg1, int arg2)
     tv->m2[tv->n] = product ? l->bin.right->bin.left->sym.symbol : NULL;
     tv->assign[tv->n] = fExpr;
     tv->uses[tv->n] = 0;
+    tv->seen[tv->n] = 0;
+    tv->mentions[tv->n] = 0;
+    tv->swaps[tv->n] = 0;
     tv->bad[tv->n++] = 0;
     return fExpr;
 } // FindTransposedVars
+
+static void CheckTransposedUses(expr *fExpr, TransposedVars *tv);
+
+// A matrix of a mul with a vector: a candidate T, or (not in a loop) a product of matrices that
+// ReassociateMul turns into muls with vectors, "mul(mul(T, T2), v)".
+static void CheckTransposedMatrix(expr *fExpr, TransposedVars *tv)
+{
+    expr *l = fExpr->bin.right;
+    int i;
+
+    if (IsVariableNode(fExpr) && (i = TransposedIndex(tv, fExpr->sym.symbol, 0)) >= 0) {
+        if (tv->t[i] == tv->m[i] && !tv->seen[i])
+            tv->bad[i] = 1;         // M in place, read before it is transposed
+        tv->uses[i] += tv->inLoop ? MAX_PRODUCT_USES + 1 : 1;
+        tv->mentions[i]++;
+        return;
+    }
+    if (!tv->inLoop && IsStdlibCall(fExpr, "mul") && l && l->bin.right && !l->bin.right->bin.right &&
+        IsMatrix(l->bin.left->common.type, NULL, NULL) && IsMatrix(l->bin.right->bin.left->common.type, NULL, NULL)) {
+        CheckTransposedMatrix(l->bin.left, tv);
+        CheckTransposedMatrix(l->bin.right->bin.left, tv);
+        return;
+    }
+    CheckTransposedUses(fExpr, tv);
+} // CheckTransposedMatrix
 
 // Every use of a candidate T other than its assignment and the matrix of a mul with a vector,
 // and every write of its M or M2 (or one passed to a function that is not the library's), rules
@@ -689,7 +726,9 @@ static void CheckTransposedUses(expr *fExpr, TransposedVars *tv)
     case BINARY_N:
         for (i = 0; i < tv->n; i++) {
             if (fExpr == tv->assign[i]) {   // its M is read here, not written
-                CheckTransposedUses(fExpr->bin.right, tv);
+                tv->seen[i] = 1;
+                if (tv->t[i] != tv->m[i])   // (in place: M is T)
+                    CheckTransposedUses(fExpr->bin.right, tv);
                 return;
             }
         }
@@ -700,9 +739,9 @@ static void CheckTransposedUses(expr *fExpr, TransposedVars *tv)
             if (IsStdlibCall(fExpr, "mul") && l && l->bin.right && !l->bin.right->bin.right) {
                 for (k = 0; k < 2; k++) {
                     a = k == 0 ? l->bin.left : l->bin.right->bin.left;
-                    if (IsVariableNode(a) && (i = TransposedIndex(tv, a->sym.symbol, 0)) >= 0 &&
+                    if (IsMatrix(a->common.type, NULL, NULL) &&
                         IsVector((k == 0 ? l->bin.right->bin.left : l->bin.left)->common.type, NULL)) {
-                        tv->uses[i] += tv->inLoop ? MAX_PRODUCT_USES + 1 : 1;
+                        CheckTransposedMatrix(a, tv);
                         CheckTransposedUses(k == 0 ? l->bin.right->bin.left : l->bin.left, tv);
                         return;
                     }
@@ -842,6 +881,8 @@ static expr *NewMulCall(Symbol *fMul, expr *a, expr *b)
  *         matrices in every iteration, where the product is built once (the same expression).
  */
 
+static expr *TransposedSwap(expr *fExpr, TransposedVars *tv);
+
 static expr *ReassociateMul(expr *fExpr, TransposedVars *tv)
 {
     expr *a, *b, *m, *v, *lList, *lInner, *lOuter, *ma, *mb;
@@ -887,9 +928,13 @@ static expr *ReassociateMul(expr *fExpr, TransposedVars *tv)
                 // the vector's side may again be a product: "mul(A, mul(mul(B, C), v))"
                 lList = lOuter->bin.right;
                 if (k == 0)
-                    lList->bin.right->bin.left = ReassociateMul(lInner, tv);
+                    lList->bin.right->bin.left = lInner = ReassociateMul(lInner, tv);
                 else
-                    lList->bin.left = ReassociateMul(lInner, tv);
+                    lList->bin.left = lInner = ReassociateMul(lInner, tv);
+                // its matrices may be transposed ones: "mul(T, mul(T2, v))" (operands swapped
+                // only now)
+                TransposedSwap(lInner, tv);
+                TransposedSwap(lOuter, tv);
             }
         }
         if (!lOuter)
@@ -899,9 +944,8 @@ static expr *ReassociateMul(expr *fExpr, TransposedVars *tv)
     return fExpr;
 } // ReassociateMul
 
-static expr *RewriteTransposedMul(expr *fExpr, void *arg1, int arg2)
+static expr *TransposedSwap(expr *fExpr, TransposedVars *tv)
 {
-    TransposedVars *tv = (TransposedVars *) arg1;
     expr *a, *b, *m, *v, *lList;
     Symbol *lSymb;
     TypeList *p;
@@ -919,12 +963,14 @@ static expr *RewriteTransposedMul(expr *fExpr, void *arg1, int arg2)
         v = k == 0 ? b : a;
         if (!IsVector(v->common.type, NULL))
             continue;
+        i = -1;
         if (IsVariableNode(m) && (i = TransposedIndex(tv, m->sym.symbol, 0)) >= 0 && !tv->bad[i] &&
             !tv->m2[i]) {
             m = (expr *) NewSymbNode(VARIABLE_OP, tv->m[i]);    // T stands for transpose(M)
             m->common.type = tv->assign[i]->bin.right->bin.right->bin.left->common.type;
         } else if (IsStdlibCall(m, "transpose") && m->bin.right && !m->bin.right->bin.right) {
             m = m->bin.right->bin.left;
+            i = -1;
         } else {
             continue;
         }
@@ -940,12 +986,31 @@ static expr *RewriteTransposedMul(expr *fExpr, void *arg1, int arg2)
         }
         if (!lSymb)
             continue;
+        if (i >= 0 && tv->t[i] == tv->m[i]) {
+            if (tv->nswapped == MAX_SWAPS) {
+                tv->bad[i] = 1;     // (not all kept for turning back: none made)
+                continue;
+            }
+            tv->swapped[tv->nswapped].call = fExpr;
+            tv->swapped[tv->nswapped].fun = fExpr->bin.left->sym.symbol;
+            tv->swapped[tv->nswapped].a = a;
+            tv->swapped[tv->nswapped].b = b;
+            tv->swapped[tv->nswapped++].i = i;
+            tv->swaps[i]++;
+        }
         fExpr->bin.left->sym.symbol = lSymb;
         lList->bin.left = k == 0 ? v : m;
         lList->bin.right->bin.left = k == 0 ? m : v;
         break;
     }
-    return ReassociateMul(fExpr, tv);
+    return fExpr;
+} // TransposedSwap
+
+static expr *RewriteTransposedMul(expr *fExpr, void *arg1, int arg2)
+{
+    TransposedVars *tv = (TransposedVars *) arg1;
+
+    return ReassociateMul(TransposedSwap(fExpr, tv), tv);
 } // RewriteTransposedMul
 
 static void RewriteTransposedMulStmt(stmt *fStmt, TransposedVars *tv)
@@ -1012,13 +1077,44 @@ stmt *ExpandInlineFunctionCalls(Scope *fscope, stmt *body, InlineFunData *fFunDa
 
     {
         TransposedVars tv;
+        int i, k;
 
         tv.n = 0;
         ApplyToTopExpressions(FindTransposedVars, body, &tv, 0);
         tv.inLoop = 0;
         if (tv.n)
             ApplyToMulStatements(CheckTransposedUsesStmt, body, &tv);
+        tv.nswapped = 0;
+        for (i = 0; i < tv.n; i++) {
+            // M transposed in place: a statement of the body's own (not in a loop or an if)
+            if (tv.t[i] != tv.m[i] || tv.m2[i] || tv.bad[i])
+                continue;
+            for (lStmt = body; lStmt && !(lStmt->exprst.kind == EXPR_STMT && lStmt->exprst.exp == tv.assign[i]);
+                 lStmt = lStmt->exprst.next)
+                ;
+            if (!lStmt)
+                tv.bad[i] = 1;
+        }
         ApplyToMulStatements(RewriteTransposedMulStmt, body, &tv);
+        for (i = 0; i < tv.n; i++) {
+            // M in place: the assignment goes where every read became a mul reading M as it
+            // was; else those muls are turned back (and read the transposed M)
+            if (tv.t[i] != tv.m[i] || tv.m2[i] || tv.bad[i])
+                continue;
+            if (tv.swaps[i] == tv.mentions[i]) {
+                for (lStmt = body; lStmt && lStmt->exprst.exp != tv.assign[i]; lStmt = lStmt->exprst.next)
+                    ;
+                lStmt->exprst.exp = tv.assign[i]->bin.left;
+                continue;
+            }
+            for (k = 0; k < tv.nswapped; k++) {
+                if (tv.swapped[k].i != i)
+                    continue;
+                tv.swapped[k].call->bin.left->sym.symbol = tv.swapped[k].fun;
+                tv.swapped[k].call->bin.right->bin.left = tv.swapped[k].a;
+                tv.swapped[k].call->bin.right->bin.right->bin.left = tv.swapped[k].b;
+            }
+        }
     }
     lStmt = PostApplyToStatements(ExpandInlineFunctionCallsStmt, body, &lFunData, 0);
     return lStmt;
