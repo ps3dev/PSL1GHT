@@ -120,6 +120,8 @@ typedef struct Info {
 	int lane;				/* LANE_Z, LANE_W, LANE_WADD: what costs a cycle on SCT of the last pass (Cost) */
 	int cc;					/* sets the condition register */
 	int condWrite;			/* writes under a condition (its result does not reach SCB of the pass) */
+	int dstHalf;			/* writes an H register */
+	int grad;				/* TXD (FindGrad): GRAD_INPUT, coordinates from an input, or GRAD_REG */
 	int kill;				/* KIL (Find: never after another instruction on SCB of its pass) */
 	int scbFirst;			/* computes on SCB only as the first on SCB in its pass: an interpolated
 							   input's ("MADR R1.xyz, f[TEX1], R1.z, R1.xyw" on SCB0 then "LG2R R2.x"
@@ -140,18 +142,27 @@ typedef struct Info {
 	   elements of two parts and 4 condition elements; 4 elements of two parts and 4) */
 	unsigned short readKey[32], writeKey[16];
 	int nReadKeys, nWriteKeys;
-	unsigned char readWord[32];		/* the words of reads with a register part in them (FileRegs) */
-	int nReadWords;
 } Info;
 
 /*
- * A colour input read on SCT shares the unit only with lookups on interpolated coordinates:
- * the hardware's schedules never put it with other work on SCT, and have it wait a pass. Not a
- * projective lookup (TXP): that divides on SCT, and counts as other work.
+ * A colour input read on SCT shares the unit only with a lookup before it: the hardware's
+ * schedules never put it with other work on SCT, and have it wait a pass. Not a projective lookup
+ * (TXP): that divides on SCT, and counts as other work; so does one with a z of an input for x or
+ * y ("TEXR R1, f[TEX1].zwww": SCT interpolates in lane z).
  */
 #define SCT_ALU 0		/* anything else */
 #define SCT_COLOR 1		/* reads a colour input */
-#define SCT_LOOKUP 2	/* a lookup on interpolated coordinates */
+#define SCT_LOOKUP 2	/* a lookup */
+
+/*
+ * A lookup with derivatives (TXD) goes round four times, preparing on SCB what TEX of the next
+ * pass reads: GRAD_PASSES passes, in which nothing else issues but on SCT, TEX and SRB of the
+ * first. Not there either where SCT interpolates the coordinates. (The hardware's schedules, 650
+ * programs around one TXD.)
+ */
+#define GRAD_INPUT 1
+#define GRAD_REG 2
+#define GRAD_PASSES 8
 
 /*
  * A lookup into a full-precision register and a half-precision ALU operation on SCT do not share
@@ -383,17 +394,14 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 		return;
 	}
 	if(input == 'c') {
-		/* a color: SCT half 1; a full-precision copy goes through SRB, anything else on to SCB, a copy
+		/* a color: SCT half 1; a copy goes through SRB, anything else on to SCB, a copy
 		   into other elements too ("MOVR R0.x, f[COL0].w") */
 		int moved = 0, p;
 
 		for(p = 0; p < 4; p++)
 			moved |= ((mask >> p) & 1) && in->src[0].swz[p] != p;
 		if(op == RSX_FP_MOV && !mods && !moved) {
-			if(in->dstHalf || in->prec)
-				ALT(f, SCT, 0, SCT, 2);
-			else
-				ALT(f, SRB, 0, SCT, 2, SRB, 1);
+			ALT(f, SRB, 0, SCT, 2, SRB, 1);
 		} else {
 			/* first on SCB in its pass, as an interpolated input's (Info.scbFirst): the hardware's
 			   schedules never have SCT interpolate a colour for an instruction behind one on SCB
@@ -473,6 +481,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	f->cc = in->ccUpdate;
 	f->condWrite = in->cond != RSX_FP_COND_TR;
 	f->kill = in->op == RSX_FP_KIL;
+	f->grad = in->op == RSX_FP_TXD ? GRAD_REG : 0;
 	f->coordXY = IsLookup(in->op) && in->src[0].swz[0] < 2 && in->src[0].swz[1] < 2;
 	mask = in->op == RSX_FP_KIL ? 15 : in->mask;
 	for(k = 0; k < in->nsrc; k++) {
@@ -494,11 +503,15 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		for(c = 0; c < 4; c++)
 			if(in->op == RSX_FP_KIL || (mask >> c) & 1)
 				KeyAdd(&f->reads, CC_KEY + in->ccSwz[c]);
-	f->sctKind = input == 'c' ? SCT_COLOR : input && IsLookup(in->op) && in->op != RSX_FP_TXP ? SCT_LOOKUP : SCT_ALU;
+	if(f->grad && input)
+		f->grad = GRAD_INPUT;
+	f->sctKind = input == 'c' ? SCT_COLOR : IsLookup(in->op) && in->op != RSX_FP_TXP &&
+				 !(input && (in->src[0].swz[0] == 2 || in->src[0].swz[1] == 2)) ? SCT_LOOKUP : SCT_ALU;
 	if(IsLookup(in->op))
 		f->sctMix = in->dst != RSX_FP_NO_DST && !in->dstHalf ? SCT_FULL_LOOKUP : 0;
 	else if(f->sctKind == SCT_ALU && (in->prec == 1 || in->dstHalf))
 		f->sctMix = SCT_HALF_ALU;
+	f->dstHalf = in->dstHalf != 0;
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
 	if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) {
 		/* two share SCT only dividing by the same ("DIVSQR R4.xyz, R4, R1.x" and "DIVSQR R4.w,
@@ -602,9 +615,6 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	}
 	for(c = NextKey(&f->reads, 0); c >= 0 && f->nReadKeys < 32; c = NextKey(&f->reads, c + 1))
 		f->readKey[f->nReadKeys++] = (unsigned short) c;
-	for(c = 0; c < CC_KEY / 32; c++)
-		if(f->reads.w[c])
-			f->readWord[f->nReadWords++] = (unsigned char) c;
 	for(c = NextKey(&f->writes, 0); c >= 0 && f->nWriteKeys < 16; c = NextKey(&f->writes, c + 1))
 		f->writeKey[f->nWriteKeys++] = (unsigned short) c;
 }
@@ -617,7 +627,11 @@ typedef struct Pass {
 	int sctKinds;					/* 1 << sctKind of the instructions on SCT */
 	unsigned long long scbFile;		/* registers SCB ops read from the register file */
 	unsigned long long scbExtra;	/* and those they read there through SCT (Place.sctExtra) */
-	KeySet fwd;						/* parts SCT, TEX and SRB wrote (SCB reads them without the file) */
+	struct {
+		short reg;					/* a register, plus one */
+		unsigned char parts;		/* and the parts of it an instruction on SCT, TEX or SRB wrote */
+		unsigned char joins;		/* from SCT, full precision: with those of another (FileRegs) */
+	} fwd[4];						/* (SCB reads them without the file) */
 	unsigned long long written;		/* registers written (an H register as its R register): at most two */
 	ConstRead scbConst[2];			/* the SCB instructions' constants */
 	int nScbConst;
@@ -727,29 +741,76 @@ static unsigned long long ScbFileOf(Sched *s, int p)
 	return p >= 0 && p < s->npass ? s->pass[p].scbFile : 0;
 }
 
-/* The registers f reads from the register file in pass p: all but those whose every part it
-   reads SCT, TEX or SRB of the pass wrote. */
+/* Did SCT, TEX or SRB of pass u write these parts of register reg where SCB reads them without the
+   register file? One instruction all of them, or two on SCT, one the x and y, the other the z and
+   w ("MOVR R4.xy" and "MOVR R4.zw", but not "MOVR R4.xyz" and "MOVR R4.w", nor behind a w alone);
+   what a lookup or a colour wrote does not go with another's. */
+static int Forwarded(const Pass *u, int reg, unsigned parts)
+{
+	int i, j;
+
+	for(i = 0; i < 4 && u->fwd[i].reg; i++) {
+		if(u->fwd[i].reg != reg + 1)
+			continue;
+		if(!(parts & ~(unsigned) u->fwd[i].parts))
+			return 1;
+		for(j = i + 1; j < 4 && u->fwd[i].joins; j++)
+			if(u->fwd[j].reg == reg + 1 && u->fwd[j].joins && u->fwd[i].parts != 0xc0 &&
+			   !(parts & ~(unsigned) (u->fwd[i].parts | u->fwd[j].parts)) &&
+			   ((!(u->fwd[i].parts & 0xf0) && !(u->fwd[j].parts & 0x0f)) ||
+				(!(u->fwd[i].parts & 0x0f) && !(u->fwd[j].parts & 0xf0))))
+				return 1;
+	}
+	return 0;
+}
+
+/* The registers f reads from the register file in pass p: all but those Forwarded. */
 static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 {
-	unsigned long long r = 0;
-	const KeySet *fwd = p < s->npass ? &s->pass[p].fwd : NULL;
-	unsigned x;
-	int i, w;
+	unsigned long long r = f->regs;
+	const Pass *u = &s->pass[p];
+	int i, reg;
 
-	/* (a word holds the 8 parts of 4 registers) */
-	for(i = 0; i < f->nReadWords; i++) {
-		w = f->readWord[i];
-		x = f->reads.w[w] & ~(fwd ? fwd->w[w] : 0);
-		if(x & 0xff)
-			r |= 1ull << (w * 4);
-		if(x & 0xff00)
-			r |= 1ull << (w * 4 + 1);
-		if(x & 0xff0000)
-			r |= 1ull << (w * 4 + 2);
-		if(x & 0xff000000u)
-			r |= 1ull << (w * 4 + 3);
-	}
+	for(i = 0; p < s->npass && i < 4 && (reg = u->fwd[i].reg - 1) >= 0; i++)
+		if(((r >> reg) & 1) && Forwarded(u, reg, (f->reads.w[reg >> 2] >> (reg & 3) * 8) & 0xff))
+			r &= ~(1ull << reg);
 	return r;
+}
+
+/*
+ * The earliest place for a TXD: from the first pass whose SCB is free and what it reads there (and
+ * SCT, TEX and SRB for coordinates from an input). Reading three registers, SCT of that pass reads
+ * the last source's where it is free and reads two at most with SCB of the pass before; else SCB
+ * takes a pass more. The result is there after the last pass, as from SCB: dp[0] is the first.
+ */
+static int FindGrad(Sched *s, const Info *f, Place *best)
+{
+	int j, p = s->curPass, rs = Stage[SCB], lastReady = 0, passes = GRAD_PASSES, npass = s->npass;
+	Pass *u;
+
+	for(j = 0; j < f->nReadKeys; j++)
+		if(s->ready[f->readKey[j]] > lastReady)
+			lastReady = s->ready[f->readKey[j]];
+	if(lastReady > p * 4 + rs)
+		p = (lastReady - rs + 3) / 4;
+	for(;; p++) {		/* (an empty one takes it) */
+		u = GetPass(s, p);
+		if(!u->used[SCB] && (f->grad == GRAD_REG || (!u->used[SCT] && !u->used[TEX] && !u->used[SRB])))
+			break;
+	}
+	if(BitCount(f->regs) > 2 && (u->used[SCT] || !AtMostTwo(ScbFileOf(s, p - 1) | f->srcReg[2])))
+		passes++;
+	s->npass = npass;		/* (the passes looked at are empty) */
+	best->pass = p + passes - 1;
+	best->last = rs;
+	best->out = SCB;
+	best->sctReads = 0;
+	best->sctExtra = 0;
+	best->n = 1;
+	best->unit[0] = SCB;
+	best->halves[0] = 3;
+	best->dp[0] = 1 - passes;
+	return 1;
 }
 
 /* The earliest place for f. One that no pass takes, not even an empty one after an empty one (no
@@ -758,6 +819,9 @@ static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 static int Find(Sched *s, const Info *f, Place *best)
 {
 	int a, i, j, k, found = 0, lastReady = 0, p0, never = -1, neverPass = 0;
+
+	if(f->grad)
+		return FindGrad(s, f, best);
 
 	/* the latest any part it reads is there: no pass before the one that has it can take it,
 	   but where it takes them forwarded (the loop below finds no other pass, and GetPass adds
@@ -965,7 +1029,11 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	int i, k, p = pl->pass;
 	Pass *u;
 
-	for(i = 0; i < pl->n; i++) {
+	for(i = f->grad ? p + pl->dp[0] : p + 1; i <= p; i++) {
+		u = GetPass(s, i);
+		u->used[SCT] = u->used[TEX] = u->used[SCB] = u->used[SRB] = 3;
+	}
+	for(i = 0; i < pl->n && !f->grad; i++) {
 		GetPass(s, p + pl->dp[i])->used[pl->unit[i]] |= pl->halves[i];
 		if(f->zAlone && pl->halves[i] == 2)
 			GetPass(s, p + pl->dp[i])->zHalf1[pl->unit[i]] = 1;
@@ -1003,11 +1071,28 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	u->scbExtra |= pl->sctExtra;
 	if(pl->sctReads)
 		u->sctRead |= f->regs;
-	else if(pl->out == SCB)
+	else if(pl->out == SCB && !f->grad)
 		u->scbFile |= FileRegs(s, f, p) & ~pl->sctExtra;
 	if((pl->out == SCT || pl->out == TEX || pl->out == SRB) && !f->condWrite) {
-		for(i = 0; i < f->nWriteKeys && (k = f->writeKey[i]) < CC_KEY; i++)
-			KeyAdd(&u->fwd, k);
+		int parts = 0;
+
+		for(i = 0; i < f->nWriteKeys && f->writeKey[i] < CC_KEY; i++)
+			parts |= 1 << (f->writeKey[i] & 7);
+		/* an H register both halves of SCT write is written x and y by one, z and w by the other:
+		   SCB reads "H8.xwxw" behind "MULH H8" from the file */
+		if(f->dstHalf && pl->out == SCT && pl->halves[0] == 3)
+			k = 0x33;
+		else
+			k = 0xff;
+		for(; parts; parts &= ~k, k = 0xff) {
+			for(i = 0; i < 3 && u->fwd[i].reg; i++)
+				;
+			if(!(parts & k))
+				continue;
+			u->fwd[i].reg = (short) (f->dreg + 1);
+			u->fwd[i].parts = (unsigned char) (parts & k);
+			u->fwd[i].joins = pl->out == SCT && !f->dstHalf;
+		}
 	}
 	s->curPass = p;
 	s->curStage = Stage[pl->out];
@@ -1228,11 +1313,13 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 
 			if(at[i].pass != p)
 				continue;
+			if(h->grad)
+				extra = 1;
 			for(j = 0; j < at[i].n; j++) {
 				sct |= at[i].unit[j] == SCT && !at[i].dp[j];
 				sctW |= at[i].unit[j] == SCT && (at[i].halves[j] & 2);
 			}
-			extra = (sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
+			extra |= (sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
 							 (h->lane & LANE_W))) ||
 					(h->cc && at[i].out == SCT && sctW) ||
 					((h->lane & LANE_COLOR) && at[i].out == SRB && h->dreg >= 0 && !((outputs >> h->dreg) & 1) &&
