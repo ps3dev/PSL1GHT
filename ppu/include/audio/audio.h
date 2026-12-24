@@ -69,6 +69,23 @@ channel.
 /*! \brief 32 blocks are allocated in the audio buffer */
 #define AUDIO_BLOCK_32					32
 
+/*! \brief The event queue is for an SPU, for \ref audioCreateNotifyEventQueueEx. */
+#define AUDIO_CREATEEVENTFLAG_SPU		0x00000001
+
+/*! \brief Send an event every 2 blocks, for \ref audioSetNotifyEventQueueEx. */
+#define AUDIO_EVENTFLAG_DECIMATE_2		0x08000000
+/*! \brief Send an event every 4 blocks. */
+#define AUDIO_EVENTFLAG_DECIMATE_4		0x10000000
+/*! \brief Send events for the headphone output. */
+#define AUDIO_EVENTFLAG_HEADPHONE		0x20000000
+/*! \brief Send no mix events. */
+#define AUDIO_EVENTFLAG_NOMIX			0x40000000
+/*! \brief Send mix events before the mix, which waits for \ref audioSendAck. */
+#define AUDIO_EVENTFLAG_BEFOREMIX		0x80000000
+
+/*! \brief Device number of the primary output for \ref audioSetPersonalDevice. */
+#define AUDIO_PERSONAL_DEVICE_PRIMARY	0x8000
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -195,17 +212,6 @@ s32 audioSetNotifyEventQueue(sys_ipc_key_t queueKey);
 */
 s32 audioRemoveNotifyEventQueue(sys_ipc_key_t queueKey);
 
-/*! \brief Flag of \ref audioCreateNotifyEventQueueEx for a queue that SPU threads receive from. */
-#define AUDIO_CREATEEVENTFLAG_SPU		0x00000001
-
-/*! \brief Flags of \ref audioSetNotifyEventQueueEx. */
-#define AUDIO_EVENTFLAG_DECIMATE_2		0x08000000	/*!< \brief an event every 2 blocks */
-#define AUDIO_EVENTFLAG_DECIMATE_4		0x10000000	/*!< \brief an event every 4 blocks */
-#define AUDIO_EVENTFLAG_HEADPHONE		0x20000000
-#define AUDIO_EVENTFLAG_NOMIX			0x40000000	/*!< \brief no mix events */
-/*! \brief mix events come before the mix, which waits for \ref audioSendAck */
-#define AUDIO_EVENTFLAG_BEFOREMIX		0x80000000
-
 /*! \brief Create a notify event queue for audio events, with flags.
 \param eventQ Pointer to the event queue object to be updated.
 \param queueKey Pointer to storage for the returned queue key.
@@ -290,9 +296,6 @@ s32 audioAdd6chData(u32 portNum,f32 *src,f32 volume);
 \return zero if no error, nonzero otherwise.
 */
 s32 audioMiscSetAccessoryVolume(u32 devNum,f32 volume);
-
-/*! \brief Device number of the primary output for \ref audioSetPersonalDevice. */
-#define AUDIO_PERSONAL_DEVICE_PRIMARY	0x8000
 
 /*! \brief Send a personal audio stream to a device.
 \param stream The stream, from 0 to 3.

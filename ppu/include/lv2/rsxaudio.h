@@ -17,24 +17,24 @@ extern "C" {
 /*! \brief Create an rsxaudio object.
 \param handle Pointer to storage for its handle, which the other functions take.
 */
-s32 sysRsxaudioInitialize(u32 *handle);
-s32 sysRsxaudioFinalize(u32 handle);
+s32 sysRsxAudioInitialize(u32 *handle);
+s32 sysRsxAudioFinalize(u32 handle);
 
 /*! \brief Map the object's shared memory.
 \param handle The object's handle.
 \param addr Pointer to storage for its address.
 */
-s32 sysRsxaudioImportSharedMemory(u32 handle,u64 *addr);
-s32 sysRsxaudioUnimportSharedMemory(u32 handle,u64 *addr);
+s32 sysRsxAudioImportSharedMemory(u32 handle,u64 *addr);
+s32 sysRsxAudioUnimportSharedMemory(u32 handle,u64 *addr);
 
-s32 sysRsxaudioCreateConnection(u32 handle);
-s32 sysRsxaudioCloseConnection(u32 handle);
+s32 sysRsxAudioCreateConnection(u32 handle);
+s32 sysRsxAudioCloseConnection(u32 handle);
 
-s32 sysRsxaudioPrepareProcess(u32 handle);
-s32 sysRsxaudioStartProcess(u32 handle);
-s32 sysRsxaudioStopProcess(u32 handle);
+s32 sysRsxAudioPrepareProcess(u32 handle);
+s32 sysRsxAudioStartProcess(u32 handle);
+s32 sysRsxAudioStopProcess(u32 handle);
 
-s32 sysRsxaudioGetDmaParam(u32 handle,u32 flag,u64 *param);
+s32 sysRsxAudioGetDmaParam(u32 handle,u32 flag,u64 *param);
 
 #ifdef __cplusplus
 	}
