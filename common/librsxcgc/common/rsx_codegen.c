@@ -5311,10 +5311,12 @@ static int GenAddress(expr *index, int scale, int *offset)
 	*offset = 0;
 	for(;;) {
 		/* (int) x truncates and ARL rounds down: they differ only for negative x, which is out of
-		   the array anyway */
-		while(index->common.kind == UNARY_N && (index->un.op == CAST_CS_OP || index->un.op == POS_OP))
+		   the array anyway. Not once a constant was added ("(int) y + 2": y in (-2, 0) is element
+		   2, not 1): then x is truncated first, as the reference compiler does */
+		while(index->common.kind == UNARY_N && (index->un.op == POS_OP ||
+				(index->un.op == CAST_CS_OP && (!*offset || IsIntegralValue(index->un.arg, 0)))))
 			index = index->un.arg;
-		if(PlainRef(index) && IndexCastOf(index))
+		if(PlainRef(index) && IndexCastOf(index) && (!*offset || IsIntegralValue(IndexCastOf(index), 0)))
 			index = IndexCastOf(index);
 		if(index->common.kind != BINARY_N)
 			break;
@@ -14430,6 +14432,318 @@ static void VpReallocate(void)
 	free(slotOf);
 }
 
+/*
+ * Vertex programs: scalars computed the same way joined into one instruction. "MUL R3.x, v[0].x,
+ * v[0].x; ... MUL R4.x, v[0].x, v[0].y" becomes "MUL R3.xy, v[0].x, v[0].xy" where the second's
+ * value goes to a free element of the first's register, and what read it reads it there (as the
+ * reference compiler computes a Bezier patch's weights, "MUL R13.xyz, v[0].yxxy, v[0].yxyy"). Code
+ * generation computes one scalar at a time, each in a temp of its own. Two instructions of one
+ * straight-line program, both of the vector unit alone, an operation done per element, writing
+ * a temp only and not the condition register; the second writes one element, reads what the
+ * first reads in each source (the same register, sign and absolute value; another element of it
+ * may be read), and nothing from the first to it writes what it reads. Every instruction reading
+ * its value reads only that element of its register in that source. The element taken in the
+ * first's register holds nothing from the first to the last reader, nor a value read after it.
+ */
+static int VpPerElementOp(int op)
+{
+	switch(op) {
+	case RSX_VEC_MOV: case RSX_VEC_MUL: case RSX_VEC_ADD: case RSX_VEC_MAD: case RSX_VEC_MIN: case RSX_VEC_MAX:
+	case RSX_VEC_SLT: case RSX_VEC_SGE: case RSX_VEC_SEQ: case RSX_VEC_SGT: case RSX_VEC_SLE: case RSX_VEC_SNE:
+	case RSX_VEC_FRC: case RSX_VEC_FLR: case RSX_VEC_SSG:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* The elements of its register source slot reads (vector unit alone, or scalar unit alone). */
+static int VpSrcComps(const RsxVpInsn *in, int slot)
+{
+	int pos = 15, c, m = 0;
+
+	if(!(RsxVpSlots(in) & (1 << slot)))
+		return 0;
+	if(in->scaOp == RSX_SCA_NOP) {
+		if(VpPerElementOp(in->vecOp))
+			pos = in->vec.mask;
+		else if(in->vecOp == RSX_VEC_DP3 || (in->vecOp == RSX_VEC_DPH && slot == 0))
+			pos = 7;
+	}
+	for(c = 0; c < 4; c++)
+		if((pos >> c) & 1)
+			m |= 1 << (in->src[slot].swz[c] & 3);
+	return m;
+}
+
+/* Does instruction t read element c of temp r (in any slot)? */
+static int VpReadsTemp(const RsxVpInsn *in, int r, int c)
+{
+	int k;
+
+	for(k = 0; k < 3; k++)
+		if(in->src[k].type == RSX_SRC_TEMP && in->src[k].index == r && ((VpSrcComps(in, k) >> c) & 1))
+			return 1;
+	return 0;
+}
+
+static int VpWritesTemp(const RsxVpInsn *in, int r, int c)
+{
+	if(in->vecOp != RSX_VEC_NOP && in->vecOp != RSX_VEC_ARL && in->vecOp != RSX_VEC_ARR && in->vecOp != RSX_VEC_ARA &&
+	   in->vec.temp == r && ((in->vec.mask >> c) & 1))
+		return 1;
+	return in->scaOp != RSX_SCA_NOP && in->sca.temp == r && ((in->sca.mask >> c) & 1);
+}
+
+/* The listing operand k (0 the destination) of instruction i's line: start and end. */
+static int VpLineOperand(int i, int k, char **a, char **b)
+{
+	char *line = G.lines[G.uline[i]], *p;
+	int t;
+
+	if(!(p = strchr(line, ' ')))
+		return 0;
+	while(*p == ' ')
+		p++;
+	for(t = 0; t < k; t++) {
+		if(!(p = strstr(p, ", ")))
+			return 0;
+		p += 2;
+	}
+	*a = p;
+	for(*b = p; **b && **b != ',' && **b != ';' && (k || **b != '('); (*b)++)
+		;
+	return 1;
+}
+
+static void VpLineReplace(int i, const char *a, const char *b, const char *text)
+{
+	char *line = G.lines[G.uline[i]], buf[256];
+
+	snprintf(buf, sizeof(buf), "%.*s%s%s", (int) (a - line), line, text, b);
+	free(G.lines[G.uline[i]]);
+	G.lines[G.uline[i]] = strdup(buf);
+}
+
+/* Rewrites the text of source slot of instruction i: a temp's register, any source's swizzle. */
+static void VpSetLineSrc(int i, int slot)
+{
+	const RsxVpInsn *in = &G.ucode[i];
+	const RsxVpSrc *s = &in->src[slot];
+	char *a, *b, *p, *q, name[64], swz[8], text[96];
+	int k, t, slots = RsxVpSlots(in);
+
+	for(k = 1, t = 0; t < slot; t++)
+		if((slots >> t) & 1)
+			k++;
+	if(!VpLineOperand(i, k, &a, &b))
+		return;
+	p = a;
+	while(*p == '-' || *p == '|')
+		p++;
+	if(s->type == RSX_SRC_TEMP) {
+		snprintf(name, sizeof(name), "R%d", s->index);
+	} else {
+		q = strchr(p, ']');
+		if(!q || q >= b)
+			return;
+		snprintf(name, sizeof(name), "%.*s", (int) (q + 1 - p), p);
+	}
+	SwizzleText(swz, s->swz);
+	if(s->abs)
+		snprintf(text, sizeof(text), "%s|%s%s|", s->neg ? "-" : "", name, swz);
+	else
+		snprintf(text, sizeof(text), "%s%s%s", s->neg ? "-" : "", name, swz);
+	VpLineReplace(i, a, b, text);
+}
+
+static void VpSetLineTempDst(int i)
+{
+	const RsxVpInsn *in = &G.ucode[i];
+	char *a, *b, text[16];
+	int c, k;
+
+	if(!VpLineOperand(i, 0, &a, &b))
+		return;
+	k = snprintf(text, sizeof(text), "R%d", in->vec.temp);
+	if(in->vec.mask != 15) {
+		text[k++] = '.';
+		for(c = 0; c < 4; c++)
+			if((in->vec.mask >> c) & 1)
+				text[k++] = "xyzw"[c];
+		text[k] = '\0';
+	}
+	VpLineReplace(i, a, b, text);
+}
+
+/* Removes instruction j and its listing line. */
+static void VpRemoveInsn(int j)
+{
+	int i, l = G.uline[j];
+
+	free(G.lines[l]);
+	memmove(&G.lines[l], &G.lines[l + 1], (G.nlines - l - 1) * sizeof(char *));
+	G.nlines--;
+	memmove(&G.ucode[j], &G.ucode[j + 1], (G.nucode - j - 1) * sizeof(RsxVpInsn));
+	memmove(&G.uline[j], &G.uline[j + 1], (G.nucode - j - 1) * sizeof(int));
+	G.nucode--;
+	G.ninsns--;
+	for(i = 0; i < G.nucode; i++)
+		if(G.uline[i] > l)
+			G.uline[i]--;
+}
+
+static int VpJoinCandidate(const RsxVpInsn *in)
+{
+	return in->scaOp == RSX_SCA_NOP && VpPerElementOp(in->vecOp) && in->vec.temp >= 0 && in->vec.temp < 32 &&
+		   in->vec.out == RSX_VP_NO_REG && !in->ccTest && !in->ccUpdate && in->vec.mask;
+}
+
+static int VpJoinInto(int i, int j)
+{
+	RsxVpInsn *c = G.ucode, *x = &c[i], *y = &c[j];
+	int n = G.nucode, slots = RsxVpSlots(x), k, t, cy, ry = y->vec.temp, rx = x->vec.temp, cn, last = -1, end = n;
+	int *rdT = NULL, *rdK = NULL, nrd = 0;
+	VpUse ry_rd, w, dummy;
+
+	if(!VpJoinCandidate(y) || y->vecOp != x->vecOp || y->sat != x->sat || RsxVpSlots(y) != slots ||
+	   (y->vec.mask & (y->vec.mask - 1)))
+		return 0;
+	for(cy = 0; !((y->vec.mask >> cy) & 1); cy++)
+		;
+	for(k = 0; k < 3; k++) {
+		const RsxVpSrc *a = &x->src[k], *b = &y->src[k];
+
+		if(!((slots >> k) & 1))
+			continue;
+		if(a->type != b->type || a->index != b->index || a->neg != b->neg || a->abs != b->abs || a->rel != b->rel ||
+		   (a->rel && (a->addrReg != b->addrReg || a->addrSwz != b->addrSwz)))
+			return 0;
+	}
+	/* what y reads holds the same from i to j */
+	memset(&ry_rd, 0, sizeof(ry_rd));
+	for(k = 0; k < 3; k++)
+		if(y->src[k].type == RSX_SRC_TEMP)
+			UseTemp(&ry_rd, y->src[k].index, VpSrcComps(y, k));
+		else if(((slots >> k) & 1) && y->src[k].type == RSX_SRC_CONST && y->src[k].rel)
+			ry_rd.m |= 1u << ((y->src[k].addrReg & 1) * 4 + (y->src[k].addrSwz & 3));
+	for(t = i; t < j; t++) {
+		VpUses(&c[t], &dummy, &w);
+		if(UsesMeet(&w, &ry_rd))
+			return 0;
+	}
+	/* y's readers: up to the next write of its element */
+	rdT = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int));
+	rdK = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int));
+	for(t = j + 1; t < n; t++) {
+		for(k = 0; k < 3; k++) {
+			int m;
+
+			if(c[t].src[k].type != RSX_SRC_TEMP || c[t].src[k].index != ry || !(((m = VpSrcComps(&c[t], k)) >> cy) & 1))
+				continue;
+			if(m != (1 << cy)) {		/* another element of its register read beside it */
+				free(rdT);
+				free(rdK);
+				return 0;
+			}
+			rdT[nrd] = t;
+			rdK[nrd++] = k;
+			last = t;
+		}
+		if(VpWritesTemp(&c[t], ry, cy)) {
+			if(c[t].ccTest) {
+				nrd = 0;		/* written where a condition holds: the value lives on elsewhere */
+				break;
+			}
+			end = t;
+			break;
+		}
+	}
+	if(!nrd) {
+		free(rdT);
+		free(rdK);
+		return 0;
+	}
+	/* an element of x's register free from i to the last reader */
+	for(cn = 0; cn < 4; cn++) {
+		int ok = 1, r;
+
+		if((x->vec.mask >> cn) & 1)
+			continue;
+		for(t = i + 1; t < n && ok; t++) {
+			if(t == j)
+				continue;
+			r = VpReadsTemp(&c[t], rx, cn);
+			if(r && rx == ry && cn == cy && t > j && t <= end)
+				r = 0;			/* y's own value read there: one of its readers */
+			if(t <= last) {
+				if(r || (VpWritesTemp(&c[t], rx, cn) && !(rx == ry && cn == cy && t == end)))
+					ok = 0;
+			} else {
+				if(r)
+					ok = 0;		/* a value written before i, read after: it lives across */
+				if(VpWritesTemp(&c[t], rx, cn) && !c[t].ccTest)
+					break;		/* (a conditional write leaves it where the condition fails) */
+			}
+		}
+		if(ok)
+			break;
+	}
+	if(cn == 4) {
+		free(rdT);
+		free(rdK);
+		return 0;
+	}
+	/* join */
+	x->vec.mask |= 1 << cn;
+	for(k = 0; k < 3; k++)
+		if((slots >> k) & 1)
+			x->src[k].swz[cn] = y->src[k].swz[cy];
+	VpSetLineTempDst(i);
+	for(k = 0; k < 3; k++)
+		if((slots >> k) & 1)
+			VpSetLineSrc(i, k);
+	for(t = 0; t < nrd; t++) {
+		RsxVpSrc *s = &c[rdT[t]].src[rdK[t]];
+		int e;
+
+		s->index = rx;
+		for(e = 0; e < 4; e++)
+			s->swz[e] = (unsigned char) cn;
+		VpSetLineSrc(rdT[t], rdK[t]);
+	}
+	free(rdT);
+	free(rdK);
+	VpRemoveInsn(j);
+	return 1;
+}
+
+static void CombineScalarsVp(void)
+{
+	int i, j, any = 1;
+
+	for(i = 0; i < G.nucode; i++) {
+		const RsxVpInsn *in = &G.ucode[i];
+
+		if(G.uline[i] < 0 || (in->vecOp != RSX_VEC_NOP && in->scaOp != RSX_SCA_NOP) ||
+		   in->scaOp == RSX_SCA_BRI || in->scaOp == RSX_SCA_BRB || in->scaOp == RSX_SCA_CAL ||
+		   in->scaOp == RSX_SCA_RET || in->scaOp == RSX_SCA_PUSHA || in->scaOp == RSX_SCA_POPA)
+			return;
+	}
+	while(any) {
+		any = 0;
+		for(i = 0; i < G.nucode; i++) {
+			if(!VpJoinCandidate(&G.ucode[i]))
+				continue;
+			for(j = i + 1; j < G.nucode; j++)
+				if(VpJoinInto(i, j)) {
+					any = 1;
+					j--;			/* the next instruction is now at j */
+				}
+		}
+	}
+}
+
 /* Fragment programs: drops the MOVs reallocation left copying a register onto itself (the
    final "MOV o[COLR], R1" once the result is computed in R0). */
 /* The register a destination or temp source is in: H registers are halves of R ones. */
@@ -19366,8 +19680,10 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		FpFreeState(&pre);
 		FenceOutputFp();
 	}
-	if(!G.failed && !fp)
+	if(!G.failed && !fp) {
 		VpReallocate();
+		CombineScalarsVp();
+	}
 	if(!G.failed)
 		fp ? FinishFp() : ResolveBranches();
 
