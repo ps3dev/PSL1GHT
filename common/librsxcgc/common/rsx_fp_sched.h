@@ -33,11 +33,13 @@ extern int RsxFpPassOrderMode;
    texture for a discarded fragment, and the pass model does not see what a lookup's memory costs. */
 extern int RsxFpKillFirst;
 
-/* Rules stricter than the hardware's that the search goes by (rsx_fp_sched.c), RSX_FP_STRICT_*. A
+/* Rules other than the hardware's that the search goes by (rsx_fp_sched.c), RSX_FP_STRICT_*. A
    change of it goes with RsxFpRenameForget: the results kept are for the rules they were found by. */
 #define RSX_FP_STRICT_DIV		1
 #define RSX_FP_STRICT_DOT		2
 #define RSX_FP_STRICT_INTERP	4
+#define RSX_FP_STRICT_TXP		8
+#define RSX_FP_LOOSE_COPY_W		16
 extern int RsxFpStrict;
 
 /* The positions of source k's swizzle an instruction with op and write mask mask reads (a bit

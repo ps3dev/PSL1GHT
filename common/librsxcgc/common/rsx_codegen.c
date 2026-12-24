@@ -20141,14 +20141,19 @@ static void FpFreeState(FpState *st)
 	RsxArenaFree(st->lines);
 }
 
+/* Registers cost nothing for now (FpPipelineFp's first search). */
+static int FpRegsFree;
+
 /* What the pass model gives the code, in sixths of a cycle: the cycles of each straight stretch
    (its passes, and what ending the program or a branch costs), those in a loop counted eight
-   times, and one for each flow instruction; and a sixth for each lookup and register past twelve
-   (more registers leave fewer fragments in flight to hide a lookup's latency: measured on the
-   hardware, up to twelve cost nothing). */
+   times, and one for each flow instruction; and a sixth for each register past six and each lookup
+   at interpolated coordinates, of which it counts five at most. More registers leave fewer
+   fragments in flight to hide a lookup's latency: measured on the hardware with compressed
+   textures larger than the cache (with one that stays in it, twelve registers cost nothing).
+   Lookups at computed coordinates cost little more there. */
 static int FpCodeCost(void)
 {
-	int n = G.nfucode, i, a, cost = 0, depth = 0, lookups = 0, regs = FpUnusedTemp();
+	int n = G.nfucode, i, a, cost = 0, lookups = 0, inner = 0, regs = FpUnusedTemp();
 	char *inLoop = (char *) calloc(n + 1, 1);
 
 	for(i = 0; i < n; i++) {
@@ -20169,13 +20174,17 @@ static int FpCodeCost(void)
 		cost += RsxFpStretchCycles(G.fucode, n, a, i, (unsigned long long) G.reserved) * (inLoop[a] ? 8 : 1);
 	}
 	for(i = 0; i < n; i++)
-		if(!G.fucode[i].flow && IsFpLookup(G.fucode[i].op))
-			lookups += inLoop[i] ? 8 : 1;
+		if(!G.fucode[i].flow && IsFpLookup(G.fucode[i].op) && G.fucode[i].src[0].type == RSX_FP_SRC_INPUT) {
+			if(inLoop[i])
+				inner++;
+			else
+				lookups++;
+		}
+	lookups = (lookups < 5 ? lookups : 5) + (inner < 5 ? inner : 5) * 8;
 	if(regs < 0)
 		regs = FP_LIVE_REGS;
-	(void) depth;
 	free(inLoop);
-	return cost * 6 + (regs > 12 ? (regs - 12) * lookups : 0);
+	return cost * 6 + (regs > 6 && !FpRegsFree ? (regs - 6) * lookups : 0);
 }
 
 /*
@@ -20660,6 +20669,173 @@ static int InputReadCopiesFp(void)
 	return any;
 }
 
+/*
+ * Fragment programs: "spec * COL1 + albedo * diffuse", the sum of two products one of which reads
+ * a colour, the other way round: "MUL R4.xyz, f[COL1], R3.z; MAD R4.xyz, R0, R3.y, R4" becomes
+ * "MOV R5.xyz, f[COL1]; MUL R4.xyz, R0, R3.y; MAD R4.xyz, R5, R3.z, R4". An instruction reading a
+ * colour takes SCT1, SRB and SCB, and no arithmetic goes on SCT0 beside it: the copy can go in an
+ * earlier pass that has SCT free (the one of a LIF, say), and MUL and MAD then share one. Of the
+ * two products the MAD takes the colour's, as in the reference compiler's code. Before the
+ * allocation, in new registers. Returns whether any changed: FpPipelineFp schedules both.
+ */
+static int ColorProductsFp(void)
+{
+	int i, j, k, o, p, t, c, e, last, any = 0, nr;
+	unsigned long long *lv, *lo;
+	int *use, *useK;
+
+	for(i = 0; i < G.nfucode; i++) {
+		RsxFpInsn mul, mad, cp, *x = &G.fucode[i];
+		int line, ok, lines[2];
+		char buf[96], *text;
+		static const char xyzw[] = "xyzw";
+
+		if(x->flow || x->op != RSX_FP_MUL || x->noPersp || G.fline[i] < 0 || (x->input != RSX_FP_IN_COL0 && x->input != RSX_FP_IN_COL1) ||
+		   x->sat || x->scale || x->bx2 || x->ccUpdate || x->cond != RSX_FP_COND_TR || x->prec || x->dst == RSX_FP_NO_DST ||
+		   x->dstHalf || x->dst >= FP_LIVE_REGS || ((G.reserved >> x->dst) & 1))
+			continue;
+		k = x->src[0].type == RSX_FP_SRC_INPUT ? 0 : 1;
+		o = 1 - k;
+		if(x->src[k].type != RSX_FP_SRC_INPUT || x->src[o].type != RSX_FP_SRC_TEMP)
+			continue;
+		nr = FpUnusedTemp();
+		if(nr < 0 || nr + 1 >= FP_LIVE_REGS)
+			break;
+		lv = (unsigned long long *) malloc(((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+		lo = (unsigned long long *) malloc(((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+		use = (int *) malloc((size_t) (G.nfucode + 1) * 3 * sizeof(int));
+		useK = use + (G.nfucode + 1) * 2;
+		FpLiveness(lv, lo);
+		ok = FpVectorReaders(i, x->dst, x->mask, lv, lo, use, useK, &last) == 1 && useK[0] == 2;
+		j = ok ? use[0] : 0;
+		free(lv);
+		free(lo);
+		free(use);
+		if(!ok)
+			continue;
+		mul = *x;
+		mad = G.fucode[j];
+		if(mad.op != RSX_FP_MAD || mad.prec || mad.src[2].abs || mad.src[2].half || G.fline[j] < 0 ||
+		   mad.src[0].type != RSX_FP_SRC_TEMP || mad.src[1].type != RSX_FP_SRC_TEMP)
+			continue;
+		/* the colour product's other factor still there at the MAD */
+		for(t = i + 1; t < j && ok; t++) {
+			if(G.fucode[t].flow || G.fline[t] < 0)
+				ok = 0;
+			for(e = 0; e < 4 && ok; e++)
+				if((RsxFpReadPositions(RSX_FP_MUL, o, mul.mask) >> e) & 1) {
+					int r = mul.src[o].index, el = mul.src[o].swz[e];
+
+					ok = !(mul.src[o].half ? FpWritesReg(t, r >> 1, (r & 1) * 2 + (el >> 1)) : FpWritesReg(t, r, el));
+				}
+		}
+		if(!ok)
+			continue;
+
+		RsxFpInitInsn(&cp);
+		cp.op = RSX_FP_MOV;
+		cp.dst = nr;
+		cp.nsrc = 1;
+		cp.input = mul.input;
+		cp.src[0].type = RSX_FP_SRC_INPUT;
+		for(c = 0; c < 4; c++)
+			cp.src[0].swz[c] = (unsigned char) c;
+		for(p = 0; p < 4; p++)
+			if((mad.mask >> p) & 1)
+				cp.mask |= 1 << mul.src[k].swz[mad.src[2].swz[p]];
+
+		/* the instructions between move up; at j - 1 the other product, at j the MAD */
+		lines[0] = G.fline[i];
+		text = G.lines[lines[0]];
+		for(t = i; t < j - 1; t++)
+			G.fucode[t] = G.fucode[t + 1];
+		{
+			int *ln = (int *) malloc((size_t) (j - i) * sizeof(int));
+			char **tx = (char **) malloc((size_t) (j - i) * sizeof(char *));
+
+			for(t = i; t < j; t++) {
+				ln[t - i] = G.fline[t];
+				tx[t - i] = G.lines[G.fline[t]];
+			}
+			for(t = i; t < j - 1; t++)
+				G.lines[ln[t - i]] = tx[t + 1 - i];
+			G.lines[ln[j - 1 - i]] = text;
+			free(ln);
+			free(tx);
+		}
+		x = &G.fucode[j - 1];
+		*x = mul;
+		x->input = 0;
+		x->dst = nr + 1;
+		x->mask = mad.mask;
+		x->src[0] = mad.src[0];
+		x->src[1] = mad.src[1];
+		x = &G.fucode[j];
+		for(p = 0; p < 4; p++) {
+			e = mad.src[2].swz[p];
+			x->src[0].swz[p] = mul.src[k].swz[e];
+			x->src[1].swz[p] = mul.src[o].swz[e];
+			x->src[2].swz[p] = (unsigned char) p;
+		}
+		x->src[0].type = RSX_FP_SRC_TEMP;
+		x->src[0].index = nr;
+		x->src[0].half = 0;
+		x->src[0].abs = mul.src[k].abs;
+		x->src[0].neg = mul.src[k].neg ^ mad.src[2].neg;
+		x->src[1].type = RSX_FP_SRC_TEMP;
+		x->src[1].index = mul.src[o].index;
+		x->src[1].half = mul.src[o].half;
+		x->src[1].abs = mul.src[o].abs;
+		x->src[1].neg = mul.src[o].neg;
+		x->src[2].index = nr + 1;
+		x->src[2].half = 0;
+		x->src[2].neg = 0;
+		for(e = -1, p = 0; p < 4; p++)		/* the unread positions as the listing has them */
+			if((mad.mask >> p) & 1)
+				e = p;
+			else if(e >= 0)
+				for(c = 0; c < 3; c++)
+					x->src[c].swz[p] = x->src[c].swz[e];
+		FpSetLineDst(j - 1);
+		FpSetLineAnySrc(j - 1, 0);
+		FpSetLineAnySrc(j - 1, 1);
+		for(c = 0; c < 3; c++)
+			FpSetLineAnySrc(j, c);
+
+		/* the copy, before the MUL */
+		line = G.fline[j - 1];
+		NewFpInsn();
+		memmove(&G.fucode[j], &G.fucode[j - 1], (size_t) (G.nfucode - j) * sizeof(RsxFpInsn));
+		memmove(&G.fline[j], &G.fline[j - 1], (size_t) (G.nfucode - j) * sizeof(int));
+		G.fucode[j - 1] = cp;
+		for(e = 0, p = 0; p < 4; p++)
+			if((cp.mask >> p) & 1)
+				buf[e++] = xyzw[p];
+		buf[e] = 0;
+		{
+			char mov[96];
+
+			snprintf(mov, sizeof(mov), e == 4 ? "MOV     R%d, f[%s];" : "MOV     R%d.%s, f[%s];", nr,
+					 e == 4 ? FpInputName(cp.input) : buf, FpInputName(cp.input));
+			Line(mov);
+		}
+		text = G.lines[G.nlines - 1];
+		memmove(G.lines + line + 1, G.lines + line, (G.nlines - 1 - line) * sizeof(char *));
+		G.lines[line] = text;
+		for(t = 0; t < G.nfucode; t++)
+			if(t != j - 1 && G.fline[t] >= line)
+				G.fline[t]++;
+		G.fline[j - 1] = line;
+		CountInsn();
+		if(G.maxTemp < nr + 2)
+			G.maxTemp = nr + 2;
+		any = 1;
+	}
+	return any;
+}
+
+static void RetargetValuesFp(FpState *best, int *bestCost);
+
 /* Returns the model's cost of the code it keeps (FpCodeCost), or -1 for none. */
 /*
  * Fragment programs: a value of two elements moved to the other half of the ALUs: x and y to z and
@@ -20772,8 +20948,8 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
 
 static int AllocateAndScheduleFp(void)
 {
-	FpState start, best, bestCR, bestEL, bestPK, *bp = &best;
-	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, bestCostPK = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
+	FpState start, best, bestCR, bestEL, bestPK, bestCL, *bp = &best;
+	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, bestCostPK = -1, bestCostCL = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
 	RsxFpInsn *tried[70];
 	int ntriedCode[70], candRegs[9];
 
@@ -20855,12 +21031,19 @@ static int AllocateAndScheduleFp(void)
 
 		/* as it is, then with input elements read from a copy of the input (InputElementsFromCopyFp),
 		   then with an input element read by an instruction copied for it (InputReadCopiesFp), then
-		   with both */
+		   with both, then with sums of a colour's product and another the other way round
+		   (ColorProductsFp), its cheapest kept apart (bestCL) */
 		FpSaveState(&asIs);
-		for(variant = 0; variant < 4 && !G.failed; variant++) {
+		for(variant = 0; variant < 5 && !G.failed; variant++) {
 		if(RsxFpStrict && (variant == 1 || variant == 2))
 			continue;
-		if(variant) {
+		if(variant == 4) {
+			if(round)
+				break;
+			FpLoadState(&asIs);
+			if(!ColorProductsFp())
+				break;
+		} else if(variant) {
 			if((variant & 2) && round)
 				break;		/* (the copies only in the first round: compile time) */
 			FpLoadState(&asIs);
@@ -20898,12 +21081,12 @@ static int AllocateAndScheduleFp(void)
 					SpreadCCFp(0);
 
 				FpSaveState(&wide);
-				ScheduleCandidateFp(bp, bc);
+				ScheduleCandidateFp(variant == 4 ? &bestCL : bp, variant == 4 ? &bestCostCL : bc);
 				/* again with the elements nothing needs not written (NarrowDeadFp) */
 				FpLoadState(&wide);
 				FpFreeState(&wide);
 				if(NarrowDeadFp())
-					ScheduleCandidateFp(bp, bc);
+					ScheduleCandidateFp(variant == 4 ? &bestCL : bp, variant == 4 ? &bestCostCL : bc);
 		}
 			FpFreeState(&pre);
 		}
@@ -20918,6 +21101,18 @@ static int AllocateAndScheduleFp(void)
 	FpCoRead = FpElementLives = FpCoWindow = FpCoHalves = 0;
 	if(bestCost >= 0 && !G.failed)
 		ScalarLanesFp(&best, &bestCost);
+	if(bestCostCL >= 0 && !G.failed) {
+		ScalarLanesFp(&bestCL, &bestCostCL);
+		RetargetValuesFp(&bestCL, &bestCostCL);
+		if(bestCost < 0 || bestCostCL < bestCost) {
+			if(bestCost >= 0)
+				FpFreeState(&best);
+			best = bestCL;
+			bestCost = bestCostCL;
+		} else
+			FpFreeState(&bestCL);
+	} else if(bestCostCL >= 0)
+		FpFreeState(&bestCL);
 	if(bestCostCR >= 0 && !G.failed) {
 		ScalarLanesFp(&bestCR, &bestCostCR);
 		if(bestCost < 0 || bestCostCR < bestCost) {
@@ -21808,18 +22003,20 @@ static int FpPipelineFp(void)
 	WriteOutputsDirectFp();
 	{
 		FpState pre, best;
-		int cost, bestCost = -1, m, npool = G.npool, bestPool = npool, tie = 0;
+		int cost, bestCost = -1, m, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0;
 		int behind = FpLookupsAfterKill();
 
-		/* as it is, then with vectors sharing elements computed together (ShareElementsFp), in up to
-		   three elements (half 0 of an ALU) and in up to four, then with constant factors as scales
-		   (ScaleFactorsFp), and with the other of two constants copied (SwapConstCopiesFp). Where the order kept has lookups ahead of a KIL they came after, all
-		   again with those kept behind it (RsxFpKillFirst), taken where that costs no more: a
-		   discarded fragment then reads no texture for them (on the hardware rarely worth a cycle
-		   of every fragment) */
+		/* as it is, searched as if registers were free (a step that takes one more can lead to the
+		   cheapest code), and by their cost too where what that finds pays for them; then with
+		   vectors sharing elements computed together (ShareElementsFp), in up to three elements
+		   (half 0 of an ALU) and in up to four, then with constant factors as scales
+		   (ScaleFactorsFp), and with the other of two constants copied (SwapConstCopiesFp). Where
+		   the order kept has lookups ahead of a KIL they came after, all again with those kept
+		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
+		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		FpSaveState(&pre);
 		RsxFpKillFirst = 0;
-		for(m = 2; !G.failed; m++) {
+		for(m = 1; !G.failed; m++) {
 			if(m > 6) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
@@ -21828,7 +22025,12 @@ static int FpPipelineFp(void)
 					break;
 				RsxFpKillFirst = 1;
 				tie = 1;
-				m = 2;
+				m = 1;
+				FpLoadState(&pre);
+			}
+			if(m == 2) {
+				if(!regsCost)
+					continue;
 				FpLoadState(&pre);
 			}
 			if(m > 2) {
@@ -21840,7 +22042,13 @@ static int FpPipelineFp(void)
 					continue;
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
 			}
+			FpRegsFree = m == 1;
 			cost = AllocateAndScheduleFp();
+			FpRegsFree = 0;
+			if(m == 1 && cost >= 0 && !G.failed) {
+				regsCost = FpCodeCost() - cost;
+				cost += regsCost;
+			}
 			if(G.failed || cost < 0 || (bestCost >= 0 && cost >= bestCost + tie))
 				continue;
 			tie = 0;
@@ -21853,12 +22061,13 @@ static int FpPipelineFp(void)
 		RsxFpKillFirst = 0;
 		if(bestCost >= 0) {
 			if(!G.failed) {
-				/* once more, searched by a stricter rule than the hardware's for a dot product's w: it
-				   takes other turns, and what it finds is kept where that costs less by the real one */
+				/* once more, searched by other rules than the hardware's (for a dot product's w, beside a
+				   TXP, for a w copied from an input): it takes other turns, and what it finds is kept
+				   where that costs less by the real ones */
 				FpLoadState(&pre);
 				if(FpHasDot()) {
 					RsxFpRenameForget();
-					RsxFpStrict = RSX_FP_STRICT_DOT;
+					RsxFpStrict = RSX_FP_STRICT_DOT | RSX_FP_STRICT_TXP | RSX_FP_LOOSE_COPY_W;
 					cost = AllocateAndScheduleFp();
 					RsxFpStrict = 0;
 					RsxFpRenameForget();

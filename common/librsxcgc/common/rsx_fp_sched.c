@@ -315,12 +315,16 @@ static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int
 } while(0)
 
 /*
- * Rules stricter than the hardware's, for the search alone: some orders found under them cost less
- * by the real rules than those found under the real ones. RenamePasses tries one order with all of
- * them; RsxFpStrict has a whole search use some (the cost of what it finds is asked for without).
+ * Rules other than the hardware's, most of them stricter, for the search alone: some orders found
+ * under them cost less by the real rules than those found under the real ones. RenamePasses tries
+ * one order with all the strict ones; RsxFpStrict has a whole search use some (the cost of what it
+ * finds is asked for without).
  *   RSX_FP_STRICT_DIV     a divide in half 0 keeps a z out of half 1, whatever it writes
  *   RSX_FP_STRICT_DOT     a dot product's w on SCT takes the pass's lookup, as another w does
  *   RSX_FP_STRICT_INTERP  a z interpolated for SCB takes half 1 of SCT, also with x and y
+ *   RSX_FP_STRICT_TXP     a TXP keeps a z out of half 1 of SCT
+ *   RSX_FP_LOOSE_COPY_W   a w copied from an input leaves the pass's lookup to another instruction (not
+ *                         one of RenamePasses' order)
  */
 int RsxFpStrict;
 static int strictOrder;
@@ -395,7 +399,9 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 					if((RsxFpReadPositions(op, k, mask) >> p) & 1)
 						read |= 1 << in->src[k].swz[p];
 
-		if(op == RSX_FP_MOV)
+		if(op == RSX_FP_MOV && mask == 8 && !in->prec && !in->dstHalf && !(RsxFpStrict & RSX_FP_LOOSE_COPY_W))
+			ALT(f, SCT, 0, SCT, h, TEX, 1);		/* takes the pass's lookup too, as another w (below) */
+		else if(op == RSX_FP_MOV)
 			ALT(f, SCT, 0, SCT, OpHalves(in, mask));
 		else if((op == RSX_FP_ADD && in->src[0].type == RSX_FP_SRC_INPUT) || SctOnly(op))
 			ALT(f, SCT, 0, SCT, interp);
@@ -485,6 +491,9 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	}
 	if(IsLookup(in->op) && !input)
 		f->sctDiv |= SCT_REG_LOOKUP;
+	if(in->op == RSX_FP_TXP && input)		/* it divides: "MOVR R1.w, f[TEX4].z" waits for a TXP of f[TEX4], not
+											   for a TEX */
+		f->sctDiv |= SCT_DIV;
 	if((input == 'f' || input == 'g') && in->input != RSX_FP_IN_WPOS && in->input != RSX_FP_IN_FACE) {
 		f->sctDiv |= SCT_INTERP;
 		f->interp = in->input + 1;
@@ -537,7 +546,8 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	   hardware's schedules: "MOVR R0.xyz, f[TEX1]" or "DP3R R1.x" in half 0 have "MOVR R1.z, c"
 	   wait for another unit or pass, "MOVR R0.xy, f[TEX1]" lets it in) */
 	if(IsLookup(in->op))
-		f->laneZ = ((in->op == RSX_FP_TEX || in->op == RSX_FP_TXD ? 3 : 15) & 4) != 0;
+		/* "MOVR R2.z, c" on SCT1 goes with TEX and TXP, whatever their coordinates */
+		f->laneZ = in->op != RSX_FP_TEX && in->op != RSX_FP_TXD && (in->op != RSX_FP_TXP || STRICT(RSX_FP_STRICT_TXP));
 	else if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ)		/* only what it writes: "DIVR R2.xy, R0, R2.x" or
 																   "DIVR R2.x, R0.z, R0.w" lets "MOVR R2.z, c" in */
 		f->laneZ = (mask & 4) != 0 || (STRICT(RSX_FP_STRICT_DIV) && mask != 8);
@@ -2725,7 +2735,7 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 			nseg = FindSegments(orig, m, nregs, fixed, &liveOut, v >= WHOLE_ORDERS, seg, segOf);
 		lookupsFirst = orders[v][0];
 		order = orders[v][1];
-		strictOrder = orders[v][2] ? RSX_FP_STRICT_DIV | RSX_FP_STRICT_DOT | RSX_FP_STRICT_INTERP : 0;
+		strictOrder = orders[v][2] ? RSX_FP_STRICT_DIV | RSX_FP_STRICT_DOT | RSX_FP_STRICT_INTERP | RSX_FP_STRICT_TXP : 0;
 		ok = ScheduleRenaming(orig, m, nregs, fixed, seg, nseg, segOf, perm2, color);
 		strictOrder = 0;
 		if(ok) {
