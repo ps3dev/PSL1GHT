@@ -14,6 +14,18 @@ EXPORT(videoUnregisterCallback, 0x7871bed4);
 EXPORT(videoGetNumberOfDevice, 0x75bbb672);
 EXPORT(videoGetConvertCursorColorInfo, 0x55e425c3);
 
+/* audio output support */
+EXPORT(audioOutGetSoundAvailability, 0xc01b4e7c);
+EXPORT(audioOutGetSoundAvailability2, 0x2beac488);
+EXPORT(audioOutGetState, 0xf4e3caa0);
+EXPORT(audioOutConfigure, 0x4692ab35);
+EXPORT(audioOutGetConfiguration, 0xed5d96af);
+EXPORT(audioOutGetNumberOfDevice, 0xe5e2b09d);
+EXPORT(audioOutGetDeviceInfo, 0x7663e368);
+EXPORT(audioOutSetCopyControl, 0xc96e89e9);
+EXPORT(audioOutRegisterCallbackEx, 0x68bc4ff3);
+EXPORT(audioOutUnregisterCallback, 0x9dfdad46);
+
 /* cache utility support (sysutil/cache.h) */
 EXPORT(sysCacheMount, 0x1e7bff94);
 EXPORT(sysCacheClear, 0x744c1544);

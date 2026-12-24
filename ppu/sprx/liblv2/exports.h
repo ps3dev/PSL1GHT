@@ -159,5 +159,17 @@ EXPORT(sysVprintf, 0xfa7f693d); /* sysPrxForUser */
 EXPORT(sysVsprintf, 0x791b9219); /* sysPrxForUser */
 EXPORT(sysVsnprintf, 0x0618936b); /* sysPrxForUser */
 
+/* rsxaudio */
+EXPORT(sysRsxaudioInitialize, 0xc839bb4c); /* sysPrxForUser */
+EXPORT(sysRsxaudioFinalize, 0x87c87495); /* sysPrxForUser */
+EXPORT(sysRsxaudioImportSharedMemory, 0x2f256b29); /* sysPrxForUser */
+EXPORT(sysRsxaudioUnimportSharedMemory, 0x39e9b068); /* sysPrxForUser */
+EXPORT(sysRsxaudioCreateConnection, 0xa9879a33); /* sysPrxForUser */
+EXPORT(sysRsxaudioCloseConnection, 0xb1bd7a61); /* sysPrxForUser */
+EXPORT(sysRsxaudioPrepareProcess, 0x7b034c78); /* sysPrxForUser */
+EXPORT(sysRsxaudioStartProcess, 0x9c9605ee); /* sysPrxForUser */
+EXPORT(sysRsxaudioStopProcess, 0xff34c76c); /* sysPrxForUser */
+EXPORT(sysRsxaudioGetDmaParam, 0x094ff0d1); /* sysPrxForUser */
+
 
 #endif
