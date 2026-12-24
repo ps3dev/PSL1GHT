@@ -22,6 +22,14 @@ int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b);
    model's last-pass rules); outputs: the R registers holding outputs. */
 int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs);
 
+/* Set: literals count where they are, not as movable (RsxFpConstPairs). */
+extern int RsxFpLiteralsPlaced;
+
+/* Which instructions of the stretch read constants in one pass that have to agree in the elements both
+   read: with[i], the one before prog[a + i] its constant is to agree with, or -1. The model counts a
+   literal (RsxFpInsn.poolReg) as agreeing wherever its values fit; the caller places them. */
+void RsxFpConstPairs(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs, int *with);
+
 /* The same for a stretch in many forms, each a few instructions different from the one kept: Open
    with the code as it is, which is kept; Cost what it takes as prog has it now, or any number above
    limit where that is more; Keep the form Cost was asked for last (first .. last grows to

@@ -105,9 +105,11 @@ typedef struct Alt {
 } Alt;
 
 /* The elements of its constant an instruction reads: mask, their values' bits, and the uniform
-   register the constant is (whose values the runtime sets), or -1. */
+   register the constant is (whose values the runtime sets), or -1. Of a literal of code generation,
+   whose values can go to any element: how many different ones it reads (values), and these in val;
+   values is 0 for any other constant. */
 typedef struct ConstRead {
-	int mask, param;
+	int mask, param, values;
 	unsigned val[4];
 } ConstRead;
 
@@ -132,6 +134,7 @@ typedef struct Info {
 	int sctKind;			/* on SCT: SCT_ALU, SCT_COLOR or SCT_LOOKUP */
 	int sctMix;				/* on SCT: SCT_HALF_ALU, SCT_FULL_LOOKUP or 0 */
 	ConstRead konst;		/* the constant elements it reads (ConstClash) */
+	ConstRead placed;		/* the same with a literal's values where they are now */
 	int zAlone;				/* computes a z alone: in half 1, through half 0's lane z */
 	int laneZ;				/* in half 0, takes lane z: writes or reads a z */
 	int laneZInterp;		/* interpolates a z for SCB: takes lane z in half 0 of SCT */
@@ -202,15 +205,39 @@ typedef struct Info {
  * not on the hardware). No schedule of the reference compiler's has two SCB constants that
  * disagree, nor a uniform beside another constant there.
  *
+ * An instruction carries a copy of its constant, so a literal's values can go to the elements that
+ * make two agree: "MADH H0.xyz, R0, {2, -1}.x, {2, -1}.y" and "MOVR R0.w, {0, 0, 1}.z" share a pass in
+ * the reference compiler's code, "MOVR R0.xyz, c[0]" and "SGTRC RC.w, R0, {0, 0, 0, 0.5}" too. Two
+ * literals clash only where they have more than four values between them, one and a uniform where
+ * its values do not fit into the elements the uniform leaves. A unit takes two instructions, so
+ * each has one other to agree with: RsxFpConstPairs says which, and code generation places them.
+ *
  * SCT's instructions computing there read one constant in any pass: "MADR R3.xyz, R2.z, c[2].xyz,
  * R3" on SCT0 has "MOVR R3.w, c[10].x" go to SCB1 rather than SCT1.
  */
+int RsxFpLiteralsPlaced;
+
 static int ConstClash(const ConstRead *a, const ConstRead *b)
 {
-	int c, both = a->mask & b->mask;
+	int c, i, n, both = a->mask & b->mask;
 
+	if(a->values && b->values) {
+		for(n = a->values, c = 0; c < b->values; c++) {
+			for(i = 0; i < a->values && a->val[i] != b->val[c]; i++)
+				;
+			n += i == a->values;
+		}
+		return n > 4;
+	}
 	if(!both)
 		return 0;
+	if(a->values || b->values) {
+		const ConstRead *lit = a->values ? a : b, *u = a->values ? b : a;
+
+		for(n = lit->values, c = 0; c < 4; c++)
+			n += (u->mask >> c) & 1;
+		return n > 4;
+	}
 	if(a->param >= 0 || b->param >= 0)
 		return a->param != b->param;
 	for(c = 0; c < 4; c++)
@@ -553,8 +580,21 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 			if(pos & (1 << p))
 				f->konst.mask |= 1 << s->swz[p];
 	}
-	for(c = 0; c < 4; c++)
-		memcpy(&f->konst.val[c], &in->constVal[c], 4);
+	f->placed = f->konst;
+	for(c = 0; c < 4; c++) {
+		unsigned v;
+
+		memcpy(&v, &in->constVal[c], 4);
+		f->placed.val[c] = v;
+		if(!in->poolReg || RsxFpLiteralsPlaced)
+			f->konst.val[c] = v;
+		else if((f->konst.mask >> c) & 1) {
+			for(k = 0; k < f->konst.values && f->konst.val[k] != v; k++)
+				;
+			if(k == f->konst.values)
+				f->konst.val[f->konst.values++] = v;
+		}
+	}
 	if(in->op == RSX_FP_NRM || ((IsPerComponent(in->op) || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) &&
 								(mask & 4) && f->dreg >= 0 && !in->dstHalf && input != 'c'))
 		f->lane |= LANE_Z;
@@ -886,7 +926,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 					ok = !u->scbClash;
 			}
 			if(ok && alt->out == SCT && f->konst.mask && u->nSctConst)
-				ok = !ConstClash(&u->sctConst, &f->konst);
+				ok = !ConstClash(&u->sctConst, &f->placed);
 			if(ok && alt->out == SCB && f->konst.mask)
 				for(i = 0; i < u->nScbConst && ok; i++)
 					ok = !ConstClash(&u->scbConst[i], &f->konst);
@@ -1075,7 +1115,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 			u->scbConst[u->nScbConst++] = f->konst;
 	}
 	if(pl->out == SCT && f->konst.mask && !u->nSctConst) {
-		u->sctConst = f->konst;
+		u->sctConst = f->placed;
 		u->nSctConst = 1;
 	}
 	if(f->dreg >= 0 && f->dreg < 64)
@@ -1790,6 +1830,35 @@ int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long
 	afterFlow = 0;
 	free(f);
 	return cycles;
+}
+
+/* For each instruction of prog[a..b), a straight-line stretch as in RsxFpStretchCycles: the one before
+   it (its index in prog) whose constant has to agree with its own, being on SCB or on SCT of the same
+   pass, or -1. */
+void RsxFpConstPairs(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs, int *with)
+{
+	int m = b - a, i, j, tail = StretchTail(prog, n, b);
+	Info *f = (Info *) malloc((m > 0 ? m : 1) * sizeof(Info));
+	Run r;
+
+	afterFlow = a > 0 && prog[a - 1].flow;
+	RunInit(&r, m, tail, outputs);
+	for(i = 0; i < m; i++) {
+		Analyse(&prog[a + i], &f[i]);
+		RunPlace(&r, &f[i], i);
+	}
+	RunCost(&r, f, NULL, m, tail, outputs);		/* (may place the last one again) */
+	afterFlow = 0;
+	for(i = 0; i < m; i++) {
+		with[i] = -1;
+		if(r.at[i].pass < 0 || !f[i].konst.mask || r.at[i].out != SCB)
+			continue;
+		for(j = i - 1; j >= 0 && with[i] < 0; j--)
+			if(r.at[j].pass == r.at[i].pass && r.at[j].out == SCB && f[j].konst.mask)
+				with[i] = a + j;
+	}
+	RunFree(&r);
+	free(f);
 }
 
 /*

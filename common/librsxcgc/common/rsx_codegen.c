@@ -22075,10 +22075,12 @@ static void RetargetValuesFp(FpState *best, int *bestCost)
  * another register or element (WalkValue), at random, and is kept where the pass model finds the
  * code no dearer; the cheapest seen is the result. WALK_RUNS walks, each from the cheapest so far,
  * and WALK_ELEMENT_RUNS that move single elements of vectors too.
- * No register is added past the sixth, from where on they cost (FpCodeCost). The numbers come from
+ * No register is added past the sixth, from where on they cost (FpCodeCost). The walks run1 ..
+ * run1 + runs - 1, by their numbers. The numbers come from
  * a generator started the same way for every stretch: the same program gives the same code.
  */
 #define WALK_RUNS 4
+#define WALK_LITERAL_RUNS 1		/* and more with literals movable (PlaceLiteralsFp) */
 #define WALK_ELEMENT_RUNS 2		/* more, that move elements of vectors too (WalkValue) */
 #define WALK_STEPS 400			/* for each instruction of the stretch, */
 #define WALK_MAX_STEPS 20000	/* up to this many a walk */
@@ -22239,7 +22241,7 @@ static void WalkLiveness(int a, int b, int from, int to, unsigned long long *lv,
 	}
 }
 
-static void WalkFp(FpState *best, int *bestCost)
+static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 {
 	int n, a, b, m, i, run, step, steps, top, cost, now, least, any = 0, from, to;
 	unsigned long long *lv, *lo;
@@ -22276,7 +22278,9 @@ static void WalkFp(FpState *best, int *bestCost)
 		memcpy(bestLine, line, m * sizeof(int));
 		cost = least = FpStretchCost(a, b);
 		steps = m * WALK_STEPS < WALK_MAX_STEPS ? m * WALK_STEPS : WALK_MAX_STEPS;
-		for(run = 1; run <= WALK_RUNS + WALK_ELEMENT_RUNS; run++) {
+		if(!RsxFpLiteralsPlaced)
+			steps /= 2;			/* (the walks before did most of it: all of them find one more of 500 programs) */
+		for(run = run1; run < run1 + runs; run++) {
 			WalkState = run * 2654435761u;
 			memcpy(&G.fucode[a], bestCode, m * sizeof(RsxFpInsn));
 			memcpy(&G.fline[a], bestLine, m * sizeof(int));
@@ -22460,7 +22464,16 @@ static int FpPipelineFp(void)
 			}
 			if(!G.failed) {
 				RetargetValuesFp(&best, &bestCost);
-				WalkFp(&best, &bestCost);
+				WalkFp(&best, &bestCost, 1, WALK_RUNS + WALK_ELEMENT_RUNS);
+				/* from here on literals count as movable (PlaceLiteralsFp). Not from the start: the search
+				   then takes other turns, and as many programs end dearer as cheaper */
+				RsxFpLiteralsPlaced = 0;
+				FpLoadState(&best);
+				bestCost = FpCodeCost();
+				for(m = 0; m < G.nfucode && !G.fucode[m].poolReg; m++)
+					;
+				if(m < G.nfucode)
+					WalkFp(&best, &bestCost, WALK_RUNS + WALK_ELEMENT_RUNS + 1, WALK_LITERAL_RUNS);
 				FpLoadState(&best);
 				G.npool = bestPool;
 			}
@@ -22470,6 +22483,165 @@ static int FpPipelineFp(void)
 		FpFreeState(&pre);
 		return bestCost;
 	}
+}
+
+/* The elements of its constant instruction in reads. */
+static int FpConstMask(const RsxFpInsn *in)
+{
+	int k, p, m = 0;
+
+	for(k = 0; k < in->nsrc; k++)
+		for(p = 0; p < 4 && in->src[k].type == RSX_FP_SRC_CONST; p++)
+			if((RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : in->mask) >> p) & 1)
+				m |= 1 << in->src[k].swz[p];
+	return m;
+}
+
+/* A register of the literal pool holding v in the elements mask: one that has them there, one no
+   instruction reads any more (left[r]), or a new one. */
+static int FpPoolRegister(const float *v, int mask, const char *left, int nleft)
+{
+	int r, c, n;
+
+	for(r = 0; r < G.npool; r++) {
+		for(c = 0; c < 4; c++)
+			if(((mask >> c) & 1) && (c >= G.pool[r].n || memcmp(&G.pool[r].v[c], &v[c], sizeof(float))))
+				break;
+		if(c == 4)
+			return r;
+	}
+	for(r = 0; r < nleft; r++) {
+		if(!left[r])
+			continue;
+		for(n = 0; n < G.nfucode && G.fucode[n].poolReg != r + 1; n++)
+			;
+		if(n == G.nfucode)
+			break;
+	}
+	if(r >= nleft) {
+		if(G.npool == G.maxpool) {
+			G.maxpool = G.maxpool ? G.maxpool * 2 : 16;
+			G.pool = (PoolReg *) realloc(G.pool, G.maxpool * sizeof(PoolReg));
+		}
+		r = G.npool++;
+	}
+	memset(&G.pool[r], 0, sizeof(G.pool[r]));
+	for(c = 0; c < 4; c++)
+		if((mask >> c) & 1) {
+			G.pool[r].v[c] = v[c];
+			G.pool[r].n = c + 1;
+		}
+	return r;
+}
+
+/* Has instruction i read its literal from pool register r, which holds v: the elements it reads now
+   to those with the same value of mask. */
+static void FpMoveLiteral(int i, const float *v, int mask, int r)
+{
+	RsxFpInsn *in = &G.fucode[i];
+	int k, p, c, was = FpConstMask(in);
+
+	for(k = 0; k < in->nsrc; k++) {
+		int any = -1;
+
+		if(in->src[k].type != RSX_FP_SRC_CONST)
+			continue;
+		for(p = 0; p < 4; p++) {
+			int e = in->src[k].swz[p];
+
+			for(c = 0; c < 4 && !(((was >> e) & 1) && ((mask >> c) & 1) &&
+								  !memcmp(&v[c], &in->constVal[e], sizeof(float))); c++)
+				;
+			in->src[k].swz[p] = (unsigned char) (c < 4 ? c : 255);
+			if(c < 4)
+				any = c;
+		}
+		for(p = 0; p < 4; p++)		/* (positions the operation does not read) */
+			if(in->src[k].swz[p] == 255)
+				in->src[k].swz[p] = (unsigned char) (any < 0 ? 0 : any);
+	}
+	in->poolReg = r + 1;
+	memcpy(in->constVal, G.pool[r].v, sizeof(in->constVal));
+	for(k = 0; k < in->nsrc; k++)
+		if(in->src[k].type == RSX_FP_SRC_CONST && G.fline[i] >= 0)
+			FpSetLineAnySrc(i, k);
+}
+
+/*
+ * Fragment programs: the elements of literals read in one pass. The instructions on SCB of a pass read
+ * one constant, those on SCT too: "MAD R0.xyz, R0, {2, 1}.x, -{2, 1}.y" and "MOV R0.w, {0.5}.x" do not go
+ * together, "MOV R0.w, {0, 0, 0.5}.z" does. The pass model counts on the second wherever the values fit
+ * (ConstClash), and here, in the final order, those it pairs (RsxFpConstPairs) get them so: two
+ * literals one vector with the values of both, a literal beside a uniform the elements the uniform
+ * does not read.
+ */
+static void PlaceLiteralsFp(void)
+{
+	int n = G.nfucode, a, b, i, j, c, e, m, npool = G.npool, *with = (int *) malloc((n + 1) * sizeof(int));
+	char *left = (char *) calloc(npool + 1, 1);
+
+	for(a = 0; a < n; a = b) {
+		b = a + 1;
+		if(G.fucode[a].flow)
+			continue;
+		for(; b < n && !G.fucode[b].flow && !FpJoins(b); b++)
+			;
+		RsxFpConstPairs(G.fucode, n, a, b, (unsigned long long) G.reserved, with);
+		for(i = a; i < b; i++) {
+			RsxFpInsn *x = &G.fucode[i], *y;
+			float v[4];
+			int mask, mx, my, r;
+
+			if((j = with[i - a]) < 0)
+				continue;
+			y = &G.fucode[j];
+			if(!x->poolReg) {			/* x: the literal, or one of two */
+				RsxFpInsn *t = x;
+
+				x = y;
+				y = t;
+			}
+			if(!x->poolReg)
+				continue;
+			mx = FpConstMask(x);
+			mask = my = FpConstMask(y);
+			for(c = 0; c < 4; c++)		/* do they agree as they are? */
+				if(((mx & my) >> c) & 1 && (!y->poolReg || memcmp(&x->constVal[c], &y->constVal[c], sizeof(float))))
+					break;
+			if(c == 4)
+				continue;
+			memcpy(v, y->constVal, sizeof(v));
+			for(e = 0; e < 4; e++) {
+				if(!((mx >> e) & 1))
+					continue;
+				for(c = 0; c < 4; c++)
+					if(((mask >> c) & 1) && (y->poolReg || !((my >> c) & 1)) &&
+					   !memcmp(&v[c], &x->constVal[e], sizeof(float)))
+						break;
+				if(c < 4)
+					continue;
+				for(c = 0; c < 4 && ((mask >> c) & 1); c++)
+					;
+				if(c == 4)
+					break;
+				v[c] = x->constVal[e];
+				mask |= 1 << c;
+			}
+			if(e < 4)
+				continue;				/* (no room: the model does not pair them) */
+			if(!y->poolReg)
+				mask &= ~my;
+			for(m = 0; m < 2; m++)
+				if((m ? y : x)->poolReg && (m ? y : x)->poolReg <= npool)
+					left[(m ? y : x)->poolReg - 1] = 1;
+			r = FpPoolRegister(v, mask, left, npool);
+			FpMoveLiteral((int) (x - G.fucode), v, mask, r);
+			if(y->poolReg)
+				FpMoveLiteral((int) (y - G.fucode), v, mask, r);
+		}
+	}
+	free(with);
+	free(left);
 }
 
 static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg, int fp)
@@ -22550,6 +22722,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		GenStatement(s);
 	}
 	G.loc = loc;
+	RsxFpLiteralsPlaced = 0;
 	if(!G.failed && fp) {
 		FoldZeroComparesFp();
 		CompareOperandsFp();
@@ -22563,10 +22736,12 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		   the pass model. */
 		FpSaveState(&pre);
 		reused = ReuseSavedCCFp();
+		RsxFpLiteralsPlaced = 1;
 		costWith = FpPipelineFp();
 		if(reused && costWith >= 0 && !G.failed) {
 			FpSaveState(&with);
 			FpLoadState(&pre);
+			RsxFpLiteralsPlaced = 1;
 			cost = FpPipelineFp();
 			if(G.failed || cost < 0 || costWith < cost)
 				FpLoadState(&with);
@@ -22574,6 +22749,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		}
 		FpFreeState(&pre);
 		FenceOutputFp();
+		RsxFpLiteralsPlaced = 0;
+		PlaceLiteralsFp();
 	}
 	if(!G.failed && !fp) {
 		VpReallocate();
