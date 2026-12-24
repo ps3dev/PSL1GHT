@@ -26,7 +26,8 @@
  *   tail	submitters claim commands here
  *   head	modules take commands here, and say when they are idle or the host waits for room
  *   group	jobs of each group that finished, for barriers, and modules waiting for them
- *   held	per module, the jobs it took and holds while it waits for a barrier off its SPU
+ *   held	areas, one per module, for the jobs a module leaves when it waits for a barrier off
+ *		its SPU
  *
  * then the ring of depth commands.
  *
@@ -49,8 +50,18 @@
  * A module whose job waits for its gate watches done for a while, then leaves its SPU: in the
  * update that reads done it sets its bit in waiting[g] and lowers wake_at[g] to its gate, and it
  * keeps the jobs it holds in its held area. The module whose job brings done[g] to wake_at[g]
- * clears waiting[g] in that update and signals those modules; one whose gate is still shut waits
- * again.
+ * moves the bits of waiting[g] to ready in that update and signals those modules; one whose gate
+ * is still shut waits again.
+ *
+ * Jobs held are not bound to the module that took them: once signalled it may get no SPU for
+ * long, while another workload has them all. So a module on its SPU takes the jobs held under a
+ * bit of ready, before any from the ring, by clearing the bit; and one about to leave at a gate
+ * while ready has a bit takes those jobs, leaves its own under that bit, now in waiting[g], and
+ * keeps its SPU. In the same update the two modules swap held areas, which area names: the jobs
+ * taken then lie in an area no other module writes, and those left in the other's. A module back
+ * on an SPU looks under its own bit first, in waiting and ready, and finds nothing there when
+ * another took its jobs. It has no bit set from then on, and only then writes its area. The jobs
+ * of an area stay together, in the order of the ring: none waits for one behind it.
  *
  * Idle modules: a module sets its bit in idle and then looks at the ring again before it waits
  * for its workload signal; a submitter stores a command and then, after a full barrier, takes the
@@ -128,9 +139,11 @@ struct mars_jq_group {
 	uint16_t done[MARS_JQ_GROUPS];		/* jobs of each group that finished */
 	uint16_t wake_at[MARS_JQ_GROUPS];	/* lowest gate of a module waiting for the group */
 	uint8_t waiting[MARS_JQ_GROUPS];	/* bit per module waiting for the group off its SPU */
+	uint8_t area[MARS_JQ_SPUS_MAX];		/* the held area each module has */
+	uint8_t ready;						/* bit per module whose held jobs any module may take */
 } __attribute__((aligned(MARS_JQ_LINE_SIZE)));
 
-/* what a module keeps of its jobs while it waits off its SPU: its own layout */
+/* the jobs a module leaves when it waits off its SPU: the modules' own layout */
 #define MARS_JQ_HELD_SIZE					256
 
 struct mars_jq_held {
