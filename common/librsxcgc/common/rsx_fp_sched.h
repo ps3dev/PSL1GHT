@@ -29,6 +29,10 @@ int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long
 int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *height, int *perm);
 extern int RsxFpPassOrderMode;
 
+/* Set: a lookup after a KIL in the code stays after it in every order given. The hardware reads no
+   texture for a discarded fragment, and the pass model does not see what a lookup's memory costs. */
+extern int RsxFpKillFirst;
+
 /* The positions of source k's swizzle an instruction with op and write mask mask reads (a bit
    mask; all four where it is not sure). */
 int RsxFpReadPositions(int op, int k, int mask);

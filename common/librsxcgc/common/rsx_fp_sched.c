@@ -1244,6 +1244,8 @@ typedef struct BeamState {
    closed first. Each finds orders the others miss. */
 int RsxFpPassOrderMode;
 
+int RsxFpKillFirst;
+
 #define BEAM_WIDTH 16
 
 /* The ready instructions of state b, best first as the greedy order has it, into cand (their
@@ -1601,6 +1603,13 @@ int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long
 	return cycles;
 }
 
+/* Does instruction j, after i in the code, wait for a KIL i: another KIL, and with RsxFpKillFirst a
+   lookup? */
+static int KillWaits(const RsxFpInsn *code, int i, int j)
+{
+	return code[i].op == RSX_FP_KIL && (code[j].op == RSX_FP_KIL || (RsxFpKillFirst && IsLookup(code[j].op)));
+}
+
 /* ListSchedule, ScheduleRenaming: of the instructions placed in the same pass, a lookup first (it
    takes SCT, where what it then pushes aside can often go on SCB of the same pass). */
 static int lookupsFirst;
@@ -1638,7 +1647,7 @@ static void ListSchedule(const RsxFpInsn *code, const Info *f, int n, int *perm)
 	for(j = 0; j < n; j++) {
 		for(i = 0; i < j; i++) {
 			if(KeysMeet(&f[i].writes, &f[j].reads) || KeysMeet(&f[i].writes, &f[j].writes) ||
-			   KeysMeet(&f[i].reads, &f[j].writes) || (code[i].op == RSX_FP_KIL && code[j].op == RSX_FP_KIL) ||
+			   KeysMeet(&f[i].reads, &f[j].writes) || KillWaits(code, i, j) ||
 			   f[i].skip || f[j].skip) {
 				dep[i * n + j] = 1;
 				preds[j]++;
@@ -2237,7 +2246,7 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 		Analyse(&code[i], &fo[i]);
 	for(j = 0; j < n; j++) {
 		for(i = 0; i < j; i++) {
-			int d = (code[i].op == RSX_FP_KIL && code[j].op == RSX_FP_KIL) || fo[i].skip || fo[j].skip, w;
+			int d = KillWaits(code, i, j) || fo[i].skip || fo[j].skip, w;
 			KeySet meet;
 
 			/* the keys one writes and the other touches */
@@ -2392,7 +2401,7 @@ static int CountRenamed(const RsxFpInsn *code, int n, const unsigned char *map, 
 static int Ordered(const RsxFpInsn *code, const Info *f, int i, int j)
 {
 	return KeysMeet(&f[i].writes, &f[j].reads) || KeysMeet(&f[i].writes, &f[j].writes) ||
-		   KeysMeet(&f[i].reads, &f[j].writes) || (code[i].op == RSX_FP_KIL && code[j].op == RSX_FP_KIL) ||
+		   KeysMeet(&f[i].reads, &f[j].writes) || KillWaits(code, i, j) ||
 		   f[i].skip || f[j].skip;
 }
 
@@ -2495,7 +2504,7 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
  */
 typedef struct RenMemo {
 	unsigned hash;
-	int m, tail, afterFlow, nregs, result;
+	int m, tail, afterFlow, killFirst, nregs, result;
 	unsigned long long fixed;
 	KeySet liveOut;
 	RsxFpInsn *code;		/* the stretch as it came (tag not compared) */
@@ -2531,7 +2540,7 @@ static RenMemo *MemoFind(unsigned h, const RsxFpInsn *code, int m, int tail, int
 	for(i = 0; i < nRenMemo; i++) {
 		RenMemo *e = &renMemo[i];
 
-		if(e->hash != h || e->m != m || e->tail != tail || e->afterFlow != afterFlow || e->nregs != nregs ||
+		if(e->hash != h || e->m != m || e->tail != tail || e->afterFlow != afterFlow || e->killFirst != RsxFpKillFirst || e->nregs != nregs ||
 		   e->fixed != fixed || memcmp(&e->liveOut, liveOut, sizeof(*liveOut)))
 			continue;
 		for(k = 0; k < m && !memcmp(&e->code[k], &code[k], offsetof(RsxFpInsn, tag)); k++)
@@ -2623,6 +2632,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 		e->m = m;
 		e->tail = tail;
 		e->afterFlow = a > 0 && prog[a - 1].flow;
+		e->killFirst = RsxFpKillFirst;
 		e->nregs = nregs;
 		e->fixed = fixed;
 		e->liveOut = liveOut;
