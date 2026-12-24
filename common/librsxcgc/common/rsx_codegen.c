@@ -272,7 +272,7 @@ static struct {
 	/* fragment programs */
 	int fp;
 	TempMask reserved;				/* temps holding outputs, never allocated */
-	int colorH0;					/* COLOR0 is half: may be written in H0 (ColorToH0Fp) */
+	int colorH0;					/* COLOR0 is half and the only colour: may be written in H0 (ColorToH0Fp) */
 	RsxFpInsn *fucode;
 	int nfucode, maxfucode;
 	int *fline;						/* listing line of each fragment instruction, -1 if none */
@@ -4180,6 +4180,7 @@ static void TooManyTemps(void)
 static void ReserveOutputs(void)
 {
 	VarInfo *v;
+	int others = 0;
 
 	G.reserved = 0;
 	if(!G.fp)
@@ -4192,7 +4193,11 @@ static void ReserveOutputs(void)
 		if(v->cls == VC_OUTPUT && v->hasHome && v->homeIndex == REG_FPOUT_COLOR0 &&
 		   IsTypeBase(v->type, TYPE_BASE_HALF))
 			G.colorH0 = 1;
+		if(v->cls == VC_OUTPUT && v->hasHome && v->homeIndex >= REG_FPOUT_COLOR1)
+			others = 1;
 	}
+	if(others)		/* with COLOR0 in H0 the hardware takes them from H4, H6 and H8, not R2 to R4 */
+		G.colorH0 = 0;
 	while(G.maxTemp < MAX_TEMPS && (G.reserved >> G.maxTemp))
 		G.maxTemp++;
 }
