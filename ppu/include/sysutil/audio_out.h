@@ -134,12 +134,16 @@ typedef s32 (*audioOutCallback)(u32 slot, u32 audioOut, u32 deviceIndex, u32 eve
 s32 audioOutGetState(u32 audioOut, u32 deviceIndex, audioOutState *state);
 
 /*! \brief Set the configuration of an audio output.
+    \param audioOut \ref AUDIO_OUT_PRIMARY or \ref AUDIO_OUT_SECONDARY.
+    \param config Pointer to the new configuration.
     \param option NULL, or a pointer to options.
     \param waitForEvent nonzero to return when the change is done, 0 to return at once.
 */
 s32 audioOutConfigure(u32 audioOut, audioOutConfiguration *config, audioOutOption *option, u32 waitForEvent);
 
 /*! \brief Get the configuration of an audio output.
+    \param audioOut \ref AUDIO_OUT_PRIMARY or \ref AUDIO_OUT_SECONDARY.
+    \param config Pointer to the configuration to be updated.
     \param option NULL, or a pointer to the options to be updated.
 */
 s32 audioOutGetConfiguration(u32 audioOut, audioOutConfiguration *config, audioOutOption *option);
@@ -153,6 +157,7 @@ s32 audioOutGetNumberOfDevice(u32 audioOut);
 s32 audioOutGetDeviceInfo(u32 audioOut, u32 deviceIndex, audioOutDeviceInfo *info);
 
 /*! \brief Get how many channels an audio output can play.
+    \param audioOut \ref AUDIO_OUT_PRIMARY or \ref AUDIO_OUT_SECONDARY.
     \param type AUDIO_OUT_CODING_TYPE value.
     \param fs AUDIO_OUT_FS value.
     \param option 0.
@@ -161,7 +166,11 @@ s32 audioOutGetDeviceInfo(u32 audioOut, u32 deviceIndex, audioOutDeviceInfo *inf
 s32 audioOutGetSoundAvailability(u32 audioOut, u32 type, u32 fs, u32 option);
 
 /*! \brief Tell whether an audio output can play a number of channels.
-    \param ch AUDIO_OUT_CHNUM value; the others as in \ref audioOutGetSoundAvailability.
+    \param audioOut \ref AUDIO_OUT_PRIMARY or \ref AUDIO_OUT_SECONDARY.
+    \param type AUDIO_OUT_CODING_TYPE value.
+    \param fs AUDIO_OUT_FS value.
+    \param ch AUDIO_OUT_CHNUM value.
+    \param option 0.
     \return the number of channels, 0 if it can't.
 */
 s32 audioOutGetSoundAvailability2(u32 audioOut, u32 type, u32 fs, u32 ch, u32 option);

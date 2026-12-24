@@ -195,7 +195,7 @@ s32 audioSetNotifyEventQueue(sys_ipc_key_t queueKey);
 */
 s32 audioRemoveNotifyEventQueue(sys_ipc_key_t queueKey);
 
-/*! \brief Flag of \ref audioCreateNotifyEventQueueEx: a queue that SPU threads receive from. */
+/*! \brief Flag of \ref audioCreateNotifyEventQueueEx for a queue that SPU threads receive from. */
 #define AUDIO_CREATEEVENTFLAG_SPU		0x00000001
 
 /*! \brief Flags of \ref audioSetNotifyEventQueueEx. */

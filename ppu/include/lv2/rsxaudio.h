@@ -21,6 +21,7 @@ s32 sysRsxaudioInitialize(u32 *handle);
 s32 sysRsxaudioFinalize(u32 handle);
 
 /*! \brief Map the object's shared memory.
+\param handle The object's handle.
 \param addr Pointer to storage for its address.
 */
 s32 sysRsxaudioImportSharedMemory(u32 handle,u64 *addr);
