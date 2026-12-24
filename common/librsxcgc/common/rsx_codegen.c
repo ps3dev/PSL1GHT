@@ -2165,6 +2165,27 @@ static int AssignedIn(VarInfo *v, int from, int to)
 	return 0;
 }
 
+/*
+ * Inside a loop or a branch, values change from one pass to the next: a copy there is forwarded
+ * only where all its reads follow it in one pass through the same part of the code. From the
+ * copy s (the variable's first mention) to its last read every statement lies at s's depth or
+ * deeper, with no label or branch at s's own depth (a join, or the loop's way back); deeper ones
+ * enclose whole ifs and loops that the reads may sit in. (The inlined light structure of a loop
+ * over lights, "Light l = light[i]", then reads the uniforms where it is read.)
+ */
+static int InnerCopyRegion(int s, VarInfo *x)
+{
+	int d = G.info[s].depth, t;
+
+	if(x->first == s && x->last > s) {
+		for(t = s + 1; t <= x->last; t++)
+			if(G.info[t].depth < d || (G.info[t].depth == d && G.info[t].kind != SK_STMT))
+				return 0;
+		return 1;
+	}
+	return 0;
+}
+
 static void PropagateCopies(void)
 {
 	VarInfo *x, *y;
@@ -2173,13 +2194,15 @@ static void PropagateCopies(void)
 
 	for(s = 0; s < G.nstmts; s++) {
 		e = StmtExpr(s);
-		if(!e || e->common.kind != BINARY_N || G.info[s].depth > 0)	/* values change per iteration */
+		if(!e || e->common.kind != BINARY_N || G.info[s].kind != SK_STMT)
 			continue;
 		if(e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP && e->bin.op != ASSIGN_GEN_OP)
 			continue;
 		x = PlainRef(e->bin.left);
 		if(!x || x->alias || x->subst || x->cls != VC_LOCAL || x->defs != 1)
 			continue;
+		if(G.info[s].depth > 0 && !InnerCopyRegion(s, x))
+			continue;		/* values change per pass */
 		y = Resolve(PlainRef(SkipAddZero(e->bin.right)));
 		if(!y && CompareOp(e->bin.right) && IsPureLeaf(e->bin.right->bin.left, s) &&
 		   IsPureLeaf(e->bin.right->bin.right, s) && OnlyTested(x)) {
@@ -8653,6 +8676,34 @@ static void GenAssign(expr *e)
 			groups++;
 	}
 	base = Resolve(LValueBase(lhs));
+	if(groups == 1 && base && rhs->common.kind == TRINARY_N &&
+	   (rhs->tri.op == COND_OP || rhs->tri.op == COND_V_OP || rhs->tri.op == COND_SV_OP) && PlainRef(lhs) &&
+	   Resolve(PlainRef(lhs)) == base) {
+		/* "x = c ? a : x" (or "c ? x : b"): only the other side written, where the condition says
+		   so; x keeps its value elsewhere (a select inside an if kept as a branch) */
+		int k = PlainRef(rhs->tri.arg3) && Resolve(PlainRef(rhs->tri.arg3)) == base ? 3 :
+				PlainRef(rhs->tri.arg2) && Resolve(PlainRef(rhs->tri.arg2)) == base ? 2 : 0;
+
+		if(k && SameValueType(base->type, rhs->common.type)) {
+			Operand a;
+			Dest dc;
+			int n;
+
+			NextGroup(&lv, done, &d);
+			d.prec = PrecOf(lhs);
+			if(!d.cond && !d.ccTest && !d.sat && !d.scale) {
+				a = Gen(k == 3 ? rhs->tri.arg2 : rhs->tri.arg3);
+				n = GenCC(rhs->tri.arg1);
+				if(k == 2)
+					G.ccCond = InverseCond(G.ccCond);
+				dc = CondDest(d, n);
+				Emit1("MOV", &dc, a, SL_DEST);
+				Release(&a);
+				return;
+			}
+			memset(done, 0, sizeof(done));
+		}
+	}
 	if(groups == 1 && !(WritesDestTwice(rhs) && base && ReadsVar(rhs, base))) {
 		NextGroup(&lv, done, &d);
 		d.prec = PrecOf(lhs);

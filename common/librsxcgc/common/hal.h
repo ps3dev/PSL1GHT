@@ -83,6 +83,7 @@ typedef struct slProfile_Rec slProfile;
 #define CAPS_UNROLL_BREAK_LOOPS         9   // ... also those with break (in "do { } while (false)")
 #define CAPS_BRANCH_NESTED_IFS         10  // an if holding another if stays a branch (not flattened)
 #define CAPS_NO_CONTINUE               11  // every loop loses its continue statements (unroll.c), not only those unrolled
+#define CAPS_BRANCH_SELECTS            12  // an if holding a select ("c ? a : b") stays a branch (not flattened)
 
 struct slProfile_Rec {
     slProfile *next;

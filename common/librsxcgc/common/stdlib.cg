@@ -594,14 +594,25 @@ fixed3 cross(fixed3 a, fixed3 b) { return a.yzx*b.zxy - a.zxy*b.yzx; }
 #if defined(PROFILE_RSX_VP) || defined(PROFILE_RSX_FP)
 bool any(bool  b) { return b; }
 bool any(bool1 b) { return b.x; }
+bool any(float  v) { return v != 0; }
+bool any(float1 v) { return v.x != 0; }
+#if defined(PROFILE_RSX_VP)
+// vertex programs: the elements compared at once, summed by a dot product ("SNE R1, g, 0;
+// DP4 R1.x, R1, 1"), not one compare per element joined by MAX
+bool any(bool2 b) { return dot((float2)b, float2(1, 1)) > 0; }
+bool any(bool3 b) { return dot((float3)b, float3(1, 1, 1)) > 0; }
+bool any(bool4 b) { return dot((float4)b, float4(1, 1, 1, 1)) > 0; }
+bool any(float2 v) { return dot((float2)(v != 0), float2(1, 1)) > 0; }
+bool any(float3 v) { return dot((float3)(v != 0), float3(1, 1, 1)) > 0; }
+bool any(float4 v) { return dot((float4)(v != 0), float4(1, 1, 1, 1)) > 0; }
+#else
 bool any(bool2 b) { return b.x || b.y; }
 bool any(bool3 b) { return b.x || b.y || b.z; }
 bool any(bool4 b) { return b.x || b.y || b.z || b.w; }
-bool any(float  v) { return v != 0; }
-bool any(float1 v) { return v.x != 0; }
 bool any(float2 v) { return v.x != 0 || v.y != 0; }
 bool any(float3 v) { return v.x != 0 || v.y != 0 || v.z != 0; }
 bool any(float4 v) { return v.x != 0 || v.y != 0 || v.z != 0 || v.w != 0; }
+#endif
 bool all(bool  b) { return b; }
 bool all(bool1 b) { return b.x; }
 bool all(bool2 b) { return b.x && b.y; }

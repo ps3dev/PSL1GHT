@@ -2164,6 +2164,47 @@ static int HasIf(stmt *fStmt)
 } // HasIf
 
 /*
+ * HasSelect() - Does this statement list hold a select ("c ? a : b")?  With CAPS_BRANCH_SELECTS an
+ *         if around one stays a branch: flattened, each select would be computed into a temporary
+ *         and copied under the if's condition ("otc = genMode == 1 ? mul(v, P) : otc" in a
+ *         texture coordinate generation block), where in a branch it is a single conditional
+ *         write, as the reference compiler has it.
+ */
+
+static int lBranchSelects;
+
+static int HasSelectExpr(expr *e)
+{
+    if (!e)
+        return 0;
+    switch (e->common.kind) {
+    case UNARY_N:
+        return HasSelectExpr(e->un.arg);
+    case BINARY_N:
+        return HasSelectExpr(e->bin.left) || HasSelectExpr(e->bin.right);
+    case TRINARY_N:
+        if (e->tri.op == COND_OP || e->tri.op == COND_V_OP || e->tri.op == COND_SV_OP || e->tri.op == COND_GEN_OP)
+            return 1;
+        return HasSelectExpr(e->tri.arg1) || HasSelectExpr(e->tri.arg2) || HasSelectExpr(e->tri.arg3);
+    default:
+        return 0;
+    }
+}
+
+static int HasSelect(stmt *fStmt)
+{
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        if (fStmt->commonst.kind == EXPR_STMT && HasSelectExpr(fStmt->exprst.exp))
+            return 1;
+        if (fStmt->commonst.kind == BLOCK_STMT && HasSelect(fStmt->blockst.body))
+            return 1;
+        if (fStmt->commonst.kind == IF_STMT && (HasSelect(fStmt->ifst.thenstmt) || HasSelect(fStmt->ifst.elsestmt)))
+            return 1;
+    }
+    return 0;
+}
+
+/*
  * CheckJumps() - Report break and continue statements outside of loops.
  *
  */
@@ -2217,7 +2258,8 @@ static stmt *FlattenIfStatementsStmt(stmt *fStmt, void *arg1, int flevel)
         switch (fStmt->commonst.kind) {
         case IF_STMT:
             if (level == 0 && (NeedsBranch(fStmt->ifst.thenstmt) || NeedsBranch(fStmt->ifst.elsestmt) ||
-                               (lBranchNestedIfs && (HasIf(fStmt->ifst.thenstmt) || HasIf(fStmt->ifst.elsestmt))))) {
+                               (lBranchNestedIfs && (HasIf(fStmt->ifst.thenstmt) || HasIf(fStmt->ifst.elsestmt))) ||
+                               (lBranchSelects && (HasSelect(fStmt->ifst.thenstmt) || HasSelect(fStmt->ifst.elsestmt))))) {
                 // Stays an if statement; ifs inside it are flattened on their own:
                 rStmt = fStmt;
                 break;
@@ -2914,6 +2956,7 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
                 PostApplyToExpressions(StructLeafExpr, lStmt, lScope, 0);
                 PostApplyToExpressions(StructLeftExpr, lStmt, &lUnrolled, 0);
                 lBranchNestedIfs = theHAL->GetCapsBit(CAPS_BRANCH_NESTED_IFS);
+                lBranchSelects = theHAL->GetCapsBit(CAPS_BRANCH_SELECTS);
                 if (!theHAL->GetCapsBit(CAPS_DONT_FLATTEN_IF_STATEMENTS))
                     lStmt = FlattenIfStatements(lScope, lStmt);
 

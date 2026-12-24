@@ -294,6 +294,7 @@ static int GetCapBits_rsx_vp(int bitNumber)
     case CAPS_LATE_BINDINGS:
     case CAPS_INDEXED_ARRAYS:
     case CAPS_UNROLL_LOOPS:
+    case CAPS_BRANCH_SELECTS:	// flattened, each select would also have to test the if's condition
         return 1;
     // CAPS_DONT_FLATTEN_IF_STATEMENTS is left off: if statements become conditional writes
     // until the code generator supports branches.
