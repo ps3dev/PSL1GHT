@@ -615,14 +615,25 @@ bool any(float4 v) { return v.x != 0 || v.y != 0 || v.z != 0 || v.w != 0; }
 #endif
 bool all(bool  b) { return b; }
 bool all(bool1 b) { return b.x; }
+bool all(float  v) { return v != 0; }
+bool all(float1 v) { return v.x != 0; }
+#if defined(PROFILE_RSX_VP)
+// vertex programs: the elements compared at once, multiplied ("SNE R0, v[0], 0; MUL R0.x, R0.x,
+// R0.y; ...; MULC RC.x, R0.x, R0.w", as the reference compiler), not one compare per element
+bool all(bool2 b) { float2 t = (float2)b; return t.x * t.y != 0; }
+bool all(bool3 b) { float3 t = (float3)b; return t.x * t.y * t.z != 0; }
+bool all(bool4 b) { float4 t = (float4)b; return t.x * t.y * t.z * t.w != 0; }
+bool all(float2 v) { float2 t = (float2)(v != 0); return t.x * t.y != 0; }
+bool all(float3 v) { float3 t = (float3)(v != 0); return t.x * t.y * t.z != 0; }
+bool all(float4 v) { float4 t = (float4)(v != 0); return t.x * t.y * t.z * t.w != 0; }
+#else
 bool all(bool2 b) { return b.x && b.y; }
 bool all(bool3 b) { return b.x && b.y && b.z; }
 bool all(bool4 b) { return b.x && b.y && b.z && b.w; }
-bool all(float  v) { return v != 0; }
-bool all(float1 v) { return v.x != 0; }
 bool all(float2 v) { return v.x != 0 && v.y != 0; }
 bool all(float3 v) { return v.x != 0 && v.y != 0 && v.z != 0; }
 bool all(float4 v) { return v.x != 0 && v.y != 0 && v.z != 0 && v.w != 0; }
+#endif
 float3 refract(float3 i, float3 n, float eta)
 {
     float cosi = dot(-i, n);

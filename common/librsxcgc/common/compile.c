@@ -2152,6 +2152,52 @@ static int NeedsBranch(stmt *fStmt)
 
 static int lBranchNestedIfs;
 
+/* The if statements inside loops: there an if around another is flattened as before (the
+   reference compiler keeps a spot light's nested test in a light loop as conditional writes). */
+static stmt **lLoopIfs;
+static int lnLoopIfs, lmaxLoopIfs;
+
+static void FindLoopIfs(stmt *fStmt, int inLoop)
+{
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        switch (fStmt->commonst.kind) {
+        case IF_STMT:
+            if (inLoop) {
+                if (lnLoopIfs == lmaxLoopIfs) {
+                    lmaxLoopIfs = lmaxLoopIfs ? lmaxLoopIfs * 2 : 16;
+                    lLoopIfs = (stmt **) (realloc)(lLoopIfs, lmaxLoopIfs * sizeof(stmt *));
+                }
+                lLoopIfs[lnLoopIfs++] = fStmt;
+            }
+            FindLoopIfs(fStmt->ifst.thenstmt, inLoop);
+            FindLoopIfs(fStmt->ifst.elsestmt, inLoop);
+            break;
+        case WHILE_STMT:
+        case DO_STMT:
+            FindLoopIfs(fStmt->whilest.body, 1);
+            break;
+        case FOR_STMT:
+            FindLoopIfs(fStmt->forst.body, 1);
+            break;
+        case BLOCK_STMT:
+            FindLoopIfs(fStmt->blockst.body, inLoop);
+            break;
+        default:
+            break;
+        }
+    }
+} // FindLoopIfs
+
+static int IsLoopIf(stmt *fStmt)
+{
+    int ii;
+
+    for (ii = 0; ii < lnLoopIfs; ii++)
+        if (lLoopIfs[ii] == fStmt)
+            return 1;
+    return 0;
+} // IsLoopIf
+
 static int HasIf(stmt *fStmt)
 {
     for (; fStmt; fStmt = fStmt->commonst.next) {
@@ -2258,7 +2304,8 @@ static stmt *FlattenIfStatementsStmt(stmt *fStmt, void *arg1, int flevel)
         switch (fStmt->commonst.kind) {
         case IF_STMT:
             if (level == 0 && (NeedsBranch(fStmt->ifst.thenstmt) || NeedsBranch(fStmt->ifst.elsestmt) ||
-                               (lBranchNestedIfs && (HasIf(fStmt->ifst.thenstmt) || HasIf(fStmt->ifst.elsestmt))) ||
+                               (lBranchNestedIfs && (HasIf(fStmt->ifst.thenstmt) || HasIf(fStmt->ifst.elsestmt)) &&
+                                !IsLoopIf(fStmt)) ||
                                (lBranchSelects && (HasSelect(fStmt->ifst.thenstmt) || HasSelect(fStmt->ifst.elsestmt))))) {
                 // Stays an if statement; ifs inside it are flattened on their own:
                 rStmt = fStmt;
@@ -2510,7 +2557,11 @@ static stmt *FlattenIfStatements(Scope *fScope, stmt *fStmt)
     lFlatten.ifSymbParent = NULL;
     lFlatten.ifSymbLocal = NULL;
     lFlatten.top = lFlatten.ntop = 0;
+    lnLoopIfs = 0;
+    if (lBranchNestedIfs)
+        FindLoopIfs(fStmt, 0);
     lStmt = PreApplyToStatements(FlattenIfStatementsStmt, fStmt, &lFlatten, 0);
+    lnLoopIfs = 0;
     return lStmt;
 } // FlattenIfStatements
 
