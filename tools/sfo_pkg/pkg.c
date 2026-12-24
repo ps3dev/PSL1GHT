@@ -28,6 +28,7 @@
 # define PATH_SEP '\\'
 # define MKDIR(p) _mkdir(p)
 # define FSEEK64(fp, off) _fseeki64(fp, (__int64)(off), SEEK_SET)
+# define FTELL64(fp) _ftelli64(fp)
 #else
 # include <sys/stat.h>
 # include <sys/types.h>
@@ -35,6 +36,7 @@
 # define PATH_SEP '/'
 # define MKDIR(p) mkdir(p, 0755)
 # define FSEEK64(fp, off) fseeko(fp, (off_t)(off), SEEK_SET)
+# define FTELL64(fp) ftello(fp)
 #endif
 
 #include "sha1.h"
@@ -175,16 +177,30 @@ static void pkg_crypt_to(uint8_t ctx[64], uint8_t *out, const uint8_t *input, si
     }
 }
 
-/* Same, into a newly allocated buffer (caller must free). NULL on OOM. */
-static uint8_t *pkg_crypt(uint8_t ctx[64], const uint8_t *input, size_t len)
+/* Decrypt len bytes that are at off in the data area. key is the context for
+ * its start. */
+static void pkg_crypt_at(const uint8_t key[64], uint64_t off, uint8_t *data, size_t len)
 {
-    uint8_t *out = (uint8_t *)malloc(len);
-    if (out) pkg_crypt_to(ctx, out, input, len);
-    return out;
+    uint8_t ctx[64];
+    memcpy(ctx, key, 64);
+    set_context_num(ctx, off / 0x10);
+
+    size_t skip = off % 0x10;
+    if (skip) {
+        /* Starts in the middle of a block */
+        uint8_t block[0x10] = {0};
+        size_t n = len < 0x10 - skip ? len : 0x10 - skip;
+        memcpy(block + skip, data, n);
+        pkg_crypt_to(ctx, block, block, 0x10);
+        memcpy(data, block + skip, n);
+        data += n;
+        len -= n;
+    }
+    pkg_crypt_to(ctx, data, data, len);
 }
 
 /* ------------------------------------------------------------------ */
-/* Memory helpers (for pack)                                           */
+/* Memory helpers                                                      */
 /* ------------------------------------------------------------------ */
 static void *xrealloc(void *p, size_t n)
 {
@@ -207,8 +223,6 @@ static char *path_join(const char *a, char sep, const char *b)
 /* ------------------------------------------------------------------ */
 /* File header entry (in-memory, not the on-disk layout)               */
 /* ------------------------------------------------------------------ */
-#define FH_MAX_NAME 256     /* longest name that list and extract show */
-
 typedef struct pkg_file_entry {
     char    *filename;      /* relative path, forward slashes */
     char    *src_path;      /* path to read it from, NULL for directories */
@@ -225,39 +239,47 @@ typedef struct pkg_file_entry {
 /* ------------------------------------------------------------------ */
 /* File I/O helpers                                                    */
 /* ------------------------------------------------------------------ */
-static uint8_t *read_file_alloc(const char *path, size_t *out_len)
+/* Files are read, encrypted and written this much at a time. Must be a
+ * multiple of 0x10. */
+#define IO_BLOCK_SIZE (256 * 1024)
+
+static uint8_t g_io_buf[IO_BLOCK_SIZE];
+
+/* Read len bytes at off, within a file of size bytes. Returns 1 if it could. */
+static int read_at(FILE *fp, uint64_t size, uint64_t off, uint8_t *buf, size_t len)
 {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { perror(path); return NULL; }
-    fseek(fp, 0, SEEK_END);
-    long len = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (len < 0) { fclose(fp); return NULL; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)len + 1);
-    if (!buf) { fclose(fp); return NULL; }
-    size_t rd = fread(buf, 1, (size_t)len, fp);
-    fclose(fp);
-    if (rd != (size_t)len) { free(buf); return NULL; }
-    buf[len] = 0;
-    *out_len = (size_t)len;
-    return buf;
+    if (off > size || len > size - off) return 0;
+    return FSEEK64(fp, off) == 0 && fread(buf, 1, len, fp) == len;
 }
 
-/* Create all intermediate directories */
-static void make_dirs(const char *path)
+/* Create a directory and those above it. Returns 0 if it exists afterwards. */
+static int make_dirs(const char *path)
 {
-    char tmp[512];
-    size_t len = strlen(path);
-    if (len >= sizeof(tmp)) return;
-    memcpy(tmp, path, len + 1);
-    for (size_t i = 1; i < len; i++) {
-        if (tmp[i] == '/' || tmp[i] == '\\') {
-            tmp[i] = '\0';
+    char *tmp = path_join(path, 0, "");
+    for (char *c = tmp; *c; c++) {
+#ifdef _WIN32
+        if (*c == '\\') *c = '/';
+#endif
+        if (*c == '/' && c != tmp) {
+            *c = '\0';
             MKDIR(tmp);
-            tmp[i] = '/';
+            *c = '/';
         }
     }
-    MKDIR(tmp);
+    int ret = MKDIR(tmp) == 0 || errno == EEXIST ? 0 : -1;
+    if (ret) perror(tmp);
+    free(tmp);
+    return ret;
+}
+
+/* Don't leave a broken file behind; a device such as /dev/null stays */
+static void remove_output(const char *path)
+{
+#ifndef _WIN32
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+#endif
+    remove(path);
 }
 
 /* ------------------------------------------------------------------ */
@@ -413,251 +435,287 @@ static void write_file_hdr(uint8_t out[PKG_FILE_HDR_SIZE],
 }
 
 /* ------------------------------------------------------------------ */
-/* list_pkg                                                            */
+/* Package reader (for list and extract)                               */
 /* ------------------------------------------------------------------ */
-static void list_pkg(const char *filename)
-{
-    size_t data_len;
-    uint8_t *data = read_file_alloc(filename, &data_len);
-    if (!data) return;
+typedef struct {
+    FILE    *fp;
+    uint64_t size;              /* of the file */
+    uint8_t  hdr[PKG_HDR_SIZE];
+    uint32_t item_count;
+    uint64_t data_off;
+    uint64_t data_size;
+    uint8_t  key[64];           /* context for the start of the data area */
+} pkg_reader_t;
 
-    if (data_len < PKG_HDR_SIZE) {
-        fprintf(stderr, "PKG: file too small\n");
-        free(data);
-        return;
+/* Longest file name accepted */
+#define MAX_NAME_LEN 0x10000
+
+/* Open a package and read its header. Returns 0 if no error. */
+static int reader_open(pkg_reader_t *r, const char *filename)
+{
+    memset(r, 0, sizeof(*r));
+    r->fp = fopen(filename, "rb");
+    if (!r->fp) { perror(filename); return -1; }
+
+    if (fseek(r->fp, 0, SEEK_END) == 0) {
+        int64_t size = FTELL64(r->fp);
+        if (size > 0) r->size = (uint64_t)size;
     }
 
-    uint32_t magic       = rd_be32(data);
-    uint32_t type        = rd_be32(data + 4);
-    uint32_t pkg_info_off = rd_be32(data + 8);
-    uint32_t unk1        = rd_be32(data + 12);
-    uint32_t head_size   = rd_be32(data + 16);
-    uint32_t item_count  = rd_be32(data + 20);
-    uint64_t package_size = rd_be64(data + 24);
-    uint64_t data_off    = rd_be64(data + 32);
-    uint64_t data_size   = rd_be64(data + 40);
+    if (!read_at(r->fp, r->size, 0, r->hdr, PKG_HDR_SIZE) ||
+        rd_be32(r->hdr) != PKG_MAGIC) {
+        fprintf(stderr, "Not a PKG file: %s\n", filename);
+        fclose(r->fp);
+        return -1;
+    }
 
-    const uint8_t *content_id = data + 48;          /* 0x30 bytes */
-    const uint8_t *qa_digest  = data + 48 + 0x30;   /* 0x10 bytes */
-    const uint8_t *k_licensee = data + 48 + 0x40;   /* 0x10 bytes */
+    r->item_count = rd_be32(r->hdr + 20);
+    r->data_off   = rd_be64(r->hdr + 32);
+    r->data_size  = rd_be64(r->hdr + 40);
+    key_to_context(r->hdr + 48 + 0x30, r->key);
+    return 0;
+}
 
-    /* Compute decrypted K Licensee for display */
-    uint8_t ctx[64];
+/* Is there a data area with len bytes at off, and are they in the file? */
+static int reader_has(const pkg_reader_t *r, uint64_t off, uint64_t len)
+{
+    return off <= r->data_size && len <= r->data_size - off &&
+           r->data_off <= r->size && off <= r->size - r->data_off &&
+           len <= r->size - r->data_off - off;
+}
+
+/* Read and decrypt len bytes at off in the data area. Returns 0 if no error. */
+static int reader_get(pkg_reader_t *r, uint64_t off, uint8_t *buf, size_t len)
+{
+    if (!reader_has(r, off, len) ||
+        !read_at(r->fp, r->size, r->data_off + off, buf, len)) return -1;
+    pkg_crypt_at(r->key, off, buf, len);
+    return 0;
+}
+
+/* Read a file descriptor and its name, which the caller must free. Returns
+ * NULL if the package is damaged. */
+static char *reader_item(pkg_reader_t *r, uint32_t i, uint8_t fh[PKG_FILE_HDR_SIZE])
+{
+    if (reader_get(r, (uint64_t)PKG_FILE_HDR_SIZE * i, fh, PKG_FILE_HDR_SIZE) == 0) {
+        uint32_t len = rd_be32(fh + 4);
+        if (len <= MAX_NAME_LEN) {
+            char *name = (char *)xrealloc(NULL, (size_t)len + 1);
+            name[len] = '\0';
+            if (reader_get(r, rd_be32(fh), (uint8_t *)name, len) == 0) return name;
+            free(name);
+        }
+    }
+    fprintf(stderr, "PKG: truncated or damaged, at entry %u of %u\n",
+            (unsigned)i + 1, (unsigned)r->item_count);
+    return NULL;
+}
+
+/* Print the part of the header that list and extract --debug share */
+static void print_header(const uint8_t *hdr)
+{
+    printf("[X] Magic: %08x\n", rd_be32(hdr));
+    printf("[X] Type: %08x\n", rd_be32(hdr + 4));
+    printf("[X] Offset to package info: %08x\n", rd_be32(hdr + 8));
+    printf("[ ] unk1: %08x\n", rd_be32(hdr + 12));
+    printf("[X] Head Size: %08x\n", rd_be32(hdr + 16));
+    printf("[X] Item Count: %08x\n", rd_be32(hdr + 20));
+    printf("[X] Package Size: %016llx\n", (unsigned long long)rd_be64(hdr + 24));
+    printf("[X] Data Offset: %016llx\n", (unsigned long long)rd_be64(hdr + 32));
+    printf("[X] Data Size: %016llx\n", (unsigned long long)rd_be64(hdr + 40));
+    printf("[X] ContentID: '%.48s'\n", (const char *)hdr + 48);
+}
+
+/* The rest of it: QA digest and K Licensee */
+static void print_header_keys(const uint8_t *hdr)
+{
+    const uint8_t *qa_digest = hdr + 48 + 0x30;
+
+    /* Each byte as uppercase hex without zero-pad (Python %X), up to the
+     * first zero byte (nullterm behaviour) */
+    printf("[X] QA_Digest: ");
+    for (int i = 0; i < 0x10 && qa_digest[i]; i++) printf("%X", qa_digest[i]);
+
+    uint8_t ctx[64], licensee[0x10];
     key_to_context(qa_digest, ctx);
     set_context_num(ctx, 0xFFFFFFFFFFFFFFFFULL);
-    uint8_t *licensee_dec = pkg_crypt(ctx, k_licensee, 0x10);
+    pkg_crypt_to(ctx, licensee, hdr + 48 + 0x40, 0x10);
 
-    /* QA_Digest: each byte as uppercase hex without zero-pad (Python %X) */
-    char qa_str[33] = {0};
-    for (int i = 0; i < 0x10 && i * 2 < 32; i++) {
-        /* Stop at first zero byte (nullterm behaviour) */
-        if (qa_digest[i] == 0) break;
-        char tmp[4];
-        snprintf(tmp, sizeof(tmp), "%X", qa_digest[i]);
-        strcat(qa_str, tmp);
-    }
+    printf("\n[X] K Licensee: ");
+    for (int i = 0; i < 0x10; i++) printf("%02x", licensee[i]);
+    putchar('\n');
+}
 
-    /* Content ID: null-terminated string */
-    char cid[0x31] = {0};
-    memcpy(cid, content_id, 0x30);
-    cid[0x30] = '\0';
-    /* Null-terminate at first zero */
-    for (int i = 0; i < 0x30; i++) { if (!cid[i]) break; }
+/* ------------------------------------------------------------------ */
+/* list_pkg                                                            */
+/* ------------------------------------------------------------------ */
+/* Returns 0 if no error */
+static int list_pkg(const char *filename)
+{
+    pkg_reader_t r;
+    if (reader_open(&r, filename)) return -1;
 
-    printf("[X] Magic: %08x\n", magic);
-    printf("[X] Type: %08x\n", type);
-    printf("[X] Offset to package info: %08x\n", pkg_info_off);
-    printf("[ ] unk1: %08x\n", unk1);
-    printf("[X] Head Size: %08x\n", head_size);
-    printf("[X] Item Count: %08x\n", item_count);
-    printf("[X] Package Size: %016llx\n", (unsigned long long)package_size);
-    printf("[X] Data Offset: %016llx\n", (unsigned long long)data_off);
-    printf("[X] Data Size: %016llx\n", (unsigned long long)data_size);
-    printf("[X] ContentID: '%s'\n", cid);
-    printf("[X] QA_Digest: %s\n", qa_str);
-    if (licensee_dec) {
-        printf("[X] K Licensee: ");
-        for (int i = 0; i < 0x10; i++) printf("%02x", licensee_dec[i]);
-        putchar('\n');
-        free(licensee_dec);
-    }
+    print_header(r.hdr);
+    print_header_keys(r.hdr);
     putchar('\n');
 
-    if (type != 0x00000001) {
+    if (rd_be32(r.hdr + 4) != 0x00000001) {
         fprintf(stderr, "Unsupported Type\n");
-        free(data);
-        return;
+        fclose(r.fp);
+        return -1;
     }
 
-    if (item_count == 0) { free(data); return; }
+    if (r.item_count == 0) { fclose(r.fp); return 0; }
 
     printf("Listing: \"%s\"\n", filename);
     puts("+) overwrite, -) no overwrite");
     putchar('\n');
 
-    const uint8_t *data_enc = data + data_off;
-    if (data_off + (uint64_t)PKG_FILE_HDR_SIZE * item_count > data_len) {
-        fprintf(stderr, "PKG: data area truncated\n");
-        free(data);
-        return;
-    }
+    int ret = 0;
+    for (uint32_t i = 0; i < r.item_count; i++) {
+        uint8_t fh[PKG_FILE_HDR_SIZE];
+        char *name = reader_item(&r, i, fh);
+        if (!name) { ret = -1; break; }
 
-    /* Decrypt file descriptors */
-    uint8_t ctx2[64];
-    key_to_context(qa_digest, ctx2);
-    size_t desc_bytes = (size_t)PKG_FILE_HDR_SIZE * item_count;
-    uint8_t *dec_descs = pkg_crypt(ctx2, data_enc, desc_bytes);
-    if (!dec_descs) { free(data); return; }
+        uint64_t fsize = rd_be64(fh + 16);
+        uint32_t flags = rd_be32(fh + 24);
 
-    for (uint32_t i = 0; i < item_count; i++) {
-        const uint8_t *fh = dec_descs + i * PKG_FILE_HDR_SIZE;
-        uint32_t fn_off  = rd_be32(fh);
-        uint32_t fn_len  = rd_be32(fh + 4);
-        uint64_t fsize   = rd_be64(fh + 16);
-        uint32_t flags   = rd_be32(fh + 24);
-
-        /* Decrypt file name from encrypted data with continuing ctx */
-        uint8_t *name_dec = pkg_crypt(ctx2, data_enc + fn_off, fn_len);
-        char name[FH_MAX_NAME] = {0};
-        if (name_dec) {
-            size_t nlen = fn_len < FH_MAX_NAME - 1 ? fn_len : FH_MAX_NAME - 1;
-            memcpy(name, name_dec, nlen);
-            /* Null-terminate at first \0 */
-            for (size_t k = 0; k < nlen; k++) {
-                if (name[k] == '\0') { name[k] = '\0'; break; }
-            }
-            name[nlen] = '\0';
-            free(name_dec);
-        }
-
-        char line[64];
+        const char *line;
         if ((flags & 0xFF) == TYPE_NPDRMSELF)
-            strcpy(line, " NPDRM SELF:");
+            line = " NPDRM SELF:";
         else if ((flags & 0xFF) == TYPE_DIRECTORY)
-            strcpy(line, "  directory:");
+            line = "  directory:";
         else if ((flags & 0xFF) == TYPE_RAW)
-            strcpy(line, "   raw data:");
+            line = "   raw data:";
         else
-            strcpy(line, "    unknown:");
+            line = "    unknown:";
 
         printf("%s%c%11llu: %s\n",
                line,
                (flags & TYPE_OVERWRITE_ALLOWED) ? '+' : '-',
                (unsigned long long)fsize,
                name);
+        free(name);
     }
 
-    free(dec_descs);
-    free(data);
+    fclose(r.fp);
+    return ret;
 }
 
 /* ------------------------------------------------------------------ */
 /* unpack (extract)                                                    */
 /* ------------------------------------------------------------------ */
-static void unpack_pkg(const char *filename)
+
+/* Would this path stay inside the folder it is added to? */
+static int is_safe_path(const char *path)
 {
-    size_t data_len;
-    uint8_t *data = read_file_alloc(filename, &data_len);
-    if (!data) return;
+#ifdef _WIN32
+    if (strpbrk(path, "\\:")) return 0;
+#endif
+    while (*path) {
+        size_t n = strcspn(path, "/");
+        if (n == 2 && path[0] == '.' && path[1] == '.') return 0;
+        path += n;
+        path += strspn(path, "/");
+    }
+    return 1;
+}
 
-    if (data_len < PKG_HDR_SIZE) {
-        fprintf(stderr, "PKG: file too small\n");
-        free(data);
-        return;
+/* Decrypt a file from the package. Returns 0 if no error. */
+static int extract_file(pkg_reader_t *r, uint64_t off, uint64_t len, const char *outpath)
+{
+    if (!reader_has(r, off, len)) {
+        fprintf(stderr, "PKG: truncated or damaged, cannot extract: %s\n", outpath);
+        return -1;
     }
 
-    uint32_t type        = rd_be32(data + 4);
-    uint32_t item_count  = rd_be32(data + 20);
-    uint64_t data_off    = rd_be64(data + 32);
-    uint64_t data_size   = rd_be64(data + 40);
-    const uint8_t *content_id = data + 48;
-    const uint8_t *qa_digest  = data + 48 + 0x30;
+    FILE *fp = fopen(outpath, "wb");
+    if (!fp) { perror(outpath); return -1; }
 
-    if (type != 0x00000001) {
+    int ret = 0;
+    while (len > 0) {
+        size_t n = len > IO_BLOCK_SIZE ? IO_BLOCK_SIZE : (size_t)len;
+        if (reader_get(r, off, g_io_buf, n)) {
+            fprintf(stderr, "PKG: cannot read: %s\n", outpath);
+            ret = -1;
+            break;
+        }
+        if (fwrite(g_io_buf, 1, n, fp) != n) break;
+        off += n;
+        len -= n;
+    }
+
+    int write_error = ferror(fp);
+    if (fclose(fp) != 0) write_error = 1;
+    if (write_error) fprintf(stderr, "Cannot write: %s\n", outpath);
+    if (ret || write_error) {
+        remove_output(outpath);
+        return -1;
+    }
+    return 0;
+}
+
+/* Extracts what it can. Returns 0 if no error. */
+static int unpack_pkg(const char *filename)
+{
+    pkg_reader_t r;
+    if (reader_open(&r, filename)) return -1;
+
+    if (rd_be32(r.hdr + 4) != 0x00000001) {
         fprintf(stderr, "Unsupported Type\n");
-        free(data);
-        return;
+        fclose(r.fp);
+        return -1;
     }
-    if (item_count == 0) { free(data); return; }
+    if (r.item_count == 0) { fclose(r.fp); return 0; }
 
     if (g_debug) {
-        /* Print header (same as list_pkg header section) */
-        uint32_t magic       = rd_be32(data);
-        uint32_t type        = rd_be32(data + 4);
-        uint32_t pkg_info_off = rd_be32(data + 8);
-        uint32_t unk1        = rd_be32(data + 12);
-        uint32_t head_size   = rd_be32(data + 16);
-        uint32_t item_count  = rd_be32(data + 20);
-        uint64_t package_size = rd_be64(data + 24);
-        uint64_t data_off    = rd_be64(data + 32);
-        uint64_t data_size   = rd_be64(data + 40);
-        const uint8_t *content_id = data + 48;          /* 0x30 bytes */
-
-        printf("[X] Magic: %08x\n", magic);
-        printf("[X] Type: %08x\n", type);
-        printf("[X] Offset to package info: %08x\n", pkg_info_off);
-        printf("[ ] unk1: %08x\n", unk1);
-        printf("[X] Head Size: %08x\n", head_size);
-        printf("[X] Item Count: %08x\n", item_count);
-        printf("[X] Package Size: %016llx\n", (unsigned long long)package_size);
-        printf("[X] Data Offset: %016llx\n", (unsigned long long)data_off);
-        printf("[X] Data Size: %016llx\n", (unsigned long long)data_size);
-        printf("[X] ContentID: '%.48s'\n\n", content_id);
+        print_header(r.hdr);
+        putchar('\n');
     }
 
     /* Create output directory from content ID */
     char dir[0x31] = {0};
-    memcpy(dir, content_id, 0x30);
-    make_dirs(dir);
+    memcpy(dir, r.hdr + 48, 0x30);
+    if (!dir[0] || !is_safe_path(dir)) {
+        fprintf(stderr, "PKG: bad content ID: '%s'\n", dir);
+        fclose(r.fp);
+        return -1;
+    }
+    if (make_dirs(dir)) { fclose(r.fp); return -1; }
 
-    const uint8_t *data_enc = data + data_off;
-    size_t enc_len = (size_t)data_size;
-    if (data_off + data_size > data_len) enc_len = data_len - (size_t)data_off;
+    int ret = 0;
+    for (uint32_t i = 0; i < r.item_count; i++) {
+        uint8_t fh[PKG_FILE_HDR_SIZE];
+        char *name = reader_item(&r, i, fh);
+        if (!name) { ret = -1; break; }
 
-    /* Decrypt all data */
-    uint8_t ctx[64];
-    key_to_context(qa_digest, ctx);
-    uint8_t *dec_data = pkg_crypt(ctx, data_enc, enc_len);
-    if (!dec_data) { free(data); return; }
-
-    /* Parse file descriptors */
-    for (uint32_t i = 0; i < item_count; i++) {
-        const uint8_t *fh = dec_data + i * PKG_FILE_HDR_SIZE;
         uint32_t fn_off  = rd_be32(fh);
         uint32_t fn_len  = rd_be32(fh + 4);
         uint64_t foff    = rd_be64(fh + 8);
         uint64_t fsize   = rd_be64(fh + 16);
         uint32_t flags   = rd_be32(fh + 24);
 
-        /* Extract file name from decrypted data */
-        char name[FH_MAX_NAME] = {0};
-        if (fn_off + fn_len <= enc_len) {
-            size_t nlen = fn_len < FH_MAX_NAME - 1 ? fn_len : FH_MAX_NAME - 1;
-            memcpy(name, dec_data + fn_off, nlen);
-            name[nlen] = '\0';
+        if (!is_safe_path(name)) {
+            fprintf(stderr, "PKG: skipped, outside of the package: %s\n", name);
+            free(name);
+            ret = -1;
+            continue;
         }
 
-        char outpath[600];
-        snprintf(outpath, sizeof(outpath), "%s/%s", dir, name);
+        char *outpath = path_join(dir, '/', name);
 
         if ((flags & 0xFF) == TYPE_DIRECTORY) {
-            make_dirs(outpath);
+            if (make_dirs(outpath)) ret = -1;
         } else {
             /* Ensure parent directories exist */
-            char parent[600];
-            strncpy(parent, outpath, sizeof(parent) - 1);
-            char *last_sep = strrchr(parent, '/');
-            if (last_sep) { *last_sep = '\0'; make_dirs(parent); }
+            char *last_sep = strrchr(outpath, '/');
+            *last_sep = '\0';
+            int err = make_dirs(outpath);
+            *last_sep = '/';
 
-            FILE *fp = fopen(outpath, "wb");
-            if (!fp) {
-                perror(outpath);
-            } else {
-                if (foff + fsize <= enc_len)
-                    fwrite(dec_data + foff, 1, (size_t)fsize, fp);
-                fclose(fp);
-            }
+            if (err || extract_file(&r, foff, fsize, outpath)) ret = -1;
         }
+        free(outpath);
 
         if (g_debug) {
             printf("[X] File Name: %s [%s]%s Overwrite %s\n",
@@ -674,10 +732,11 @@ static void unpack_pkg(const char *filename)
             printf("[X] File Size: %016llx\n", (unsigned long long)fsize);
             printf("[X] Flags: %08x\n\n", flags);
         }
+        free(name);
     }
 
-    free(dec_data);
-    free(data);
+    fclose(r.fp);
+    return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -690,10 +749,6 @@ static const uint8_t SELF_MAGIC[9] = {
     0x00, 0x00, 0x00, 0x02,   /* headerVer = 2 BE */
     0x80                       /* first byte of flags = 0x8000 BE */
 };
-
-/* Files are read, encrypted and written this much at a time. Must be a
- * multiple of 0x10. */
-#define IO_BLOCK_SIZE (256 * 1024)
 
 /* Writes the encrypted data area */
 typedef struct {
@@ -725,15 +780,6 @@ static int writer_put(pkg_writer_t *w, const uint8_t *data, size_t len)
         if (w->used == IO_BLOCK_SIZE && writer_flush(w)) return -1;
     }
     return 0;
-}
-
-static uint8_t g_io_buf[IO_BLOCK_SIZE];
-
-/* Read len bytes at off, within a file of size bytes. Returns 1 if it could. */
-static int read_at(FILE *fp, uint64_t size, uint64_t off, uint8_t *buf, size_t len)
-{
-    if (off > size || len > size - off) return 0;
-    return FSEEK64(fp, off) == 0 && fread(buf, 1, len, fp) == len;
 }
 
 /* If the file is an NPDRM SELF, get where its EbootMeta goes. Returns 0 if
@@ -856,16 +902,6 @@ static int write_file(pkg_writer_t *w, const pkg_file_entry_t *e, const char *co
     if (!ret) ret = writer_put(w, NULL,
                                (size_t)(((e->file_size + 0x0fULL) & ~0x0fULL) - e->data_size));
     return ret;
-}
-
-/* Don't leave a broken package behind; a device such as /dev/null stays */
-static void remove_output(const char *path)
-{
-#ifndef _WIN32
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return;
-#endif
-    remove(path);
 }
 
 /* Returns 0 if no error */
@@ -1053,41 +1089,8 @@ static int pack_pkg(const char *folder, const char *contentid,
     }
 
     /* Print header (same as Python's print(header)) */
-    {
-        uint8_t lic_ctx2[64];
-        key_to_context(hdr + 48 + 0x30, lic_ctx2);
-        set_context_num(lic_ctx2, 0xFFFFFFFFFFFFFFFFULL);
-        uint8_t *lic2 = pkg_crypt(lic_ctx2, hdr + 48 + 0x40, 0x10);
-
-        char cid_str[0x31] = {0};
-        memcpy(cid_str, hdr + 48, 0x30);
-        char qa_str[33] = {0};
-        for (int i = 0; i < 0x10; i++) {
-            if (hdr[48 + 0x30 + i] == 0) break;
-            char tmp[4];
-            snprintf(tmp, sizeof(tmp), "%X", hdr[48 + 0x30 + i]);
-            strcat(qa_str, tmp);
-        }
-
-        printf("[X] Magic: %08x\n", PKG_MAGIC);
-        printf("[X] Type: %08x\n", 0x01);
-        printf("[X] Offset to package info: %08x\n", 0xC0);
-        printf("[ ] unk1: %08x\n", 0x05);
-        printf("[X] Head Size: %08x\n", 0x80);
-        printf("[X] Item Count: %08x\n", (uint32_t)item_count);
-        printf("[X] Package Size: %016llx\n",
-               (unsigned long long)(data_size + 0x1A0));
-        printf("[X] Data Offset: %016llx\n", (unsigned long long)0x140ULL);
-        printf("[X] Data Size: %016llx\n", (unsigned long long)data_size);
-        printf("[X] ContentID: '%s'\n", cid_str);
-        printf("[X] QA_Digest: %s\n", qa_str);
-        if (lic2) {
-            printf("[X] K Licensee: ");
-            for (int i = 0; i < 0x10; i++) printf("%02x", lic2[i]);
-            putchar('\n');
-            free(lic2);
-        }
-    }
+    print_header(hdr);
+    print_header_keys(hdr);
     return 0;
 }
 
@@ -1124,7 +1127,7 @@ int main(int argc, char *argv[])
 {
     int do_extract   = 0;
     int do_list      = 0;
-    char *extract_file = NULL;
+    char *extract_path = NULL;
     char *list_file    = NULL;
     char *contentid    = NULL;
 
@@ -1143,7 +1146,7 @@ int main(int argc, char *argv[])
         switch (opt) {
         case 'h': usage();   return 0;
         case 'v': version(); return 0;
-        case 'x': extract_file = optarg; do_extract = 1; break;
+        case 'x': extract_path = optarg; do_extract = 1; break;
         case 'l': list_file    = optarg; do_list    = 1; break;
         case 'd': g_debug = 1; break;
         case 'c': contentid = optarg; break;
@@ -1152,9 +1155,9 @@ int main(int argc, char *argv[])
     }
 
     if (do_extract) {
-        unpack_pkg(extract_file);
+        return unpack_pkg(extract_path) ? 1 : 0;
     } else if (do_list) {
-        list_pkg(list_file);
+        return list_pkg(list_file) ? 1 : 0;
     } else {
         /* Pack mode: need contentid and 1 or 2 positional args */
         int remaining = argc - optind;
