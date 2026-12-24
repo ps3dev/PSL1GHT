@@ -21581,21 +21581,18 @@ static int ScaleFactorsFp(void)
 	return any;
 }
 
-/* The pairs of a KIL and a lookup after it in the code; *lookups: the lookups in them. */
-static int FpLookupsAfterKill(int *lookups)
+/* The pairs of a KIL and a lookup after it in the code. */
+static int FpLookupsAfterKill(void)
 {
 	int i, kill = 0, n = 0;
 
-	*lookups = 0;
 	for(i = 0; i < G.nfucode; i++) {
 		if(G.fucode[i].flow)
 			continue;
 		if(G.fucode[i].op == RSX_FP_KIL)
 			kill++;
-		else if(kill && IsFpLookup(G.fucode[i].op)) {
+		else if(IsFpLookup(G.fucode[i].op))
 			n += kill;
-			(*lookups)++;
-		}
 	}
 	return n;
 }
@@ -21615,28 +21612,26 @@ static int FpPipelineFp(void)
 	WriteOutputsDirectFp();
 	{
 		FpState pre, best;
-		int cost, bestCost = -1, m, npool = G.npool, bestPool = npool, allow = 0;
-		int lookups, behind = FpLookupsAfterKill(&lookups);
+		int cost, bestCost = -1, m, npool = G.npool, bestPool = npool, tie = 0;
+		int behind = FpLookupsAfterKill();
 
 		/* as it is, then with vectors sharing elements computed together (ShareElementsFp), in up to
 		   three elements (half 0 of an ALU) and in up to four, then with constant factors as scales
 		   (ScaleFactorsFp). Where the order kept has lookups ahead of a KIL they came after, all
-		   again with those kept behind it (RsxFpKillFirst): a discarded fragment then reads no
-		   texture for them, on the hardware worth more than the cycle each may cost here */
+		   again with those kept behind it (RsxFpKillFirst), taken where that costs no more: a
+		   discarded fragment then reads no texture for them (on the hardware rarely worth a cycle
+		   of every fragment) */
 		FpSaveState(&pre);
 		RsxFpKillFirst = 0;
 		for(m = 2; !G.failed; m++) {
 			if(m > 5) {
-				int now, unused;
-
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
 				FpLoadState(&best);
-				now = FpLookupsAfterKill(&unused);
-				if(now >= behind)
+				if(FpLookupsAfterKill() >= behind)
 					break;
 				RsxFpKillFirst = 1;
-				allow = (behind - now < lookups ? behind - now : lookups) * 6;
+				tie = 1;
 				m = 2;
 				FpLoadState(&pre);
 			}
@@ -21650,9 +21645,9 @@ static int FpPipelineFp(void)
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
 			}
 			cost = AllocateAndScheduleFp();
-			if(G.failed || cost < 0 || (bestCost >= 0 && cost >= bestCost + (allow ? allow + 1 : 0)))
+			if(G.failed || cost < 0 || (bestCost >= 0 && cost >= bestCost + tie))
 				continue;
-			allow = 0;
+			tie = 0;
 			if(bestCost >= 0)
 				FpFreeState(&best);
 			FpSaveState(&best);

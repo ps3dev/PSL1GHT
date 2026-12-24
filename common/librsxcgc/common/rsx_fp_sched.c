@@ -346,8 +346,13 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 		return;
 	}
 	if(input == 'c') {
-		/* a color: SCT half 1; a full-precision copy goes through SRB, anything else on to SCB */
-		if(op == RSX_FP_MOV && !mods) {
+		/* a color: SCT half 1; a full-precision copy goes through SRB, anything else on to SCB, a copy
+		   into other elements too ("MOVR R0.x, f[COL0].w") */
+		int moved = 0, p;
+
+		for(p = 0; p < 4; p++)
+			moved |= ((mask >> p) & 1) && in->src[0].swz[p] != p;
+		if(op == RSX_FP_MOV && !mods && !moved) {
 			if(in->dstHalf || in->prec)
 				ALT(f, SCT, 0, SCT, 2);
 			else
