@@ -23,12 +23,14 @@ all:
 	@$(MAKE) -C libpngenc --no-print-directory
 	@$(MAKE) -C libsysmodule --no-print-directory
 	@$(MAKE) -C libvdec --no-print-directory
+	@$(MAKE) -C libadec --no-print-directory
 	@$(MAKE) -C libusb --no-print-directory
 	@$(MAKE) -C libspurs --no-print-directory
 	@$(MAKE) -C libfont --no-print-directory
 	@$(MAKE) -C libfontFT --no-print-directory
 	@$(MAKE) -C libvsh --no-print-directory
 	@$(MAKE) -C libsysutil_savedata --no-print-directory
+	@$(MAKE) -C libsysutil_avconf_ext --no-print-directory
 	
 install:
 	@[ -d $(PSL1GHT)/ppu/share/prx-stub ] || mkdir -p $(PSL1GHT)/ppu/share/prx-stub
@@ -57,12 +59,14 @@ install:
 	@$(MAKE) -C libpngenc install --no-print-directory
 	@$(MAKE) -C libsysmodule install --no-print-directory
 	@$(MAKE) -C libvdec install --no-print-directory
+	@$(MAKE) -C libadec install --no-print-directory
 	@$(MAKE) -C libusb install --no-print-directory
 	@$(MAKE) -C libspurs install --no-print-directory
 	@$(MAKE) -C libfont install --no-print-directory
 	@$(MAKE) -C libfontFT install --no-print-directory
 	@$(MAKE) -C libvsh install --no-print-directory
 	@$(MAKE) -C libsysutil_savedata install --no-print-directory
+	@$(MAKE) -C libsysutil_avconf_ext install --no-print-directory
 	
 clean:
 	@$(MAKE) -C libio clean --no-print-directory
@@ -89,11 +93,13 @@ clean:
 	@$(MAKE) -C libpngenc clean --no-print-directory
 	@$(MAKE) -C libsysmodule clean --no-print-directory
 	@$(MAKE) -C libvdec clean --no-print-directory
+	@$(MAKE) -C libadec clean --no-print-directory
 	@$(MAKE) -C libusb clean --no-print-directory
 	@$(MAKE) -C libspurs  clean --no-print-directory
 	@$(MAKE) -C libfont  clean --no-print-directory
 	@$(MAKE) -C libfontFT  clean --no-print-directory
 	@$(MAKE) -C libvsh clean --no-print-directory
 	@$(MAKE) -C libsysutil_savedata clean --no-print-directory
+	@$(MAKE) -C libsysutil_avconf_ext clean --no-print-directory
 	
 .PHONY: all clean install

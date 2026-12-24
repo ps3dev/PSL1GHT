@@ -1,4 +1,4 @@
-TARGETS := vdectest
+TARGETS := vdectest avconftest
 
 .PHONY: all clean $(TARGETS)
 
