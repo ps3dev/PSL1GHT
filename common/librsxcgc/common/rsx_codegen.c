@@ -20783,8 +20783,9 @@ static int AllocateAndScheduleFp(void)
 	   with each element's own lifetime (FpElementLives), kept apart too (bestEL); that with the
 	   registers read next to a value's readers too, values moved within H halves as well
 	   (FpCoWindow, FpCoHalves), kept apart too (bestPK): each the scalar lanes (ScalarLanesFp) of
-	   its cheapest, then the cheapest of all */
-	for(round = 0; round < 6 && !G.failed; round++) {
+	   its cheapest, then the cheapest of all. (The search by stricter rules, RsxFpStrict: the first
+	   round alone, as it is and with both copies (variant), which find nearly all it finds) */
+	for(round = 0; round < (RsxFpStrict ? 1 : 6) && !G.failed; round++) {
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round >= 2;
 	FpCoRead = round >= 3;
@@ -20857,6 +20858,8 @@ static int AllocateAndScheduleFp(void)
 		   with both */
 		FpSaveState(&asIs);
 		for(variant = 0; variant < 4 && !G.failed; variant++) {
+		if(RsxFpStrict && (variant == 1 || variant == 2))
+			continue;
 		if(variant) {
 			if((variant & 2) && round)
 				break;		/* (the copies only in the first round: compile time) */
@@ -21689,6 +21692,91 @@ static int SwapConstCopiesFp(void)
 	return any;
 }
 
+/*
+ * Fragment programs: a value moved to another register, in the elements it has, where the pass
+ * model gives its run fewer cycles that way. The pass scheduler renames values as it goes, but
+ * never into an output register, where a value can be until the output is written: "MUL R4.xyz,
+ * f[TEX4], R4.w" then "MUL R0.xyz, R4, R1.y; MUL R0.w, R1.x, R1.z" ends with SCB reading three
+ * registers, counting the output's, and costs a cycle that "MUL R0.xyz, f[TEX4], R4.w" does not.
+ */
+static void RetargetValuesFp(FpState *best, int *bestCost)
+{
+	int n, a, b, i, k, r, rr, c, nuse, last, top, cost, ok, any = 0;
+	unsigned long long *lv, *lo;
+	int *use, *useK;
+
+	FpLoadState(best);
+	n = G.nfucode;
+	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int));
+	useK = use + (n + 1) * 2;
+	FpLiveness(lv, lo);
+	top = FpUnusedTemp();
+	for(a = 0; a < n; a = b) {
+		b = a + 1;
+		if(G.fucode[a].flow || G.fline[a] < 0)
+			continue;
+		while(b < n && !G.fucode[b].flow && G.fline[b] >= 0 && !FpJoins(b))
+			b++;
+		cost = FpStretchCost(a, b);
+		for(i = a; i < b; i++) {
+			RsxFpInsn *d = &G.fucode[i];
+
+			if(d->dst == RSX_FP_NO_DST || d->op == RSX_FP_KIL || d->dstHalf || d->halfOut || d->dst >= FP_LIVE_REGS ||
+			   d->cond != RSX_FP_COND_TR || !d->mask)
+				continue;
+			r = d->dst;
+			nuse = FpVectorReaders(i, r, d->mask, lv, lo, use, useK, &last);
+			for(rr = 0; rr < top && nuse > 0; rr++) {
+				int now;
+
+				for(ok = rr != r, c = 0; c < 4 && ok; c++)
+					if((d->mask >> c) & 1)
+						ok = FpElementFree(i, last, rr, c, lv, lo);
+				if(!ok)
+					continue;
+				d->dst = rr;
+				for(k = 0; k < nuse; k++)
+					G.fucode[use[k]].src[useK[k]].index = rr;
+				now = FpStretchCost(a, b);
+				if(now < cost) {
+					FpSetLineDst(i);
+					for(k = 0; k < nuse; k++)
+						FpSetLineSrc(use[k], useK[k]);
+					cost = now;
+					any = 1;
+					FpLiveness(lv, lo);
+					break;
+				}
+				d->dst = r;
+				for(k = 0; k < nuse; k++)
+					G.fucode[use[k]].src[useK[k]].index = r;
+			}
+		}
+	}
+	free(lv);
+	free(lo);
+	free(use);
+	if(any && (cost = FpCodeCost()) < *bestCost) {
+		FpFreeState(best);
+		FpSaveState(best);
+		*bestCost = cost;
+	}
+}
+
+/* Does the program compute a dot product? */
+static int FpHasDot(void)
+{
+	int i;
+
+	for(i = 0; i < G.nfucode; i++)
+		if(!G.fucode[i].flow && (G.fucode[i].op == RSX_FP_DP2 || G.fucode[i].op == RSX_FP_DP2A ||
+								 G.fucode[i].op == RSX_FP_DP3 || G.fucode[i].op == RSX_FP_DP4))
+			return 1;
+	return 0;
+}
+
 /* The pairs of a KIL and a lookup after it in the code. */
 static int FpLookupsAfterKill(void)
 {
@@ -21765,6 +21853,25 @@ static int FpPipelineFp(void)
 		RsxFpKillFirst = 0;
 		if(bestCost >= 0) {
 			if(!G.failed) {
+				/* once more, searched by a stricter rule than the hardware's for a dot product's w: it
+				   takes other turns, and what it finds is kept where that costs less by the real one */
+				FpLoadState(&pre);
+				if(FpHasDot()) {
+					RsxFpRenameForget();
+					RsxFpStrict = RSX_FP_STRICT_DOT;
+					cost = AllocateAndScheduleFp();
+					RsxFpStrict = 0;
+					RsxFpRenameForget();
+					if(!G.failed && cost >= 0 && (cost = FpCodeCost()) < bestCost) {
+						FpFreeState(&best);
+						FpSaveState(&best);
+						bestCost = cost;
+						bestPool = npool;
+					}
+				}
+			}
+			if(!G.failed) {
+				RetargetValuesFp(&best, &bestCost);
 				FpLoadState(&best);
 				G.npool = bestPool;
 			}

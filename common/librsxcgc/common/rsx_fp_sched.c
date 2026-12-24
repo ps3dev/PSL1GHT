@@ -119,6 +119,7 @@ typedef struct Info {
 	ConstRead konst;		/* the constant elements it reads (ConstClash) */
 	int zAlone;				/* computes a z alone: in half 1, through half 0's lane z */
 	int laneZ;				/* in half 0, takes lane z: writes or reads a z */
+	int laneZInterp;		/* interpolates a z for SCB: takes lane z in half 0 of SCT */
 	int sctDiv;				/* on SCT: SCT_DIV, SCT_INTERP, both (a DIV of an input), SCT_REG_LOOKUP or 0 */
 	int interp;				/* with SCT_INTERP: the input it interpolates, plus one */
 	int divisor;			/* a DIV or DIVSQ: what it divides by (its divisor element, plus one), or 0 */
@@ -313,6 +314,18 @@ static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int
 	AddAlt(f, out, fwd, n_, uu_, hh_); \
 } while(0)
 
+/*
+ * Rules stricter than the hardware's, for the search alone: some orders found under them cost less
+ * by the real rules than those found under the real ones. RenamePasses tries one order with all of
+ * them; RsxFpStrict has a whole search use some (the cost of what it finds is asked for without).
+ *   RSX_FP_STRICT_DIV     a divide in half 0 keeps a z out of half 1, whatever it writes
+ *   RSX_FP_STRICT_DOT     a dot product's w on SCT takes the pass's lookup, as another w does
+ *   RSX_FP_STRICT_INTERP  a z interpolated for SCB takes half 1 of SCT, also with x and y
+ */
+int RsxFpStrict;
+static int strictOrder;
+#define STRICT(rule)	((RsxFpStrict | strictOrder) & (rule))
+
 /* The ways an instruction may issue, for the halves h it takes in an ALU. */
 static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h)
 {
@@ -371,7 +384,9 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 		/* an interpolated input: SCT interpolates in the halves its write mask takes ("MAXR
 		   R0.w, f[TEX5].z" on half 1); where SCB computes, in its halves, first on SCB in the
 		   pass (Info.scbFirst), SCT interpolates in the halves of the elements read ("ADDR R1.w,
-		   R0.w, -f[TEX2].x" on SCT0, "MULR R3.zw, f[TEX2].xy, c" too) */
+		   R0.w, -f[TEX2].x" on SCT0, "MULR R3.zw, f[TEX2].xy, c" too): x and y in half 0, w in
+		   half 1, a z with x or y in half 0 ("MULR R0.xyz, R0.w, f[TEX4]" leaves SCT1 to "MULR
+		   R0.w, R0.w, R0.w"), a z alone in either, through half 0's lane z (Info.laneZInterp) */
 		int interp = h, read = 0, k, p;
 
 		for(k = 0; k < in->nsrc; k++)
@@ -386,7 +401,11 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 			ALT(f, SCT, 0, SCT, interp);
 		else
 		{
-			ALT(f, SCB, 0, SCT, (read & 3 ? 1 : 0) | (read & 12 ? 2 : 0), SCB, h);
+			interp = (read & 3 ? 1 : 0) | (read & (STRICT(RSX_FP_STRICT_INTERP) ? 12 : 8) ? 2 : 0);
+			f->laneZInterp = (read & 4) != 0;
+			ALT(f, SCB, 0, SCT, interp ? interp : 2, SCB, h);
+			if(!interp)
+				ALT(f, SCB, 0, SCT, 1, SCB, h);
 			f->scbFirst = 1;
 		}
 		return;
@@ -407,16 +426,14 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 		ALT(f, SCB, 0, SCB, h);		/* SCT reads at most two registers */
 		return;
 	}
-	if(mask == 8 && !in->prec && !in->dstHalf)
-		ALT(f, SCT, 0, SCT, h, TEX, 1);	/* a full-precision w alone on SCT takes the pass's lookup */
+	if(mask == 8 && !in->prec && !in->dstHalf && (!IsDot(op) || STRICT(RSX_FP_STRICT_DOT)))
+		ALT(f, SCT, 0, SCT, h, TEX, 1);	/* a full-precision w alone on SCT takes the pass's lookup, but a dot
+										   product's does not: "DP3R R2.w" on SCT0 leaves SCT1 to "MOVR R0.w, c",
+										   "DP2R R2.w" on SCT1 shares its pass with a lookup */
 	else
 		ALT(f, SCT, 0, SCT, h);
 	ALT(f, SCB, 0, SCB, h);
 }
-
-/* An order RenamePasses tries: a divide in half 0 taken to keep a z out of half 1, whatever it
-   writes. Stricter than the hardware, but some orders found this way cost less by the real rule. */
-static int divTakesHalf;
 
 static void Analyse(const RsxFpInsn *in, Info *f)
 {
@@ -523,7 +540,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		f->laneZ = ((in->op == RSX_FP_TEX || in->op == RSX_FP_TXD ? 3 : 15) & 4) != 0;
 	else if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ)		/* only what it writes: "DIVR R2.xy, R0, R2.x" or
 																   "DIVR R2.x, R0.z, R0.w" lets "MOVR R2.z, c" in */
-		f->laneZ = (mask & 4) != 0 || (divTakesHalf && mask != 8);
+		f->laneZ = (mask & 4) != 0 || (STRICT(RSX_FP_STRICT_DIV) && mask != 8);
 	else {
 		f->laneZ = (mask & 4) != 0;
 		for(k = 0; k < in->nsrc && !f->laneZ; k++)
@@ -751,7 +768,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 						 !(f->divisor && u->divisor && u->divisor != f->divisor);
 				if(ok && f->zAlone && alt->halves[i] == 2 && (alt->unit[i] == SCT || alt->unit[i] == SCB))
 					ok = !u->laneZ[alt->unit[i]];
-				if(ok && f->laneZ && (alt->halves[i] & 1) && (alt->unit[i] == SCT || alt->unit[i] == SCB))
+				if(ok && (f->laneZ || (f->laneZInterp && alt->unit[i] == SCT)) && (alt->halves[i] & 1) && (alt->unit[i] == SCT || alt->unit[i] == SCB))
 					ok = !u->zHalf1[alt->unit[i]];
 				if(ok && (alt->unit[i] == TEX || (alt->unit[i] == SCT && f->sctDiv)))
 					ok = !u->scbClash;
@@ -900,7 +917,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		GetPass(s, p + pl->dp[i])->used[pl->unit[i]] |= pl->halves[i];
 		if(f->zAlone && pl->halves[i] == 2)
 			GetPass(s, p + pl->dp[i])->zHalf1[pl->unit[i]] = 1;
-		if(f->laneZ && (pl->halves[i] & 1))
+		if((f->laneZ || (f->laneZInterp && pl->unit[i] == SCT)) && (pl->halves[i] & 1))
 			GetPass(s, p + pl->dp[i])->laneZ[pl->unit[i]] = 1;
 		if(pl->unit[i] == SCT) {
 			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind | (f->sctMix ? 1 << f->sctMix : 0);
@@ -2665,10 +2682,9 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	KeySet liveOut = *liveOutIn;
 	Segment *seg;
 	int m = b - a, i, v, base, renamedCost, result = 0, *perm2, *segOf, *color, nseg, *lsPerm, start;
-	int div = 0, ok;
-	/* the renaming schedules tried: lookupsFirst, order, divTakesHalf (where there is a divide it
-	   concerns); the first WHOLE_ORDERS with segments of whole registers, the rest with segments of
-	   parts */
+	int ok;
+	/* the renaming schedules tried: lookupsFirst, order, by the strict rules (STRICT); the first
+	   WHOLE_ORDERS with segments of whole registers, the rest with segments of parts */
 	static const int orders[][3] = {
 		{ 0, ORDER_STAGE, 0 }, { 1, ORDER_STAGE, 0 }, { 0, ORDER_CHAIN, 0 }, { 0, ORDER_CODE, 0 },
 		{ 1, ORDER_CODE, 0 }, { 1, ORDER_STAGE, 1 }, { 0, ORDER_STAGE, 0 }, { 0, ORDER_CHAIN, 0 }
@@ -2704,19 +2720,14 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	orig = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 	memcpy(orig, code, m * sizeof(RsxFpInsn));
 	tryMap = (unsigned char *) malloc((size_t) m * NREGS);
-	for(i = 0; i < m; i++)
-		if((orig[i].op == RSX_FP_DIV || orig[i].op == RSX_FP_DIVSQ) && !(orig[i].mask & 4) && orig[i].mask != 8)
-			div = 1;
 	for(v = 0; v < (int) (sizeof(orders) / sizeof(orders[0])); v++) {
 		if(v == 0 || v == WHOLE_ORDERS)
 			nseg = FindSegments(orig, m, nregs, fixed, &liveOut, v >= WHOLE_ORDERS, seg, segOf);
 		lookupsFirst = orders[v][0];
 		order = orders[v][1];
-		if(orders[v][2] && !div)
-			continue;
-		divTakesHalf = orders[v][2];
+		strictOrder = orders[v][2] ? RSX_FP_STRICT_DIV | RSX_FP_STRICT_DOT | RSX_FP_STRICT_INTERP : 0;
 		ok = ScheduleRenaming(orig, m, nregs, fixed, seg, nseg, segOf, perm2, color);
-		divTakesHalf = 0;
+		strictOrder = 0;
 		if(ok) {
 			SegmentMap(m, segOf, color, tryMap);
 			if(CountRenamed(orig, m, tryMap, perm2, renamed, f, tail, fixed) < base) {
