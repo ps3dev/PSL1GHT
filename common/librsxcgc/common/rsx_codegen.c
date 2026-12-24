@@ -195,7 +195,8 @@ typedef struct VarInfo {
 	int pointSize;			/* "$vout.PSIZE": written through GenPointSize */
 	int homeLen;			/* forwarded into a shorter output: only its first homeLen components
 							   are written (0: all) */
-	int homPoint;			/* "x = float4(a, b, c, 1)" read only by dot: DPH x.xyz, w not written */
+	int homPoint;			/* "x = float4(a, b, c, 1)" read only by dot: DPH x.xyz, w not written
+							   (2: "float4(a, b, c, 0)", DP3 x.xyz) */
 	int wgen;				/* code generation: statements so far that assigned it (IndexKey) */
 	int oneElem;			/* a vector fog, point size or clip distance: 1 + the element written
 							   (into homeComp; the others are dropped), 0 otherwise */
@@ -1228,17 +1229,193 @@ static void CoalesceRowCopies(void)
 static VarInfo *WrittenComps(expr *e, int *mask);
 static expr *SwizzleOf(expr *x, int mask, int n);
 
+/* Are a and b the same expression? */
+static int SameExpr(expr *a, expr *b)
+{
+	float va[4], vb[4];
+	int n;
+
+	if(!a || !b)
+		return a == b;
+	if(a->common.kind != b->common.kind)
+		return 0;
+	switch(a->common.kind) {
+	case SYMB_N:
+		return a->sym.op == b->sym.op && a->sym.symbol == b->sym.symbol;
+	case CONST_N:
+		return (n = ConstValues(a, va)) >= 1 && ConstValues(b, vb) == n && !memcmp(va, vb, n * sizeof(float)) &&
+			   GetBase(a->common.type) == GetBase(b->common.type);
+	case UNARY_N:
+		return a->un.op == b->un.op && a->un.subop == b->un.subop && SameExpr(a->un.arg, b->un.arg);
+	case BINARY_N:
+		return a->bin.op == b->bin.op && a->bin.subop == b->bin.subop && SameExpr(a->bin.left, b->bin.left) &&
+			   SameExpr(a->bin.right, b->bin.right);
+	case TRINARY_N:
+		return a->tri.op == b->tri.op && a->tri.subop == b->tri.subop && SameExpr(a->tri.arg1, b->tri.arg1) &&
+			   SameExpr(a->tri.arg2, b->tri.arg2) && SameExpr(a->tri.arg3, b->tri.arg3);
+	default:
+		return 0;
+	}
+}
+
+/*
+ * The k scalar expressions e[0..k-1], alike but for the element of a vector each reads
+ * ("p.x * s", "p.y * s", "p.z * s"), as one expression of k elements ("p.xyz * s"); a part the
+ * same in all stays a scalar (s), read broadcast. NULL if they are not alike so.
+ */
+static expr *ElementsAsVector(expr **e, int k)
+{
+	expr *l[4], *r[4], *a, *b, *v;
+	int i, mask = 0, la, lb, base = TYPE_BASE_FLOAT, op, vop, vsop, svop;
+
+	for(i = 1; i < k && SameExpr(e[0], e[i]); i++)
+		;
+	if(i == k)
+		return e[0];
+	for(i = 0; i < k; i++)
+		if(e[i]->common.kind != e[0]->common.kind || TypeLen(e[i]->common.type) != 1 ||
+		   GetBase(e[i]->common.type) != TYPE_BASE_FLOAT)
+			return NULL;
+	if(e[0]->common.kind == UNARY_N && e[0]->un.op == SWIZZLE_Z_OP) {
+		/* one element of one vector variable each */
+		for(i = 0; i < k; i++) {
+			if(e[i]->un.op != SWIZZLE_Z_OP || SUBOP_GET_S2(e[i]->un.subop) > 1 || !PlainRefBase(e[i]->un.arg) ||
+			   !SameExpr(e[i]->un.arg, e[0]->un.arg))
+				return NULL;
+			mask |= (SUBOP_GET_MASK(e[i]->un.subop) & 3) << (i * 2);
+		}
+		return SwizzleOf(e[0]->un.arg, mask, k);
+	}
+	if(e[0]->common.kind == UNARY_N && e[0]->un.op == NEG_OP) {
+		for(i = 0; i < k; i++) {
+			if(e[i]->un.op != NEG_OP)
+				return NULL;
+			l[i] = e[i]->un.arg;
+		}
+		if(!(a = ElementsAsVector(l, k)) || TypeLen(a->common.type) != k)
+			return NULL;
+		v = (expr *) NewUnopSubNode(NEG_V_OP, SUBOP_V(k, base), a);
+		v->un.type = GetStandardType(base, k, 0);
+		return v;
+	}
+	if(e[0]->common.kind != BINARY_N)
+		return NULL;
+	op = e[0]->bin.op;
+	switch(op) {
+	case ADD_OP: vop = ADD_V_OP; vsop = ADD_VS_OP; svop = ADD_SV_OP; break;
+	case SUB_OP: vop = SUB_V_OP; vsop = SUB_VS_OP; svop = SUB_SV_OP; break;
+	case MUL_OP: vop = MUL_V_OP; vsop = MUL_VS_OP; svop = MUL_SV_OP; break;
+	default: return NULL;
+	}
+	for(i = 0; i < k; i++) {
+		if(e[i]->bin.op != op)
+			return NULL;
+		l[i] = e[i]->bin.left;
+		r[i] = e[i]->bin.right;
+	}
+	if(!(a = ElementsAsVector(l, k)) || !(b = ElementsAsVector(r, k)))
+		return NULL;
+	la = TypeLen(a->common.type);
+	lb = TypeLen(b->common.type);
+	if(la == 1 && lb == 1)
+		return NULL;
+	if(la == k && lb == k)
+		v = (expr *) NewBinopSubNode(vop, SUBOP_V(k, base), a, b);
+	else if(la == k)
+		v = (expr *) NewBinopSubNode(vsop, SUBOP_VS(k, base), a, b);
+	else
+		v = (expr *) NewBinopSubNode(svop, SUBOP_SV(k, base), a, b);
+	v->bin.type = GetStandardType(base, k, 0);
+	return v;
+}
+
+/*
+ * Vertex programs: "t.x = p.x * s; t.y = p.y * s; t.z = p.z * s", consecutive writes of single
+ * elements computed alike from the same elements of vectors, as "t.xyz = p.xyz * s": one
+ * instruction, as the reference compiler (FoldPointW then folds a following "t.w = 1").
+ */
+static void MergeElementWrites(void)
+{
+	VarInfo *x, *y;
+	expr *e, *f, *rhs[4], *v, *lv;
+	int s, t, k, mask, m, last, comps, stmts[4], i;
+
+	for(s = 0; !G.fp && s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || G.info[s].kind != SK_STMT || G.info[s].depth > 0 || e->common.kind != BINARY_N ||
+		   e->bin.op != ASSIGN_OP || !(x = WrittenComps(e, &mask)) || (mask & (mask - 1)) ||
+		   e->bin.left->common.kind != UNARY_N || TypeLen(e->bin.right->common.type) != 1 ||
+		   GetBase(e->bin.right->common.type) != TYPE_BASE_FLOAT || ReadsVar(e->bin.right, x))
+			continue;
+		k = 0;
+		comps = 0;
+		last = -1;
+		for(t = s; t < G.nstmts && k < 4; t++) {
+			if(G.removed[t])
+				continue;
+			f = StmtExpr(t);
+			if(!f || G.info[t].kind != SK_STMT || G.info[t].depth > 0 || f->common.kind != BINARY_N ||
+			   f->bin.op != ASSIGN_OP || (y = WrittenComps(f, &m)) != x || (m & (m - 1)) || m <= last ||
+			   f->bin.left->common.kind != UNARY_N || !SameExpr(f->bin.left->un.arg, e->bin.left->un.arg) ||
+			   TypeLen(f->bin.right->common.type) != 1 || GetBase(f->bin.right->common.type) != TYPE_BASE_FLOAT ||
+			   ReadsVar(f->bin.right, x))
+				break;
+			last = m;
+			for(i = 0; m >> (i + 1); i++)
+				;
+			comps |= i << (k * 2);
+			rhs[k] = f->bin.right;
+			stmts[k++] = t;
+		}
+		/* the longest run from s alike ("t.w = 1" after it is not) */
+		for(v = NULL; k >= 2; k--) {
+			comps &= (1 << (k * 2)) - 1;
+			if((v = ElementsAsVector(rhs, k)) != NULL && TypeLen(v->common.type) == k)
+				break;
+		}
+		if(k < 2)
+			continue;
+		lv = SwizzleOf(e->bin.left->un.arg, comps, k);
+		G.stmts[s]->exprst.exp = (expr *) NewBinopSubNode(ASSIGN_V_OP, SUBOP_V(k, TYPE_BASE_FLOAT), lv, v);
+		G.stmts[s]->exprst.exp->bin.type = v->common.type;
+		for(i = 1; i < k; i++)
+			G.removed[stmts[i]] = 1;
+		s = stmts[k - 1];
+	}
+}
+
+/* Is e a scalar made a vector ("float3(s)", "s.xxx")? */
+static int ScalarWidened(expr *e)
+{
+	return e->common.kind == UNARY_N && (e->un.op == CAST_CV_OP || e->un.op == SWIZZLE_Z_OP) && e->un.arg &&
+		   TypeLen(e->un.arg->common.type) == 1;
+}
+
 static void FoldPointW(void)
 {
 	VarInfo *x, *w;
-	expr *e, *f, *y, *list, *one, *ctor;
+	expr *e, *f, *y = NULL, *list, *one, *ctor, *xyz;
 	float val[4];
 	int s, t, mask, n;
 
 	for(s = 0; !G.fp && s < G.nstmts; s++) {
 		e = StmtExpr(s);
 		if(!e || G.info[s].kind != SK_STMT || G.info[s].depth > 0 || e->common.kind != BINARY_N ||
-		   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) || !(x = PlainRefBase(e->bin.left)) ||
+		   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP))
+			continue;
+		/* "x.xyz = e; x.w = 1" (MergeElementWrites made it of "x.x = ...; x.y = ...; x.z = ..."):
+		   x = float4(e, 1), the dots of a mul DPH e (MarkHomogeneousPoints). Not for a scalar
+		   written to x.xyz, which is better computed into all of them */
+		xyz = NULL;
+		if(e->bin.left->common.kind == UNARY_N && e->bin.left->un.op == SWIZZLE_Z_OP &&
+		   SUBOP_GET_S2(e->bin.left->un.subop) == 3 &&
+		   (SUBOP_GET_MASK(e->bin.left->un.subop) & 0x3f) == (0 | (1 << 2) | (2 << 4)) &&
+		   (x = PlainRefBase(e->bin.left->un.arg)) != NULL && x->cls == VC_LOCAL && x->nregs == 1 &&
+		   TypeLen(x->type) == 4 && GetBase(x->type) == TYPE_BASE_FLOAT &&
+		   TypeLen(e->bin.right->common.type) == 3 && GetBase(e->bin.right->common.type) == TYPE_BASE_FLOAT &&
+		   !ReadsVar(e->bin.right, x) && !ScalarWidened(e->bin.right))
+			xyz = e->bin.right;
+		else if(!(x = PlainRefBase(e->bin.left)) ||
 		   x->cls != VC_LOCAL || x->nregs != 1 || TypeLen(x->type) != 4 || GetBase(x->type) != TYPE_BASE_FLOAT ||
 		   TypeLen((y = e->bin.right)->common.type) != 4 || GetBase(y->common.type) != TYPE_BASE_FLOAT ||
 		   !PlainRefBase(y) || PlainRefBase(y) == x)
@@ -1261,11 +1438,18 @@ static void FoldPointW(void)
 		   f->common.kind != BINARY_N || WrittenComps(f, &mask) != x || mask != 8)
 			continue;
 		one = (expr *) NewFConstNode(FCONST_OP, 1.0f, TYPE_BASE_FLOAT);
-		list = GenExprList(NULL, SwizzleOf(y, 0 | (1 << 2) | (2 << 4), 3), GetStandardType(TYPE_BASE_FLOAT, 3, 0));
+		list = GenExprList(NULL, xyz ? xyz : SwizzleOf(y, 0 | (1 << 2) | (2 << 4), 3),
+						   GetStandardType(TYPE_BASE_FLOAT, 3, 0));
 		list = GenExprList(list, one, one->common.type);
 		ctor = (expr *) NewUnopSubNode(VECTOR_V_OP, SUBOP_V(4, TYPE_BASE_FLOAT), list);
 		ctor->un.type = GetStandardType(TYPE_BASE_FLOAT, 4, 0);
-		e->bin.right = ctor;			/* the same type: the assignment stays as it is */
+		if(xyz) {
+			G.stmts[s]->exprst.exp = (expr *) NewBinopSubNode(ASSIGN_V_OP, SUBOP_V(4, TYPE_BASE_FLOAT),
+															   e->bin.left->un.arg, ctor);
+			G.stmts[s]->exprst.exp->bin.type = ctor->un.type;
+		} else {
+			e->bin.right = ctor;			/* the same type: the assignment stays as it is */
+		}
 		G.removed[t] = 1;
 	}
 }
@@ -1305,6 +1489,10 @@ static int AssignedIn(VarInfo *v, int from, int to);
 /* PropagateCopies, for a copy inside a loop or branch (InnerCopyRegion): the copy's last read. A
    local written later in the loop ("i++") keeps its value up to there if nothing between writes it. */
 static int pureUntil = -1;
+/* PropagateCopies: the copy's last read, outside loops and branches (the next definition) */
+static int pureLastRead = -1;
+static int Assigns(expr *e, VarInfo *v);
+static int LastReadWrites(int s, int u, VarInfo *y);
 
 static int IsPureLeaf(expr *e, int s)
 {
@@ -1322,6 +1510,11 @@ static int IsPureLeaf(expr *e, int s)
 			return 1;
 		case VC_LOCAL:
 			if(y->defs > 0 && y->lastDef >= s && pureUntil > s && y->first < s && !AssignedIn(y, s, pureUntil))
+				return 1;
+			/* "a = pos.y; pos.y = a + t * (b - a)" (an inlined lerp's argument): y written by the
+			   statement making the copy's last read, which reads it first */
+			if(y->defs > 0 && y->lastDef >= s && pureLastRead > s && y->first < s &&
+			   !AssignedIn(y, s, pureLastRead - 1) && LastReadWrites(s, pureLastRead, y))
 				return 1;
 			return y->lastDef < s && y->defs > 0;
 		default:
@@ -1461,11 +1654,18 @@ static int IsIndexCast(VarInfo *x, expr *rhs, int s)
 
 /*
  * "x = float4(p, 1);" (the point of mul(M, float4(p, 1))) where p is a pure leaf and x is read
- * only by dot: uses of x see the constructor, and dot makes it DPH p, row.
+ * only by dot: uses of x see the constructor, and dot makes it DPH p, row ("float4(p, 0)": DP3).
  */
+static expr *DirectionPart(expr *e);
+static expr *Unsubst(expr *e);
+
 static int IsHomogeneousSubst(VarInfo *x, expr *rhs, int s)
 {
 	expr *p = HomogeneousPart(rhs), *b;
+
+	/* a direction too, unless it is a select computed where it is read (once for every row) */
+	if(!p && (p = DirectionPart(rhs)) != NULL && Unsubst(p)->common.kind == TRINARY_N)
+		return 0;
 	int t;
 
 	if(!p || !IsPureLeaf(p, s))
@@ -1992,6 +2192,68 @@ static int SelectUse(expr *e, VarInfo *x, expr *val)
 		   SameValueType(x->type, y->type);
 }
 
+/* x if e is min(max(x, 0), 1) or max(min(x, 1), 0) (clamp(x, 0, 1)), any order of the
+   arguments, of x's length; else NULL. */
+static expr *UnitClampArg(expr *e)
+{
+	expr *p, *q, *x0, *x1, *outer[2];
+	float cv[MAX_ELEMS];
+	int op, k, j, i, nc;
+
+	if(!e || e->common.kind != BINARY_N)
+		return NULL;
+	if(IsBuiltinCall(e, RSX_BI_MIN, &p, &q))
+		op = RSX_BI_MIN;
+	else if(IsBuiltinCall(e, RSX_BI_MAX, &p, &q))
+		op = RSX_BI_MAX;
+	else
+		return NULL;
+	if(!p || !q)
+		return NULL;
+	outer[0] = p;
+	outer[1] = q;
+	for(k = 0; k < 2; k++) {
+		if(!IsBuiltinCall(outer[k], op == RSX_BI_MIN ? RSX_BI_MAX : RSX_BI_MIN, &x0, &x1) || !x0 || !x1 ||
+		   !(nc = ConstEval(outer[1 - k], cv)))
+			continue;
+		for(i = 0; i < nc && cv[i] == (op == RSX_BI_MIN ? 1.0f : 0.0f); i++)
+			;
+		if(i < nc)
+			continue;
+		for(j = 0; j < 2; j++) {
+			if(!(nc = ConstEval(j ? x0 : x1, cv)))
+				continue;
+			for(i = 0; i < nc && cv[i] == (op == RSX_BI_MIN ? 0.0f : 1.0f); i++)
+				;
+			if(i == nc && TypeLen((j ? x1 : x0)->common.type) == TypeLen(e->common.type))
+				return j ? x1 : x0;
+		}
+	}
+	return NULL;
+}
+
+/* Does e read x as the value a clamp to [0, 1] takes (UnitClampArg)? */
+static int ClampUse(expr *e, VarInfo *x)
+{
+	expr *a;
+	VarInfo *v;
+
+	if(!e)
+		return 0;
+	if((a = UnitClampArg(e)) != NULL && (v = PlainRef(a)) != NULL && Resolve(v) == x)
+		return 1;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return ClampUse(e->un.arg, x);
+	case BINARY_N:
+		return ClampUse(e->bin.left, x) || ClampUse(e->bin.right, x);
+	case TRINARY_N:
+		return ClampUse(e->tri.arg1, x) || ClampUse(e->tri.arg2, x) || ClampUse(e->tri.arg3, x);
+	default:
+		return 0;
+	}
+}
+
 static void SinkSingleUses(void)
 {
 	VarInfo *x;
@@ -2011,6 +2273,8 @@ static void SinkSingleUses(void)
 			continue;		/* (in a vertex program, read and written in one stretch inside a branch) */
 		u = x->last;
 		if(!G.fp && !BroadcastUse(StmtExpr(x->last), x) && !SelectUse(StmtExpr(x->last), x, rhs) &&
+		   !(IsMulNode(rhs) && StmtExpr(x->last) && AddendUse(StmtExpr(x->last), x)) &&
+		   !(SatFoldable(rhs) && ClampUse(StmtExpr(x->last), x)) &&
 		   (rhs->common.kind != UNARY_N || rhs->un.op != VECTOR_V_OP || !StmtExpr(x->last) ||
 			(StmtExpr(x->last)->common.kind == BINARY_N && IsAssignOp(StmtExpr(x->last)->bin.op) &&
 			 PlainRef(StmtExpr(x->last)->bin.right))))
@@ -2088,7 +2352,8 @@ static int AssignedComps(expr *e, VarInfo *x)
 
 /*
  * Vertex programs: "x = float4(a, b, c, 1)" with x assigned only there and read only by dot (the
- * point of mul(M, x)): the dots become DPH x.xyz (GenBuiltin), and x.w is not written.
+ * point of mul(M, x)): the dots become DPH x.xyz (GenBuiltin), and x.w is not written. The same
+ * for "float4(a, b, c, 0)" (a direction): DP3 x.xyz.
  */
 static expr *Unsubst(expr *e);
 
@@ -2114,13 +2379,14 @@ static void MarkHomogeneousPoints(void)
 			last = l->bin.left;
 			n += TypeLen(last->common.type);
 		}
-		if(n != 4 || !last || TypeLen(last->common.type) != 1 || ConstEval(last, val) != 1 || val[0] != 1.0f)
+		if(n != 4 || !last || TypeLen(last->common.type) != 1 || ConstEval(last, val) != 1 ||
+		   (val[0] != 1.0f && val[0] != 0.0f))
 			continue;
 		for(t = 0; t < G.nstmts; t++) {
 			if(t != s && !G.removed[t] && NonDotUses(StmtExpr(t), x))
 				break;
 		}
-		x->homPoint = t == G.nstmts;
+		x->homPoint = t == G.nstmts ? (val[0] == 1.0f ? 1 : 2) : 0;
 	}
 }
 
@@ -2310,6 +2576,23 @@ static int InnerCopyRegion(int s, VarInfo *x)
 	return 0;
 }
 
+static int SameVector(expr *a, expr *b);
+
+/* Vertex programs: "float3(f, f, f)" or "float3(f)" with f a scalar pure leaf: read where it is
+   read, broadcast from f's register, no code (GenNode). */
+static int BroadcastCtor(expr *e, int s)
+{
+	expr *li;
+
+	if(G.fp || e->common.kind != UNARY_N || e->un.op != VECTOR_V_OP || !(li = e->un.arg) || !li->bin.left ||
+	   TypeLen(li->bin.left->common.type) != 1 || !PlainRef(li->bin.left) || !IsPureLeaf(li->bin.left, s))
+		return 0;
+	for(; li; li = li->bin.right)
+		if(!li->bin.left || !SameVector(li->bin.left, e->un.arg->bin.left))
+			return 0;
+	return 1;
+}
+
 static void PropagateCopies(void)
 {
 	VarInfo *x, *y;
@@ -2328,6 +2611,7 @@ static void PropagateCopies(void)
 		if(G.info[s].depth > 0 && !InnerCopyRegion(s, x))
 			continue;		/* values change per pass */
 		pureUntil = G.info[s].depth > 0 ? x->last : -1;
+		pureLastRead = G.info[s].depth == 0 ? x->last : -1;
 		y = Resolve(PlainRef(SkipAddZero(e->bin.right)));
 		if(!y && CompareOp(e->bin.right) && IsPureLeaf(e->bin.right->bin.left, s) &&
 		   IsPureLeaf(e->bin.right->bin.right, s) && OnlyTested(x)) {
@@ -2342,7 +2626,7 @@ static void PropagateCopies(void)
 
 			if((IsPureLeaf(e->bin.right, s) || IsHomogeneousSubst(x, e->bin.right, s) || IsIndexCast(x, e->bin.right, s) ||
 				(TypeLen(x->type) >= 1 && ConstEval(e->bin.right, kv) == TypeLen(e->bin.right->common.type)) ||
-				ForwardIntoCtor(x, e->bin.right, s)) &&
+				ForwardIntoCtor(x, e->bin.right, s) || BroadcastCtor(e->bin.right, s)) &&
 			   SameValueType(x->type, e->bin.right->common.type)) {
 				x->subst = e->bin.right;
 				x->substLoc = &G.stmts[s]->commonst.loc;
@@ -2362,6 +2646,26 @@ static void PropagateCopies(void)
 		G.removed[s] = 1;
 	}
 	pureUntil = -1;
+	pureLastRead = -1;
+}
+
+static int WritesDestTwice(expr *e);
+
+/* Statements s + 1 .. u in the straight stretch from s (no label or branch, s's depth); u, if it
+   assigns y, a plain assignment computed in one write, so that it reads before it writes. */
+static int LastReadWrites(int s, int u, VarInfo *y)
+{
+	expr *e = StmtExpr(u);
+	VarInfo *b;
+	int t;
+
+	for(t = s + 1; t <= u; t++)
+		if(G.info[t].kind != SK_STMT || G.info[t].depth != G.info[s].depth)
+			return 0;
+	if(!Assigns(e, y))
+		return 1;
+	return e && e->common.kind == BINARY_N && (e->bin.op == ASSIGN_OP || e->bin.op == ASSIGN_V_OP) &&
+		   (b = LValueBase(e->bin.left)) != NULL && Resolve(b) == y && !WritesDestTwice(e->bin.right);
 }
 
 /*
@@ -2870,6 +3174,134 @@ static expr *NormalizedOf(expr *e)
 	return NULL;
 }
 
+/* The factors of the product tree e (its own multiplication nodes): constants into k, folded
+   (scalars repeated over n elements; 0 if one has another length), the others in f (at most 8).
+   *nk counts the constants. 0 if a factor does not fit. */
+static int ProductFactors(expr *e, int n, float *k, int *nk, expr **f, int *nf)
+{
+	float v[4];
+	int m, i;
+
+	if(IsMul(e))
+		return ProductFactors(e->bin.left, n, k, nk, f, nf) && ProductFactors(e->bin.right, n, k, nk, f, nf);
+	if((m = ConstEval(e, v)) >= 1) {
+		if(m != 1 && m != n)
+			return 0;
+		for(i = 0; i < n; i++)
+			k[i] *= v[m == 1 ? 0 : i];
+		(*nk)++;
+		return 1;
+	}
+	if(*nf >= 8 || !IsFloatLikeBase(GetBase(e->common.type)) ||
+	   (TypeLen(e->common.type) != 1 && TypeLen(e->common.type) != n))
+		return 0;
+	f[(*nf)++] = e;
+	return 1;
+}
+
+/* Is e a uniform read, directly, swizzled or repeated ("float3(m)": m.xxx, a conversion or a
+   constructor)? */
+static int UniformRead(expr *e)
+{
+	VarInfo *v;
+	expr *l;
+
+	e = Unsubst(e);
+	if((v = PlainRef(e)) != NULL)
+		return Resolve(v)->cls == VC_UNIFORM;
+	if(e->common.kind == UNARY_N && (e->un.op == SWIZZLE_Z_OP ||
+	   ((e->un.op == CAST_CV_OP || e->un.op == CAST_CS_OP) && TypeLen(e->un.arg->common.type) == 1)))
+		return (v = PlainRef(Unsubst(e->un.arg))) != NULL && Resolve(v)->cls == VC_UNIFORM;
+	if(e->common.kind != UNARY_N || e->un.op != VECTOR_V_OP || !e->un.arg)
+		return 0;
+	for(l = e->un.arg; l; l = l->bin.right)
+		if(!l->bin.left || !(v = PlainRef(Unsubst(l->bin.left))) || Resolve(v)->cls != VC_UNIFORM)
+			return 0;
+	return 1;
+}
+
+/* A factor "u - x" with u a uniform and x computed (not a uniform or a constant): "x - u", its
+   sign then on the product's constant, so that "(m - t) * k" and "t * (t - m)" compute t - m
+   once, as the reference compiler does. */
+static expr *FlippedSub(expr *e)
+{
+	expr *f;
+	float v[4];
+	int n = TypeLen(e->common.type), base = GetBase(e->common.type);
+
+	if(G.fp || e->common.kind != BINARY_N || (e->bin.op != SUB_OP && e->bin.op != SUB_V_OP) ||
+	   TypeLen(e->bin.left->common.type) != n || TypeLen(e->bin.right->common.type) != n ||
+	   !UniformRead(e->bin.left) || UniformRead(e->bin.right) || ConstEval(e->bin.right, v))
+		return NULL;
+	f = (expr *) NewBinopSubNode(e->bin.op, n == 1 ? SUBOP_S(base) : SUBOP_V(n, base), e->bin.right, e->bin.left);
+	f->bin.type = e->common.type;
+	return f;
+}
+
+/* a * b, a and b each of one element or of n (b's type when it has more). */
+static expr *MulNode(expr *a, expr *b)
+{
+	int la = TypeLen(a->common.type), lb = TypeLen(b->common.type), base = GetBase(a->common.type);
+	expr *m;
+
+	if(la == 1 && lb == 1)
+		m = (expr *) NewBinopSubNode(MUL_OP, SUBOP_S(base), a, b);
+	else if(la == 1)
+		m = (expr *) NewBinopSubNode(MUL_SV_OP, SUBOP_SV(lb, base), a, b);
+	else if(lb == 1)
+		m = (expr *) NewBinopSubNode(MUL_VS_OP, SUBOP_VS(la, base), a, b);
+	else
+		m = (expr *) NewBinopSubNode(MUL_V_OP, SUBOP_V(la, base), a, b);
+	m->bin.type = lb > la ? b->common.type : a->common.type;
+	return m;
+}
+
+/*
+ * A product of several constants among other factors ("2 * (m - t) * (1 - t) * 0.2",
+ * "4 * t * (1 - t) * float3(1, 0.375, 0)"): the other factors multiplied in their order, then
+ * by the constants' product, one constant ("... * 0.4", a MAD once added), as the reference
+ * compiler does. A factor "u - x" becomes "x - u" there (FlippedSub). NULL if there are fewer
+ * than two constants and nothing to flip.
+ */
+static expr *FoldProductConsts(expr *e, int n)
+{
+	expr *f[8], *acc, *kn, *flip;
+	float k[4];
+	int nk = 0, nf = 0, i, j, uni, flips = 0;
+
+	for(i = 0; i < 4; i++)
+		k[i] = 1.0f;
+	if(!IsMul(e) || !ProductFactors(e, n, k, &nk, f, &nf) || nk < 1 || nf < 1)
+		return NULL;
+	for(i = 0; i < nf; i++) {
+		if((flip = FlippedSub(f[i])) != NULL) {
+			f[i] = flip;
+			flips++;
+			for(j = 0; j < 4; j++)
+				k[j] = -k[j];
+		}
+	}
+	if(nk < 2 && !flips)
+		return NULL;
+	acc = f[0];
+	for(i = 1; i < nf; i++)
+		acc = MulNode(acc, f[i]);
+	for(i = 1; i < n && k[i] == k[0]; i++)
+		;
+	uni = i == n;
+	if(uni && k[0] == 1.0f && TypeLen(acc->common.type) == n)
+		return acc;
+	if(uni)
+		kn = (expr *) NewFConstNode(FCONST_OP, k[0], GetBase(e->common.type));
+	else
+		kn = ConstNodeOf(e, k, n);
+	acc = MulNode(acc, kn);
+	if(TypeLen(acc->common.type) != n)
+		return NULL;
+	acc->bin.type = e->common.type;
+	return acc;
+}
+
 static void FoldConstExprs(expr **pe)
 {
 	expr *e = *pe, *x, *y, *k;
@@ -2933,6 +3365,41 @@ static void FoldConstExprs(expr **pe)
 				val[i] = 0.0f;
 			foldedZero = 1;
 			*pe = ConstNodeOf(e, val, n);
+			return;
+		}
+	}
+	if(IsMul(e) && (x = FoldProductConsts(e, n)) != NULL) {
+		*pe = x;
+		return;
+	}
+	/* vertex programs, dot(v, k) with one element c of the constant k not 0: v.c * k.c (v.c for
+	   1), as the reference compiler ("dot(mul(M, p), float4(0, 0, 1, 0))": one row of the
+	   product). Fragment programs keep the dot: the pass schedule came out a cycle longer */
+	if(!G.fp && n == 1 && e->common.kind == BINARY_N && IsBuiltinCall(e, RSX_BI_DOT, &x, &y) && x && y) {
+		expr *v = NULL, *sw;
+		int m, c = -1, nz = 0, base;
+
+		for(i = 0; i < 2 && !v; i++) {
+			if((m = ConstEval(i ? x : y, val)) < 2 || m != TypeLen((i ? y : x)->common.type))
+				continue;
+			for(s1 = 0, nz = 0; s1 < m; s1++)
+				if(val[s1] != 0.0f) {
+					nz++;
+					c = s1;
+				}
+			if(nz == 1 && !ConstEval(i ? y : x, k1))
+				v = i ? y : x;
+		}
+		if(v && IsFloatLikeBase(GetBase(v->common.type))) {
+			base = GetBase(v->common.type);
+			sw = (expr *) NewUnopSubNode(SWIZZLE_Z_OP, SUBOP_Z(c, 0, TypeLen(v->common.type), base), v);
+			sw->un.type = e->common.type;
+			if(val[c] == 1.0f) {
+				*pe = sw;
+			} else {
+				*pe = (expr *) NewBinopSubNode(MUL_OP, SUBOP_S(base), sw, ConstNodeOf(e, &val[c], 1));
+				(*pe)->bin.type = e->common.type;
+			}
 			return;
 		}
 	}
@@ -5998,6 +6465,96 @@ static Operand Gen(expr *e)
 static int IsMulNode(expr *e);
 static expr *ByOne(expr *e, int *sign);
 
+/*
+ * Vertex programs: does every element of e hold the same value? A constant with equal elements,
+ * a swizzle repeating one element ("v.xxx"), a constructor of one scalar repeated ("float3(f, f,
+ * f)", "float3(m)"), and per-element arithmetic of those (an inlined function's broadcast
+ * arguments: "2 * (m - t) * (one - t)" with t = float3(field)). Such a value is computed as a
+ * scalar and read broadcast (GenNode), as the reference compiler does.
+ */
+static int UniformValued(expr *e, int depth)
+{
+	VarInfo *v;
+	expr *a0, *a1, *li;
+	float val[4];
+	int n = TypeLen(e->common.type), i, m;
+
+	if(n <= 1)
+		return n == 1;
+	if(depth > 24)
+		return 0;
+	if((v = PlainRef(e)) != NULL) {
+		expr *d;
+
+		v = Resolve(v);
+		if(v->subst)
+			return UniformValued(v->subst, depth + 1);
+		/* a local assigned once, all of it */
+		if(v->cls != VC_LOCAL || v->defs != 1 || v->alias || v->lastDef < 0 || v->lastDef >= G.nstmts ||
+		   !(d = StmtExpr(v->lastDef)) || d->common.kind != BINARY_N ||
+		   (d->bin.op != ASSIGN_OP && d->bin.op != ASSIGN_V_OP) || !PlainRef(d->bin.left) ||
+		   Resolve(PlainRef(d->bin.left)) != v)
+			return 0;
+		return UniformValued(d->bin.right, depth + 1);
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		return SameConstElems(e, val);
+	case UNARY_N:
+		switch(e->un.op) {
+		case SWIZZLE_Z_OP:
+			m = SUBOP_GET_MASK(e->un.subop);
+			for(i = 1; i < n && ((m >> (2 * i)) & 3) == (m & 3); i++)
+				;
+			return i == n || UniformValued(e->un.arg, depth + 1);
+		case VECTOR_V_OP:
+			li = e->un.arg;
+			if(!li || !li->bin.left || TypeLen(li->bin.left->common.type) != 1)
+				return 0;
+			if(!li->bin.right)
+				return 1;			/* float3(m) */
+			for(; li; li = li->bin.right)
+				if(!li->bin.left || TypeLen(li->bin.left->common.type) != 1 ||
+				   !SameVector(li->bin.left, e->un.arg->bin.left))
+					return 0;
+			return PlainRef(e->un.arg->bin.left) != NULL;
+		case NEG_OP: case NEG_V_OP: case POS_OP: case POS_V_OP: case CAST_CV_OP:
+			return UniformValued(e->un.arg, depth + 1);
+		default:
+			return 0;
+		}
+	case BINARY_N:
+		switch(e->bin.op) {
+		case ADD_OP: case ADD_V_OP: case ADD_SV_OP: case ADD_VS_OP:
+		case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP:
+		case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP:
+		case DIV_OP: case DIV_V_OP: case DIV_SV_OP: case DIV_VS_OP:
+			return UniformValued(e->bin.left, depth + 1) && UniformValued(e->bin.right, depth + 1);
+		case FUN_BUILTIN_OP:
+			if(IsBuiltinCall(e, RSX_BI_SATURATE, &a0, &a1) || IsBuiltinCall(e, RSX_BI_ABS, &a0, &a1))
+				return UniformValued(a0, depth + 1);
+			if(IsBuiltinCall(e, RSX_BI_MIN, &a0, &a1) || IsBuiltinCall(e, RSX_BI_MAX, &a0, &a1))
+				return UniformValued(a0, depth + 1) && a1 && UniformValued(a1, depth + 1);
+			return 0;
+		default:
+			return 0;
+		}
+	default:
+		return 0;
+	}
+}
+
+/* An operand of n elements reading element 0 of o in each. */
+static Operand Broadcast(Operand o, int n)
+{
+	int i;
+
+	for(i = 1; i < 4; i++)
+		o.swz[i] = o.swz[0];
+	o.len = n;
+	return o;
+}
+
 static Operand GenNode(expr *e)
 {
 	int t, n;
@@ -6040,6 +6597,15 @@ static Operand GenNode(expr *e)
 	if(n < 1 || n > 4) {
 		NotYetOp("operation on matrices", e->common.kind == BINARY_N ? e->bin.op : VARIABLE_OP);
 		return OpNone();
+	}
+	if(!G.fp && n > 1 && UniformValued(e, 0)) {
+		/* every element the same: one element computed, read broadcast */
+		if(e->common.kind == UNARY_N && e->un.op == VECTOR_V_OP)
+			return Broadcast(Gen(e->un.arg->bin.left), n);
+		t = NewTemp();
+		d = DestTemp(t, 1);
+		GenInto(e, &d);
+		return Broadcast(OpTemp(t, 1), n);
 	}
 	t = NewTemp();
 	d = DestTemp(t, n);
@@ -6214,14 +6780,14 @@ static expr *ScaledElem(expr *e, float *k)
 
 /*
  * "z + float2(-3 * a, b)" with a and b in one register: MAD z, R.xy, {-3, 1} (or ADD R.xy when
- * every constant is 1), no vector built. isSub: 1 "ctor - z", -1 "z - ctor".
+ * every constant is 1, ADD -R.xy when every one is -1), no vector built. isSub: 1 "ctor - z", -1 "z - ctor".
  */
 static int GenScaledCtorAdd(expr *ctor, expr *z, Dest *d, int isSub)
 {
 	expr *x = Unsubst(ctor), *l, *el[4];
 	Operand o[4], a, c;
 	float k[4];
-	int n = 0, i, ones = 1;
+	int n = 0, i, ones = 1, negOnes = 1;
 
 	if(x->common.kind != UNARY_N || x->un.op != VECTOR_V_OP || TypeLen(z->common.type) != TypeLen(x->common.type))
 		return 0;
@@ -6232,6 +6798,7 @@ static int GenScaledCtorAdd(expr *ctor, expr *z, Dest *d, int isSub)
 		if(!(el[n] = ScaledElem(l->bin.left, &k[n])))
 			return 0;
 		ones &= k[n] == 1.0f;
+		negOnes &= k[n] == -1.0f;
 		n++;
 	}
 	for(i = 0; i < n; i++) {
@@ -6253,7 +6820,9 @@ static int GenScaledCtorAdd(expr *ctor, expr *z, Dest *d, int isSub)
 	c = Gen(z);
 	if(isSub > 0)
 		c.neg = !c.neg;
-	if(ones)
+	if(negOnes)
+		a.neg = 1;		/* "m - float3(f, f, f)": ADD m, -f */
+	if(ones || negOnes)
 		Emit2("ADD", d, c, a, SL_DEST);
 	else
 		Emit3("MAD", d, a, OpConst(k, n), c);
@@ -6355,6 +6924,44 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 			}
 			Emit3("MAD", d, a, b, c);
 			Release(&a);
+			Release(&c);
+			return;
+		}
+		/* vertex programs, z + x / y with y a scalar: RCP r, y; MAD x, r, z (RSQ r for
+		   sqrt(y)), as the reference compiler ("p / scale + offset"), not RCP, MUL and ADD */
+		for(k = 0; !G.fp && k < 2; k++) {
+			expr *y, *y2, *sq = NULL;
+			Operand rb, rr;
+			Dest td;
+			int t;
+
+			q = k ? r : l;
+			z = k ? l : r;
+			if(!IsDivNode(q) && PlainRef(q) && Resolve(PlainRef(q))->sunk && IsDivNode(Unsubst(q)))
+				q = Unsubst(q);
+			if(!IsDivNode(q) || TypeLen(q->common.type) != n || TypeLen(q->bin.left->common.type) != n ||
+			   TypeLen(q->bin.right->common.type) != 1 || ConstEval(q->bin.right, kv) ||
+			   ConstEval(q->bin.left, kv))
+				continue;
+			if(IsBuiltinCall(Unsubst(q->bin.right), RSX_BI_SQRT, &y, &y2))
+				sq = y;
+			c = Gen(z);
+			a = Gen(q->bin.left);
+			rb = Gen(sq ? sq : q->bin.right);
+			t = NewTemp();
+			td = DestTemp(t, 1);
+			Emit1(sq ? "RSQ" : "RCP", &td, Elem1(rb, 0), SL_SCALAR);
+			Release(&rb);
+			rr = OpTemp(t, 1);
+			if(isSub) {
+				if(k)
+					a.neg = !a.neg;
+				else
+					c.neg = !c.neg;
+			}
+			Emit3("MAD", d, a, Smear(rr), c);
+			Release(&a);
+			Release(&rr);
 			Release(&c);
 			return;
 		}
@@ -6985,9 +7592,22 @@ static int StmtsReading(VarInfo *v)
 	return n;
 }
 
+static expr *HomogeneousPartW(expr *e, float wv);
+
 /* x if e, looking through substituted variables, is float4(x, 1) with x a 3-vector; else NULL.
    dot(float4(x, 1), r) is DPH x, r: the w row of a matrix applied to a point. */
 static expr *HomogeneousPart(expr *e)
+{
+	return HomogeneousPartW(e, 1.0f);
+}
+
+/* The same for float4(x, 0), a direction: dot(float4(x, 0), r) is DP3 x, r. */
+static expr *DirectionPart(expr *e)
+{
+	return HomogeneousPartW(e, 0.0f);
+}
+
+static expr *HomogeneousPartW(expr *e, float wv)
 {
 	VarInfo *v;
 	expr *l, *x, *w;
@@ -7006,7 +7626,7 @@ static expr *HomogeneousPart(expr *e)
 		return NULL;
 	w = l->bin.right->bin.left;
 	if(l->bin.right->bin.right || !w || w->common.kind != CONST_N || ConstValues(w, val) != 1 ||
-	   val[0] != 1.0f)
+	   val[0] != wv)
 		return NULL;
 	return x;
 }
@@ -7484,7 +8104,9 @@ static void GenBuiltin(expr *e, Dest *d)
 			a = Gen(args[i]);			/* MarkHomogeneousPoints */
 			a.len = 3;
 			b = Gen(args[1 - i]);
-			Emit2("DPH", d, a, b, SL_NATURAL);
+			if(v->homPoint == 2)
+				b.len = 3;
+			Emit2(v->homPoint == 2 ? "DP3" : "DPH", d, a, b, SL_NATURAL);
 			Release(&a);
 			Release(&b);
 			return;
@@ -7503,6 +8125,20 @@ static void GenBuiltin(expr *e, Dest *d)
 			G.copyFirst = !(mv && mv->cls == VC_UNIFORM && StmtsReading(mv) > np * np);
 			Emit2("DPH", d, a, b, SL_NATURAL);
 			G.copyFirst = 0;
+			Release(&a);
+			Release(&b);
+			return;
+		}
+		if(!G.fp && n == 4 && ((l = DirectionPart(args[1])) != NULL || (l = DirectionPart(args[0])) != NULL) &&
+		   Unsubst(l)->common.kind != TRINARY_N) {
+			/* dot(float4(x, 0), r): DP3 x, r, no vector built with its 0. Not for a select
+			   computed where it is read, which would be computed for every row */
+			expr *row = l == DirectionPart(args[1]) ? args[0] : args[1];
+
+			a = Gen(l);
+			b = Gen(row);
+			b.len = 3;
+			Emit2("DP3", d, a, b, SL_NATURAL);
 			Release(&a);
 			Release(&b);
 			return;
@@ -7607,6 +8243,28 @@ static void GenBuiltin(expr *e, Dest *d)
 		Release(&t1);
 		return;
 	case RSX_BI_MAX: case RSX_BI_MIN:
+		/* vertex programs, clamp(x, 0, 1), min(max(x, 0), 1), max(min(x, 1), 0): saturate(x),
+		   the instruction computing x with _SAT ("MUL_SAT"), as the reference compiler */
+		if(!G.fp && !d->sat) {
+			expr *x = UnitClampArg(e);
+
+			if(x) {
+				VarInfo *xv = PlainRef(x) ? Resolve(PlainRef(x)) : NULL;
+
+				if(xv && xv->subst && TypeLen(Unsubst(x)->common.type) == TypeLen(x->common.type))
+					x = Unsubst(x);		/* clamp()'s parameter: the value it stands for */
+				td = *d;
+				td.sat = 1;
+				if(SatFoldable(x)) {
+					GenInto(x, &td);
+				} else {
+					a = Gen(x);
+					Emit1("MOV", &td, a, SL_DEST);
+					Release(&a);
+				}
+				return;
+			}
+		}
 		/* clamp(x, -2, 2): x computed in fixed point (X), which keeps a result in [-2, 2); clamp(x,
 		   -2, k) with every element of k below 2 MINX x, k, clamp(x, k, 2) with every element of k
 		   above -2 MAXX x, k (the reference compiler: "DIVX R1.xy, R0, R0.z", "MINX R1, R1, 1.5").
@@ -11797,7 +12455,9 @@ static int VpSingleWrite(const RsxVpInsn *in)
  * A value written to a temp and to an output by two instructions, written by one with both
  * destinations ("MOV o[0].xy R1.xy, v[0]", as the reference compiler does): the same operation
  * of the same sources into a temp and into an output, or an output's MOV of a temp right as it
- * was computed ("MUL R0, ...; MOV o[1], R0"), in the same components. Programs without branches.
+ * was computed ("MUL R0, ...; MOV o[1], R0"), in the same components. A MOV_SAT of a temp read
+ * nowhere else: the instruction computing it writes the output alone, with _SAT. Programs without
+ * branches.
  */
 static void JoinOutputWritesVp(void)
 {
@@ -11820,13 +12480,38 @@ static void JoinOutputWritesVp(void)
 			if(!VpSingleWrite(&c[i]))
 				continue;
 			for(j = i + 1; j < n && !any; j++) {
-				int iTemp = c[i].vec.temp != RSX_VP_NO_REG, same, copy = 0;
+				int iTemp = c[i].vec.temp != RSX_VP_NO_REG, same, copy = 0, sat = 0, dot = 0;
 
-				if(!VpSingleWrite(&c[j]) || c[j].vec.mask != c[i].vec.mask || c[j].sat != c[i].sat ||
-				   (c[j].vec.temp != RSX_VP_NO_REG) == iTemp)
+				if(!VpSingleWrite(&c[j]) || (c[j].vec.temp != RSX_VP_NO_REG) == iTemp)
 					continue;
-				same = c[j].vecOp == c[i].vecOp && SameVpSources(&c[i], &c[j]) && !UsesMeet(&wr[i], &rd[j]);
-				if(!same && iTemp && c[j].vecOp == RSX_VEC_MOV && c[j].src[0].type == RSX_SRC_TEMP &&
+				if(c[j].vec.mask != c[i].vec.mask) {
+					/* "DPH R0.z, ...; MOV o[5].y, R0.z": a dot's value is in every element, so
+					   it can be written where the copy goes (the temp read nowhere else) */
+					int cm = c[i].vec.mask;
+
+					if(!iTemp || (c[i].vecOp != RSX_VEC_DP3 && c[i].vecOp != RSX_VEC_DP4 &&
+								  c[i].vecOp != RSX_VEC_DPH) || (cm & (cm - 1)) || c[j].vecOp != RSX_VEC_MOV ||
+					   c[j].src[0].type != RSX_SRC_TEMP || c[j].src[0].index != c[i].vec.temp ||
+					   c[j].src[0].neg || c[j].src[0].abs || c[i].sat)
+						continue;
+					for(k = 0; k < 4; k++)
+						if(((c[j].vec.mask >> k) & 1) && (1 << c[j].src[0].swz[k]) != cm)
+							break;
+					if(k < 4)
+						continue;
+					dot = sat = 1;		/* the temp's other reads checked as for a MOV_SAT */
+				}
+				if(!dot && c[j].sat != c[i].sat) {
+					/* "MUL R0.x, ...; MOV_SAT o[1].x, R0.x" with R0.x read nowhere else:
+					   "MUL_SAT o[1].x, ...", as the reference compiler */
+					if(!c[j].sat || !iTemp)
+						continue;
+					sat = 1;
+				}
+				same = !sat && c[j].vecOp == c[i].vecOp && SameVpSources(&c[i], &c[j]) && !UsesMeet(&wr[i], &rd[j]);
+				if(dot)
+					copy = 1;
+				else if(!same && iTemp && c[j].vecOp == RSX_VEC_MOV && c[j].src[0].type == RSX_SRC_TEMP &&
 				   c[j].src[0].index == c[i].vec.temp && !c[j].src[0].neg && !c[j].src[0].abs) {
 					copy = 1;
 					for(k = 0; k < 4; k++)
@@ -11835,6 +12520,23 @@ static void JoinOutputWritesVp(void)
 				}
 				if(!same && !copy)
 					continue;
+				if(sat) {
+					/* the temp read by j alone, up to where it is written again */
+					for(k = i + 1; k < n; k++) {
+						if(k == j)
+							continue;
+						if(UsesMeet(&rd[k], &wr[i]))
+							break;
+						if(!c[k].ccTest && (wr[k].t[0] & wr[i].t[0]) == wr[i].t[0] &&
+						   (wr[k].t[1] & wr[i].t[1]) == wr[i].t[1] && (wr[k].t[2] & wr[i].t[2]) == wr[i].t[2] &&
+						   (wr[k].t[3] & wr[i].t[3]) == wr[i].t[3]) {
+							k = n;
+							break;
+						}
+					}
+					if(k < n)
+						continue;
+				}
 				/* between them: the sources of j kept, the components written kept (the temp's also
 				   unread where its write moves earlier) */
 				memset(&wo, 0, sizeof(wo));
@@ -11848,7 +12550,12 @@ static void JoinOutputWritesVp(void)
 				}
 				if(!ok)
 					continue;
-				if(iTemp)
+				if(sat) {
+					c[i].vec.out = c[j].vec.out;
+					c[i].vec.temp = RSX_VP_NO_REG;
+					c[i].vec.mask = c[j].vec.mask;
+					c[i].sat = c[j].sat;
+				} else if(iTemp)
 					c[i].vec.out = c[j].vec.out;
 				else
 					c[i].vec.temp = c[j].vec.temp;
@@ -19616,6 +20323,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	UncondLocalWrites();
 	CoalesceMatrixCopies();
 	CoalesceRowCopies();
+	MergeElementWrites();
 	FoldPointW();
 	RenameVersions();
 	CountRefs();
