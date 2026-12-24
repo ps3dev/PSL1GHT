@@ -1012,9 +1012,7 @@ static void pack_pkg(const char *folder, const char *contentid,
     wr_be32(meta_hdr + 32,  0x0e);  /* unk31 (0xE = normal) */
     wr_be32(meta_hdr + 36,  4);     /* unk32 */
     wr_be32(meta_hdr + 40,  8);     /* unk33 */
-    wr_be16(meta_hdr + 44,  0);     /* secondaryVersion */
-    wr_be16(meta_hdr + 46,  0);     /* unk34 */
-    wr_be32(meta_hdr + 48,  (uint32_t)buf.size); /* dataSize */
+    wr_be64(meta_hdr + 44,  buf.size); /* dataSize: 8 bytes (unk33) */
     wr_be32(meta_hdr + 52,  5);     /* unk42 */
     wr_be32(meta_hdr + 56,  4);     /* unk43 */
     wr_be16(meta_hdr + 60,  0x1061); /* packagedBy */
