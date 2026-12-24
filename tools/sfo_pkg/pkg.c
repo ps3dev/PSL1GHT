@@ -18,6 +18,8 @@
 #include <stdint.h>
 #include <getopt.h>
 #include <errno.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #define PS3PKG_APP_VERSION "0.6"
 
@@ -30,9 +32,8 @@
 # define FSEEK64(fp, off) _fseeki64(fp, (__int64)(off), SEEK_SET)
 # define FTELL64(fp) _ftelli64(fp)
 #else
-# include <sys/stat.h>
-# include <sys/types.h>
 # include <dirent.h>
+# include <unistd.h>
 # define PATH_SEP '/'
 # define MKDIR(p) mkdir(p, 0755)
 # define FSEEK64(fp, off) fseeko(fp, (off_t)(off), SEEK_SET)
@@ -272,14 +273,100 @@ static int make_dirs(const char *path)
     return ret;
 }
 
-/* Don't leave a broken file behind; a device such as /dev/null stays */
+/* Does it exist, as a regular file and not a device such as /dev/null? */
+static int is_regular_file(const char *path)
+{
+#ifdef _WIN32
+    struct _stati64 st;
+    return _stati64(path, &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFREG;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+/* Don't leave a broken file behind; a device stays */
 static void remove_output(const char *path)
 {
+    if (is_regular_file(path)) remove(path);
+}
+
+/* A file that is replaced only once the new one is complete: the old one may
+ * be among the files being packed, and stays if there is an error. */
+typedef struct {
+    FILE *fp;
+    char *path;     /* the file to write */
+    char *tmp_path; /* where it is written first, NULL if path is new */
+} output_t;
+
+/* Returns 0 if no error */
+static int output_open(output_t *o, const char *path)
+{
+    o->tmp_path = NULL;
+    o->path = path_join(path, 0, "");
+
+    if (is_regular_file(path)) {
 #ifndef _WIN32
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+        /* Replace the file a link points to, not the link */
+        char *real = realpath(path, NULL);
+        if (!real || access(real, W_OK) != 0) {
+            perror(path);
+            free(real);
+            free(o->path);
+            return -1;
+        }
+        free(o->path);
+        o->path = real;
 #endif
-    remove(path);
+        /* In the same folder, with a leading dot so that it is never packed */
+        char *base = o->path;
+        for (char *c = o->path; *c; c++) {
+            if (*c == '/') base = c + 1;
+#ifdef _WIN32
+            if (*c == '\\' || *c == ':') base = c + 1;
+#endif
+        }
+        char *name = path_join(".", 0, base), *folder = path_join(o->path, 0, "");
+        folder[base - o->path] = '\0';
+        char *tmp = path_join(folder, 0, name);
+        o->tmp_path = path_join(tmp, 0, ".tmp");
+        free(name);
+        free(folder);
+        free(tmp);
+    }
+
+    const char *out = o->tmp_path ? o->tmp_path : o->path;
+    o->fp = fopen(out, "wb");
+    if (!o->fp) {
+        perror(out);
+        free(o->path);
+        free(o->tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+/* Finish the file, or drop it if there was an error. Returns 0 if no error. */
+static int output_close(output_t *o, int error)
+{
+    const char *out = o->tmp_path ? o->tmp_path : o->path;
+    int write_error = ferror(o->fp);
+    if (fclose(o->fp) != 0) write_error = 1;
+
+    if (!error && !write_error && o->tmp_path) {
+#ifdef _WIN32
+        write_error = !MoveFileExA(out, o->path, MOVEFILE_REPLACE_EXISTING);
+#else
+        struct stat st;
+        if (stat(o->path, &st) == 0) chmod(out, st.st_mode & 0777);
+        write_error = rename(out, o->path) != 0;
+#endif
+    }
+    if (write_error) fprintf(stderr, "Cannot write: %s\n", o->path);
+    if (error || write_error) remove_output(out);
+    free(o->path);
+    free(o->tmp_path);
+    return error || write_error ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -621,6 +708,12 @@ static int is_safe_path(const char *path)
     return 1;
 }
 
+/* The content ID is the folder to extract to, in the current one */
+static int is_safe_content_id(const char *id)
+{
+    return id[0] && strcmp(id, ".") != 0 && !strchr(id, '/') && is_safe_path(id);
+}
+
 /* Decrypt a file from the package. Returns 0 if no error. */
 static int extract_file(pkg_reader_t *r, uint64_t off, uint64_t len, const char *outpath)
 {
@@ -676,7 +769,7 @@ static int unpack_pkg(const char *filename)
     /* Create output directory from content ID */
     char dir[0x31] = {0};
     memcpy(dir, r.hdr + 48, 0x30);
-    if (!dir[0] || !is_safe_path(dir)) {
+    if (!is_safe_content_id(dir)) {
         fprintf(stderr, "PKG: bad content ID: '%s'\n", dir);
         fclose(r.fp);
         return -1;
@@ -1028,8 +1121,9 @@ static int pack_pkg(const char *folder, const char *contentid,
         snprintf(default_name, sizeof(default_name), "%s.pkg", contentid);
         outname = default_name;
     }
-    FILE *out = fopen(outname, "wb");
-    if (!out) { perror(outname); free(file_desc); return -1; }
+    output_t output;
+    if (output_open(&output, outname)) { free(file_desc); return -1; }
+    FILE *out = output.fp;
 
     /* Write header (0x80 bytes) */
     fwrite(hdr, 1, PKG_HDR_SIZE, out);
@@ -1080,13 +1174,7 @@ static int pack_pkg(const char *folder, const char *contentid,
     memset(trail, 0, 0x60);
     fwrite(trail, 1, 0x60, out);
 
-    int write_error = ferror(out);
-    if (fclose(out) != 0) write_error = 1;
-    if (ret || write_error) {
-        if (write_error) fprintf(stderr, "Cannot write: %s\n", outname);
-        remove_output(outname);
-        return -1;
-    }
+    if (output_close(&output, ret)) return -1;
 
     /* Print header (same as Python's print(header)) */
     print_header(hdr);
