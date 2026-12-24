@@ -10,6 +10,8 @@
  *   pkg -h / --help
  */
 
+#define _FILE_OFFSET_BITS 64
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,12 +27,14 @@
 # include <io.h>
 # define PATH_SEP '\\'
 # define MKDIR(p) _mkdir(p)
+# define FSEEK64(fp, off) _fseeki64(fp, (__int64)(off), SEEK_SET)
 #else
 # include <sys/stat.h>
 # include <sys/types.h>
 # include <dirent.h>
 # define PATH_SEP '/'
 # define MKDIR(p) mkdir(p, 0755)
+# define FSEEK64(fp, off) fseeko(fp, (off_t)(off), SEEK_SET)
 #endif
 
 #include "sha1.h"
@@ -153,14 +157,11 @@ static void manipulate_context(uint8_t ctx[64])
     set_context_num(ctx, num);
 }
 
-/* XOR-encrypt/decrypt len bytes of input using the stream cipher.
- * ctx is updated in-place (counter advances).
- * Returns a newly allocated buffer (caller must free), or NULL on OOM. */
-static uint8_t *pkg_crypt(uint8_t ctx[64], const uint8_t *input, size_t len)
+/* XOR-encrypt/decrypt len bytes of input into out (which may be input) using
+ * the stream cipher. ctx is updated in-place (counter advances). To process
+ * data in parts, all but the last must be a multiple of 0x10 bytes. */
+static void pkg_crypt_to(uint8_t ctx[64], uint8_t *out, const uint8_t *input, size_t len)
 {
-    uint8_t *out = (uint8_t *)malloc(len);
-    if (!out) return NULL;
-
     size_t offset = 0, remaining = len;
     while (remaining > 0) {
         size_t block = remaining > 0x10 ? 0x10 : remaining;
@@ -172,70 +173,53 @@ static uint8_t *pkg_crypt(uint8_t ctx[64], const uint8_t *input, size_t len)
         remaining -= block;
         manipulate_context(ctx);
     }
+}
+
+/* Same, into a newly allocated buffer (caller must free). NULL on OOM. */
+static uint8_t *pkg_crypt(uint8_t ctx[64], const uint8_t *input, size_t len)
+{
+    uint8_t *out = (uint8_t *)malloc(len);
+    if (out) pkg_crypt_to(ctx, out, input, len);
     return out;
 }
 
 /* ------------------------------------------------------------------ */
-/* Dynamic byte buffer                                                  */
+/* Memory helpers (for pack)                                           */
 /* ------------------------------------------------------------------ */
-typedef struct {
-    uint8_t *data;
-    size_t   size;
-    size_t   cap;
-} dynbuf_t;
-
-static int dynbuf_append(dynbuf_t *b, const void *src, size_t n)
+static void *xrealloc(void *p, size_t n)
 {
-    if (b->size + n > b->cap) {
-        size_t newcap = b->cap ? b->cap * 2 : 65536;
-        while (newcap < b->size + n) newcap *= 2;
-        uint8_t *tmp = (uint8_t *)realloc(b->data, newcap);
-        if (!tmp) return -1;
-        b->data = tmp;
-        b->cap  = newcap;
-    }
-    memcpy(b->data + b->size, src, n);
-    b->size += n;
-    return 0;
+    p = realloc(p, n ? n : 1);
+    if (!p) { fprintf(stderr, "Out of memory\n"); exit(1); }
+    return p;
 }
 
-static int dynbuf_append_zeros(dynbuf_t *b, size_t n)
+/* Join two parts of a path; sep is put between them unless it is 0 */
+static char *path_join(const char *a, char sep, const char *b)
 {
-    if (n == 0) return 0;
-    if (b->size + n > b->cap) {
-        size_t newcap = b->cap ? b->cap * 2 : 65536;
-        while (newcap < b->size + n) newcap *= 2;
-        uint8_t *tmp = (uint8_t *)realloc(b->data, newcap);
-        if (!tmp) return -1;
-        b->data = tmp;
-        b->cap  = newcap;
-    }
-    memset(b->data + b->size, 0, n);
-    b->size += n;
-    return 0;
-}
-
-static void dynbuf_free(dynbuf_t *b)
-{
-    free(b->data);
-    b->data = NULL;
-    b->size = b->cap = 0;
+    size_t la = strlen(a), lb = strlen(b);
+    char *s = (char *)xrealloc(NULL, la + lb + 2);
+    memcpy(s, a, la);
+    if (sep) s[la++] = sep;
+    memcpy(s + la, b, lb + 1);
+    return s;
 }
 
 /* ------------------------------------------------------------------ */
 /* File header entry (in-memory, not the on-disk layout)               */
 /* ------------------------------------------------------------------ */
-#define FH_MAX_NAME 256
+#define FH_MAX_NAME 256     /* longest name that list and extract show */
 
 typedef struct pkg_file_entry {
-    char     filename[FH_MAX_NAME]; /* relative path, forward slashes */
+    char    *filename;      /* relative path, forward slashes */
+    char    *src_path;      /* path to read it from, NULL for directories */
     uint32_t filename_len;
-    uint64_t file_off;    /* filled during pack */
-    uint64_t file_size;   /* reported size (may differ for NPDRM SELF) */
     uint32_t flags;
     uint32_t file_name_off; /* relative to start of data area */
-    /* Path relative to source folder (for reading) */
-    char     src_path[512];
+    uint64_t file_off;      /* filled during pack */
+    uint64_t file_size;     /* reported size (may differ for NPDRM SELF) */
+    uint64_t data_size;     /* size of the file itself */
+    uint64_t npd_off;       /* where an NPDRM SELF's EbootMeta goes, or 0 */
+    uint8_t  sha1[20];      /* of an NPDRM SELF */
 } pkg_file_entry_t;
 
 /* ------------------------------------------------------------------ */
@@ -280,197 +264,139 @@ static void make_dirs(const char *path)
 /* Directory traversal (for pack)                                      */
 /* ------------------------------------------------------------------ */
 
-/* Maximum number of entries in a PKG */
-#define MAX_FILES 1024
+static pkg_file_entry_t *g_files = NULL;
+static int               g_file_count = 0;
+static int               g_file_cap = 0;
 
-static pkg_file_entry_t g_files[MAX_FILES];
-static int              g_file_count = 0;
+typedef struct {
+    char    *path;
+    int      is_dir;
+    uint64_t size;
+} dir_item_t;
 
-static void get_files(const char *folder, const char *original);
+typedef struct {
+    dir_item_t *items;
+    size_t      count;
+    size_t      cap;
+} dir_list_t;
 
-#ifdef _WIN32
-static void get_files(const char *folder, const char *original)
+static void dir_list_add(dir_list_t *l, char *path, int is_dir, uint64_t size)
 {
-    char pattern[512];
-    snprintf(pattern, sizeof(pattern), "%s\\*", folder);
-
-    WIN32_FIND_DATA fd;
-    HANDLE h = FindFirstFile(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-
-    /* Collect entries: files first, then directories */
-    char files_list[MAX_FILES][260];
-    char dirs_list[MAX_FILES][260];
-    int  nfiles = 0, ndirs = 0;
-
-    do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
-            continue;
-        char full[512];
-        snprintf(full, sizeof(full), "%s\\%s", folder, fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            snprintf(dirs_list[ndirs++], 260, "%s", full);
-        else
-            snprintf(files_list[nfiles++], 260, "%s", full);
-    } while (FindNextFile(h, &fd));
-    FindClose(h);
-
-    /* Process files */
-    for (int i = 0; i < nfiles && g_file_count < MAX_FILES; i++) {
-        char newpath[512];
-        /* Strip original prefix and normalise slashes */
-        const char *rel = files_list[i] + strlen(original);
-        size_t j = 0;
-        for (size_t k = 0; rel[k] && j < sizeof(newpath) - 1; k++, j++)
-            newpath[j] = (rel[k] == '\\') ? '/' : rel[k];
-        newpath[j] = '\0';
-
-        pkg_file_entry_t *e = &g_files[g_file_count++];
-        strncpy(e->filename, newpath, FH_MAX_NAME - 1);
-        e->filename[FH_MAX_NAME - 1] = '\0';
-        e->filename_len = (uint32_t)strlen(e->filename);
-
-        LARGE_INTEGER fsz;
-        HANDLE fh = CreateFile(files_list[i], GENERIC_READ, FILE_SHARE_READ,
-                               NULL, OPEN_EXISTING, 0, NULL);
-        GetFileSizeEx(fh, &fsz);
-        CloseHandle(fh);
-        e->file_size = (uint64_t)fsz.QuadPart;
-
-        if (strcmp(newpath, "USRDIR/EBOOT.BIN") == 0) {
-            e->file_size = ((e->file_size - 0x30 + 63) & ~(uint64_t)63) + 0x30;
-            e->flags = TYPE_OVERWRITE_ALLOWED | TYPE_NPDRMSELF;
-        } else {
-            e->flags = TYPE_OVERWRITE_ALLOWED | TYPE_RAW;
-        }
-        strncpy(e->src_path, files_list[i], sizeof(e->src_path) - 1);
+    if (l->count == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 64;
+        l->items = (dir_item_t *)xrealloc(l->items, l->cap * sizeof(*l->items));
     }
-
-    /* Process directories */
-    for (int i = 0; i < ndirs && g_file_count < MAX_FILES; i++) {
-        char newpath[512];
-        const char *rel = dirs_list[i] + strlen(original);
-        size_t j = 0;
-        for (size_t k = 0; rel[k] && j < sizeof(newpath) - 1; k++, j++)
-            newpath[j] = (rel[k] == '\\') ? '/' : rel[k];
-        newpath[j] = '\0';
-
-        pkg_file_entry_t *e = &g_files[g_file_count++];
-        strncpy(e->filename, newpath, FH_MAX_NAME - 1);
-        e->filename[FH_MAX_NAME - 1] = '\0';
-        e->filename_len = (uint32_t)strlen(e->filename);
-        e->file_size    = 0;
-        e->flags        = TYPE_OVERWRITE_ALLOWED | TYPE_DIRECTORY;
-        e->src_path[0]  = '\0';
-
-        get_files(dirs_list[i], original);
-    }
+    dir_item_t *it = &l->items[l->count++];
+    it->path   = path;
+    it->is_dir = is_dir;
+    it->size   = size;
 }
-#else  /* POSIX */
-static void collect_dir(const char *folder, const char *original)
+
+/* Files first, then directories, both alphabetically */
+static int dir_item_cmp(const void *pa, const void *pb)
 {
+    const dir_item_t *a = (const dir_item_t *)pa, *b = (const dir_item_t *)pb;
+    if (a->is_dir != b->is_dir) return a->is_dir - b->is_dir;
+    return strcmp(a->path, b->path);
+}
+
+/* List a folder, leaving out names that start with a dot like pkg.py did.
+ * Returns 0 if everything in it could be read. */
+#ifdef _WIN32
+static int read_dir(const char *folder, char sep, dir_list_t *l)
+{
+    char *pattern = path_join(folder, sep, "*");
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "Cannot open: %s\n", folder);
+        return -1;
+    }
+    do {
+        if (fd.cFileName[0] == '.') continue;
+        dir_list_add(l, path_join(folder, sep, fd.cFileName),
+                     (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                     ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
+    } while (FindNextFileA(h, &fd));
+    int ret = GetLastError() == ERROR_NO_MORE_FILES ? 0 : -1;
+    if (ret) fprintf(stderr, "Cannot read: %s\n", folder);
+    FindClose(h);
+    return ret;
+}
+#else
+static int read_dir(const char *folder, char sep, dir_list_t *l)
+{
+    int ret = 0;
     DIR *dp = opendir(folder);
-    if (!dp) { perror(folder); return; }
-
-    /* Collect names */
-    char files_list[MAX_FILES][512];
-    char dirs_list[MAX_FILES][512];
-    int  nfiles = 0, ndirs = 0;
-
-    size_t foldlen = strlen(folder);
-    int folder_has_sep = foldlen > 0 &&
-        (folder[foldlen-1] == '/' || folder[foldlen-1] == '\\');
+    if (!dp) { perror(folder); return -1; }
 
     struct dirent *de;
-    while ((de = readdir(dp)) != NULL) {
-        if (de->d_name[0] == '.') continue; /* skip . and .. */
-        char full[512];
-        if (folder_has_sep)
-            snprintf(full, sizeof(full), "%s%s", folder, de->d_name);
-        else
-            snprintf(full, sizeof(full), "%s/%s", folder, de->d_name);
-
+    while ((errno = 0, de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char *full = path_join(folder, sep, de->d_name);
         struct stat st;
-        if (stat(full, &st) != 0) continue;
-
-        if (S_ISDIR(st.st_mode))
-            snprintf(dirs_list[ndirs++], 512, "%s", full);
-        else
-            snprintf(files_list[nfiles++], 512, "%s", full);
+        if (stat(full, &st) != 0) {
+            perror(full);
+            free(full);
+            ret = -1;
+            break;
+        }
+        dir_list_add(l, full, S_ISDIR(st.st_mode) != 0, (uint64_t)st.st_size);
     }
+    if (!de && errno) { perror(folder); ret = -1; }
     closedir(dp);
+    return ret;
+}
+#endif
 
-    /* Sort files and dirs alphabetically (to match glob.glob behavior) */
-    for (int i = 0; i < nfiles - 1; i++)
-        for (int j = i + 1; j < nfiles; j++)
-            if (strcmp(files_list[i], files_list[j]) > 0) {
-                char tmp[512];
-                memcpy(tmp, files_list[i], 512);
-                memcpy(files_list[i], files_list[j], 512);
-                memcpy(files_list[j], tmp, 512);
-            }
-    for (int i = 0; i < ndirs - 1; i++)
-        for (int j = i + 1; j < ndirs; j++)
-            if (strcmp(dirs_list[i], dirs_list[j]) > 0) {
-                char tmp[512];
-                memcpy(tmp, dirs_list[i], 512);
-                memcpy(dirs_list[i], dirs_list[j], 512);
-                memcpy(dirs_list[j], tmp, 512);
-            }
+/* Add everything under folder to g_files. Names are relative to the first
+ * original_len characters of the path. Returns 0 if no error. */
+static int get_files(const char *folder, size_t original_len)
+{
+    size_t len = strlen(folder);
+    char sep = len && (folder[len-1] == '/' || folder[len-1] == '\\') ? 0 : '/';
+    dir_list_t l = {0};
+    int ret = read_dir(folder, sep, &l);
 
-    /* Files first */
-    for (int i = 0; i < nfiles && g_file_count < MAX_FILES; i++) {
-        /* Build relative path (strip original prefix, normalise slashes) */
-        const char *rel = files_list[i] + strlen(original);
-        char newpath[512];
-        size_t j = 0;
-        for (size_t k = 0; rel[k] && j < sizeof(newpath) - 1; k++, j++)
-            newpath[j] = (rel[k] == '\\') ? '/' : rel[k];
-        newpath[j] = '\0';
+    if (l.count) qsort(l.items, l.count, sizeof(*l.items), dir_item_cmp);
 
-        struct stat st;
-        stat(files_list[i], &st);
+    for (size_t i = 0; i < l.count; i++) {
+        dir_item_t *it = &l.items[i];
+        if (ret) { free(it->path); continue; }
 
+        if (g_file_count == g_file_cap) {
+            g_file_cap = g_file_cap ? g_file_cap * 2 : 256;
+            g_files = (pkg_file_entry_t *)xrealloc(g_files, g_file_cap * sizeof(*g_files));
+        }
         pkg_file_entry_t *e = &g_files[g_file_count++];
-        strncpy(e->filename, newpath, FH_MAX_NAME - 1);
-        e->filename[FH_MAX_NAME - 1] = '\0';
+        memset(e, 0, sizeof(*e));
+        e->filename = path_join(it->path + original_len, 0, "");
+#ifdef _WIN32
+        for (char *c = e->filename; *c; c++)
+            if (*c == '\\') *c = '/';
+#endif
         e->filename_len = (uint32_t)strlen(e->filename);
-        e->file_size    = (uint64_t)st.st_size;
 
-        if (strcmp(newpath, "USRDIR/EBOOT.BIN") == 0) {
+        if (it->is_dir) {
+            e->flags = TYPE_OVERWRITE_ALLOWED | TYPE_DIRECTORY;
+            ret = get_files(it->path, original_len);
+            free(it->path);
+            continue;
+        }
+
+        e->src_path  = it->path;
+        e->data_size = e->file_size = it->size;
+        if (strcmp(e->filename, "USRDIR/EBOOT.BIN") == 0) {
             e->file_size = ((e->file_size - 0x30 + 63) & ~(uint64_t)63) + 0x30;
             e->flags = TYPE_OVERWRITE_ALLOWED | TYPE_NPDRMSELF;
         } else {
             e->flags = TYPE_OVERWRITE_ALLOWED | TYPE_RAW;
         }
-        strncpy(e->src_path, files_list[i], sizeof(e->src_path) - 1);
     }
-
-    /* Directories second */
-    for (int i = 0; i < ndirs && g_file_count < MAX_FILES; i++) {
-        const char *rel = dirs_list[i] + strlen(original);
-        char newpath[512];
-        size_t j = 0;
-        for (size_t k = 0; rel[k] && j < sizeof(newpath) - 1; k++, j++)
-            newpath[j] = (rel[k] == '\\') ? '/' : rel[k];
-        newpath[j] = '\0';
-
-        pkg_file_entry_t *e = &g_files[g_file_count++];
-        strncpy(e->filename, newpath, FH_MAX_NAME - 1);
-        e->filename[FH_MAX_NAME - 1] = '\0';
-        e->filename_len = (uint32_t)strlen(e->filename);
-        e->file_size    = 0;
-        e->flags        = TYPE_OVERWRITE_ALLOWED | TYPE_DIRECTORY;
-        e->src_path[0]  = '\0';
-
-        collect_dir(dirs_list[i], original);
-    }
+    free(l.items);
+    return ret;
 }
-static void get_files(const char *folder, const char *original)
-{
-    collect_dir(folder, original);
-}
-#endif
 
 /* ------------------------------------------------------------------ */
 /* Write a pkg_file_header entry into raw bytes (big-endian)           */
@@ -765,164 +691,222 @@ static const uint8_t SELF_MAGIC[9] = {
     0x80                       /* first byte of flags = 0x8000 BE */
 };
 
-static void pack_pkg(const char *folder, const char *contentid,
-                      const char *outname)
+/* Files are read, encrypted and written this much at a time. Must be a
+ * multiple of 0x10. */
+#define IO_BLOCK_SIZE (256 * 1024)
+
+/* Writes the encrypted data area */
+typedef struct {
+    FILE    *fp;
+    uint8_t  ctx[64];
+    size_t   used;
+    uint8_t  buf[IO_BLOCK_SIZE];
+} pkg_writer_t;
+
+static int writer_flush(pkg_writer_t *w)
+{
+    pkg_crypt_to(w->ctx, w->buf, w->buf, w->used);
+    size_t n = fwrite(w->buf, 1, w->used, w->fp);
+    int ok = n == w->used;
+    w->used = 0;
+    return ok ? 0 : -1;
+}
+
+/* data NULL writes zeros */
+static int writer_put(pkg_writer_t *w, const uint8_t *data, size_t len)
+{
+    while (len > 0) {
+        size_t n = IO_BLOCK_SIZE - w->used;
+        if (n > len) n = len;
+        if (data) { memcpy(w->buf + w->used, data, n); data += n; }
+        else memset(w->buf + w->used, 0, n);
+        w->used += n;
+        len -= n;
+        if (w->used == IO_BLOCK_SIZE && writer_flush(w)) return -1;
+    }
+    return 0;
+}
+
+static uint8_t g_io_buf[IO_BLOCK_SIZE];
+
+/* Read len bytes at off, within a file of size bytes. Returns 1 if it could. */
+static int read_at(FILE *fp, uint64_t size, uint64_t off, uint8_t *buf, size_t len)
+{
+    if (off > size || len > size - off) return 0;
+    return FSEEK64(fp, off) == 0 && fread(buf, 1, len, fp) == len;
+}
+
+/* If the file is an NPDRM SELF, get where its EbootMeta goes. Returns 0 if
+ * no error, for other files too. */
+static int find_npd(FILE *fp, pkg_file_entry_t *e)
+{
+    uint8_t hdr[SELF_HDR_SIZE], app[SELF_APPINFO_SIZE], dig[PKG_DIGEST_SIZE];
+
+    if (!read_at(fp, e->data_size, 0, hdr, sizeof(hdr)) ||
+        memcmp(hdr, SELF_MAGIC, sizeof(SELF_MAGIC)) != 0)
+        return 0;
+
+    if (!read_at(fp, e->data_size, rd_be64(hdr + 40), app, sizeof(app)) ||
+        rd_be32(app + 12) != 8)
+        return 0;
+
+    /* Walk digest blocks to find type 3 */
+    uint64_t off = rd_be64(hdr + 88);
+    while (read_at(fp, e->data_size, off, dig, sizeof(dig))) {
+        uint32_t size = rd_be32(dig + 4);
+        if (rd_be32(dig) == 3) {
+            off += PKG_DIGEST_SIZE; /* past the digest block header */
+            if (e->data_size - off < EBOOT_META_SIZE) {
+                fprintf(stderr, "Truncated SELF: %s\n", e->src_path);
+                return -1;
+            }
+            e->npd_off = off;
+            return 0;
+        }
+        if (rd_be64(dig + 8) != 1 || size == 0) break;
+        off += size;
+    }
+    return 0;
+}
+
+/* First pass over a file: add it to the QA digest, and see if it is an NPDRM
+ * SELF, which needs a digest of its own. Returns 0 if no error. */
+static int hash_file(pkg_file_entry_t *e, SHA1Context *qa_ctx)
+{
+    FILE *fp = fopen(e->src_path, "rb");
+    if (!fp) { perror(e->src_path); return -1; }
+
+    SHA1Context ctx;
+    SHA1Reset(&ctx);
+
+    uint64_t total = 0;
+    size_t n;
+    int ret = find_npd(fp, e);
+    clearerr(fp);
+    if (ret == 0 && FSEEK64(fp, 0) != 0) ret = -1;
+    while (ret == 0 && (n = fread(g_io_buf, 1, IO_BLOCK_SIZE, fp)) > 0) {
+        SHA1Input(qa_ctx, g_io_buf, (unsigned)n);
+        if (e->npd_off) SHA1Input(&ctx, g_io_buf, (unsigned)n);
+        total += n;
+    }
+    if (ret == 0 && (ferror(fp) || total != e->data_size)) {
+        fprintf(stderr, "Cannot read: %s\n", e->src_path);
+        ret = -1;
+    }
+    fclose(fp);
+
+    SHA1Result(&ctx);
+    SHA1Finalize(&ctx, e->sha1);
+    return ret;
+}
+
+/* Copy len bytes from a file to the package. Returns 0 if no error. */
+static int copy_data(pkg_writer_t *w, FILE *fp, const char *path, uint64_t len)
+{
+    while (len > 0) {
+        size_t n = len > IO_BLOCK_SIZE ? IO_BLOCK_SIZE : (size_t)len;
+        if (fread(g_io_buf, 1, n, fp) != n) {
+            fprintf(stderr, "Cannot read, or changed while packing: %s\n", path);
+            return -1;
+        }
+        if (writer_put(w, g_io_buf, n)) return -1;
+        len -= n;
+    }
+    return 0;
+}
+
+/* Second pass: write a file to the package. Returns 0 if no error. */
+static int write_file(pkg_writer_t *w, const pkg_file_entry_t *e, const char *contentid)
+{
+    FILE *fp = fopen(e->src_path, "rb");
+    if (!fp) { perror(e->src_path); return -1; }
+
+    int ret;
+    if (e->npd_off) {
+        /* Build EbootMeta (0x80 bytes) */
+        uint8_t meta[EBOOT_META_SIZE];
+        memset(meta, 0, EBOOT_META_SIZE);
+        wr_be32(meta,     0x4E504400U); /* magic "NPD\0" */
+        wr_be32(meta + 4, 1);           /* unk1 */
+        wr_be32(meta + 8, 3);           /* drmType = 3 (Free) */
+        wr_be32(meta + 12, 1);          /* unk2 */
+        /* contentID */
+        size_t cid_len = strlen(contentid);
+        if (cid_len > 0x30) cid_len = 0x30;
+        memcpy(meta + 16, contentid, cid_len);
+        /* fileSHA1, notSHA1, notXORKLSHA1 */
+        for (int j = 0; j < 0x10; j++) {
+            meta[0x40 + j] = e->sha1[j];
+            meta[0x50 + j] = (~e->sha1[j]) & 0xff;
+            meta[0x60 + j] = (j == 0x0f ? 1 : 0) ^ meta[0x50 + j] ^ 0xaa;
+        }
+
+        /* It replaces the 0x80 bytes at npd_off */
+        ret = copy_data(w, fp, e->src_path, e->npd_off);
+        if (!ret) ret = writer_put(w, meta, EBOOT_META_SIZE);
+        if (!ret) ret = FSEEK64(fp, e->npd_off + EBOOT_META_SIZE);
+        if (!ret) ret = copy_data(w, fp, e->src_path,
+                                  e->data_size - e->npd_off - EBOOT_META_SIZE);
+    } else {
+        ret = copy_data(w, fp, e->src_path, e->data_size);
+    }
+    fclose(fp);
+
+    /* Pad to 0x10-aligned file_size */
+    if (!ret) ret = writer_put(w, NULL,
+                               (size_t)(((e->file_size + 0x0fULL) & ~0x0fULL) - e->data_size));
+    return ret;
+}
+
+/* Don't leave a broken package behind; a device such as /dev/null stays */
+static void remove_output(const char *path)
+{
+#ifndef _WIN32
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+#endif
+    remove(path);
+}
+
+/* Returns 0 if no error */
+static int pack_pkg(const char *folder, const char *contentid,
+                    const char *outname)
 {
     /* -------------------------------------------------------------- */
     /* Gather files                                                     */
     /* -------------------------------------------------------------- */
-    g_file_count = 0;
-    get_files(folder, folder);
+    if (get_files(folder, strlen(folder))) return -1;
 
     int item_count = g_file_count;
 
     /* -------------------------------------------------------------- */
-    /* Build the data-to-encrypt buffer                                */
+    /* Lay out the data area: file descriptors, file names, file data   */
     /* -------------------------------------------------------------- */
-    dynbuf_t buf = {0};
 
     /* Step 1: assign fileNameOff values.
      * File name area starts at 0x20 * item_count. */
-    uint64_t fn_area_off = (uint64_t)PKG_FILE_HDR_SIZE * item_count;
-    uint64_t fn_cur      = fn_area_off;
+    uint64_t data_size = (uint64_t)PKG_FILE_HDR_SIZE * item_count;
 
     for (int i = 0; i < item_count; i++) {
-        g_files[i].file_name_off = (uint32_t)fn_cur;
-        uint32_t aligned = (g_files[i].filename_len + 0x0f) & ~0x0fu;
-        fn_cur += aligned;
+        g_files[i].file_name_off = (uint32_t)data_size;
+        data_size += (g_files[i].filename_len + 0x0f) & ~0x0fu;
     }
+
+    size_t file_desc_length = (size_t)data_size; /* size of header area */
 
     /* Step 2: assign fileOff values (after all names). */
-    uint64_t data_cur = fn_cur;
     for (int i = 0; i < item_count; i++) {
-        g_files[i].file_off = data_cur;
-        if ((g_files[i].flags & 0xff) != TYPE_DIRECTORY) {
-            uint64_t padded = (g_files[i].file_size + 0x0fULL) & ~0x0fULL;
-            data_cur += padded;
-        }
+        g_files[i].file_off = data_size;
+        data_size += (g_files[i].file_size + 0x0fULL) & ~0x0fULL;
     }
 
-    /* Step 3: write file descriptors */
+    /* Step 3: file descriptors and names (0x10-aligned each) */
+    uint8_t *file_desc = (uint8_t *)xrealloc(NULL, file_desc_length);
+    memset(file_desc, 0, file_desc_length);
     for (int i = 0; i < item_count; i++) {
-        uint8_t fh[PKG_FILE_HDR_SIZE];
-        write_file_hdr(fh, &g_files[i]);
-        dynbuf_append(&buf, fh, PKG_FILE_HDR_SIZE);
-    }
-
-    /* Step 4: write file names (0x10-aligned each) */
-    for (int i = 0; i < item_count; i++) {
-        uint32_t aligned = (g_files[i].filename_len + 0x0f) & ~0x0fu;
-        dynbuf_append(&buf, g_files[i].filename, g_files[i].filename_len);
-        dynbuf_append_zeros(&buf, aligned - g_files[i].filename_len);
-    }
-
-    size_t file_desc_length = buf.size; /* size of header area */
-
-    /* Step 5: write file data */
-    for (int i = 0; i < item_count; i++) {
-        if ((g_files[i].flags & 0xff) == TYPE_DIRECTORY)
-            continue;
-
-        /* Build the source path */
-        char src_path[512];
-        const char *fn = g_files[i].filename;
-        /* Strip leading slash if present */
-        if (fn[0] == '/') fn++;
-        /* Build: folder + "/" + filename */
-        size_t flen = strlen(folder);
-        int has_sep = flen > 0 && (folder[flen-1] == '/' || folder[flen-1] == '\\');
-        if (has_sep)
-            snprintf(src_path, sizeof(src_path), "%s%s", folder, fn);
-        else
-            snprintf(src_path, sizeof(src_path), "%s/%s", folder, fn);
-
-        size_t file_data_len;
-        uint8_t *file_data = read_file_alloc(src_path, &file_data_len);
-        if (!file_data) {
-            fprintf(stderr, "Cannot open: %s\n", src_path);
-            dynbuf_free(&buf);
-            return;
-        }
-
-        /* SHA1 of this file for EbootMeta */
-        uint8_t file_sha1[20];
-        sha1_hash(file_data, file_data_len, file_sha1);
-
-        /* Check if SELF / NPDRM */
-        int is_npdrm_self = 0;
-        size_t digest_off_in_file = 0;
-
-        if (file_data_len >= 9 && memcmp(file_data, SELF_MAGIC, 9) == 0 &&
-            file_data_len >= SELF_HDR_SIZE) {
-            /* Parse SELF header (big-endian) */
-            uint64_t app_info_off  = rd_be64(file_data + 40);
-            uint64_t digest_off_hdr = rd_be64(file_data + 88);
-
-            uint32_t app_type = 0;
-            if (app_info_off + SELF_APPINFO_SIZE <= file_data_len)
-                app_type = rd_be32(file_data + (size_t)app_info_off + 12);
-
-            /* Walk digest blocks to find type 3 */
-            int found = 0;
-            size_t doff = (size_t)digest_off_hdr;
-            while (doff + PKG_DIGEST_SIZE <= file_data_len) {
-                uint32_t dtype  = rd_be32(file_data + doff);
-                uint32_t dsize  = rd_be32(file_data + doff + 4);
-                uint64_t is_next = rd_be64(file_data + doff + 8);
-                if (dtype == 3) { found = 1; break; }
-                doff += dsize;
-                if (is_next != 1) break;
-            }
-            doff += PKG_DIGEST_SIZE; /* past the digest block header */
-
-            if (app_type == 8 && found) {
-                is_npdrm_self = 1;
-                digest_off_in_file = doff;
-            }
-        }
-
-        if (is_npdrm_self) {
-            /* Copy up to digest_off */
-            dynbuf_append(&buf, file_data, digest_off_in_file);
-
-            /* Build EbootMeta (0x80 bytes) */
-            uint8_t meta[EBOOT_META_SIZE];
-            memset(meta, 0, EBOOT_META_SIZE);
-            wr_be32(meta,     0x4E504400U); /* magic "NPD\0" */
-            wr_be32(meta + 4, 1);           /* unk1 */
-            wr_be32(meta + 8, 3);           /* drmType = 3 (Free) */
-            wr_be32(meta + 12, 1);          /* unk2 */
-            /* contentID */
-            size_t cid_len = strlen(contentid);
-            if (cid_len > 0x30) cid_len = 0x30;
-            memcpy(meta + 16, contentid, cid_len);
-            /* fileSHA1, notSHA1, notXORKLSHA1 */
-            for (int j = 0; j < 0x10; j++) {
-                meta[0x40 + j] = file_sha1[j];
-                meta[0x50 + j] = (~file_sha1[j]) & 0xff;
-                uint8_t ns = meta[0x50 + j];
-                if (j == 0x0f)
-                    meta[0x60 + j] = (1 ^ ns ^ 0xaa) & 0xff;
-                else
-                    meta[0x60 + j] = (0 ^ ns ^ 0xaa) & 0xff;
-                meta[0x70 + j] = 0;
-            }
-            dynbuf_append(&buf, meta, EBOOT_META_SIZE);
-
-            /* Rest of file (skip original 0x80 bytes after digest) */
-            if (digest_off_in_file + 0x80 <= file_data_len)
-                dynbuf_append(&buf, file_data + digest_off_in_file + 0x80,
-                              file_data_len - digest_off_in_file - 0x80);
-        } else {
-            dynbuf_append(&buf, file_data, file_data_len);
-        }
-
-        /* Pad to 0x10-aligned file_size */
-        uint64_t fsize_aligned = (g_files[i].file_size + 0x0fULL) & ~0x0fULL;
-        if (file_data_len < (size_t)fsize_aligned)
-            dynbuf_append_zeros(&buf, (size_t)fsize_aligned - file_data_len);
-
-        free(file_data);
+        write_file_hdr(file_desc + (size_t)PKG_FILE_HDR_SIZE * i, &g_files[i]);
+        memcpy(file_desc + g_files[i].file_name_off, g_files[i].filename,
+               g_files[i].filename_len);
     }
 
     /* -------------------------------------------------------------- */
@@ -936,9 +920,9 @@ static void pack_pkg(const char *folder, const char *contentid,
     wr_be32(hdr + 12, 0x05);   /* unk1 */
     wr_be32(hdr + 16, 0x80);   /* headSize */
     wr_be32(hdr + 20, (uint32_t)item_count);
-    wr_be64(hdr + 24, buf.size + 0x1A0); /* packageSize */
+    wr_be64(hdr + 24, data_size + 0x1A0); /* packageSize */
     wr_be64(hdr + 32, 0x140);  /* dataOff */
-    wr_be64(hdr + 40, buf.size); /* dataSize */
+    wr_be64(hdr + 40, data_size); /* dataSize */
     /* contentID */
     size_t cid_len = strlen(contentid);
     if (cid_len > 0x30) cid_len = 0x30;
@@ -950,23 +934,9 @@ static void pack_pkg(const char *folder, const char *contentid,
     SHA1Reset(&qa_ctx);
 
     for (int i = 0; i < item_count; i++) {
-        if ((g_files[i].flags & 0xff) == TYPE_DIRECTORY) continue;
-
-        const char *fn = g_files[i].filename;
-        if (fn[0] == '/') fn++;
-        char src_path[512];
-        size_t flen = strlen(folder);
-        int has_sep = flen > 0 && (folder[flen-1] == '/' || folder[flen-1] == '\\');
-        if (has_sep)
-            snprintf(src_path, sizeof(src_path), "%s%s", folder, fn);
-        else
-            snprintf(src_path, sizeof(src_path), "%s/%s", folder, fn);
-
-        size_t fsize;
-        uint8_t *fd = read_file_alloc(src_path, &fsize);
-        if (fd) {
-            SHA1Input(&qa_ctx, fd, (unsigned)fsize);
-            free(fd);
+        if (g_files[i].src_path && hash_file(&g_files[i], &qa_ctx)) {
+            free(file_desc);
+            return -1;
         }
     }
 
@@ -977,7 +947,7 @@ static void pack_pkg(const char *folder, const char *contentid,
     SHA1Input(&qa_ctx, hdr + 0x60, 0x20);
     SHA1Input(&qa_ctx, hdr + 0x60, 0x10);
 
-    SHA1Input(&qa_ctx, buf.data, file_desc_length);
+    SHA1Input(&qa_ctx, file_desc, (unsigned)file_desc_length);
     SHA1Result(&qa_ctx);
     uint8_t qa_digest[20];
     SHA1Finalize(&qa_ctx, qa_digest);
@@ -990,11 +960,7 @@ static void pack_pkg(const char *folder, const char *contentid,
     key_to_context(hdr + 48 + 0x30, klic_ctx);
     set_context_num(klic_ctx, 0xFFFFFFFFFFFFFFFFULL);
     uint8_t zero16[16] = {0};
-    uint8_t *licensee = pkg_crypt(klic_ctx, zero16, 0x10);
-    if (licensee) {
-        memcpy(hdr + 48 + 0x40, licensee, 0x10);
-        free(licensee);
-    }
+    pkg_crypt_to(klic_ctx, hdr + 48 + 0x40, zero16, 0x10);
 
     /* -------------------------------------------------------------- */
     /* Build MetaHeader (0x40 bytes, big-endian)                       */
@@ -1012,9 +978,7 @@ static void pack_pkg(const char *folder, const char *contentid,
     wr_be32(meta_hdr + 32,  0x0e);  /* unk31 (0xE = normal) */
     wr_be32(meta_hdr + 36,  4);     /* unk32 */
     wr_be32(meta_hdr + 40,  8);     /* unk33 */
-    wr_be16(meta_hdr + 44,  0);     /* secondaryVersion */
-    wr_be16(meta_hdr + 46,  0);     /* unk34 */
-    wr_be32(meta_hdr + 48,  (uint32_t)buf.size); /* dataSize */
+    wr_be64(meta_hdr + 44,  data_size); /* dataSize */
     wr_be32(meta_hdr + 52,  5);     /* unk42 */
     wr_be32(meta_hdr + 56,  4);     /* unk43 */
     wr_be16(meta_hdr + 60,  0x1061); /* packagedBy */
@@ -1029,7 +993,7 @@ static void pack_pkg(const char *folder, const char *contentid,
         outname = default_name;
     }
     FILE *out = fopen(outname, "wb");
-    if (!out) { perror(outname); dynbuf_free(&buf); return; }
+    if (!out) { perror(outname); free(file_desc); return -1; }
 
     /* Write header (0x80 bytes) */
     fwrite(hdr, 1, PKG_HDR_SIZE, out);
@@ -1051,39 +1015,42 @@ static void pack_pkg(const char *folder, const char *contentid,
     /* Encrypt metaBlockSHAPad with metaSHA key */
     uint8_t ms_ctx[64];
     key_to_context(metasha16, ms_ctx);
-    uint8_t *enc1 = pkg_crypt(ms_ctx, meta_sha_pad, 0x30);
+    uint8_t enc1[0x30];
+    pkg_crypt_to(ms_ctx, enc1, meta_sha_pad, 0x30);
 
     /* Encrypt enc1 with headerSHA key */
     uint8_t hs_ctx[64];
     key_to_context(hdr_sha + 3, hs_ctx);
-    uint8_t *enc2 = enc1 ? pkg_crypt(hs_ctx, enc1, 0x30) : NULL;
+    uint8_t enc2[0x30];
+    pkg_crypt_to(hs_ctx, enc2, enc1, 0x30);
 
-    if (enc2) fwrite(enc2, 1, 0x30, out);
+    fwrite(enc2, 1, 0x30, out);
     fwrite(meta_hdr, 1, PKG_META_SIZE, out);
     fwrite(metasha16, 1, 16, out);
-    if (enc1) fwrite(enc1, 1, 0x30, out);
-
-    free(enc1);
-    free(enc2);
+    fwrite(enc1, 1, 0x30, out);
 
     /* Encrypt and write data */
-    uint8_t enc_ctx[64];
-    key_to_context(hdr + 48 + 0x30, enc_ctx);
-    uint8_t *enc_data = pkg_crypt(enc_ctx, buf.data, buf.size);
-    if (enc_data) {
-        fwrite(enc_data, 1, buf.size, out);
-        free(enc_data);
-    }
+    static pkg_writer_t w;
+    w.fp = out;
+    key_to_context(hdr + 48 + 0x30, w.ctx);
+    int ret = writer_put(&w, file_desc, file_desc_length);
+    for (int i = 0; ret == 0 && i < item_count; i++)
+        if (g_files[i].src_path) ret = write_file(&w, &g_files[i], contentid);
+    if (ret == 0) ret = writer_flush(&w);
+    free(file_desc);
 
     /* 0x60 trailing zero bytes */
     uint8_t trail[0x60];
     memset(trail, 0, 0x60);
     fwrite(trail, 1, 0x60, out);
 
-    fclose(out);
-
-    uint64_t data_size_saved = (uint64_t)buf.size;
-    dynbuf_free(&buf);
+    int write_error = ferror(out);
+    if (fclose(out) != 0) write_error = 1;
+    if (ret || write_error) {
+        if (write_error) fprintf(stderr, "Cannot write: %s\n", outname);
+        remove_output(outname);
+        return -1;
+    }
 
     /* Print header (same as Python's print(header)) */
     {
@@ -1109,9 +1076,9 @@ static void pack_pkg(const char *folder, const char *contentid,
         printf("[X] Head Size: %08x\n", 0x80);
         printf("[X] Item Count: %08x\n", (uint32_t)item_count);
         printf("[X] Package Size: %016llx\n",
-               (unsigned long long)(data_size_saved + 0x1A0));
+               (unsigned long long)(data_size + 0x1A0));
         printf("[X] Data Offset: %016llx\n", (unsigned long long)0x140ULL);
-        printf("[X] Data Size: %016llx\n", (unsigned long long)data_size_saved);
+        printf("[X] Data Size: %016llx\n", (unsigned long long)data_size);
         printf("[X] ContentID: '%s'\n", cid_str);
         printf("[X] QA_Digest: %s\n", qa_str);
         if (lic2) {
@@ -1121,6 +1088,7 @@ static void pack_pkg(const char *folder, const char *contentid,
             free(lic2);
         }
     }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1191,9 +1159,9 @@ int main(int argc, char *argv[])
         /* Pack mode: need contentid and 1 or 2 positional args */
         int remaining = argc - optind;
         if (remaining == 1 && contentid) {
-            pack_pkg(argv[optind], contentid, NULL);
+            return pack_pkg(argv[optind], contentid, NULL) ? 1 : 0;
         } else if (remaining == 2 && contentid) {
-            pack_pkg(argv[optind], contentid, argv[optind + 1]);
+            return pack_pkg(argv[optind], contentid, argv[optind + 1]) ? 1 : 0;
         } else {
             usage();
             return 2;
