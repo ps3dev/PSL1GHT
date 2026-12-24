@@ -52,7 +52,9 @@ expect_grep "  descriptors filled"              "[0-9][0-9]* .opd entries filled
 expect_grep "  import counts filled"            "1 import record(s) had num_func filled in" "$OUT/log"
 expect_ok   "check good.prx"                    "$PRXGEN" check "$OUT/good.prx"
 expect_grep "  load simulation"                 "2 layouts: 7 function export(s) and [0-9][0-9]* descriptor(s)" "$OUT/log"
-expect_grep "  import record"                   "'sysPrxForUser' func 119"      "$OUT/log"
+# good.elf links in every function of liblv2, so the count follows its export list
+lv2_funcs=$(grep -c '^EXPORT' "$HERE/../../../ppu/sprx/liblv2/exports.h")
+expect_grep "  import record"                   "'sysPrxForUser' func $lv2_funcs var 0" "$OUT/log"
 
 expect_ok   "build with matching --name/--version/--attributes" \
 	"$PRXGEN" build "$FIX/good.elf" -o "$OUT/good2.prx" --name prxtest --version 1.2 --attributes 0 -q

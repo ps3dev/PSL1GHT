@@ -17,5 +17,12 @@ EXPORT(audioAdd2chData, 0x9e4b1db8);
 EXPORT(audioAddData, 0xdab029aa);
 EXPORT(audioGetPortBlockTag, 0xe4046afe);
 EXPORT(audioRemoveNotifyEventQueue, 0xff3626fd);
+EXPORT(audioAdd6chData, 0x832df17e);
+EXPORT(audioCreateNotifyEventQueueEx, 0xa4c9ba65);
+EXPORT(audioSetNotifyEventQueueEx, 0xb56ef5a1);
+EXPORT(audioRemoveNotifyEventQueueEx, 0x2b9bd9ad);
+EXPORT(audioSendAck, 0x17d1213b);
+EXPORT(audioSetPersonalDevice, 0x5676f81c);
+EXPORT(audioUnsetPersonalDevice, 0x28bc1409);
 
 #endif

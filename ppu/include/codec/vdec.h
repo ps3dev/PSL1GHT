@@ -34,6 +34,16 @@
 #define VDEC_PICTURE_NORMAL				0
 #define VDEC_PICTURE_SKIPPED			1
 
+/* frame rates for vdecSetFrameRate() */
+#define VDEC_FRC_24000DIV1001			0x80
+#define VDEC_FRC_24						0x81
+#define VDEC_FRC_25						0x82
+#define VDEC_FRC_30000DIV1001			0x83
+#define VDEC_FRC_30						0x84
+#define VDEC_FRC_50						0x85
+#define VDEC_FRC_60000DIV1001			0x86
+#define VDEC_FRC_60						0x87
+
 #define VDEC_MPEG2_MP_LL				0
 #define VDEC_MPEG2_MP_ML				1
 #define VDEC_MPEG2_MP_H14				2
@@ -57,6 +67,38 @@ typedef struct _vdec_type
 	u32 profile_level;
 } vdecType;
 
+/*! \brief Codec type with limits for the pictures, so that the decoder needs less memory. */
+typedef struct _vdec_type_ex
+{
+	u32 codec_type;
+	u32 profile_level;
+	u32 codec_specific_info_addr;	/*!< \brief address of the codec's specific info below, or 0 */
+} vdecTypeEx;
+
+typedef struct _vdec_mpeg2_specific_info
+{
+	u32 this_size;			/*!< \brief sizeof(vdecMPEG2SpecificInfo) */
+	u16 max_width;
+	u16 max_height;
+} vdecMPEG2SpecificInfo;
+
+typedef struct _vdec_h264_specific_info
+{
+	u32 this_size;			/*!< \brief sizeof(vdecH264SpecificInfo) */
+	u16 max_width;
+	u16 max_height;
+	bool disable_deblocking_filter;
+	u8 num_frame_buffers;
+} vdecH264SpecificInfo;
+
+typedef struct _vdec_divx_specific_info
+{
+	u32 this_size;			/*!< \brief sizeof(vdecDivxSpecificInfo) */
+	u16 max_width;
+	u16 max_height;
+	u16 num_frame_buffers;
+} vdecDivxSpecificInfo;
+
 
 typedef struct _vdec_attr
 {
@@ -75,6 +117,25 @@ typedef struct _vdec_config
 	u32 spu_thread_prio;
 	u32 num_spus;
 } vdecConfig;
+
+/*! \brief The SPURS a decoder runs on. */
+typedef struct _vdec_spurs_config
+{
+	u32 spurs_addr;
+	u8 taskset_prio[8];
+	u32 taskset_max_contention;
+} vdecSpursConfig;
+
+typedef struct _vdec_config_ex
+{
+	u32 mem_addr;
+	u32 mem_size;
+	u32 ppu_thread_prio;
+	u32 ppu_thread_stack_size;
+	u32 spu_thread_prio;
+	u32 num_spus;
+	u32 spurs_config_addr;		/*!< \brief address of a vdecSpursConfig, or 0 for SPU threads of its own */
+} vdecConfigEx;
 
 typedef struct _vdec_closure
 {
@@ -196,6 +257,19 @@ s32 vdecEndSequence(u32 handle);
 s32 vdecDecodeAu(u32 handle,s32 mode,const vdecAU *auInfo);
 s32 vdecGetPicture(u32 handle,const vdecPictureFormat *format,void *buffer);
 s32 vdecGetPicItem(u32 handle,u32 *pic_item_addr_p);
+
+/*! \brief \ref vdecQueryAttr for a \ref vdecTypeEx. */
+s32 vdecQueryAttrEx(const vdecTypeEx *type,vdecAttr *attr);
+
+/*! \brief \ref vdecOpen for a \ref vdecTypeEx, optionally on a SPURS. */
+s32 vdecOpenEx(const vdecTypeEx *type,const vdecConfigEx *config,const vdecClosure *c,u32 *handleptr);
+
+/*! \brief Set the frame rate of the access units decoded from now on, instead of the stream's.
+\param handle The decoder, with a sequence started.
+\param frc VDEC_FRC value.
+\return zero if no error, nonzero otherwise.
+*/
+s32 vdecSetFrameRate(u32 handle,u32 frc);
 
 
 #ifdef __cplusplus

@@ -9,5 +9,8 @@ EXPORT(vdecEndSequence, 0x824433f0);
 EXPORT(vdecOpen, 0xb6bbcd5d);
 EXPORT(vdecStartSequence, 0xc757c2aa);
 EXPORT(vdecQueryAttr, 0xff6f6ebe);
+EXPORT(vdecQueryAttrEx, 0xc982a84a);
+EXPORT(vdecOpenEx, 0x0053e2d8);
+EXPORT(vdecSetFrameRate, 0xe13ef6fc);
 
 #endif

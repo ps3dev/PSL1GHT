@@ -13,5 +13,11 @@ EXPORT(sysModuleGetImagesize, 0x1ef115ef);
 EXPORT(sysModuleFetchImage, 0x3c92be09);
 EXPORT(sysModuleSetMemcontainer, 0xa193143c);
 
+EXPORT(sysModuleLoadInternal, 0xd9b8c0ee);
+EXPORT(sysModuleUnloadInternal, 0xb498bf77);
+EXPORT(sysModuleLoadEx, 0x1a267f98);
+EXPORT(sysModuleUnloadEx, 0xfd0e1cac);
+EXPORT(sysModuleIsLoadedEx, 0x70e319b5);
+
 
 #endif
