@@ -106,6 +106,9 @@ typedef struct Dest {
 	unsigned char ccSwz[4];		/* indexed by hardware component */
 	expr *cond;					/* scalar condition still to be set: EmitInsn sets CC from it and
 								   writes only where it is true (GenCondAssign) */
+	int condVec;				/* cond is a vector, element condSwz[c] for hardware component c
+								   (set before the destination is split: a constructor's parts) */
+	unsigned char condSwz[4];
 	int sat;					/* fragment programs: clamp the result to [0, 1] (saturate) */
 	int scale;					/* fragment programs, binary output: multiply the result by 2, 4, 8
 								   (1, 2, 3) or divide it by 2, 4, 8 (5, 6, 7) */
@@ -193,6 +196,7 @@ typedef struct VarInfo {
 	int homeLen;			/* forwarded into a shorter output: only its first homeLen components
 							   are written (0: all) */
 	int homPoint;			/* "x = float4(a, b, c, 1)" read only by dot: DPH x.xyz, w not written */
+	int wgen;				/* code generation: statements so far that assigned it (IndexKey) */
 	int oneElem;			/* a vector fog, point size or clip distance: 1 + the element written
 							   (into homeComp; the others are dropped), 0 otherwise */
 } VarInfo;
@@ -1296,6 +1300,11 @@ static expr *StmtExpr(int s)
  */
 static int ConstIndex(expr *e, int *idx);
 static int CastNeedsCode(expr *e);
+static int AssignedIn(VarInfo *v, int from, int to);
+
+/* PropagateCopies, for a copy inside a loop or branch (InnerCopyRegion): the copy's last read. A
+   local written later in the loop ("i++") keeps its value up to there if nothing between writes it. */
+static int pureUntil = -1;
 
 static int IsPureLeaf(expr *e, int s)
 {
@@ -1312,6 +1321,8 @@ static int IsPureLeaf(expr *e, int s)
 		case VC_UNIFORM:
 			return 1;
 		case VC_LOCAL:
+			if(y->defs > 0 && y->lastDef >= s && pureUntil > s && y->first < s && !AssignedIn(y, s, pureUntil))
+				return 1;
 			return y->lastDef < s && y->defs > 0;
 		default:
 			return 0;
@@ -1872,6 +1883,115 @@ static int HalfOfLookup(VarInfo *x, expr *e)
 	return IsTexLookup(e);
 }
 
+/*
+ * Vertex programs: a local "x = sqrt(y)" read once, as a divisor ("0.5 / length(f)", the inlined
+ * length's result): "x = rsqrt(y)" and a product there. The square root is RSQ and RCP, and the
+ * division one RCP more; the reference compiler has RSQ and MUL. Also inside loops and branches:
+ * x is assigned once and read once, by that statement.
+ */
+static int recipReads;
+static expr *recipDiv;
+
+/* Counts the reads of x in e (through what variables stand for); recipDiv: a division by x. */
+static void CountRecipReads(expr *e, VarInfo *x)
+{
+	VarInfo *v;
+
+	if(!e)
+		return;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(v == x)
+			recipReads++;
+		else if(v->subst)
+			CountRecipReads(v->subst, x);
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		CountRecipReads(e->un.arg, x);
+		return;
+	case BINARY_N:
+		if((e->bin.op == DIV_OP || e->bin.op == DIV_VS_OP) && PlainRef(e->bin.right) &&
+		   Resolve(PlainRef(e->bin.right)) == x)
+			recipDiv = e;
+		CountRecipReads(e->bin.left, x);
+		CountRecipReads(e->bin.right, x);
+		return;
+	case TRINARY_N:
+		CountRecipReads(e->tri.arg1, x);
+		CountRecipReads(e->tri.arg2, x);
+		CountRecipReads(e->tri.arg3, x);
+		return;
+	default:
+		return;
+	}
+}
+
+static void RecipSqrtVp(void)
+{
+	VarInfo *x;
+	expr *e, *rhs, *y, *y2, *div = NULL;
+	int s, t;
+
+	for(s = 0; s < G.nstmts; s++) {
+		e = StmtExpr(s);
+		if(!e || G.info[s].kind != SK_STMT || e->common.kind != BINARY_N || e->bin.op != ASSIGN_OP)
+			continue;
+		x = PlainRef(e->bin.left);
+		rhs = e->bin.right;
+		if(!x || (x = Resolve(x)) != PlainRef(e->bin.left) || x->alias || x->subst || x->cls != VC_LOCAL ||
+		   x->defs != 1 || TypeLen(x->type) != 1 || rhs->common.kind != BINARY_N ||
+		   rhs->bin.op != FUN_BUILTIN_OP || !IsBuiltinCall(rhs, RSX_BI_SQRT, &y, &y2) ||
+		   TypeLen(rhs->common.type) != 1)
+			continue;
+		recipReads = 0;
+		for(t = 0; t < G.nstmts && recipReads <= 1; t++) {
+			if(t == s || G.removed[t] || !StmtExpr(t))
+				continue;
+			recipDiv = NULL;
+			CountRecipReads(StmtExpr(t), x);
+			if(recipDiv)
+				div = recipDiv;
+		}
+		/* (the assignment's own left side is not counted: t skips s, and rhs does not read x) */
+		if(recipReads != 1 || !div)
+			continue;
+		{
+			Symbol *f = rhs->bin.left->sym.symbol, *g = (Symbol *) RsxArenaAlloc(sizeof(Symbol));
+			expr *call = (expr *) RsxArenaAlloc(sizeof(expr)), *name = (expr *) RsxArenaAlloc(sizeof(expr));
+
+			*g = *f;
+			g->details.fun.index = RSX_BI_RSQRT;
+			*name = *rhs->bin.left;
+			name->sym.symbol = g;
+			*call = *rhs;
+			call->bin.left = name;
+			e->bin.right = call;
+		}
+		div->bin.op = div->bin.op == DIV_OP ? MUL_OP : MUL_VS_OP;
+		div = NULL;
+	}
+}
+
+/* Is e "y = c ? x : y", x read as the side a self-select writes (GenAssign: computed straight
+   into y under the condition)? y must not be read by x's value. */
+static int SelectUse(expr *e, VarInfo *x, expr *val)
+{
+	VarInfo *y;
+	expr *r;
+
+	if(!e || e->common.kind != BINARY_N || (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) ||
+	   !(y = PlainRef(e->bin.left)))
+		return 0;
+	y = Resolve(y);
+	r = e->bin.right;
+	return r->common.kind == TRINARY_N && (r->tri.op == COND_OP || r->tri.op == COND_V_OP || r->tri.op == COND_SV_OP) &&
+		   PlainRef(r->tri.arg2) && Resolve(PlainRef(r->tri.arg2)) == x && PlainRef(r->tri.arg3) &&
+		   Resolve(PlainRef(r->tri.arg3)) == y && y != x && !ReadsVar(r->tri.arg1, x) && !ReadsVar(val, y) &&
+		   SameValueType(x->type, y->type);
+}
+
 static void SinkSingleUses(void)
 {
 	VarInfo *x;
@@ -1880,22 +2000,26 @@ static void SinkSingleUses(void)
 
 	for(s = 0; s < G.nstmts; s++) {
 		e = StmtExpr(s);
-		if(!e || G.removed[s] || e->common.kind != BINARY_N || G.info[s].depth > 0 ||
+		if(!e || G.removed[s] || e->common.kind != BINARY_N || (G.info[s].depth > 0 && G.fp) ||
 		   (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP && e->bin.op != ASSIGN_GEN_OP))
 			continue;
 		x = PlainRef(e->bin.left);
 		rhs = e->bin.right;
-		if(!x || x->alias || x->subst || x->cls != VC_LOCAL || x->defs != 1 || x->uses != 1 || x->inLoop)
-			continue;
+		if(!x || x->alias || x->subst || x->cls != VC_LOCAL || x->defs != 1 || x->uses != 1 ||
+		   (x->inLoop && (G.fp || G.info[s].depth == 0 || G.info[x->first].depth != G.info[s].depth ||
+						  G.info[x->last].depth != G.info[s].depth)))
+			continue;		/* (in a vertex program, read and written in one stretch inside a branch) */
 		u = x->last;
-		if(!G.fp && !BroadcastUse(StmtExpr(x->last), x) &&
+		if(!G.fp && !BroadcastUse(StmtExpr(x->last), x) && !SelectUse(StmtExpr(x->last), x, rhs) &&
 		   (rhs->common.kind != UNARY_N || rhs->un.op != VECTOR_V_OP || !StmtExpr(x->last) ||
 			(StmtExpr(x->last)->common.kind == BINARY_N && IsAssignOp(StmtExpr(x->last)->bin.op) &&
 			 PlainRef(StmtExpr(x->last)->bin.right))))
 			continue;			/* vertex programs: only vectors built where they are read, not
 								   copied (built in place, ForwardOutputs); a scalar computed
 								   into all of what it is broadcast to */
-		if(u <= s || G.removed[u] || G.info[u].depth > 0 || TypeLen(rhs->common.type) < 1)
+		/* vertex programs: also inside a loop or branch, read in the same stretch (no label or
+		   branch between: the texgen selects of an if kept as a branch) */
+		if(u <= s || G.removed[u] || G.info[u].depth != G.info[s].depth || TypeLen(rhs->common.type) < 1)
 			continue;
 		/* a product stored in a half, read once as an addend ("half4 c = 0.2 * s; c = 1 - c"):
 		   one MAD there, at the precision of the instruction reading it ("MADH -s, 0.2, 1", as
@@ -1918,21 +2042,21 @@ static void SinkSingleUses(void)
 			   eu->common.kind != BINARY_N || !IsAssignOp(eu->bin.op) ||
 			   !((SatFoldable(rhs) && (ScaledUse(eu, x) == 1 || (ScaledUse(eu, x) == 2 && IsMulNode(rhs)))) ||
 				 (IsMulNode(rhs) && AddendUse(eu, x)) ||
-				 (!G.fp && BroadcastUse(eu, x)) ||
+				 (!G.fp && BroadcastUse(eu, x)) || (!G.fp && SelectUse(eu, x, rhs)) ||
 				 (!G.fp && rhs->common.kind == UNARY_N && rhs->un.op == VECTOR_V_OP)))
 				continue;
 			for(t = s + 1; t <= u; t++) {
 				if(G.removed[t])
 					continue;
 				et = StmtExpr(t);
-				if(!et || G.info[t].kind != SK_STMT || G.info[t].depth > 0 || et->common.kind != BINARY_N ||
+				if(!et || G.info[t].kind != SK_STMT || G.info[t].depth != G.info[s].depth || et->common.kind != BINARY_N ||
 				   !IsAssignOp(et->bin.op) || !(w = Resolve(LValueBase(et->bin.left))) || ReadsVar(rhs, w))
 					break;
 			}
 			if(t <= u)
 				continue;
 		}
-		for(t = s + 1; t < u && G.info[t].kind == SK_STMT && G.info[t].depth == 0; t++)
+		for(t = s + 1; t < u && G.info[t].kind == SK_STMT && G.info[t].depth == G.info[s].depth; t++)
 			;
 		if(t < u)
 			continue;
@@ -2203,6 +2327,7 @@ static void PropagateCopies(void)
 			continue;
 		if(G.info[s].depth > 0 && !InnerCopyRegion(s, x))
 			continue;		/* values change per pass */
+		pureUntil = G.info[s].depth > 0 ? x->last : -1;
 		y = Resolve(PlainRef(SkipAddZero(e->bin.right)));
 		if(!y && CompareOp(e->bin.right) && IsPureLeaf(e->bin.right->bin.left, s) &&
 		   IsPureLeaf(e->bin.right->bin.right, s) && OnlyTested(x)) {
@@ -2236,6 +2361,7 @@ static void PropagateCopies(void)
 		x->alias = y;
 		G.removed[s] = 1;
 	}
+	pureUntil = -1;
 }
 
 /*
@@ -3640,10 +3766,27 @@ static TempMask BusyTemps(int s)
 
 /************************************ Register helpers ****************************************/
 
+static int IsLiteral(const Operand *o);
+
 static int NewTemp(void)
 {
 	int r;
 
+	/* vertex programs: not a temp holding a copy of a literal register while another is free, so
+	   the copy serves the literal's next reads too (each "g == 2", "g == 3" of a texgen block
+	   compares a uniform with a literal: CopySource) */
+	if(!G.fp) {
+		for(r = 0; r < TempLimit(); r++) {
+			if(!((G.busyMask | G.tempMask) & TBIT(r)) &&
+			   !((G.copyValid & TBIT(r)) && G.copyKind[r] == RK_CONST && G.copyIndex[r] >= G.firstConst &&
+				 G.copyIndex[r] < G.firstConst + G.npool)) {
+				G.tempMask |= TBIT(r);
+				if(r + 1 > G.maxTemp)
+					G.maxTemp = r + 1;
+				return r;
+			}
+		}
+	}
 	for(r = 0; r < TempLimit(); r++) {
 		if(!((G.busyMask | G.tempMask) & TBIT(r))) {
 			G.tempMask |= TBIT(r);
@@ -4545,6 +4688,11 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 		dc = *d;
 		dc.cond = NULL;
 		dc = CondDest(dc, GenCC(d->cond));
+		if(d->condVec) {
+			for(i = 0; i < dc.len; i++)
+				if(dc.comp[i] >= 0)
+					dc.ccSwz[(int) dc.comp[i]] = d->condSwz[(int) dc.comp[i]];
+		}
 		d = &dc;
 	}
 	for(i = 0; i < nsrc; i++)
@@ -5034,9 +5182,10 @@ static int IndexKey(expr *e, char *buf)
 		if(v->subst)
 			return IndexKey(IndexCastOf(e) ? IndexCastOf(e) : v->subst, buf);
 		if(v->cls == VC_LOCAL && !(v->defs == 1 && !v->inLoop)) {
-			/* a variable assigned more than once (a loop's counter): the same value within
-			   the statement only ("ls[i].c * ls[i].k") */
-			snprintf(part, sizeof(part), "s%d:v%p", G.cur, (void *) v);
+			/* a variable assigned more than once (a loop's counter): the same value until it is
+			   assigned again ("light[i].pos ... light[i].col" in a loop's body; a label, where a
+			   loop goes back to, forgets every address) */
+			snprintf(part, sizeof(part), "v%p#%d", (void *) v, v->wgen);
 			return KeyAppend(buf, part);
 		}
 		if(v->cls != VC_INPUT && v->cls != VC_UNIFORM && v->cls != VC_LOCAL)
@@ -6648,6 +6797,34 @@ static void GenDiv(expr *e, Dest *d)
 	float val[4];
 	int i, n, t;
 
+	if(!G.fp && TypeLen(e->bin.right->common.type) == 1) {
+		expr *y, *y2;
+
+		if(IsBuiltinCall(Unsubst(e->bin.right), RSX_BI_SQRT, &y, &y2)) {
+			/* x / sqrt(y): x * RSQ(y), as the reference compiler ("0.5 / length(f)"), not the
+			   square root (RSQ, RCP) and its reciprocal; 1 / sqrt(y) the RSQ alone */
+			Operand r;
+
+			for(i = 0, n = ConstEval(e->bin.left, val); i < n && val[i] == 1.0f; i++)
+				;
+			b = Gen(y);
+			if(n >= 1 && i == n) {
+				Emit1("RSQ", d, Elem1(b, 0), SL_SCALAR);
+				Release(&b);
+				return;
+			}
+			a = Gen(e->bin.left);
+			t = NewTemp();
+			td = DestTemp(t, 1);
+			Emit1("RSQ", &td, Elem1(b, 0), SL_SCALAR);
+			Release(&b);
+			r = OpTemp(t, 1);
+			Emit2("MUL", d, a, Smear(r), SL_DEST);
+			Release(&a);
+			Release(&r);
+			return;
+		}
+	}
 	if((n = ConstEval(e->bin.left, val)) >= 1 && TypeLen(e->bin.right->common.type) == 1) {
 		for(i = 0; i < n && val[i] == 1.0f; i++)
 			;
@@ -8691,6 +8868,20 @@ static void GenAssign(expr *e)
 
 			NextGroup(&lv, done, &d);
 			d.prec = PrecOf(lhs);
+			if(k == 3 && !d.cond && !d.ccTest && !d.sat && !d.scale &&
+			   !(WritesDestTwice(rhs->tri.arg2) && ReadsVar(rhs->tri.arg2, base))) {
+				/* computed straight into x, each write under the condition ("SEQC RC, g, 2;
+				   MAD R1(NE), ...", as the reference compiler), no temp and MOV */
+				d.cond = rhs->tri.arg1;
+				if(TypeLen(rhs->tri.arg1->common.type) > 1) {
+					d.condVec = 1;
+					for(i = 0; i < d.len; i++)
+						if(d.comp[i] >= 0)
+							d.condSwz[(int) d.comp[i]] = (unsigned char) i;
+				}
+				GenInto(rhs->tri.arg2, &d);
+				return;
+			}
 			if(!d.cond && !d.ccTest && !d.sat && !d.scale) {
 				a = Gen(k == 3 ? rhs->tri.arg2 : rhs->tri.arg3);
 				n = GenCC(rhs->tri.arg1);
@@ -9226,6 +9417,35 @@ static void NoteConstComps(expr *e)
 	}
 }
 
+/* Each local e assigns: one more write (wgen), so an address computed from it is not reused. */
+static void CountWrites(expr *e)
+{
+	VarInfo *v;
+
+	if(!e)
+		return;
+	switch(e->common.kind) {
+	case UNARY_N:
+		CountWrites(e->un.arg);
+		return;
+	case BINARY_N:
+		if(IsAssignOp(e->bin.op) && (v = LValueBase(e->bin.left)) != NULL)
+			Resolve(v)->wgen++;
+		CountWrites(e->bin.left);
+		CountWrites(e->bin.right);
+		return;
+	case TRINARY_N:
+		if(IsCondAssignOp(e->tri.op) && (v = LValueBase(e->tri.arg1)) != NULL)
+			Resolve(v)->wgen++;
+		CountWrites(e->tri.arg1);
+		CountWrites(e->tri.arg2);
+		CountWrites(e->tri.arg3);
+		return;
+	default:
+		return;
+	}
+}
+
 static void GenStatement(int s)
 {
 	stmt *st = G.stmts[s];
@@ -9235,7 +9455,7 @@ static void GenStatement(int s)
 	G.loc = &st->commonst.loc;
 	if(G.info[s].kind != SK_STMT || G.info[s].depth > 0)
 		ForgetConstComps();
-	if(G.info[s].kind == SK_LABEL || G.info[s].kind == SK_BRANCH)
+	if(G.info[s].kind == SK_LABEL || (G.fp && G.info[s].kind == SK_BRANCH))
 		G.ccValid = G.ccCmpValid = 0;	/* reached from elsewhere, or CC used by the branch */
 	if(G.fp && (G.info[s].kind == SK_LABEL || G.info[s].kind == SK_BRANCH)) {
 		GenFlow(s);
@@ -9249,10 +9469,13 @@ static void GenStatement(int s)
 		return;
 	}
 	if(G.info[s].kind == SK_BRANCH) {
+		/* the condition a statement just set may still be in CC ("SGTC R1.x, d, 0" for an if
+		   on "any(g)"): tested as it is; after the branch, CC is the branch's */
 		G.ccCond = CC_NE;
 		if(st->exprst.exp)
 			GenCC(st->exprst.exp);
 		EmitBranch(G.info[s].label, G.info[s].ifTrue);
+		G.ccValid = G.ccCmpValid = 0;
 		return;
 	}
 	switch(st->commonst.kind) {
@@ -9266,6 +9489,7 @@ static void GenStatement(int s)
 			GenKill(e);
 		else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op))
 			GenCondAssign(e);
+		CountWrites(e);
 		if(G.info[s].depth == 0)
 			NoteConstComps(e);
 		else if(e->common.kind == BINARY_N && e->bin.op == FUN_CALL_OP)
@@ -19096,6 +19320,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		MergeKills();
 	if(fp)
 		RcpToDiv();
+	else
+		RecipSqrtVp();
 	RemoveDeadStores();
 	FindOverwrittenComps();
 	SinkSingleUses();
