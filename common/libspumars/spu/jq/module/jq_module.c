@@ -62,15 +62,22 @@ struct jq_taken {
 	};
 	uint16_t job_size;			/* at most MARS_JOB_SIZE_MAX */
 	uint16_t gate;
+	union {
+		uint32_t start;			/* JQ_TAKEN_START(slot): the rest 0 */
+		struct {
+			uint8_t slot;		/* its descriptor slot and output tag, by turns */
+			uint8_t loading;	/* its descriptor comes on JQ_PREFETCH_TAG */
+			uint8_t prefetched;	/* its inputs come on in_tag, the rest as the last job's */
+			uint8_t buf;		/* its in and out slot, of buf_count */
+		};
+	};
 	uint8_t group;
-	uint8_t slot;				/* its descriptor slot and output tag, by turns */
-	uint8_t loading;			/* its descriptor comes on JQ_PREFETCH_TAG */
-	uint8_t prefetched;			/* its inputs come on in_tag, the rest as the last job's */
-	uint8_t buf;				/* its in and out slot, of buf_count */
 	uint8_t in_tag;				/* tag its prefetched inputs come on */
 	uint8_t exclusive;			/* it runs alone: nothing loads or goes out meanwhile */
 	uint8_t copy;				/* job_ea is a copy of the queue's, freed once it finished */
-};
+} __attribute__((aligned(16)));	/* two quadwords: copied often */
+
+#define JQ_TAKEN_START(slot)	((uint32_t)(slot) << 24)
 
 static struct mars_jq_config config __attribute__((aligned(128)));
 static struct mars_jq_head head __attribute__((aligned(128)));
@@ -91,11 +98,24 @@ static struct mars_job_program program __attribute__((aligned(128)));
 static uint64_t program_ea;		/* whose header program holds, or gets on JQ_DMA_TAG: 0 for none */
 
 /*
- * The jobs taken and not yet run. A module that leaves its SPU at a gate keeps the waiting job
- * as well as those it took ahead, and takes them all back here: one more than a take brings.
+ * The jobs taken and not yet run, from pos to count: laid out as in a held area, where a module
+ * that leaves its SPU at a gate puts them, the waiting job first. A take fills jobs from 1 on, so
+ * the job that was before pos can always go back there: one more than a take brings.
  */
-static struct jq_taken batch[MARS_JQ_BATCH_MAX + 1];
-static uint32_t batch_pos, batch_count, slot_next;
+static struct jq_held {
+	uint32_t pos;
+	uint32_t count;
+	uint32_t pad[2];
+	struct jq_taken jobs[MARS_JQ_BATCH_MAX + 1];
+} held __attribute__((aligned(16)));
+
+typedef char jq_held_fits[sizeof(struct jq_held) <= MARS_JQ_HELD_SIZE ? 1 : -1];
+
+#define batch					held.jobs
+#define batch_pos				held.pos
+#define batch_count				held.count
+
+static uint32_t slot_next;
 
 /*
  * The buffers of the job laid out last: the distance between its in and out slots, and how many
@@ -113,22 +133,13 @@ static struct jq_taken pending;
 static int pending_set;
 
 static uint64_t jq_ea, head_ea, group_ea, held_ea;
-static uint32_t idle_bit;
+static uint32_t idle_bit, module_index;
 
 /*
- * The jobs a module holds while it waits off its SPU for a gate, the waiting one first. It is
- * built and read in the descriptor slots, which hold nothing needed then: no job is loaded when
- * the module leaves, nor yet when it comes back.
+ * mars_jq_group.ready as last read: held jobs a module may take, which come before those in the
+ * ring. Only a hint: it is read again to take them, and before the module leaves for lack of jobs.
  */
-#define JQ_HELD_MAX				((MARS_JQ_HELD_SIZE - 16) / sizeof(struct jq_taken))
-
-struct jq_held {
-	uint32_t count;
-	uint32_t pad[3];
-	struct jq_taken jobs[JQ_HELD_MAX];
-};
-
-#define held_ls					(*(struct jq_held *)MARS_JQ_LS_JOB)
+static uint32_t held_ready;
 
 /* defined in jq_switch.S */
 extern void jq_exit(void) __attribute__((noreturn));
@@ -210,8 +221,8 @@ static int take(uint32_t max_jobs, int ahead)
 		uint64_t line_ea;
 
 		/* a try that lost head leaves nothing behind: the next may find the ring empty */
-		batch_pos = 0;
-		batch_count = 0;
+		batch_pos = 1;
+		batch_count = 1;
 
 		getllar(&head, head_ea);
 		pos = head.head;
@@ -265,13 +276,10 @@ static int take(uint32_t max_jobs, int ahead)
 				batch[batch_count].generation = head.generation;
 				batch[batch_count].group = g;
 				batch[batch_count].gate = head.gate[g];
-				batch[batch_count].slot = slot;
-				batch[batch_count].buf = 0;
+				batch[batch_count].start = JQ_TAKEN_START(slot);
 				batch[batch_count].exclusive =
 					!!(command->flags & MARS_JQ_COMMAND_FLAG_EXCLUSIVE);
 				batch[batch_count].copy = command->flags & MARS_JQ_COMMAND_FLAG_COPY;
-				batch[batch_count].loading = 0;
-				batch[batch_count].prefetched = 0;
 				slot ^= 1;
 				batch_count++;
 				head.taken[g]++;
@@ -353,102 +361,129 @@ static int gate_open(const struct jq_taken *taken)
 }
 
 /*
- * Signs the module up to be signalled when the gate of the waiting job opens, in the update that
- * reads done. Returns 0, signed up for nothing, when it is open.
+ * Takes the held area of the module whose bit is given, in the group line as read: it gets this
+ * module's area for it, and what lies in the one taken is this module's alone once the line is
+ * stored.
  */
-static int gate_sign_up(const struct jq_taken *taken)
+static void held_area_swap(uint32_t bit)
 {
-	uint32_t g = taken->group;
+	uint32_t other = __builtin_ctz(bit), area = line.group.area[other];
+
+	line.group.area[other] = line.group.area[module_index];
+	line.group.area[module_index] = area;
+	line.group.ready &= ~bit;
+}
+
+/* the jobs in the module's held area become the batch: line is the group line as stored */
+static void __attribute__((noinline)) held_load(void)
+{
+	uint32_t i;
+
+	held_ready = line.group.ready;
+	load(&held, held_ea + line.group.area[module_index] * MARS_JQ_HELD_SIZE, sizeof(held));
+	load_wait();
+
+	for (i = batch_pos; i < batch_count; i++) {
+		batch[i].start = JQ_TAKEN_START(slot_next);
+		slot_next ^= 1;
+	}
+}
+
+/*
+ * Takes held jobs into the batch, which must be empty, with no job unfinished: those under the
+ * module's own bit, which it finds only when it comes back to an SPU, or else those of a module
+ * signalled for them that did not take them yet. Returns 0 when there were none.
+ */
+static int __attribute__((noinline)) held_take(void)
+{
+	/* a byte per group, on a quadword of the line */
+	vec_uchar16 *waiting = (vec_uchar16 *)line.group.waiting;
+	vec_uchar16 own = spu_splats((unsigned char)idle_bit);
+	uint32_t bit;
 
 	do {
 		getllar(&line, group_ea);
-		if ((int16_t)(line.group.done[g] - taken->gate) >= 0)
+		held_ready = line.group.ready;
+
+		bit = held_ready & idle_bit;
+		if (spu_extract(spu_orx((vec_uint4)spu_and(*waiting, own)), 0))
+			bit = idle_bit;
+		if (!bit)
+			bit = held_ready & -held_ready;
+		if (!bit)
 			return 0;
-		if (!line.group.waiting[g] || (int16_t)(taken->gate - line.group.wake_at[g]) < 0)
-			line.group.wake_at[g] = taken->gate;
-		line.group.waiting[g] |= idle_bit;
+
+		*waiting = spu_andc(*waiting, own);
+		held_area_swap(bit);
 	} while (!putllc(&line, group_ea));
 
+	held_load();
 	return 1;
 }
 
 /*
- * Waits until gate_open(). The gate is watched for a while; then the module keeps the jobs it
- * holds, the waiting one first, in main memory, and leaves its SPU until the gate opens. Nothing
- * of its own may be on its way then: the caller finished the job before.
+ * Waits until gate_open(), and returns 1. The gate is watched for a while; then the module leaves
+ * the jobs it holds, the waiting one first, in its held area, to be signalled when the gate opens,
+ * and leaves its SPU. But when jobs another module left can run, it takes those in place of its
+ * own at once, and returns 0: the batch holds them. Nothing of the module's own may be on its way
+ * then: the caller finished the job before.
  */
-static void gate_wait(const struct jq_taken *taken)
+static int __attribute__((noinline)) gate_wait(const struct jq_taken *taken)
 {
-	uint32_t start = spu_read_decrementer(), i;
+	uint32_t start = spu_read_decrementer(), g = taken->group, bit;
 
 	if (gate_open(taken))
-		return;
+		return 1;
 
 	/* each store to the line ends the reservation: look again then */
 	spu_write_event_mask(MFC_LLR_LOST_EVENT);
-	for (;;) {
-		while (!spu_readchcnt(SPU_RdEventStat)) {
-			/* the decrementer counts down */
-			if (!(config.flags & MARS_JQ_FLAG_BUSY_WAIT) &&
-			    start - spu_read_decrementer() > JQ_GATE_SPIN_TICKS)
-				goto leave;
-		}
-		spu_read_event_status();
-		spu_write_event_ack(MFC_LLR_LOST_EVENT);
-		if (gate_open(taken))
-			break;
+	while (!line.group.ready) {
+		if (spu_readchcnt(SPU_RdEventStat)) {
+			spu_read_event_status();
+			spu_write_event_ack(MFC_LLR_LOST_EVENT);
+			if (gate_open(taken)) {
+				spu_write_event_mask(0);
+				return 1;
+			}
+		} else if (!(config.flags & MARS_JQ_FLAG_BUSY_WAIT) &&
+			   start - spu_read_decrementer() > JQ_GATE_SPIN_TICKS)
+			break;	/* the decrementer counts down */
 	}
-	spu_write_event_mask(0);
-	return;
-
-leave:
-	/* no event came: one that comes now is dropped by the ack, not waited for */
+	/* no event is waited for any more: one that comes now is dropped by the ack */
 	spu_write_event_mask(0);
 	spu_write_event_ack(MFC_LLR_LOST_EVENT);
-
-	if (!gate_sign_up(taken))
-		return;
 
 	/* the next job's descriptor may be on its way: its LS is another module's once this leaves */
 	prefetch_wait();
 
-	held_ls.count = 0;
-	held_ls.jobs[held_ls.count++] = *taken;
-	for (i = batch_pos; i < batch_count && held_ls.count < JQ_HELD_MAX; i++)
-		held_ls.jobs[held_ls.count++] = batch[i];
-	for (i = 0; i < held_ls.count; i++) {
-		held_ls.jobs[i].loading = 0;
-		held_ls.jobs[i].prefetched = 0;
-		held_ls.jobs[i].buf = 0;
-	}
-	marsModuleDmaPut(&held_ls, held_ea, MARS_JQ_HELD_SIZE, JQ_DMA_TAG);
+	/* in place before the update that lets others take them; no other changes the area meanwhile */
+	batch[--batch_pos] = *taken;
+	marsModuleDmaPut(&held, held_ea + line.group.area[module_index] * MARS_JQ_HELD_SIZE,
+			 sizeof(held), JQ_DMA_TAG);
 	load_wait();
+
+	/* the update that reads done signs up the module that is to be signalled when the gate opens */
+	do {
+		if (gate_open(taken)) {
+			batch_pos++;
+			return 1;
+		}
+
+		bit = line.group.ready & -line.group.ready;
+		if (bit)
+			held_area_swap(bit);
+
+		if (!line.group.waiting[g] || (int16_t)(taken->gate - line.group.wake_at[g]) < 0)
+			line.group.wake_at[g] = taken->gate;
+		line.group.waiting[g] |= bit ? bit : idle_bit;
+	} while (!putllc(&line, group_ea));
 
 	/* a signal sent since the sign-up makes the wait end at once */
-	jq_wait();
-}
+	if (!bit)
+		jq_wait();
 
-/* takes back the jobs kept while the module waited off its SPU */
-static void held_restore(void)
-{
-	uint32_t i;
-
-	load(&held_ls, held_ea, MARS_JQ_HELD_SIZE);
-	load_wait();
-	if (!held_ls.count)
-		return;
-
-	batch_pos = 0;
-	batch_count = held_ls.count;
-	for (i = 0; i < held_ls.count; i++) {
-		batch[i] = held_ls.jobs[i];
-		batch[i].slot = slot_next;
-		slot_next ^= 1;
-	}
-
-	held_ls.count = 0;
-	marsModuleDmaPut(&held_ls, held_ea, 16, JQ_DMA_TAG);
-	load_wait();
+	held_load();
+	return 0;
 }
 
 static void count_done(const struct jq_taken *taken)
@@ -463,7 +498,10 @@ static void count_done(const struct jq_taken *taken)
 		} while (!putllc(&line, taken->job_ea));
 	}
 
-	/* done as stored: the modules waiting off their SPUs for it are signalled */
+	/*
+	 * done as stored: the modules waiting off their SPUs for it are signalled, and the jobs they
+	 * left are for whoever comes first
+	 */
 	do {
 		getllar(&line, group_ea);
 		line.group.done[g]++;
@@ -472,7 +510,9 @@ static void count_done(const struct jq_taken *taken)
 			line.group.waiting[g] = 0;
 		else
 			wake = 0;
+		line.group.ready |= wake;
 	} while (!putllc(&line, group_ea));
+	held_ready = line.group.ready;
 
 	for (i = 0; wake; i++, wake >>= 1) {
 		if (wake & 1)
@@ -773,10 +813,11 @@ void __module_main(void)
 	marsModuleWorkloadSignalReset();
 
 	jq_ea = context->jq_ea;
-	idle_bit = 1 << context->index;
+	module_index = context->index;
+	idle_bit = 1 << module_index;
 	head_ea = jq_ea + offsetof(struct mars_jq, head);
 	group_ea = jq_ea + offsetof(struct mars_jq, group);
-	held_ea = jq_ea + offsetof(struct mars_jq, held) + context->index * MARS_JQ_HELD_SIZE;
+	held_ea = jq_ea + offsetof(struct mars_jq, held);
 
 	load(&config, jq_ea, sizeof(config));
 	load_wait();
@@ -789,8 +830,8 @@ void __module_main(void)
 	max_jobs = config.jobs_per_take < MARS_JQ_BATCH_MAX ?
 		config.jobs_per_take : MARS_JQ_BATCH_MAX;
 
-	/* back from waiting off the SPU for a gate: the jobs held then come first */
-	held_restore();
+	/* back from waiting off the SPU for a gate: the jobs left then come first */
+	held_take();
 	ahead = !(config.flags & MARS_JQ_FLAG_NO_PREFETCH);
 
 	for (;;) {
@@ -799,13 +840,21 @@ void __module_main(void)
 		int run;
 
 		/*
-		 * The module leaves the SPU only here, with no job taken or unfinished. A take may
-		 * bring only barriers and invalidations: take again until a job came.
+		 * The module leaves the SPU only here, with no job taken or unfinished, or in
+		 * gate_wait(). Jobs left at a gate that opened come before those in the ring: the job
+		 * that ran last may have opened it. A take may bring only barriers and invalidations:
+		 * take again until a job came.
 		 */
 		if (batch_pos == batch_count) {
+			if (held_ready) {
+				pending_finish();
+				if (held_take())
+					continue;
+			}
 			if (!take(max_jobs, 0)) {
 				pending_finish();
-				idle();
+				if (!held_take())
+					idle();
 			}
 			continue;
 		}
@@ -814,7 +863,7 @@ void __module_main(void)
 
 		/* the next job's descriptor comes while this one loads and runs, unless it runs alone */
 		if (ahead && !cur.exclusive) {
-			if (batch_pos == batch_count)
+			if (batch_pos == batch_count && !held_ready)
 				take(max_jobs, 1);
 			if (batch_pos < batch_count) {
 				next = &batch[batch_pos];
@@ -831,7 +880,8 @@ void __module_main(void)
 		if (!cur.prefetched || !gate_open(&cur))
 			pending_finish();
 
-		gate_wait(&cur);
+		if (!gate_wait(&cur))
+			continue;
 		run = job_prepare(&cur);
 		/* the next job's program header may come over cur's */
 		entry = program.entry;

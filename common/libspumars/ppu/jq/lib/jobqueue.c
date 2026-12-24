@@ -210,6 +210,9 @@ int marsJqCreate(marsContext *mars, marsJqId *id_ret,
 	if (name)
 		strcpy((char *)jq->config.name, name);
 
+	for (i = 0; i < MARS_JQ_SPUS_MAX; i++)
+		jq->group.area[i] = i;
+
 	/* every command is free for a submitter at its own position */
 	ring = marsEaToPtr(jq->config.ring_ea);
 	memset(ring, 0, p.depth * sizeof(struct mars_jq_command));

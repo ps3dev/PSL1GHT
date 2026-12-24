@@ -461,6 +461,113 @@ static void test_shared(struct jqtest_ro *ro)
 }
 
 /*
+ * Jobs that wait at a barrier must not stay with the modules that left their SPUs there. Queue A
+ * has jobs behind a job that holds its SPU, then a barrier and one more; once its other modules
+ * left, jobs of queue B hold every other SPU, and one of B, of a higher priority, waits for the
+ * last. Then A's first job is let go: the module that ran it must run all of A's jobs while B
+ * still holds the rest.
+ */
+#define LEFT_SPUS		6
+#define LEFT_LINE_WORDS	32		/* a 128-byte line of its own to each job that holds */
+
+static void left_run(struct jqtest_ro *ro, uint32_t num_jobs)
+{
+	marsJqParams params_b = { 0, 0, 50, 1, MARS_JQ_FLAG_NO_PREFETCH };
+	marsJqId a, b;
+	uint32_t j, started, bytes = num_jobs * JQTEST_WORDS * sizeof(uint32_t);
+	uint32_t *in = words_alloc(num_jobs), *mid = words_alloc(num_jobs);
+	uint32_t *out = words_alloc(1);
+	uint32_t *lines = memalign(128, (LEFT_SPUS + 1) * LEFT_LINE_WORDS * sizeof(uint32_t));
+	uint32_t *line_a = lines + LEFT_SPUS * LEFT_LINE_WORDS;
+	struct jqtest_job *jobs = jobs_alloc(num_jobs + 1), *holds = jobs_alloc(LEFT_SPUS + 1);
+	uint64_t fence_a, fence_b;
+	int ran;
+	s64 start, t;
+
+	fill(in, num_jobs, 59);
+	memset(mid, 0, bytes);
+	memset(out, 0, JQTEST_WORDS * sizeof(uint32_t));
+	memset(lines, 0, (LEFT_SPUS + 1) * LEFT_LINE_WORDS * sizeof(uint32_t));
+	ro->scale = 61;
+
+	CHECK(marsJqCreate(mars, &a, "left a", NULL));
+	CHECK(marsJqCreate(mars, &b, "left b", &params_b));
+	CHECK(marsJqFenceCreate(&fence_a));
+	CHECK(marsJqFenceCreate(&fence_b));
+
+	hold_init(&holds[LEFT_SPUS], in, line_a, ro);
+	CHECK(marsJqSubmit(&a, (marsJob *)&holds[LEFT_SPUS], 1, fence_a, 0));
+	CHECK(marsJqBarrier(&a, 1 << 1, 0));
+	for (j = 0; j < num_jobs; j++) {
+		job_init(&jobs[j], in + j * JQTEST_WORDS, mid + j * JQTEST_WORDS, ro, j);
+		CHECK(marsJqSubmit(&a, (marsJob *)&jobs[j], 1, fence_a, 0));
+	}
+	/* reads what the last of them wrote */
+	CHECK(marsJqBarrier(&a, 1 << 1, 0));
+	job_init(&jobs[num_jobs], mid + (num_jobs - 1) * JQTEST_WORDS, out, ro, 0);
+	CHECK(marsJqSubmit(&a, (marsJob *)&jobs[num_jobs], 1, fence_a, 0));
+
+	/* time for A's other modules to take the jobs and leave */
+	if (!hold_wait_started(line_a))
+		printf("  ..   the job that holds queue A did not start\n");
+	start = sysGetSystemTime();
+	while (sysGetSystemTime() - start < 5000)
+		;
+
+	for (j = 0; j < LEFT_SPUS; j++) {
+		hold_init(&holds[j], in, lines + j * LEFT_LINE_WORDS, ro);
+		CHECK(marsJqSubmit(&b, (marsJob *)&holds[j], 0, fence_b, 0));
+	}
+	start = sysGetSystemTime();
+	do {
+		for (j = 0, started = 0; j < LEFT_SPUS; j++)
+			started += hold_started(lines + j * LEFT_LINE_WORDS);
+	} while (started < LEFT_SPUS - 1 && sysGetSystemTime() - start < 1000000);
+
+	/* 100 ms for jobs of a few us, then queue B is let go either way */
+	start = sysGetSystemTime();
+	hold_release(line_a);
+	ran = marsJqFenceWaitTimeout(fence_a, 100000) == MARS_SUCCESS;
+	t = sysGetSystemTime() - start;
+	for (j = 0; j < LEFT_SPUS; j++)
+		hold_release(lines + j * LEFT_LINE_WORDS);
+
+	CHECK(marsJqFenceWait(fence_a));
+	CHECK(marsJqFenceWait(fence_b));
+	CHECK(marsJqDestroy(&b));
+	CHECK(marsJqDestroy(&a));
+
+	if (started != LEFT_SPUS - 1) {
+		printf("  FAIL queue B held %u SPUs, not %u\n", started, LEFT_SPUS - 1);
+		failures++;
+	} else if (ran)
+		printf("  ok   %u jobs left at a barrier ran on the one SPU not taken, in %lld us\n",
+		       num_jobs, (long long)t);
+	else {
+		printf("  FAIL of %u jobs left at a barrier some waited for the SPUs another queue had\n",
+		       num_jobs);
+		failures++;
+	}
+	verify("jobs left at a barrier", in, mid, num_jobs, 61, 0);
+	verify("the job behind them", mid + (num_jobs - 1) * JQTEST_WORDS, out, 1, 61, 0);
+
+	marsJqFenceDestroy(fence_b);
+	marsJqFenceDestroy(fence_a);
+	free(holds);
+	free(jobs);
+	free(lines);
+	free(out);
+	free(mid);
+	free(in);
+}
+
+static void test_left(struct jqtest_ro *ro)
+{
+	left_run(ro, LEFT_SPUS - 1);		/* one to each module that leaves */
+	left_run(ro, 2 * (LEFT_SPUS - 1));	/* more than one to some */
+}
+
+/*
  * How evenly bursts of long jobs spread over the SPUs: 1, 6 and 12 jobs of 16 KB at once on every
  * SPU, on a queue that takes jobs ahead and on one that does not. Spread evenly, 6 jobs take about
  * as long as 1, and 12 as long as 2.
@@ -620,7 +727,7 @@ int main(int argc, char *argv[])
 	 * Modules keep read-only data loaded by address until marsJqInvalidate(), so each test
 	 * has entries of its own, and only test_invalidate changes one it used before.
 	 */
-	struct jqtest_ro *ro = memalign(128, 14 * sizeof(struct jqtest_ro));
+	struct jqtest_ro *ro = memalign(128, 15 * sizeof(struct jqtest_ro));
 	sys_ppu_thread_t watchdog_id;
 	int ret;
 
@@ -669,6 +776,7 @@ int main(int argc, char *argv[])
 	test_full(&ro[5]);
 	test_exclusive(&ro[9]);
 	test_shared(&ro[10]);
+	test_left(&ro[14]);
 	test_speed(&ro[8]);
 	test_spread(&ro[11]);
 	test_paths();
