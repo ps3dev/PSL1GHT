@@ -20143,8 +20143,9 @@ static void FpFreeState(FpState *st)
 
 /* What the pass model gives the code, in sixths of a cycle: the cycles of each straight stretch
    (its passes, and what ending the program or a branch costs), those in a loop counted eight
-   times, and one for each flow instruction; and a sixth for each lookup and register past six
-   (a lookup waits longer where more registers leave fewer fragments in flight). */
+   times, and one for each flow instruction; and a sixth for each lookup and register past twelve
+   (more registers leave fewer fragments in flight to hide a lookup's latency: measured on the
+   hardware, up to twelve cost nothing). */
 static int FpCodeCost(void)
 {
 	int n = G.nfucode, i, a, cost = 0, depth = 0, lookups = 0, regs = FpUnusedTemp();
@@ -20174,7 +20175,7 @@ static int FpCodeCost(void)
 		regs = FP_LIVE_REGS;
 	(void) depth;
 	free(inLoop);
-	return cost * 6 + (regs > 6 ? (regs - 6) * lookups : 0);
+	return cost * 6 + (regs > 12 ? (regs - 12) * lookups : 0);
 }
 
 /*
@@ -21581,6 +21582,113 @@ static int ScaleFactorsFp(void)
 	return any;
 }
 
+/*
+ * Fragment programs: the other of two constants copied. An instruction reads one constant: of the
+ * two of "deferredParams.z + 1" code generation copies the literal ("MOV R0.y, 1", "ADD R0.x, c0.z,
+ * R0.y"). The other way round, "MOV R0.y, c0.z" and "ADD R0.x, R0.y, 1", the sum can be in the pass
+ * of others reading that literal, and the uniform in one that reads no other constant, as the
+ * reference compiler has it. The copy is read once, by an instruction with one constant; it holds no
+ * more elements than before. Returns whether any changed: FpPipelineFp schedules both.
+ */
+static int SwapConstCopiesFp(void)
+{
+	int n = G.nfucode, i, k, q, p, c, e, any = 0, last;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i], *y, was;
+		int at[4] = { -1, -1, -1, -1 }, pos, m, prev;		/* the copy's element holding each of the constant's */
+		unsigned char sw[4];
+
+		if(x->flow || x->op != RSX_FP_MOV || x->src[0].type != RSX_FP_SRC_CONST || x->src[0].neg || x->src[0].abs ||
+		   x->sat || x->scale || x->bx2 || x->ccUpdate || x->cond != RSX_FP_COND_TR || x->dst == RSX_FP_NO_DST ||
+		   x->dstHalf || x->prec || x->dst >= FP_LIVE_REGS || ((G.reserved >> x->dst) & 1) || G.fline[i] < 0)
+			continue;
+		if(FpVectorReaders(i, x->dst, x->mask, lv, lo, use, useK, &last) != 1)
+			continue;
+		y = &G.fucode[use[0]];
+		k = useK[0];
+		if(y->flow || y->src[k].half || G.fline[use[0]] < 0)
+			continue;
+		for(q = -1, p = 0; p < y->nsrc; p++)
+			if(y->src[p].type == RSX_FP_SRC_CONST)
+				q = q < 0 ? p : y->nsrc;
+		if(q < 0 || q == y->nsrc || (x->poolReg != 0) == (y->poolReg != 0))
+			continue;
+		/* the elements y reads of its constant, in those of the copy */
+		pos = RsxFpReadPositions(y->op, q, y->op == RSX_FP_KIL ? 15 : y->mask);
+		for(m = 0, p = 0; p < 4; p++)
+			if(((pos >> p) & 1) && ((x->mask >> (c = y->src[q].swz[p])) & 1)) {
+				at[c] = c;			/* where it is in the constant, if the copy has that element */
+				m |= 1 << c;
+			}
+		for(e = 0, p = 0; p < 4; p++) {
+			if(!((pos >> p) & 1) || at[y->src[q].swz[p]] >= 0)
+				continue;
+			while(e < 4 && !(((x->mask & ~m) >> e) & 1))
+				e++;
+			if(e == 4)
+				break;
+			at[y->src[q].swz[p]] = e;
+			m |= 1 << e++;
+		}
+		if(p < 4 || !m)
+			continue;
+		was = *x;
+		/* y: the copy where its constant was, the copy's constant where the copy was */
+		for(p = 0; p < 4; p++)
+			y->src[k].swz[p] = was.src[0].swz[y->src[k].swz[p]];
+		y->src[k].type = RSX_FP_SRC_CONST;
+		y->src[k].index = was.src[0].index;
+		memcpy(sw, y->src[q].swz, 4);
+		for(prev = -1, p = 0; p < 4; p++)
+			if((pos >> p) & 1) {
+				y->src[q].swz[p] = (unsigned char) at[sw[p]];
+				if(prev < 0)
+					for(c = 0; c < p; c++)
+						y->src[q].swz[c] = (unsigned char) at[sw[p]];
+				prev = at[sw[p]];
+			} else if(prev >= 0)
+				y->src[q].swz[p] = (unsigned char) prev;
+		x->src[0].index = y->src[q].index;
+		y->src[q].type = RSX_FP_SRC_TEMP;
+		y->src[q].index = x->dst;
+		y->src[q].half = 0;
+		/* the copy */
+		x->mask = m;
+		for(c = 0; c < 4; c++)
+			if(at[c] >= 0)
+				x->src[0].swz[at[c]] = (unsigned char) c;
+		for(prev = -1, c = 0; c < 4; c++)
+			if((m >> c) & 1) {
+				if(prev < 0)
+					for(e = 0; e < c; e++)
+						x->src[0].swz[e] = x->src[0].swz[c];
+				prev = x->src[0].swz[c];
+			} else if(prev >= 0)
+				x->src[0].swz[c] = (unsigned char) prev;
+		memcpy(x->constVal, y->constVal, sizeof(x->constVal));
+		x->constParam = y->constParam;
+		x->poolReg = y->poolReg;
+		memcpy(y->constVal, was.constVal, sizeof(y->constVal));
+		y->constParam = was.constParam;
+		y->poolReg = was.poolReg;
+		FpSetLineDst(i);
+		FpSetLineAnySrc(i, 0);
+		FpSetLineAnySrc(use[0], k);
+		FpSetLineAnySrc(use[0], q);
+		any = 1;
+		FpLiveness(lv, lo);
+	}
+	free(lv);
+	free(lo);
+	free(use);
+	return any;
+}
+
 /* The pairs of a KIL and a lookup after it in the code. */
 static int FpLookupsAfterKill(void)
 {
@@ -21617,14 +21725,14 @@ static int FpPipelineFp(void)
 
 		/* as it is, then with vectors sharing elements computed together (ShareElementsFp), in up to
 		   three elements (half 0 of an ALU) and in up to four, then with constant factors as scales
-		   (ScaleFactorsFp). Where the order kept has lookups ahead of a KIL they came after, all
+		   (ScaleFactorsFp), and with the other of two constants copied (SwapConstCopiesFp). Where the order kept has lookups ahead of a KIL they came after, all
 		   again with those kept behind it (RsxFpKillFirst), taken where that costs no more: a
 		   discarded fragment then reads no texture for them (on the hardware rarely worth a cycle
 		   of every fragment) */
 		FpSaveState(&pre);
 		RsxFpKillFirst = 0;
 		for(m = 2; !G.failed; m++) {
-			if(m > 5) {
+			if(m > 6) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
 				FpLoadState(&best);
@@ -21639,7 +21747,7 @@ static int FpPipelineFp(void)
 				int changed;
 
 				FpLoadState(&pre);
-				changed = m <= 4 ? ShareElementsFp(m) : ScaleFactorsFp();
+				changed = m <= 4 ? ShareElementsFp(m) : m == 5 ? ScaleFactorsFp() : SwapConstCopiesFp();
 				if(!changed)
 					continue;
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */

@@ -414,6 +414,10 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 	ALT(f, SCB, 0, SCB, h);
 }
 
+/* An order RenamePasses tries: a divide in half 0 taken to keep a z out of half 1, whatever it
+   writes. Stricter than the hardware, but some orders found this way cost less by the real rule. */
+static int divTakesHalf;
+
 static void Analyse(const RsxFpInsn *in, Info *f)
 {
 	int k, c, p, mask, input = 0, h;
@@ -517,8 +521,9 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	   wait for another unit or pass, "MOVR R0.xy, f[TEX1]" lets it in) */
 	if(IsLookup(in->op))
 		f->laneZ = ((in->op == RSX_FP_TEX || in->op == RSX_FP_TXD ? 3 : 15) & 4) != 0;
-	else if((in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) && mask != 8)
-		f->laneZ = 1;		/* whatever it computes ("DIVSQR R1.x" in half 0 has "DIVSQR R1.z" wait) */
+	else if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ)		/* only what it writes: "DIVR R2.xy, R0, R2.x" or
+																   "DIVR R2.x, R0.z, R0.w" lets "MOVR R2.z, c" in */
+		f->laneZ = (mask & 4) != 0 || (divTakesHalf && mask != 8);
 	else {
 		f->laneZ = (mask & 4) != 0;
 		for(k = 0; k < in->nsrc && !f->laneZ; k++)
@@ -2649,7 +2654,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	return result;
 }
 
-#define WHOLE_ORDERS 5
+#define WHOLE_ORDERS 6
 
 static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 						unsigned char *map, const KeySet *liveOutIn, int tail)
@@ -2660,11 +2665,13 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	KeySet liveOut = *liveOutIn;
 	Segment *seg;
 	int m = b - a, i, v, base, renamedCost, result = 0, *perm2, *segOf, *color, nseg, *lsPerm, start;
-	/* the renaming schedules tried: lookupsFirst, order; the first WHOLE_ORDERS with segments of
-	   whole registers, the rest with segments of parts */
-	static const int orders[][2] = {
-		{ 0, ORDER_STAGE }, { 1, ORDER_STAGE }, { 0, ORDER_CHAIN }, { 0, ORDER_CODE }, { 1, ORDER_CODE },
-		{ 0, ORDER_STAGE }, { 0, ORDER_CHAIN }
+	int div = 0, ok;
+	/* the renaming schedules tried: lookupsFirst, order, divTakesHalf (where there is a divide it
+	   concerns); the first WHOLE_ORDERS with segments of whole registers, the rest with segments of
+	   parts */
+	static const int orders[][3] = {
+		{ 0, ORDER_STAGE, 0 }, { 1, ORDER_STAGE, 0 }, { 0, ORDER_CHAIN, 0 }, { 0, ORDER_CODE, 0 },
+		{ 1, ORDER_CODE, 0 }, { 1, ORDER_STAGE, 1 }, { 0, ORDER_STAGE, 0 }, { 0, ORDER_CHAIN, 0 }
 	};
 
 	for(i = 0; i < m; i++)
@@ -2697,12 +2704,20 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	orig = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 	memcpy(orig, code, m * sizeof(RsxFpInsn));
 	tryMap = (unsigned char *) malloc((size_t) m * NREGS);
+	for(i = 0; i < m; i++)
+		if((orig[i].op == RSX_FP_DIV || orig[i].op == RSX_FP_DIVSQ) && !(orig[i].mask & 4) && orig[i].mask != 8)
+			div = 1;
 	for(v = 0; v < (int) (sizeof(orders) / sizeof(orders[0])); v++) {
 		if(v == 0 || v == WHOLE_ORDERS)
 			nseg = FindSegments(orig, m, nregs, fixed, &liveOut, v >= WHOLE_ORDERS, seg, segOf);
 		lookupsFirst = orders[v][0];
 		order = orders[v][1];
-		if(ScheduleRenaming(orig, m, nregs, fixed, seg, nseg, segOf, perm2, color)) {
+		if(orders[v][2] && !div)
+			continue;
+		divTakesHalf = orders[v][2];
+		ok = ScheduleRenaming(orig, m, nregs, fixed, seg, nseg, segOf, perm2, color);
+		divTakesHalf = 0;
+		if(ok) {
 			SegmentMap(m, segOf, color, tryMap);
 			if(CountRenamed(orig, m, tryMap, perm2, renamed, f, tail, fixed) < base) {
 				base = Cost(f, perm2, m, tail, fixed);
