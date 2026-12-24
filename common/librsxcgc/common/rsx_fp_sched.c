@@ -99,6 +99,7 @@ typedef struct Alt {
 	int unit[4], halves[4];
 	int out;				/* the unit the result comes from */
 	int fwd;				/* a lookup taking its coordinates from SCT of the same pass */
+	int beside;				/* a NRM beside a lookup before it, on SCT1 and SRB */
 	int first, last;		/* the first and the last stage its units are in */
 	int coordSct;			/* a lookup's coordinates from a register (or NRM's operand) go through SCT */
 } Alt;
@@ -121,6 +122,7 @@ typedef struct Info {
 	int cc;					/* sets the condition register */
 	int condWrite;			/* writes under a condition (its result does not reach SCB of the pass) */
 	int dstHalf;			/* writes an H register */
+	int besideNrm;			/* a lookup a NRM goes beside: not one with a z of an input for x or y */
 	int grad;				/* TXD (FindGrad): GRAD_INPUT, coordinates from an input, or GRAD_REG */
 	int kill;				/* KIL (Find: never after another instruction on SCB of its pass) */
 	int scbFirst;			/* computes on SCB only as the first on SCB in its pass: an interpolated
@@ -382,6 +384,12 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 	if(op == RSX_FP_NRM) {
 		/* all of SCT and SRB, and never in a pass with a lookup */
 		ALT(f, SRB, 0, SCT, 3, SRB, 1, TEX, 1);
+		/* but behind one on SCT1 and SRB, normalizing an input or an R register, not negated (an
+		   R register only with the bits RsxFpEncode sets for it) */
+		if(in->src[0].type != RSX_FP_SRC_CONST && !in->src[0].half && !in->src[0].neg && !in->src[0].abs) {
+			ALT(f, SRB, 0, SCT, 2, SRB, 1);
+			f->alt[f->nalts - 1].beside = 1;
+		}
 		return;
 	}
 	if(op == RSX_FP_LIF) {
@@ -507,6 +515,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		f->grad = GRAD_INPUT;
 	f->sctKind = input == 'c' ? SCT_COLOR : IsLookup(in->op) && in->op != RSX_FP_TXP &&
 				 !(input && (in->src[0].swz[0] == 2 || in->src[0].swz[1] == 2)) ? SCT_LOOKUP : SCT_ALU;
+	f->besideNrm = f->sctKind == SCT_LOOKUP || in->op == RSX_FP_TXP;
 	if(IsLookup(in->op))
 		f->sctMix = in->dst != RSX_FP_NO_DST && !in->dstHalf ? SCT_FULL_LOOKUP : 0;
 	else if(f->sctKind == SCT_ALU && (in->prec == 1 || in->dstHalf))
@@ -640,6 +649,7 @@ typedef struct Pass {
 	int nSctConst;
 	int sctDivs;					/* the SCT instructions' sctDiv */
 	int divisor;					/* their divisor (Info.divisor), 0 for none */
+	int besideNrm;					/* SCT has a lookup a NRM goes beside */
 	int laneZ[NUNITS];				/* half 0 of the unit takes lane z */
 	int zHalf1[NUNITS];				/* half 1 of the unit computes a z alone */
 	int interp;						/* the input SCT interpolates, plus one, or 0 */
@@ -851,7 +861,9 @@ static int Find(Sched *s, const Info *f, Place *best)
 				continue;
 			u = GetPass(s, p);
 			ok = 1;
-			for(i = 0; i < alt->n && ok; i++) {
+			if(alt->beside)
+				ok = u->besideNrm && u->nSct == 1 && !(u->used[SCT] & 2) && !u->used[SRB] && !u->scbClash;
+			for(i = 0; i < alt->n && ok && !alt->beside; i++) {
 				ok = !(u->used[alt->unit[i]] & alt->halves[i]);
 				if(ok && alt->unit[i] == SCT && f->sctKind != SCT_LOOKUP)
 					ok = !(u->sctKinds & 1 << (f->sctKind == SCT_COLOR ? SCT_ALU : SCT_COLOR));
@@ -1041,6 +1053,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 			GetPass(s, p + pl->dp[i])->laneZ[pl->unit[i]] = 1;
 		if(pl->unit[i] == SCT) {
 			GetPass(s, p + pl->dp[i])->nSct++;
+			GetPass(s, p + pl->dp[i])->besideNrm |= f->besideNrm;
 			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind | (f->sctMix ? 1 << f->sctMix : 0);
 			GetPass(s, p + pl->dp[i])->sctDivs |= f->sctDiv;
 			if(f->divisor)

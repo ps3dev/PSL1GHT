@@ -100,6 +100,9 @@ int RsxFpEncode(const RsxFpInsn *ins, int n, unsigned int *words, int *wordOffse
 			   (unsigned int) (in->sat & 1) << 31;
 		w[1] = SrcBits(s[0]) | (in->cond & 7) << 18 | SwzBits(in->ccSwz) << 21 | (s[0]->abs & 1) << 29;
 		w[2] = SrcBits(s[1]) | (s[1]->abs & 1) << 18 | (in->scale & 7) << 28;
+		if(in->op == RSX_FP_NRM)
+			w[2] |= 1u << 19 | 1u << 21;	/* as the reference compiler: without them a NRM of an R register
+											   never shares its pass with a lookup */
 		w[3] = SrcBits(s[2]) | (s[2]->abs & 1) << 18 | (readsInput ? 0x7fcu << 19 : 0) |
 			   (unsigned int) (readsInput && in->noPersp) << 31;
 		if(in->flow) {
