@@ -7,9 +7,10 @@
 
 #include <ppu-types.h>
 
-#define VIDEO_STATE_DISABLED                          0
-#define VIDEO_STATE_ENABLED                           1
-#define VIDEO_STATE_BUSY                              3
+/* videoState.state (not videoDeviceInfo.state, where 1 means available) */
+#define VIDEO_STATE_ENABLED                           0
+#define VIDEO_STATE_DISABLED                          1
+#define VIDEO_STATE_BUSY                              2
 
 #define VIDEO_PRIMARY                                 0
 #define VIDEO_SECONDARY                               1
