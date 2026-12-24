@@ -87,11 +87,20 @@ static int BitCount(unsigned long long x)
 	return n;
 }
 
+/* BitCount(x) <= 2, which the pass model asks for most */
+static inline int AtMostTwo(unsigned long long x)
+{
+	x &= x - 1;
+	return !(x & (x - 1));
+}
+
 typedef struct Alt {
 	int n;
 	int unit[4], halves[4];
 	int out;				/* the unit the result comes from */
 	int fwd;				/* a lookup taking its coordinates from SCT of the same pass */
+	int first, last;		/* the first and the last stage its units are in */
+	int coordSct;			/* a lookup's coordinates from a register (or NRM's operand) go through SCT */
 } Alt;
 
 /* The elements of its constant an instruction reads: mask, their values' bits, and the uniform
@@ -305,9 +314,17 @@ static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int
 	a->n = n;
 	a->out = out;
 	a->fwd = fwd;
+	a->first = 9;
+	a->last = -1;
+	a->coordSct = 0;
 	for(i = 0; i < n; i++) {
 		a->unit[i] = units[i];
 		a->halves[i] = halves[i];
+		if(Stage[units[i]] < a->first)
+			a->first = Stage[units[i]];
+		if(Stage[units[i]] > a->last)
+			a->last = Stage[units[i]];
+		a->coordSct |= units[i] == SCT && (out == TEX || out == SRB) && !fwd;
 	}
 }
 
@@ -636,7 +653,7 @@ typedef struct Place {
  */
 static int afterFlow;
 
-static Pass *GetPass(Sched *s, int p);
+static inline Pass *GetPass(Sched *s, int p);
 static int beamLoose;
 
 static void SchedInit(Sched *s)
@@ -684,14 +701,19 @@ static void SchedFree(Sched *s)
 	s->cap = s->npass = 0;
 }
 
-static Pass *GetPass(Sched *s, int p)
+static void MorePasses(Sched *s, int p)
 {
 	if(p >= s->cap)
 		PassRoom(s, p);
-	if(p >= s->npass) {
-		memset(s->pass + s->npass, 0, (p + 1 - s->npass) * sizeof(Pass));	/* (emptied as given out) */
-		s->npass = p + 1;
-	}
+	memset(s->pass + s->npass, 0, (p + 1 - s->npass) * sizeof(Pass));	/* (emptied as given out) */
+	s->npass = p + 1;
+}
+
+/* (asked for all the time, and there nearly always) */
+static inline Pass *GetPass(Sched *s, int p)
+{
+	if(p >= s->npass)
+		MorePasses(s, p);
 	return &s->pass[p];
 }
 
@@ -746,18 +768,10 @@ static int Find(Sched *s, const Info *f, Place *best)
 
 	for(a = 0; a < f->nalts; a++) {
 		const Alt *alt = &f->alt[a];
-		int first = 9, last = -1, rs, p, ok = 0, rp = 0, extra = 0, twoPass = 0, key = Stage[alt->out];
+		int first = alt->first, last = alt->last, rs, p, ok = 0, rp = 0, extra = 0, twoPass = 0, key = Stage[alt->out];
 		unsigned long long extraReg = 0;
-		int sctReads = alt->out == SCT, npass = s->npass, end;
+		int sctReads = alt->out == SCT || (alt->coordSct && f->regs), npass = s->npass, end;
 
-		for(i = 0; i < alt->n; i++) {
-			if(Stage[alt->unit[i]] < first)
-				first = Stage[alt->unit[i]];
-			if(Stage[alt->unit[i]] > last)
-				last = Stage[alt->unit[i]];
-			/* a lookup's coordinates from a register (or NRM's operand) go through SCT */
-			sctReads |= alt->unit[i] == SCT && (alt->out == TEX || alt->out == SRB) && !alt->fwd && f->regs;
-		}
 		rs = (alt->out == TEX || alt->out == SRB) && !alt->fwd ? first : Stage[alt->out];
 		p0 = s->curPass;
 		if(!alt->fwd && lastReady > p0 * 4 + rs)
@@ -807,13 +821,13 @@ static int Find(Sched *s, const Info *f, Place *best)
 				ok = s->ready[k] == p * 4 + 1;
 			}
 			if(ok && f->dreg >= 0 && f->dreg < 64)		/* (the hardware's passes write two registers at most) */
-				ok = beamLoose || BitCount(GetPass(s, p)->written | 1ull << f->dreg) <= 2;
+				ok = beamLoose || AtMostTwo(GetPass(s, p)->written | 1ull << f->dreg);
 			if(ok && sctReads)
-				ok = BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | f->regs) <= 2;
+				ok = AtMostTwo(SctReadOf(s, p) | ScbFileOf(s, p - 1) | f->regs);
 			else if(ok && alt->out == SCB && SctReadOf(s, p + 1))
-				ok = BitCount(ScbFileOf(s, p) | FILE_REGS() | SctReadOf(s, p + 1)) <= 2;
+				ok = AtMostTwo(ScbFileOf(s, p) | FILE_REGS() | SctReadOf(s, p + 1));
 			if(ok && alt->out == SCB && BitCount(FILE_REGS()) < 3)
-				ok = BitCount(ScbFileOf(s, p) | FILE_REGS()) <= 2;	/* SCB's two, between its instructions */
+				ok = AtMostTwo(ScbFileOf(s, p) | FILE_REGS());	/* SCB's two, between its instructions */
 			/* three registers read: first on SCB in its pass, whether SCT wrote one of them or not
 			   ("MADR R2.xyz, R3, R1.w, R0" waits behind "EX2R R3.w" on SCB1) */
 			if(ok && alt->out == SCB && BitCount(f->regs) >= 3)
@@ -869,8 +883,8 @@ static int Find(Sched *s, const Info *f, Place *best)
 						for(j = 0; j < f->nReadKeys && fresh; j++)
 							if(f->readKey[j] < CC_KEY && (f->readKey[j] >> 3) == rr)
 								fresh = s->ready[f->readKey[j]] == (p - 1) * 4 + Stage[SCB] + 1;
-						if(fresh == (t / 3 & 1) && BitCount(SctReadOf(s, p) | was | r) <= 2 &&
-						   BitCount(ScbFileOf(s, p) | (file & ~r)) <= 2)
+						if(fresh == (t / 3 & 1) && AtMostTwo(SctReadOf(s, p) | was | r) &&
+						   AtMostTwo(ScbFileOf(s, p) | (file & ~r)))
 							extraReg = r;
 					}
 				}
@@ -1103,7 +1117,8 @@ static void SchedCopy(Sched *to, const Sched *from)
 		PassRoom(to, n - 1);
 	pass = to->pass;
 	cap = to->cap;
-	memcpy(pass, from->pass, n * sizeof(Pass));
+	if(n)
+		memcpy(pass, from->pass, n * sizeof(Pass));
 	memcpy(to->ready, from->ready, from->hi * sizeof(int));
 	if(to->hi > from->hi)
 		memset(to->ready + from->hi, 0, (to->hi - from->hi) * sizeof(int));
@@ -1653,40 +1668,288 @@ greedy:
 	return k == n;
 }
 
-#define STRETCH_KEPT 256
+/* What ends the stretch before prog[b]: 1 the program's end, TAIL_BRANCH a branch on the condition
+   register, 0 anything else. */
+static int StretchTail(const RsxFpInsn *prog, int n, int b)
+{
+	if(b < n && prog[b].flow && prog[b].cond != RSX_FP_COND_TR &&
+	   (prog[b].op == RSX_FP_BRK || prog[b].op == RSX_FP_IFE || prog[b].op == RSX_FP_RET || prog[b].op == RSX_FP_CAL))
+		return TAIL_BRANCH;
+	return b == n;
+}
 
 int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs)
 {
-	/* the instructions of the last call as Analyse had them: code generation's walk asks again and
-	   again for code of which a few changed (WalkFp) */
-	static RsxFpInsn was[STRETCH_KEPT];
-	static Info info[STRETCH_KEPT];
-	static int nwas, rules;
-	Info *f = b - a <= STRETCH_KEPT ? info : (Info *) malloc((b - a) * sizeof(Info));
-	int i, tail = b == n, cycles;
+	Info *f = (Info *) malloc((b > a ? b - a : 1) * sizeof(Info));
+	int i, cycles;
 
-	if(b < n && prog[b].flow && prog[b].cond != RSX_FP_COND_TR &&
-	   (prog[b].op == RSX_FP_BRK || prog[b].op == RSX_FP_IFE || prog[b].op == RSX_FP_RET || prog[b].op == RSX_FP_CAL))
-		tail = TAIL_BRANCH;
 	afterFlow = a > 0 && prog[a - 1].flow;
-	if(rules != (RsxFpStrict | strictOrder))
-		nwas = 0;
-	rules = RsxFpStrict | strictOrder;
-	for(i = a; i < b; i++) {
-		if(f == info) {
-			if(i - a < nwas && !memcmp(&was[i - a], &prog[i], sizeof(RsxFpInsn)))
-				continue;
-			memcpy(&was[i - a], &prog[i], sizeof(RsxFpInsn));
-		}
+	for(i = a; i < b; i++)
 		Analyse(&prog[i], &f[i - a]);
-	}
-	if(f == info && b - a > nwas)
-		nwas = b - a;
-	cycles = Cost(f, NULL, b - a, tail, outputs);
+	cycles = Cost(f, NULL, b - a, StretchTail(prog, n, b), outputs);
 	afterFlow = 0;
-	if(f != info)
-		free(f);
+	free(f);
 	return cycles;
+}
+
+/*
+ * The cost of a stretch in one form after another, each a few instructions different from the one
+ * kept (code generation's walk, WalkFp). Of the form kept (base) there are the analysis of each
+ * instruction, its place, and the state before every WALK_SNAP-th. Another form goes on from the
+ * last of these before its first change; behind its last change, where the instructions to come are
+ * placed as in base (WalkSame), it takes what base does.
+ */
+#define WALK_SNAP 4
+
+typedef struct WalkSnap {
+	Sched s;
+	int prevPass, lastI, alone;
+	KeySet live;			/* the parts base reads from here on, before it writes them */
+} WalkSnap;
+
+struct RsxFpWalk {
+	int a, m, tail, afterFlow;
+	unsigned long long outputs;
+	RsxFpInsn *base, *form;		/* the form kept, the one asked for last */
+	Info *info;					/* the analyses: base's, then what is new in form */
+	int *order;					/* where in info form's are */
+	int first, last;			/* the first and the last instruction form has different, m and -1 for none */
+	int from, to;				/* form was placed from instruction from up to to */
+	int cost, formCost;
+	int lastPass;				/* base's last pass */
+	Run r;						/* form's places */
+	Place *at;					/* base's */
+	WalkSnap *snap, *next;		/* before instructions 0, WALK_SNAP, ...: base's, form's */
+};
+
+/* What base reads from its snapshots on, those up to number k (what is behind them is as it was). */
+static void WalkLive(RsxFpWalk *w, int k)
+{
+	KeySet live;
+	int i, j, end = (k + 1) * WALK_SNAP;
+
+	if(end >= w->m) {
+		end = w->m;
+		memset(&live, 0, sizeof(live));
+	} else
+		live = w->snap[k + 1].live;
+	for(i = end - 1; i >= 0; i--) {
+		const Info *f = &w->info[i];
+
+		if(!f->skip) {
+			for(j = 0; j < f->nWriteKeys; j++)
+				if(!f->condWrite)
+					live.w[f->writeKey[j] >> 5] &= ~(1u << (f->writeKey[j] & 31));
+				else
+					KeyAdd(&live, f->writeKey[j]);		/* (Find asks when it was written) */
+			for(j = 0; j < f->nReadKeys; j++)
+				KeyAdd(&live, f->readKey[j]);
+		}
+		if(i % WALK_SNAP == 0)
+			w->snap[i / WALK_SNAP].live = live;
+	}
+}
+
+/* Does what comes next go where it goes from n's state? Nothing is placed before the pass at hand;
+   of the one before it Find reads only what SCB took from the file. */
+static int WalkSame(const Sched *s, const WalkSnap *n)
+{
+	static const Pass none;
+	const Sched *t = &n->s;
+	int p, k, np = s->npass > t->npass ? s->npass : t->npass;
+
+	if(s->curPass != t->curPass || s->curStage != t->curStage)
+		return 0;
+	for(k = NextKey(&n->live, 0); k >= 0; k = NextKey(&n->live, k + 1))
+		if(s->ready[k] != t->ready[k])
+			return 0;
+	p = s->curPass;
+	if(p > 0 && s->pass[p - 1].scbFile != t->pass[p - 1].scbFile)
+		return 0;
+	for(; p < np; p++)
+		if(memcmp(p < s->npass ? &s->pass[p] : &none, p < t->npass ? &t->pass[p] : &none, sizeof(Pass)))
+			return 0;
+	return 1;
+}
+
+/* Places form's instructions from number from on; -1: as base from w->to on, or the cost. */
+static int WalkPlace(RsxFpWalk *w, int from, int limit)
+{
+	Run *r = &w->r;
+	const WalkSnap *n = &w->snap[from / WALK_SNAP];
+	int i, m = w->m;
+
+	w->from = from;
+	SchedCopy(&r->s, &n->s);
+	r->prevPass = n->prevPass;
+	r->lastI = n->lastI;
+	r->alone = n->alone;
+	for(i = from; i < m; i++) {
+		if(i % WALK_SNAP == 0 && i > from) {
+			WalkSnap *x = &w->next[i / WALK_SNAP];
+
+			if(i > w->last && r->s.curPass < w->lastPass && WalkSame(&r->s, &w->snap[i / WALK_SNAP])) {
+				w->to = i;
+				return -1;
+			}
+			SchedCopy(&x->s, &r->s);
+			x->prevPass = r->prevPass;
+			x->lastI = r->lastI;
+			x->alone = r->alone;
+		}
+		RunPlace(r, &w->info[w->order[i]], i);
+		if(r->s.curPass >= limit)
+			return limit + 1;
+	}
+	w->to = m;
+	memcpy(r->at, w->at, from * sizeof(Place));
+	return RunCost(r, w->info, w->order, m, w->tail, w->outputs);
+}
+
+RsxFpWalk *RsxFpWalkOpen(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs)
+{
+	RsxFpWalk *w = (RsxFpWalk *) calloc(1, sizeof(RsxFpWalk));
+	int i, m = b - a, nsnap = (m + WALK_SNAP - 1) / WALK_SNAP;
+
+	w->a = a;
+	w->m = m;
+	w->tail = StretchTail(prog, n, b);
+	w->afterFlow = a > 0 && prog[a - 1].flow;
+	w->outputs = outputs;
+	w->base = (RsxFpInsn *) malloc(2 * m * sizeof(RsxFpInsn));
+	w->form = w->base + m;
+	memcpy(w->base, prog + a, m * sizeof(RsxFpInsn));
+	memcpy(w->form, prog + a, m * sizeof(RsxFpInsn));
+	w->info = (Info *) malloc(2 * m * sizeof(Info));
+	w->order = (int *) malloc(m * sizeof(int));
+	for(i = 0; i < m; i++) {
+		Analyse(&w->base[i], &w->info[i]);
+		w->order[i] = i;
+	}
+	w->at = (Place *) calloc(m, sizeof(Place));
+	w->snap = (WalkSnap *) calloc(nsnap, sizeof(WalkSnap));
+	w->next = (WalkSnap *) calloc(nsnap, sizeof(WalkSnap));
+	afterFlow = w->afterFlow;
+	RunInit(&w->r, m, w->tail, outputs);
+	afterFlow = 0;
+	SchedCopy(&w->snap[0].s, &w->r.s);
+	w->snap[0].lastI = -1;
+	/* base's own places: as a form all of which is new */
+	w->first = 0;
+	w->last = m - 1;
+	w->formCost = WalkPlace(w, 0, 1 << 30);
+	RsxFpWalkKeep(w, NULL, NULL);
+	return w;
+}
+
+/* The cycles of the stretch as prog has it now (RsxFpStretchCycles), or any number above limit where
+   they are more than that. */
+int RsxFpWalkCost(RsxFpWalk *w, const RsxFpInsn *prog, int limit)
+{
+	int i, m = w->m;
+
+	prog += w->a;
+	w->first = m;
+	w->last = -1;
+	for(i = 0; i < m; i++) {
+		w->order[i] = i;
+		if(!memcmp(&prog[i], &w->base[i], sizeof(RsxFpInsn)))
+			continue;
+		if(w->first == m)
+			w->first = i;
+		w->last = i;
+		w->form[i] = prog[i];
+		/* (one moved has those it passed a place further up or down) */
+		if(i > 0 && !memcmp(&prog[i], &w->base[i - 1], sizeof(RsxFpInsn)))
+			w->order[i] = i - 1;
+		else if(i + 1 < m && !memcmp(&prog[i], &w->base[i + 1], sizeof(RsxFpInsn)))
+			w->order[i] = i + 1;
+		else {
+			w->order[i] = m + i;
+			Analyse(&prog[i], &w->info[m + i]);
+		}
+	}
+	if(w->first == m) {
+		w->from = w->to = 0;
+		return w->formCost = w->cost;
+	}
+	afterFlow = w->afterFlow;
+	w->formCost = WalkPlace(w, w->first / WALK_SNAP * WALK_SNAP, limit);
+	afterFlow = 0;
+	if(w->formCost < 0)
+		w->formCost = w->cost;
+	return w->formCost;
+}
+
+/* The form asked for last, no dearer than its limit, is the one kept from here on. first .. last
+   (or NULL) grows to take in the instructions that changes. */
+void RsxFpWalkKeep(RsxFpWalk *w, int *first, int *last)
+{
+	Info up, was;
+	int i, k;
+
+	if(first && w->first <= w->last) {
+		if(w->a + w->first < *first)
+			*first = w->a + w->first;
+		if(w->a + w->last > *last)
+			*last = w->a + w->last;
+	}
+	if(w->first > w->last)
+		return;
+	if(w->first > 0)
+		up = w->info[w->first - 1];
+	for(i = w->first; i <= w->last; i++) {
+		was = w->info[i];
+		if(w->order[i] == i - 1)
+			w->info[i] = up;
+		else if(w->order[i] != i)
+			w->info[i] = w->info[w->order[i]];
+		if(w->order[i] != i)
+			w->base[i] = w->form[i];
+		up = was;
+	}
+	memcpy(w->at + w->from, w->r.at + w->from, (w->to - w->from) * sizeof(Place));
+	for(k = w->from / WALK_SNAP + 1; k * WALK_SNAP < w->to; k++) {
+		WalkSnap t = w->snap[k];
+
+		w->snap[k] = w->next[k];
+		w->snap[k].live = t.live;
+		w->next[k] = t;
+	}
+	WalkLive(w, w->last / WALK_SNAP);
+	w->cost = w->formCost;
+	if(w->to == w->m)
+		w->lastPass = w->r.s.curPass;
+	w->first = w->m;
+	w->last = -1;
+}
+
+/* prog back from the form asked for last to the one kept. */
+void RsxFpWalkBack(const RsxFpWalk *w, RsxFpInsn *prog)
+{
+	int i;
+
+	for(i = w->first; i <= w->last; i++)
+		if(w->order[i] != i)
+			prog[w->a + i] = w->base[i];
+}
+
+void RsxFpWalkClose(RsxFpWalk *w)
+{
+	int i;
+
+	for(i = 0; i < (w->m + WALK_SNAP - 1) / WALK_SNAP; i++) {
+		SchedFree(&w->snap[i].s);
+		SchedFree(&w->next[i].s);
+	}
+	RunFree(&w->r);
+	free(w->snap);
+	free(w->next);
+	free(w->at);
+	free(w->order);
+	free(w->info);
+	free(w->base);
+	free(w);
 }
 
 /* Does instruction j, after i in the code, wait for a KIL i: another KIL, and with RsxFpKillFirst a

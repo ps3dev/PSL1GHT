@@ -22,6 +22,17 @@ int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b);
    model's last-pass rules); outputs: the R registers holding outputs. */
 int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs);
 
+/* The same for a stretch in many forms, each a few instructions different from the one kept: Open
+   with the code as it is, which is kept; Cost what it takes as prog has it now, or any number above
+   limit where that is more; Keep the form Cost was asked for last (first .. last grows to
+   take in what that changes), or have prog go Back to the one kept. */
+typedef struct RsxFpWalk RsxFpWalk;
+RsxFpWalk *RsxFpWalkOpen(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs);
+int RsxFpWalkCost(RsxFpWalk *w, const RsxFpInsn *prog, int limit);
+void RsxFpWalkKeep(RsxFpWalk *w, int *first, int *last);
+void RsxFpWalkBack(const RsxFpWalk *w, RsxFpInsn *prog);
+void RsxFpWalkClose(RsxFpWalk *w);
+
 /* An order of code[0..n) for the passes: each time, of the instructions whose predecessors
    (edge[j * n + i]: i waits for j) are placed, the one the pass model places earliest, the
    highest height on a tie. perm[k]: the k-th. Returns 0 (perm unset) for code it cannot model:

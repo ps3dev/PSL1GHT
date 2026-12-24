@@ -22095,28 +22095,34 @@ static void WalkLines(int a, int b, const RsxFpInsn *was, const int *line)
 	free(text);
 }
 
-/* FpLiveness of instructions a .. b - 1, which nothing jumps into or out of: what is live behind
-   them stays as it is, in whatever order they are. */
-static void WalkLiveness(int a, int b, unsigned long long *lv, unsigned long long *lo)
+/* FpLiveness of instructions a .. b - 1, which nothing jumps into or out of, where from .. to have
+   changed since: what is live behind to stays as it is. */
+static void WalkLiveness(int a, int b, int from, int to, unsigned long long *lv, unsigned long long *lo)
 {
-	unsigned long long use[FP_LIVE_WORDS], def[FP_LIVE_WORDS];
-	int i, w;
+	unsigned long long use[FP_LIVE_WORDS], def[FP_LIVE_WORDS], v;
+	int i, w, same;
 
-	for(i = b - 1; i >= a; i--) {
+	for(i = to; i >= a; i--) {
 		if(i < b - 1)
 			memcpy(lo + i * FP_LIVE_WORDS, lv + (i + 1) * FP_LIVE_WORDS, FP_LIVE_WORDS * sizeof(*lo));
 		FpLiveSets(i, use, def);
-		for(w = 0; w < FP_LIVE_WORDS; w++)
-			lv[i * FP_LIVE_WORDS + w] = use[w] | (lo[i * FP_LIVE_WORDS + w] & ~def[w]);
+		for(same = 1, w = 0; w < FP_LIVE_WORDS; w++) {
+			v = use[w] | (lo[i * FP_LIVE_WORDS + w] & ~def[w]);
+			same &= v == lv[i * FP_LIVE_WORDS + w];
+			lv[i * FP_LIVE_WORDS + w] = v;
+		}
+		if(same && i <= from)
+			break;
 	}
 }
 
 static void WalkFp(FpState *best, int *bestCost)
 {
-	int n, a, b, m, i, run, step, steps, top, cost, now, least, any = 0, stale;
+	int n, a, b, m, i, run, step, steps, top, cost, now, least, any = 0, from, to;
 	unsigned long long *lv, *lo;
 	int *use, *line, *bestLine, *lastLine;
-	RsxFpInsn *was, *bestCode, *lastCode;
+	RsxFpInsn *was, *bestCode;
+	RsxFpWalk *w;
 
 	FpLoadState(best);
 	n = G.nfucode;
@@ -22126,9 +22132,8 @@ static void WalkFp(FpState *best, int *bestCost)
 	line = use + (n + 1) * 4;
 	bestLine = line + (n + 1);
 	lastLine = bestLine + (n + 1);
-	was = (RsxFpInsn *) malloc(((size_t) n + 1) * 3 * sizeof(RsxFpInsn));
+	was = (RsxFpInsn *) malloc(((size_t) n + 1) * 2 * sizeof(RsxFpInsn));
 	bestCode = was + (n + 1);
-	lastCode = bestCode + (n + 1);
 	top = FpUnusedTemp();
 	if(top >= 0 && top < 6)
 		top = 6;
@@ -22152,35 +22157,39 @@ static void WalkFp(FpState *best, int *bestCost)
 			WalkState = run * 2654435761u;
 			memcpy(&G.fucode[a], bestCode, m * sizeof(RsxFpInsn));
 			memcpy(&G.fline[a], bestLine, m * sizeof(int));
+			memcpy(lastLine, bestLine, m * sizeof(int));
 			now = least;
-			stale = 1;
+			from = a;
+			to = b - 1;
+			w = RsxFpWalkOpen(G.fucode, n, a, b, (unsigned long long) G.reserved);
 			for(step = 0; step < steps; step++) {
-				memcpy(lastCode, &G.fucode[a], m * sizeof(RsxFpInsn));
-				memcpy(lastLine, &G.fline[a], m * sizeof(int));
 				if(WalkRandom(2))
 					i = WalkMove(a, b);
 				else {
-					if(stale)
-						WalkLiveness(a, b, lv, lo);
-					stale = 0;
+					if(from <= to)
+						WalkLiveness(a, b, from, to, lv, lo);
+					from = b;
+					to = -1;
 					i = WalkValue(a, b, top, lv, lo, use, use + 2 * (n + 1));
 				}
 				if(!i)
 					continue;
-				i = FpStretchCost(a, b);
+				i = RsxFpWalkCost(w, G.fucode, now);
 				if(i > now) {
-					memcpy(&G.fucode[a], lastCode, m * sizeof(RsxFpInsn));
+					RsxFpWalkBack(w, G.fucode);
 					memcpy(&G.fline[a], lastLine, m * sizeof(int));
 					continue;
 				}
+				RsxFpWalkKeep(w, &from, &to);
+				memcpy(lastLine, &G.fline[a], m * sizeof(int));
 				now = i;
-				stale = 1;
 				if(now < least) {
 					least = now;
 					memcpy(bestCode, &G.fucode[a], m * sizeof(RsxFpInsn));
 					memcpy(bestLine, &G.fline[a], m * sizeof(int));
 				}
 			}
+			RsxFpWalkClose(w);
 		}
 		if(least < cost) {
 			memcpy(&G.fucode[a], bestCode, m * sizeof(RsxFpInsn));
