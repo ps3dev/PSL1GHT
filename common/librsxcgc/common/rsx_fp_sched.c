@@ -684,9 +684,12 @@ static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 	return r;
 }
 
+/* The earliest place for f. One that no pass takes, not even an empty one after an empty one (no
+   later pass differs), is placed in such a pass by its first alternative: counted as a pass of its
+   own, not as free, and the search ends. No instruction the compiler emits is known to need it. */
 static int Find(Sched *s, const Info *f, Place *best)
 {
-	int a, i, j, k, found = 0, lastReady = 0, p0;
+	int a, i, j, k, found = 0, lastReady = 0, p0, never = -1, neverPass = 0;
 
 	/* the latest any part it reads is there: no pass before the one that has it can take it,
 	   but where it takes them forwarded (the loop below finds no other pass, and GetPass adds
@@ -699,7 +702,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 		const Alt *alt = &f->alt[a];
 		int first = 9, last = -1, rs, p, ok = 0, rp = 0, extra = 0, twoPass = 0, key = Stage[alt->out];
 		unsigned long long extraReg = 0;
-		int sctReads = alt->out == SCT;
+		int sctReads = alt->out == SCT, npass = s->npass, end;
 
 		for(i = 0; i < alt->n; i++) {
 			if(Stage[alt->unit[i]] < first)
@@ -713,7 +716,8 @@ static int Find(Sched *s, const Info *f, Place *best)
 		p0 = s->curPass;
 		if(!alt->fwd && lastReady > p0 * 4 + rs)
 			p0 = (lastReady - rs + 3) / 4;
-		for(p = p0;; p++) {
+		end = (p0 > npass ? p0 : npass) + 1;		/* empty, and the pass before it */
+		for(p = p0; p <= end; p++) {
 			Pass *u;
 			unsigned long long file = 0;
 			int fileDone = 0;
@@ -817,8 +821,16 @@ static int Find(Sched *s, const Info *f, Place *best)
 				break;
 #undef FILE_REGS
 		}
-		if(!ok)
+		if(!ok) {
+			if(p > end) {
+				s->npass = npass;		/* (the passes looked at are empty) */
+				if(never < 0) {
+					never = a;
+					neverPass = end;
+				}
+			}
 			continue;
+		}
 		if(!found || rp < best->pass || (rp == best->pass && last < best->last)) {
 			found = 1;
 			best->pass = rp;
@@ -846,6 +858,24 @@ static int Find(Sched *s, const Info *f, Place *best)
 				best->halves[best->n] = hb;
 				best->dp[best->n++] = 0;
 			}
+		}
+	}
+	if(!found && never >= 0) {
+		const Alt *alt = &f->alt[never];
+
+		found = 1;
+		best->pass = neverPass;
+		best->last = 0;
+		best->out = alt->out;
+		best->sctReads = alt->out == SCT;
+		best->sctExtra = 0;
+		best->n = alt->n;
+		for(i = 0; i < alt->n; i++) {
+			best->unit[i] = alt->unit[i];
+			best->halves[i] = alt->halves[i];
+			best->dp[i] = 0;
+			if(Stage[alt->unit[i]] > best->last)
+				best->last = Stage[alt->unit[i]];
 		}
 	}
 	return found;

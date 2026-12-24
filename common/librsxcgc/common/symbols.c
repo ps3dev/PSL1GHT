@@ -1237,6 +1237,11 @@ int GetSwizzleOrWriteMask(SourceLoc *loc, int atom, int *FIsLValue, int *flen)
     s = t = GetAtomString(atable, atom);
     len = mask = bits = groups = 0;
     LIsLValue = 1;
+    // An invalid letter returns early: no error about the assignment on top of it
+    if (FIsLValue)
+        *FIsLValue = 1;
+    if (flen)
+        *flen = 0;
     while (*s) {
         ch = *s++;
         switch (ch) {
