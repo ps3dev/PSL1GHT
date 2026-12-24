@@ -21960,6 +21960,251 @@ static void RetargetValuesFp(FpState *best, int *bestCost)
 	}
 }
 
+/*
+ * Fragment programs: a walk from the cheapest code found (*best) through its neighbours. The steps
+ * before it take a change only where it gains by itself; some gain only together (deferred_light:
+ * a square computed a pass later, in another register, a product before a LIF rather than after it,
+ * the LIF into the register the output is in: 16 passes to 15, none of them alone). So each step
+ * moves one instruction up or down past others that do not depend on it (WalkMove), or one value to
+ * another register or element (WalkValue), at random, and is kept where the pass model finds the
+ * code no dearer; the cheapest seen is the result. WALK_RUNS walks, each from the cheapest so far.
+ * No register is added past the sixth, from where on they cost (FpCodeCost). The numbers come from
+ * a generator started the same way for every stretch: the same program gives the same code.
+ */
+#define WALK_RUNS 4
+#define WALK_STEPS 400			/* for each instruction of the stretch, */
+#define WALK_MAX_STEPS 20000	/* up to this many a walk */
+
+static unsigned WalkState;
+
+/* a number from 0 to n - 1 */
+static int WalkRandom(int n)
+{
+	WalkState ^= WalkState << 13;
+	WalkState ^= WalkState >> 17;
+	WalkState ^= WalkState << 5;
+	return (int) (WalkState % (unsigned) n);
+}
+
+/* Must instructions i and i + 1 stay in this order? */
+static int WalkTied(int i)
+{
+	const RsxFpInsn *x = &G.fucode[i], *y = &G.fucode[i + 1];
+	int c, r;
+
+	if((x->ccUpdate && (y->ccUpdate || y->cond != RSX_FP_COND_TR)) || (y->ccUpdate && x->cond != RSX_FP_COND_TR))
+		return 1;
+	/* (lookups stay on their side of a KIL: FpPipelineFp chose it) */
+	if((x->op == RSX_FP_KIL && (y->op == RSX_FP_KIL || IsFpLookup(y->op))) ||
+	   (y->op == RSX_FP_KIL && IsFpLookup(x->op)))
+		return 1;
+	if(x->op != RSX_FP_KIL && x->dst != RSX_FP_NO_DST)
+		for(r = FpRegOf(x->dst, x->dstHalf), c = 0; c < 4; c++)
+			if(FpWritesReg(i, r, c) && (FpReadsReg(i + 1, r, c) || FpWritesReg(i + 1, r, c)))
+				return 1;
+	if(y->op != RSX_FP_KIL && y->dst != RSX_FP_NO_DST)
+		for(r = FpRegOf(y->dst, y->dstHalf), c = 0; c < 4; c++)
+			if(FpWritesReg(i + 1, r, c) && FpReadsReg(i, r, c))
+				return 1;
+	return 0;
+}
+
+/* One of the instructions a .. b - 1 up to ten places up or down, as far as it goes; its line's
+   number goes with it. */
+static int WalkMove(int a, int b)
+{
+	int i = a + WalkRandom(b - a), up = WalkRandom(2), far = 1 + WalkRandom(10), moved = 0;
+
+	for(; far > 0; far--) {
+		int j = up ? i - 1 : i, l;		/* j and j + 1 change places */
+		RsxFpInsn t;
+
+		if(j < a || j + 1 >= b || WalkTied(j))
+			break;
+		t = G.fucode[j];
+		G.fucode[j] = G.fucode[j + 1];
+		G.fucode[j + 1] = t;
+		l = G.fline[j];
+		G.fline[j] = G.fline[j + 1];
+		G.fline[j + 1] = l;
+		i = up ? i - 1 : i + 1;
+		moved = 1;
+	}
+	return moved;
+}
+
+/* One of the values computed in a .. b - 1 to another register below top, one of a single element
+   to any element, where that is free as long as it is read. */
+static int WalkValue(int a, int b, int top, const unsigned long long *lv, const unsigned long long *lo, int *use,
+					 int *useK)
+{
+	int i = a + WalkRandom(b - a), rr = WalkRandom(top), r, c, e, k, nuse, last;
+	RsxFpInsn *d = &G.fucode[i];
+
+	if(d->op == RSX_FP_KIL || d->dst == RSX_FP_NO_DST || d->dstHalf || d->halfOut || d->dst >= FP_LIVE_REGS ||
+	   d->cond != RSX_FP_COND_TR || !d->mask)
+		return 0;
+	r = d->dst;
+	if(FpMovableDef(d)) {
+		for(c = 0; !((d->mask >> c) & 1); c++)
+			;
+		e = WalkRandom(4);
+		if((rr == r && e == c) || (e != c && !FpMovesElement(d, c, e)) ||
+		   (nuse = FpScalarReaders(i, r, c, lv, lo, use, useK, &last)) <= 0 || !FpElementFree(i, last, rr, e, lv, lo))
+			return 0;
+		FpMoveScalar(G.fucode, i, c, rr, e, use, useK, nuse, 0);
+		return 1;
+	}
+	if(rr == r || (nuse = FpVectorReaders(i, r, d->mask, lv, lo, use, useK, &last)) <= 0)
+		return 0;
+	for(c = 0; c < 4; c++)
+		if(((d->mask >> c) & 1) && !FpElementFree(i, last, rr, c, lv, lo))
+			return 0;
+	d->dst = rr;
+	for(k = 0; k < nuse; k++)
+		G.fucode[use[k]].src[useK[k]].index = rr;
+	return 1;
+}
+
+/* The lines of instructions a .. b - 1, whose numbers (G.fline) went with them, in their order, with
+   the registers and elements they have now; was: the instructions as their lines have them, line the
+   numbers they had. */
+static void WalkLines(int a, int b, const RsxFpInsn *was, const int *line)
+{
+	char **text = (char **) malloc((size_t) (b - a) * sizeof(char *));
+	int i, j, k;
+
+	for(i = a; i < b; i++)
+		text[i - a] = G.lines[G.fline[i]];
+	for(i = a; i < b; i++) {
+		for(j = 0; line[j] != G.fline[i]; j++)
+			;
+		G.lines[line[i - a]] = text[i - a];
+		G.fline[i] = j;			/* which of was it is, until its line is set */
+	}
+	for(i = a; i < b; i++) {
+		const RsxFpInsn *in = &G.fucode[i], *w = &was[G.fline[i]];
+
+		G.fline[i] = line[i - a];
+		if(in->dst != w->dst || in->mask != w->mask)
+			FpSetLineDst(i);
+		for(k = 0; k < in->nsrc; k++)
+			if(in->src[k].index != w->src[k].index || memcmp(in->src[k].swz, w->src[k].swz, 4))
+				FpSetLineAnySrc(i, k);
+	}
+	free(text);
+}
+
+/* FpLiveness of instructions a .. b - 1, which nothing jumps into or out of: what is live behind
+   them stays as it is, in whatever order they are. */
+static void WalkLiveness(int a, int b, unsigned long long *lv, unsigned long long *lo)
+{
+	unsigned long long use[FP_LIVE_WORDS], def[FP_LIVE_WORDS];
+	int i, w;
+
+	for(i = b - 1; i >= a; i--) {
+		if(i < b - 1)
+			memcpy(lo + i * FP_LIVE_WORDS, lv + (i + 1) * FP_LIVE_WORDS, FP_LIVE_WORDS * sizeof(*lo));
+		FpLiveSets(i, use, def);
+		for(w = 0; w < FP_LIVE_WORDS; w++)
+			lv[i * FP_LIVE_WORDS + w] = use[w] | (lo[i * FP_LIVE_WORDS + w] & ~def[w]);
+	}
+}
+
+static void WalkFp(FpState *best, int *bestCost)
+{
+	int n, a, b, m, i, run, step, steps, top, cost, now, least, any = 0, stale;
+	unsigned long long *lv, *lo;
+	int *use, *line, *bestLine, *lastLine;
+	RsxFpInsn *was, *bestCode, *lastCode;
+
+	FpLoadState(best);
+	n = G.nfucode;
+	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	use = (int *) malloc(((size_t) n + 1) * 7 * sizeof(int));		/* readers and their sources, then the lines */
+	line = use + (n + 1) * 4;
+	bestLine = line + (n + 1);
+	lastLine = bestLine + (n + 1);
+	was = (RsxFpInsn *) malloc(((size_t) n + 1) * 3 * sizeof(RsxFpInsn));
+	bestCode = was + (n + 1);
+	lastCode = bestCode + (n + 1);
+	top = FpUnusedTemp();
+	if(top >= 0 && top < 6)
+		top = 6;
+	for(a = 0; a < n && top > 0; a = b) {
+		b = a + 1;
+		if(G.fucode[a].flow || G.fline[a] < 0)
+			continue;
+		while(b < n && !G.fucode[b].flow && G.fline[b] >= 0 && !FpJoins(b))
+			b++;
+		m = b - a;
+		if(m < 3)
+			continue;
+		FpLiveness(lv, lo);
+		memcpy(was, &G.fucode[a], m * sizeof(RsxFpInsn));
+		memcpy(line, &G.fline[a], m * sizeof(int));
+		memcpy(bestCode, was, m * sizeof(RsxFpInsn));
+		memcpy(bestLine, line, m * sizeof(int));
+		cost = least = FpStretchCost(a, b);
+		steps = m * WALK_STEPS < WALK_MAX_STEPS ? m * WALK_STEPS : WALK_MAX_STEPS;
+		for(run = 1; run <= WALK_RUNS; run++) {
+			WalkState = run * 2654435761u;
+			memcpy(&G.fucode[a], bestCode, m * sizeof(RsxFpInsn));
+			memcpy(&G.fline[a], bestLine, m * sizeof(int));
+			now = least;
+			stale = 1;
+			for(step = 0; step < steps; step++) {
+				memcpy(lastCode, &G.fucode[a], m * sizeof(RsxFpInsn));
+				memcpy(lastLine, &G.fline[a], m * sizeof(int));
+				if(WalkRandom(2))
+					i = WalkMove(a, b);
+				else {
+					if(stale)
+						WalkLiveness(a, b, lv, lo);
+					stale = 0;
+					i = WalkValue(a, b, top, lv, lo, use, use + 2 * (n + 1));
+				}
+				if(!i)
+					continue;
+				i = FpStretchCost(a, b);
+				if(i > now) {
+					memcpy(&G.fucode[a], lastCode, m * sizeof(RsxFpInsn));
+					memcpy(&G.fline[a], lastLine, m * sizeof(int));
+					continue;
+				}
+				now = i;
+				stale = 1;
+				if(now < least) {
+					least = now;
+					memcpy(bestCode, &G.fucode[a], m * sizeof(RsxFpInsn));
+					memcpy(bestLine, &G.fline[a], m * sizeof(int));
+				}
+			}
+		}
+		if(least < cost) {
+			memcpy(&G.fucode[a], bestCode, m * sizeof(RsxFpInsn));
+			memcpy(&G.fline[a], bestLine, m * sizeof(int));
+			WalkLines(a, b, was, line);
+			any = 1;
+		} else {
+			memcpy(&G.fucode[a], was, m * sizeof(RsxFpInsn));
+			memcpy(&G.fline[a], line, m * sizeof(int));
+		}
+	}
+	free(lv);
+	free(lo);
+	free(use);
+	free(was);
+	if(any && (cost = FpCodeCost()) < *bestCost) {
+		if((i = FpUnusedTemp()) > G.maxTemp)
+			G.maxTemp = i;
+		FpFreeState(best);
+		FpSaveState(best);
+		*bestCost = cost;
+	}
+}
+
 /* Does the program compute a dot product? */
 static int FpHasDot(void)
 {
@@ -22081,6 +22326,7 @@ static int FpPipelineFp(void)
 			}
 			if(!G.failed) {
 				RetargetValuesFp(&best, &bestCost);
+				WalkFp(&best, &bestCost);
 				FpLoadState(&best);
 				G.npool = bestPool;
 			}

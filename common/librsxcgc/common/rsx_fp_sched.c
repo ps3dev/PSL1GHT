@@ -105,6 +105,8 @@ typedef struct Info {
 	int skip;				/* takes nothing (NOP) */
 	KeySet reads, writes;
 	unsigned long long regs;	/* R registers read (an H register counts as its R register) */
+	unsigned long long srcReg[3];	/* the one each source reads, or 0 */
+	int coordXY;			/* a lookup reading its coordinates from x and y */
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
 	int lane;				/* LANE_Z, LANE_W, LANE_WADD: what costs a cycle on SCT of the last pass (Cost) */
 	int cc;					/* sets the condition register */
@@ -280,8 +282,9 @@ static int OpHalves(const RsxFpInsn *in, int mask)
 	if(in->op == RSX_FP_DP4 || in->op == RSX_FP_PK4 || in->op == RSX_FP_PKB)
 		return 3;		/* the whole unit, whatever it writes (the hardware's schedules: "SCB0 DP4R R1.z; SCB1 nop",
 						   "SCB0 PK4R R2.x; SCB1 nop") */
-	if((in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) && mask == 8)
-		return 2;		/* a w alone in half 1 ("DIVR R2.w" on SCT1, "MOVR R2.z, c" on SCT0) */
+	if((in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) && (mask & 8))
+		return mask & 3 ? 3 : 2;		/* a w in half 1 ("DIVR R2.w" on SCT1, "MOVR R2.z, c" on SCT0; "DIVSQR R1"
+										   has "MOVRC RC.w" go to SCB1) */
 	if(in->op == RSX_FP_DP3 || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ ||
 	   in->op == RSX_FP_KIL)
 		return 1;
@@ -453,6 +456,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	f->cc = in->ccUpdate;
 	f->condWrite = in->cond != RSX_FP_COND_TR;
 	f->kill = in->op == RSX_FP_KIL;
+	f->coordXY = IsLookup(in->op) && in->src[0].swz[0] < 2 && in->src[0].swz[1] < 2;
 	mask = in->op == RSX_FP_KIL ? 15 : in->mask;
 	for(k = 0; k < in->nsrc; k++) {
 		const RsxFpSrc *s = &in->src[k];
@@ -462,7 +466,8 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		else if(s->type == RSX_FP_SRC_TEMP) {
 			int pos = ReadPositions(in->op, k, mask);
 
-			f->regs |= 1ull << (s->half ? s->index >> 1 : s->index);
+			f->srcReg[k] = 1ull << (s->half ? s->index >> 1 : s->index);
+			f->regs |= f->srcReg[k];
 			for(p = 0; p < 4; p++)
 				if(pos & (1 << p))
 					AddParts(&f->reads, s->index, s->half, s->swz[p]);
@@ -475,7 +480,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	f->sctKind = input == 'c' ? SCT_COLOR : input && IsLookup(in->op) && in->op != RSX_FP_TXP ? SCT_LOOKUP : SCT_ALU;
 	if(IsLookup(in->op))
 		f->sctMix = in->dst != RSX_FP_NO_DST && !in->dstHalf ? SCT_FULL_LOOKUP : 0;
-	else if(f->sctKind == SCT_ALU && in->prec == 1)
+	else if(f->sctKind == SCT_ALU && (in->prec == 1 || in->dstHalf))
 		f->sctMix = SCT_HALF_ALU;
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
 	if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) {
@@ -560,7 +565,9 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	   half 0) and interpolating the z of an input there ("MAXR R0.w, f[TEX5].z" for "MOVR R0.yz"),
 	   whatever half computes ("MULR R1.y, R5.y, f[TEX5].z" interpolates on SCT1 and waits for
 	   "DP3R R5.x" on SCT0) */
-	if(mask == 12 && !IsScalarFn(in->op) && !IsDot(in->op) && OpHalves(in, mask) == 2)
+	if((mask == 12 && !IsScalarFn(in->op) && !IsDot(in->op) && OpHalves(in, mask) == 2) ||
+	   ((in->op == RSX_FP_DP2 || in->op == RSX_FP_DP2A) && OpHalves(in, mask) == 2))		/* ("DP2R R3.z" on SCB1:
+																			   "DP3R R2.z" waits) */
 		f->zAlone = 1;
 	if((input == 'f' || input == 'g') && !IsLookup(in->op))
 		for(k = 0; k < in->nsrc; k++)
@@ -589,8 +596,10 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 typedef struct Pass {
 	int used[NUNITS];
 	unsigned long long sctRead;		/* registers SCT ops read */
+	int nSct;						/* instructions on SCT */
 	int sctKinds;					/* 1 << sctKind of the instructions on SCT */
 	unsigned long long scbFile;		/* registers SCB ops read from the register file */
+	unsigned long long scbExtra;	/* and those they read there through SCT (Place.sctExtra) */
 	KeySet fwd;						/* parts SCT, TEX and SRB wrote (SCB reads them without the file) */
 	unsigned long long written;		/* registers written (an H register as its R register): at most two */
 	ConstRead scbConst[2];			/* the SCB instructions' constants */
@@ -768,6 +777,9 @@ static int Find(Sched *s, const Info *f, Place *best)
 				ok = !(u->used[alt->unit[i]] & alt->halves[i]);
 				if(ok && alt->unit[i] == SCT && f->sctKind != SCT_LOOKUP)
 					ok = !(u->sctKinds & 1 << (f->sctKind == SCT_COLOR ? SCT_ALU : SCT_COLOR));
+				if(ok && alt->unit[i] == SCT && f->sctKind == SCT_LOOKUP)		/* (beside a colour only before it:
+							"TEXR R0.xyz, f[TEX0]" after "MOVR R1, f[COL0]" waits) */
+					ok = !(u->sctKinds & 1 << SCT_COLOR);
 				if(ok && alt->unit[i] == SCT && f->sctMix)
 					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
 				if(ok && alt->unit[i] == SCT && f->sctDiv)
@@ -802,6 +814,16 @@ static int Find(Sched *s, const Info *f, Place *best)
 				ok = BitCount(ScbFileOf(s, p) | FILE_REGS() | SctReadOf(s, p + 1)) <= 2;
 			if(ok && alt->out == SCB && BitCount(FILE_REGS()) < 3)
 				ok = BitCount(ScbFileOf(s, p) | FILE_REGS()) <= 2;	/* SCB's two, between its instructions */
+			/* three registers read: first on SCB in its pass, whether SCT wrote one of them or not
+			   ("MADR R2.xyz, R3, R1.w, R0" waits behind "EX2R R3.w" on SCB1) */
+			if(ok && alt->out == SCB && BitCount(f->regs) >= 3)
+				ok = !GetPass(s, p)->used[SCB];
+			/* a conditional write behind another of the same elements on SCB of the pass waits */
+			for(j = 0; j < f->nWriteKeys && ok && f->condWrite; j++)
+				ok = s->ready[f->writeKey[j]] <= p * 4 + Stage[alt->out];
+			/* coordinates of the pass's own: from SCT0, which has SCT for itself */
+			if(ok && alt->fwd)
+				ok = f->coordXY && GetPass(s, p)->nSct < 2;
 			if(ok && alt->fwd) {
 				int any = 0;
 
@@ -828,22 +850,28 @@ static int Find(Sched *s, const Info *f, Place *best)
 				extraReg = 0;
 				if(!u->used[SCT]) {
 					/* the third read takes SCT, which with SCB of the pass before reads two registers
-					   at most from the file: one SCB of the pass before wrote comes without it */
-					unsigned long long r;
+					   at most from the file, and leaves SCB the other two: one SCB of the pass before
+					   read, where there is one, else any; of those the last source's, then the first's;
+					   one that pass wrote last */
+					static const char order[3] = { 2, 0, 1 };
+					unsigned long long r, was = ScbFileOf(s, p - 1);
+					int t;
 
 					(void) FILE_REGS();
-					for(r = file; r && !extraReg; r &= r - 1) {
+					for(t = 0; t < 12 && !extraReg; t++) {
 						int fresh = 1, rr = 0;
 
+						r = f->srcReg[(int) order[t % 3]] & file;
+						if(!r || !(r & was) != t / 6)
+							continue;
 						while(!((r >> rr) & 1))
 							rr++;
 						for(j = 0; j < f->nReadKeys && fresh; j++)
 							if(f->readKey[j] < CC_KEY && (f->readKey[j] >> 3) == rr)
 								fresh = s->ready[f->readKey[j]] == (p - 1) * 4 + Stage[SCB] + 1;
-						if((fresh || BitCount(SctReadOf(s, p) | ScbFileOf(s, p - 1) | (r & -r)) <= 2) &&
-						   BitCount(ScbFileOf(s, p) | (file & ~(r & -r))) <= 2)
-							extraReg = r & -r;	/* (and SCB reads the other two: "EX2R R4.w, R1.x" on SCB1
-												   has "MADR R2.xyz, R3, R2.x, R0" wait) */
+						if(fresh == (t / 3 & 1) && BitCount(SctReadOf(s, p) | was | r) <= 2 &&
+						   BitCount(ScbFileOf(s, p) | (file & ~r)) <= 2)
+							extraReg = r;
 					}
 				}
 				if(extraReg)
@@ -930,6 +958,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		if((f->laneZ || (f->laneZInterp && pl->unit[i] == SCT)) && (pl->halves[i] & 1))
 			GetPass(s, p + pl->dp[i])->laneZ[pl->unit[i]] = 1;
 		if(pl->unit[i] == SCT) {
+			GetPass(s, p + pl->dp[i])->nSct++;
 			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind | (f->sctMix ? 1 << f->sctMix : 0);
 			GetPass(s, p + pl->dp[i])->sctDivs |= f->sctDiv;
 			if(f->divisor)
@@ -957,10 +986,11 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	if(f->dreg >= 0 && f->dreg < 64)
 		u->written |= 1ull << f->dreg;
 	u->sctRead |= pl->sctExtra;
+	u->scbExtra |= pl->sctExtra;
 	if(pl->sctReads)
 		u->sctRead |= f->regs;
 	else if(pl->out == SCB)
-		u->scbFile |= FileRegs(s, f, p);
+		u->scbFile |= FileRegs(s, f, p) & ~pl->sctExtra;
 	if((pl->out == SCT || pl->out == TEX || pl->out == SRB) && !f->condWrite) {
 		for(i = 0; i < f->nWriteKeys && (k = f->writeKey[i]) < CC_KEY; i++)
 			KeyAdd(&u->fwd, k);
@@ -1194,7 +1224,7 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 					 lookupLast);
 		}
 		if(!extra)
-			extra = BitCount(ScbFileOf(s, p) | 1) > 2;
+			extra = BitCount((ScbFileOf(s, p) | s->pass[p].scbExtra) | 1) > 2;
 	}
 	return passes + extra;
 }
@@ -1623,20 +1653,39 @@ greedy:
 	return k == n;
 }
 
+#define STRETCH_KEPT 256
+
 int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs)
 {
-	Info *f = (Info *) malloc((b > a ? b - a : 1) * sizeof(Info));
+	/* the instructions of the last call as Analyse had them: code generation's walk asks again and
+	   again for code of which a few changed (WalkFp) */
+	static RsxFpInsn was[STRETCH_KEPT];
+	static Info info[STRETCH_KEPT];
+	static int nwas, rules;
+	Info *f = b - a <= STRETCH_KEPT ? info : (Info *) malloc((b - a) * sizeof(Info));
 	int i, tail = b == n, cycles;
 
 	if(b < n && prog[b].flow && prog[b].cond != RSX_FP_COND_TR &&
 	   (prog[b].op == RSX_FP_BRK || prog[b].op == RSX_FP_IFE || prog[b].op == RSX_FP_RET || prog[b].op == RSX_FP_CAL))
 		tail = TAIL_BRANCH;
 	afterFlow = a > 0 && prog[a - 1].flow;
-	for(i = a; i < b; i++)
+	if(rules != (RsxFpStrict | strictOrder))
+		nwas = 0;
+	rules = RsxFpStrict | strictOrder;
+	for(i = a; i < b; i++) {
+		if(f == info) {
+			if(i - a < nwas && !memcmp(&was[i - a], &prog[i], sizeof(RsxFpInsn)))
+				continue;
+			memcpy(&was[i - a], &prog[i], sizeof(RsxFpInsn));
+		}
 		Analyse(&prog[i], &f[i - a]);
+	}
+	if(f == info && b - a > nwas)
+		nwas = b - a;
 	cycles = Cost(f, NULL, b - a, tail, outputs);
 	afterFlow = 0;
-	free(f);
+	if(f != info)
+		free(f);
 	return cycles;
 }
 
