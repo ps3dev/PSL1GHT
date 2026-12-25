@@ -30,7 +30,7 @@ typedef struct rsxCgcResult {
  * "-DLIGHTS=2", "-quiet" }; -bin is implied. #include reads files.
  *
  * args can say how far to optimize fragment programs: a higher level gives programs that take
- * fewer cycles, and takes longer to compile. "-O1" is the default here. "-O2" saves about 1% of
+ * fewer cycles, and takes longer to compile. "-O1" is the default here. "-O2" saves about 1.5% of
  * the cycles on average, for about twice the compile time; "-O3", the command line's
  * default, about 4%, for about twelve times.
  *

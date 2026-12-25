@@ -17699,7 +17699,7 @@ static void ForwardMovesFp(int inPlaceOnly)
 {
 	int n = G.nfucode, i, t, k, p, live, condOver, srcGone, ok, any = 0, nuse;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *useT = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = useT + (n + 1) * 2;
+	int *useT = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = useT + (n + 1) * 3;
 	char *gone = (char *) calloc(n + 1, 1);
 
 	FpLiveness(lv, NULL);
@@ -18440,7 +18440,7 @@ static int LookupIntoOther(int i, int j, int need, const unsigned long long *lv,
 {
 	RsxFpInsn *a = &G.fucode[i];
 	int n = G.nfucode, r1 = a->dst, r2 = G.fucode[j].dst, m1 = a->mask, t, k, p, c, last = i, stop, inRun, nuse = 0;
-	int *use = (int *) malloc((size_t) (n + 1) * 2 * sizeof(int)), *useK = use + n + 1;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 
 	for(t = i + 1; t < n && !G.fucode[t].flow && G.fline[t] >= 0 && !FpJoins(t); t++) {
 		const RsxFpInsn *q = &G.fucode[t];
@@ -19064,7 +19064,7 @@ static void PackScalarsFp(void)
 	int n = G.nfucode, i, t, k, c, any = 0, moved;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2, nuse;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3, nuse;
 
 	FpLiveness(lv, lo);
 	for(i = 0; i < n; i++) {
@@ -19176,7 +19176,8 @@ static int FpHalfMovable(const RsxFpInsn *in)
 }
 
 /* The readers of the elements mask instruction i writes to R register r, in its straight run,
-   up to where they are all dead or written again (use[k], source useK[k]), each reading only
+   up to where they are all dead or written again (use[k], source useK[k]: room for three of every
+   instruction, that is its sources), each reading only
    elements of the value from r; their number, -1 if the value cannot move. *last: the last. */
 static int FpVectorReaders(int i, int r, int mask, const unsigned long long *lv, const unsigned long long *lo,
 						   int *use, int *useK, int *last)
@@ -19279,7 +19280,7 @@ static void PackVectorsFp(void)
 	int n = G.nfucode, i, k, c, e, p;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2, nuse;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3, nuse;
 
 	FpLiveness(lv, lo);
 	for(i = 0; i < n; i++) {
@@ -19440,7 +19441,7 @@ static void PackHalvesFp(void)
 	int n = G.nfucode, i, k, c, e, p;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2, nuse;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3, nuse;
 	int top = FpUnusedTemp();		/* the registers the program has: no more */
 
 	if(top < 0)
@@ -19555,7 +19556,7 @@ static void SplitHalvesFp(void)
 	int n = G.nfucode, i, a, b, c, e, k, nuse, last, before, best;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 	RsxFpInsn *run = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
 	char *inLoop = (char *) calloc(n + 1, 1);
 
@@ -19691,7 +19692,7 @@ static void SplitElementsFp(void)
 	int n = G.nfucode, i, a, b, c, e, k, t, nuse, last, before, best, r, Pc, Pe, ok, end;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 	RsxFpInsn *run = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
 	char *inLoop = (char *) calloc(n + 1, 1);
 
@@ -19987,7 +19988,7 @@ static void SplitPairsFp(void)
 	int n = G.nfucode, i, a, b, k, c, nuse, last, ok, rr;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 	RsxFpInsn *run = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
 	char *inLoop = (char *) calloc(n + 1, 1);
 	const int *map;
@@ -20081,7 +20082,7 @@ static int SpreadCCFp(int otherHalves)
 	int n = G.nfucode, i, t, k, p, c, e, last[4] = { -1, -1, -1, -1 }, moved = 0;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *rd = (int *) malloc((size_t) (n + 1) * 2 * sizeof(int)), *rk = rd + n + 1;
+	int *rd = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *rk = rd + (n + 1) * 3;
 
 	FpLiveness(lv, lo);
 	for(i = 0; i < n; i++) {
@@ -20821,8 +20822,8 @@ static int ScalarSweepFp(FpState *best, int *bestCost, int again, int intoOutput
 	n = G.nfucode;
 	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int));
-	useK = use + (n + 1) * 2;
+	use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int));
+	useK = use + (n + 1) * 3;
 	for(i = 0; i < n && !G.failed; i++) {
 		int one = 0, top = 0, q;
 
@@ -21199,8 +21200,8 @@ static int ColorProductsFp(void)
 			break;
 		lv = (unsigned long long *) malloc(((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 		lo = (unsigned long long *) malloc(((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-		use = (int *) malloc((size_t) (G.nfucode + 1) * 3 * sizeof(int));
-		useK = use + (G.nfucode + 1) * 2;
+		use = (int *) malloc((size_t) (G.nfucode + 1) * 6 * sizeof(int));
+		useK = use + (G.nfucode + 1) * 3;
 		FpLiveness(lv, lo);
 		ok = FpVectorReaders(i, x->dst, x->mask, lv, lo, use, useK, &last) == 1 && useK[0] == 2;
 		j = ok ? use[0] : 0;
@@ -21359,8 +21360,8 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
 	n = G.nfucode;
 	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int));
-	useK = use + (n + 1) * 2;
+	use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int));
+	useK = use + (n + 1) * 3;
 	for(again = 0; again < 2 && (!again || ties); again++) {
 		for(i = 0; i < n && !G.failed; i++) {
 			int top = 0, tied = 0, cheaper = 0, q;
@@ -21446,14 +21447,13 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
  * What each level does for fewer cycles (Cg->options.OptLevel; times and cycles compared with -O3,
  * for the whole compilation and over 506 programs):
  * -O3 (the command line's default): everything, and what -O2 does where that ends cheaper.
- * -O2: leaves out what takes long for what it finds: the search by stricter rules, vectors sharing
- *      elements and the other rewrites, all orders here but the first, three of the rounds, the
- *      variants with instructions of an input copied, the scalar lanes, and half of the walks.
- *      A sixth of the time, 1% more cycles.
- * -O1 (the library's default): the first round, and of short programs, where they take little time,
- *      two more (not -O2's: these find more for it); of the rewrites only those of copies, with the
- *      first round as it is (FpPlainSearch); and one walk, which moves elements too. Half of
- *      -O2's time. The walk is what pays most.
+ * -O2: leaves out what takes long for what it finds: the search by stricter rules, all orders here but
+ *      the first, three of the rounds, the variants with instructions of an input copied, the scalar
+ *      lanes, half of the walks, and some of the rewrites (SeldomRewrite). Of short programs, where they
+ *      take little time, two of these rounds more and all orders in the first. The rewrites get the
+ *      first round as it is (FpPlainSearch). A sixth of the time, 2% more cycles.
+ * -O1 (the library's default): as -O2, but a round fewer, the variants in the first alone, and one walk,
+ *      which moves elements too. Half of -O2's time. The walk is what pays most.
  */
 #define SHORT_PROGRAM 20
 static int FpPlainSearch;		/* the first round alone, as it is */
@@ -21475,8 +21475,8 @@ static int AllocateAndScheduleFp(void)
 	   its cheapest, then the cheapest of all. (The search by stricter rules, RsxFpStrict: the first
 	   round alone, as it is and with both copies (variant), which find nearly all it finds) */
 	for(round = 0; round < (RsxFpStrict || FpPlainSearch ? 1 : 6) && !G.failed; round++) {
-	if(level < 2 ? round != 0 && (nstart > SHORT_PROGRAM || (round != 1 && round != 4)) :
-	   level < 3 && round != 0 && round != 2 && round != 5)
+	if(level < 3 && round != 0 && round != 2 && (level < 2 || round != 5) &&
+	   (nstart > SHORT_PROGRAM || (round != 1 && round != 4)))
 		continue;
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round >= 2;
@@ -21490,7 +21490,8 @@ static int AllocateAndScheduleFp(void)
 	}
 	if(round)
 		last = 8;
-	for(order = -1; order <= (level < 3 ? -1 : last) && !G.failed; order++) {
+	for(order = -1; order <= (level > 2 || (!round && !FpPlainSearch && nstart <= SHORT_PROGRAM) ? last : -1) &&
+					!G.failed; order++) {
 		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
 						  (candRegs[order] > 8 && candRegs[order] > minRegs)))
 			continue;		/* the one the first round kept, or one not coloured or taking too many */
@@ -22092,7 +22093,7 @@ static int ShareElementsFp(int maxEls)
 	int i, j, k, c, e, any = 0, max = G.nfucode;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) max + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) max + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (max + 1) * 3 * sizeof(int)), *useK = use + (max + 1) * 2;
+	int *use = (int *) malloc((size_t) (max + 1) * 6 * sizeof(int)), *useK = use + (max + 1) * 3;
 	char *gone = (char *) calloc(max + 1, 1);
 
 	FpLiveness(lv, lo);
@@ -22227,7 +22228,7 @@ static int ScaleFactorsFp(void)
 	int n = G.nfucode, i, j, k, c, any = 0, last;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 
 	FpLiveness(lv, lo);
 	for(i = 0; i < n; i++) {
@@ -22310,7 +22311,7 @@ static void ScaledProductsFp(void)
 	int n = G.nfucode, i, j, k, m, c, p, t, last, any = 0;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 	char *gone = (char *) calloc(n + 1, 1);
 
 	FpLiveness(lv, lo);
@@ -22414,7 +22415,7 @@ static int SwapConstCopiesFp(void)
 	int n = G.nfucode, i, k, q, p, c, e, any = 0, last;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 
 	FpLiveness(lv, lo);
 	for(i = 0; i < n; i++) {
@@ -22520,7 +22521,7 @@ static int NormalizedDotsFp(void)
 	int n = G.nfucode, i, j, k, t, c, any = 0, last, tmp;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 
 	FpLiveness(lv, lo);
 	for(i = 0; i < n; i++) {
@@ -22628,8 +22629,8 @@ static void RetargetValuesFp(FpState *best, int *bestCost)
 	n = G.nfucode;
 	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int));
-	useK = use + (n + 1) * 2;
+	use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int));
+	useK = use + (n + 1) * 3;
 	FpLiveness(lv, lo);
 	top = FpUnusedTemp();
 	for(a = 0; a < n; a = b) {
@@ -22872,8 +22873,8 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 	n = G.nfucode;
 	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	use = (int *) malloc(((size_t) n + 1) * 8 * sizeof(int));		/* readers and their sources, then the lines */
-	line = use + (n + 1) * 4;
+	use = (int *) malloc(((size_t) n + 1) * 10 * sizeof(int));		/* readers and their sources, then the lines */
+	line = use + (n + 1) * 6;
 	bestLine = line + (n + 1);
 	lastLine = bestLine + (n + 1);
 	tieLine = lastLine + (n + 1);
@@ -22924,7 +22925,7 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 						WalkLiveness(a, b, from, to, lv, lo);
 					from = b;
 					to = -1;
-					i = WalkValue(a, b, top, run > WALK_RUNS, lv, lo, use, use + 2 * (n + 1));
+					i = WalkValue(a, b, top, run > WALK_RUNS, lv, lo, use, use + 3 * (n + 1));
 				}
 				if(!i)
 					continue;
@@ -23175,7 +23176,7 @@ static int NarrowCopiesFp(void)
 	int n = G.nfucode, i, j, c, p, any = 0;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
 
 	FpLiveness(lv, lo);
 	for(i = 0; i < n; i++) {
@@ -23441,6 +23442,14 @@ static int SplitCopyReadersFp(void)
 
 static int FpSecondSearch;		/* -O3's search as -O2 does (SearchLevelsFp) */
 
+/* Do -O1 and -O2 try rewrite m of FpPipelineFp for a program of n instructions? Those of copies always; vectors
+   sharing elements and normalized dot products where that is not long: they change few programs. What
+   NarrowCopiesFp changes is many, so for shorter ones. */
+static int SeldomRewrite(int m, int n)
+{
+	return m == 8 || m == 9 || ((m == 3 || m == 4 || m == 7) && n <= 80) || (m == 10 && n <= 40);
+}
+
 /* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
    of the code (AllocateAndScheduleFp), or -1. */
 static int FpPipelineFp(void)
@@ -23456,7 +23465,7 @@ static int FpPipelineFp(void)
 	WriteOutputsDirectFp();
 	{
 		FpState pre, best;
-		int cost, bestCost = -1, m, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0;
+		int cost, bestCost = -1, m, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0, npre = G.nfucode;
 		int behind = FpLookupsAfterKill(), level = Cg->options.OptLevel;
 
 		/* as it is, searched as if registers were free (a step that takes one more can lead to the
@@ -23466,9 +23475,9 @@ static int FpPipelineFp(void)
 		   (ScaleFactorsFp), with the other of two constants copied (SwapConstCopiesFp), with
 		   the dot products of normalized vectors divided (NormalizedDotsFp), with the readers of
 		   partial copies in two (SplitCopyReadersFp), and with that and values in the registers they
-		   are copied to (JoinCopiesFp). In -O3's second search (SearchLevelsFp) with copies of what is
-		   read alone too (NarrowCopiesFp): in the first the walks then as often end dearer. Where the
-		   order kept has lookups ahead of a KIL they came after, all again with those kept
+		   are copied to (JoinCopiesFp). At -O1, -O2 and in -O3's second search (SearchLevelsFp)
+		   with copies of what is read alone too (NarrowCopiesFp): in -O3's first the walks then as
+		   often end dearer. Where the order kept has lookups ahead of a KIL they came after, all again with those kept
 		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		FpSaveState(&pre);
@@ -23488,7 +23497,7 @@ static int FpPipelineFp(void)
 				m = 1;
 				FpLoadState(&pre);
 			}
-			if(m == 10 ? !FpSecondSearch : level < 3 && m > 1 && (level > 1 || (m != 8 && m != 9)))
+			if(level > 2 ? m == 10 : m > 1 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
 				continue;
 			if(m == 2) {
 				if(!regsCost)
@@ -23510,7 +23519,7 @@ static int FpPipelineFp(void)
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
 			}
 			FpRegsFree = m == 1;
-			FpPlainSearch = level < 2 && m > 1;
+			FpPlainSearch = level < 3 && m > 1 && !(m == 10 && FpSecondSearch);
 			cost = AllocateAndScheduleFp();
 			FpPlainSearch = 0;
 			FpRegsFree = 0;
