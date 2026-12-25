@@ -21298,13 +21298,13 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
 /*
  * What each level does for fewer cycles (Cg->options.OptLevel; times and cycles compared with -O3,
  * for the whole compilation and over 506 programs):
- * -O3 (the command line's default): everything.
+ * -O3 (the command line's default): everything, and what -O2 does where that ends cheaper.
  * -O2: leaves out what takes long for what it finds: the search by stricter rules, vectors sharing
  *      elements and the other rewrites, all orders here but the first, three of the rounds, the
  *      variants with instructions of an input copied, the scalar lanes, and half of the walks.
- *      A quarter of the time, 1% more cycles.
+ *      A sixth of the time, 1% more cycles.
  * -O1 (the library's default): of the rounds and variants only the first, conditions not on other
- *      halves, and one walk, which moves elements too. A tenth of the time, 2% more cycles. The
+ *      halves, and one walk, which moves elements too. A twelfth of the time, 2% more cycles. The
  *      walk is what pays most: without it they are 9%.
  */
 static int AllocateAndScheduleFp(void)
@@ -23219,6 +23219,75 @@ static void PlaceLiteralsFp(void)
 	free(left);
 }
 
+/* Fragment programs: the pipeline at Cg->options.OptLevel, with the conditions loaded again where they
+   still are and without: the reloads that go let the tests after them run sooner, but the condition
+   register then holds the condition longer, which may keep the scheduler from an order it finds
+   otherwise (the FXAA shaders: their conditional writes then wait for the end). The cheaper by the
+   pass model. Returns its cost, or -1. */
+static int SearchFp(void)
+{
+	FpState pre, with;
+	int reused, cost, costWith;
+
+	FpSaveState(&pre);
+	reused = ReuseSavedCCFp();
+	RsxFpLiteralsPlaced = 1;
+	costWith = FpPipelineFp();
+	if(reused && costWith >= 0 && !G.failed) {
+		FpSaveState(&with);
+		FpLoadState(&pre);
+		RsxFpLiteralsPlaced = 1;
+		cost = FpPipelineFp();
+		if(G.failed || cost < 0 || costWith < cost)
+			FpLoadState(&with);
+		else
+			costWith = cost;
+		FpFreeState(&with);
+	}
+	FpFreeState(&pre);
+	return costWith;
+}
+
+/* SearchFp, at -O3 then also as at -O2, taken where that is cheaper: the longer search takes other
+   turns early, and now and then ends dearer. */
+static void SearchLevelsFp(void)
+{
+	FpState start, full;
+	PoolReg *pool = NULL;
+	int level = Cg->options.OptLevel, cost, cost2, npool = G.npool, nfull;
+
+	if(level < 3) {
+		SearchFp();
+		return;
+	}
+	FpSaveState(&start);
+	cost = SearchFp();
+	if(cost >= 0 && !G.failed) {
+		FpSaveState(&full);
+		nfull = G.npool;
+		if(nfull > npool) {				/* literals the search added */
+			pool = (PoolReg *) malloc((nfull - npool) * sizeof(PoolReg));
+			memcpy(pool, G.pool + npool, (nfull - npool) * sizeof(PoolReg));
+		}
+		FpLoadState(&start);
+		G.npool = npool;
+		RsxFpRenameForget();
+		Cg->options.OptLevel = 2;
+		cost2 = SearchFp();
+		Cg->options.OptLevel = level;
+		if(G.failed || cost2 < 0 || cost2 >= cost) {
+			FpLoadState(&full);
+			if(nfull > npool)			/* (the pool never shrinks: there is room) */
+				memcpy(G.pool + npool, pool, (nfull - npool) * sizeof(PoolReg));
+			G.npool = nfull;
+			G.failed = 0;
+		}
+		free(pool);
+		FpFreeState(&full);
+	}
+	FpFreeState(&start);
+}
+
 static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg, int fp)
 {
 	FILE *out = Cg->options.outfd;
@@ -23302,28 +23371,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	if(!G.failed && fp) {
 		FoldZeroComparesFp();
 		CompareOperandsFp();
-		FpState pre, with;
-		int reused, cost, costWith;
-
-		/* with the conditions loaded again where they still are and without: the reloads
-		   that go let the tests after them run sooner, but the condition register then holds
-		   the condition longer, which may keep the scheduler from an order it finds otherwise
-		   (the FXAA shaders: their conditional writes then wait for the end). The cheaper by
-		   the pass model. */
-		FpSaveState(&pre);
-		reused = ReuseSavedCCFp();
-		RsxFpLiteralsPlaced = 1;
-		costWith = FpPipelineFp();
-		if(reused && costWith >= 0 && !G.failed) {
-			FpSaveState(&with);
-			FpLoadState(&pre);
-			RsxFpLiteralsPlaced = 1;
-			cost = FpPipelineFp();
-			if(G.failed || cost < 0 || costWith < cost)
-				FpLoadState(&with);
-			FpFreeState(&with);
-		}
-		FpFreeState(&pre);
+		SearchLevelsFp();
 		FenceOutputFp();
 		RsxFpLiteralsPlaced = 0;
 		PlaceLiteralsFp();

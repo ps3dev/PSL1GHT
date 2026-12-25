@@ -32,7 +32,7 @@ typedef struct rsxCgcResult {
  * args can say how far to optimize fragment programs: a higher level gives programs that take
  * fewer cycles, and takes longer to compile. "-O1" is the default here. "-O2" saves about 1% of
  * the cycles on average, for about 2.5 times the compile time; "-O3", the command line's
- * default, about 2%, for about ten times.
+ * default, about 2%, for about twelve times.
  *
  * Returns res->errors. Free the result with rsxCgcFreeResult, also after an error.
  */
