@@ -124,6 +124,9 @@ typedef struct Info {
 	unsigned long long srcReg[3];	/* the one each source reads, or 0 */
 	unsigned char coordXY;	/* a lookup, not a TXP, reading its coordinates from x and y, in this order */
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
+	signed char upper;		/* it writes that register's w, or its upper half as H1, H3, ... */
+	signed char onlyW;		/* it writes w alone */
+	signed char full;		/* in full precision */
 	unsigned char lane;		/* LANE_Z, LANE_W, LANE_WADD: what costs a cycle on SCT of the last pass (Cost) */
 	unsigned char cc;		/* sets the condition register */
 	unsigned char condWrite;	/* writes under a condition (its result does not reach SCB of the pass) */
@@ -569,6 +572,9 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		f->sctMix = SCT_HALF_ALU;
 	f->dstHalf = in->dstHalf != 0;
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
+	f->upper = f->dreg >= 0 && (in->dstHalf ? in->dst & 1 : (in->mask & 8) != 0);
+	f->onlyW = in->mask == 8;
+	f->full = !in->dstHalf;
 	if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) {
 		/* two share SCT only dividing by the same ("DIVSQR R4.xyz, R4, R1.x" and "DIVSQR R4.w,
 		   |R1.x|, R1.x"; "DIVSQR R1.xyz, R1, R1.w" waits for "DIVSQR R0.w, |R4.x|, R4.x") */
@@ -1378,8 +1384,11 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
  * computes a full-precision z on SCT, a w on SCT's adder (ADD, MAD, MIN, MAX or a comparison, of
  * either precision: "ADDR R1.xyw" costs it, "MULR R1.xyw" not), reads the w of an interpolated
  * input on SCT, copies a colour input through SRB into a temp beside a lookup ("MOVR R1, f[COL0]"
- * with "TEXR R0.xyz" in the pass; into the output, or with no lookup there, not), or has SCB read
- * more than two registers counting R0 (the output). Which register the z goes to does not matter.
+ * with "TEXR R0.xyz" in the pass; into the output, or with no lookup there, not; a w alone wherever
+ * it goes, but only where both are full precision), writes two registers on SCT, the second one's w
+ * or upper half ("MOVR R2.x; MOVR R0.w" or "MOVH H1.w"; not "MOVH H0.w", nor "MOVR R0.w; MOVR
+ * R2.x"), or has SCB read more than two registers counting R0 (the output). Which register the z
+ * goes to does not matter.
  * A last instruction that RsxFpFinalFence puts behind a FENCB counts on SCB.
  *
  * Where code ends before a branch on the condition register (tail TAIL_BRANCH), one more where the
@@ -1403,7 +1412,7 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 {
 	Sched *s = &r->s;
 	Place pb, *at = r->at;
-	int i, j, passes, extra = 0, prevPass = r->prevPass, lastI = r->lastI, lookupLast = 0;
+	int i, j, passes, extra = 0, prevPass = r->prevPass, lastI = r->lastI, lookupLast = 0, fullLookup = 0, before = -1;
 
 	passes = PassCount(s);
 	if(tail == TAIL_BRANCH) {
@@ -1442,9 +1451,24 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 				at[n - 1] = pb;
 			Commit(s, g, &at[n - 1]);
 		}
-		for(i = 0; i < n; i++)
-			for(j = 0; at[i].pass == p && j < at[i].n; j++)
-				lookupLast |= at[i].unit[j] == TEX;
+		for(i = 0; i < n; i++) {
+			const Info *h = &f[order ? order[i] : i];
+
+			if(at[i].pass != p)
+				continue;
+			for(j = 0; j < at[i].n; j++) {
+				if(at[i].unit[j] == TEX) {
+					lookupLast = 1;
+					fullLookup |= h->full;
+				}
+				if(at[i].unit[j] != SCT || at[i].dp[j] || at[i].out == SCB || h->dreg < 0)
+					continue;
+				if(at[i].halves[j] == 3)
+					continue;
+				extra |= before >= 0 && before != h->dreg && h->upper;
+				before = h->dreg;
+			}
+		}
 		for(i = 0; i < n && !extra; i++) {
 			const Info *h = &f[order ? order[i] : i];
 			int sct = 0, sctW = 0;
@@ -1460,8 +1484,8 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 			extra |= (sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
 							 (h->lane & LANE_W))) ||
 					(h->cc && at[i].out == SCT && sctW) ||
-					((h->lane & LANE_COLOR) && at[i].out == SRB && h->dreg >= 0 && !((outputs >> h->dreg) & 1) &&
-					 lookupLast);
+					((h->lane & LANE_COLOR) && at[i].out == SRB && h->dreg >= 0 && lookupLast &&
+					 (h->onlyW ? h->full && fullLookup : !((outputs >> h->dreg) & 1)));
 		}
 		if(!extra)
 			extra = BitCount((ScbFileOf(s, p) | s->pass[p].scbExtra) | 1) > 2;
@@ -2029,7 +2053,7 @@ static int WalkPlace(RsxFpWalk *w, int from, int limit)
 			x->alone = r->alone;
 		}
 		RunPlace(r, &w->info[w->order[i]], i);
-		if(r->s.curPass >= limit)
+		if(r->lastI >= 0 && r->s.curPass >= limit)		/* (nothing placed: no pass) */
 			return limit + 1;
 	}
 	w->to = m;
@@ -2112,6 +2136,44 @@ int RsxFpWalkCost(RsxFpWalk *w, const RsxFpInsn *prog, int limit)
 	return w->formCost;
 }
 
+/* The form kept goes on from instruction w->to as base did (SchedLater), but parts nothing read there
+   may have been ready at other times: the snapshots from there on get those of the form (its state at
+   w->to is still in w->r), up to where each part is written again. A later form may read them. */
+static void WalkReady(RsxFpWalk *w)
+{
+	const Sched *s = &w->r.s;
+	KeySet differ;
+	int i, k, key, any, hi;
+
+	memset(&differ, 0, sizeof(differ));
+	for(k = w->to / WALK_SNAP; k * WALK_SNAP < w->m; k++) {
+		Sched *t = &w->snap[k].s;
+
+		if(k * WALK_SNAP == w->to) {
+			hi = s->hi > t->hi ? s->hi : t->hi;
+			for(key = 0; key < hi; key++)
+				if(s->ready[key] != t->ready[key])
+					KeyAdd(&differ, key);
+			for(key = CC_KEY; key < CC_KEY + 4; key++)
+				if(s->ready[key] != t->ready[key])
+					KeyAdd(&differ, key);
+		} else {
+			for(i = (k - 1) * WALK_SNAP; i < k * WALK_SNAP; i++)
+				for(key = 0; w->at[i].pass >= 0 && key < w->info[i].nWriteKeys; key++)
+					differ.w[w->info[i].writeKey[key] >> 5] &= ~(1u << (w->info[i].writeKey[key] & 31));
+		}
+		any = 0;
+		for(key = NextKey(&differ, 0); key >= 0; key = NextKey(&differ, key + 1)) {
+			t->ready[key] = s->ready[key];
+			if(key < CC_KEY && key >= t->hi)
+				t->hi = key + 1;
+			any = 1;
+		}
+		if(!any)
+			break;
+	}
+}
+
 /* The form asked for last, no dearer than its limit, is the one kept from here on. first .. last
    (or NULL) grows to take in the instructions that changes. */
 void RsxFpWalkKeep(RsxFpWalk *w, int *first, int *last)
@@ -2147,6 +2209,8 @@ void RsxFpWalkKeep(RsxFpWalk *w, int *first, int *last)
 		w->snap[k].live = t.live;
 		w->next[k] = t;
 	}
+	if(w->to < w->m)
+		WalkReady(w);
 	WalkLive(w, w->last / WALK_SNAP);
 	w->cost = w->formCost;
 	if(w->to == w->m)
