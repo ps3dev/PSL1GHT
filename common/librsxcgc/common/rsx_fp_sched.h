@@ -33,11 +33,13 @@ void RsxFpConstPairs(const RsxFpInsn *prog, int n, int a, int b, unsigned long l
 /* The same for a stretch in many forms, each a few instructions different from the one kept: Open
    with the code as it is, which is kept; Cost what it takes as prog has it now, or any number above
    limit where that is more; Keep the form Cost was asked for last (first .. last grows to
-   take in what that changes), or have prog go Back to the one kept. */
+   take in what that changes), or have prog go Back to the one kept. Shadows: the TXPs that would take
+   longer than they need to if they looked up a shadow map (of the form kept). */
 typedef struct RsxFpWalk RsxFpWalk;
 RsxFpWalk *RsxFpWalkOpen(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs);
 int RsxFpWalkCost(RsxFpWalk *w, const RsxFpInsn *prog, int limit);
 void RsxFpWalkKeep(RsxFpWalk *w, int *first, int *last);
+int RsxFpWalkShadows(const RsxFpWalk *w);
 void RsxFpWalkBack(const RsxFpWalk *w, RsxFpInsn *prog);
 void RsxFpWalkClose(RsxFpWalk *w);
 

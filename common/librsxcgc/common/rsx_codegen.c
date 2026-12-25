@@ -22863,20 +22863,23 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 {
 	int n, a, b, m, i, run, step, steps, top, cost, now, least, any = 0, from, to;
 	unsigned long long *lv, *lo;
-	int *use, *line, *bestLine, *lastLine;
-	RsxFpInsn *was, *bestCode;
+	int *use, *line, *bestLine, *lastLine, *tieLine;
+	int txps, fewest, tied, anyTied = 0;
+	RsxFpInsn *was, *bestCode, *tieCode;
 	RsxFpWalk *w;
 
 	FpLoadState(best);
 	n = G.nfucode;
 	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	use = (int *) malloc(((size_t) n + 1) * 7 * sizeof(int));		/* readers and their sources, then the lines */
+	use = (int *) malloc(((size_t) n + 1) * 8 * sizeof(int));		/* readers and their sources, then the lines */
 	line = use + (n + 1) * 4;
 	bestLine = line + (n + 1);
 	lastLine = bestLine + (n + 1);
-	was = (RsxFpInsn *) malloc(((size_t) n + 1) * 2 * sizeof(RsxFpInsn));
+	tieLine = lastLine + (n + 1);
+	was = (RsxFpInsn *) malloc(((size_t) n + 1) * 3 * sizeof(RsxFpInsn));
 	bestCode = was + (n + 1);
+	tieCode = bestCode + (n + 1);
 	top = FpUnusedTemp();
 	if(top >= 0 && top < 6)
 		top = 6;
@@ -22895,6 +22898,10 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 		memcpy(bestCode, was, m * sizeof(RsxFpInsn));
 		memcpy(bestLine, line, m * sizeof(int));
 		cost = least = FpStretchCost(a, b);
+		for(txps = 0, i = a; i < b; i++)
+			txps += G.fucode[i].op == RSX_FP_TXP;
+		fewest = -1;			/* (not counted yet) */
+		tied = 0;
 		steps = m * WALK_STEPS < WALK_MAX_STEPS ? m * WALK_STEPS : WALK_MAX_STEPS;
 		if(!RsxFpLiteralsPlaced)
 			steps /= 2;			/* (the walks before did most of it: all of them find one more of 500 programs) */
@@ -22907,6 +22914,8 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 			from = a;
 			to = b - 1;
 			w = RsxFpWalkOpen(G.fucode, n, a, b, (unsigned long long) G.reserved);
+			if(txps && fewest < 0)
+				fewest = RsxFpWalkShadows(w);
 			for(step = 0; step < steps; step++) {
 				if(WalkRandom(2))
 					i = WalkMove(a, b);
@@ -22932,15 +22941,26 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 					least = now;
 					memcpy(bestCode, &G.fucode[a], m * sizeof(RsxFpInsn));
 					memcpy(bestLine, &G.fline[a], m * sizeof(int));
+					tied = 0;
+					if(txps)
+						fewest = RsxFpWalkShadows(w);
+				} else if(now == least && fewest > 0 && (i = RsxFpWalkShadows(w)) < fewest) {
+					/* as cheap, and better should a TXP look up a shadow map: the result, if nothing
+					   cheaper comes, but not where the next walk starts */
+					fewest = i;
+					memcpy(tieCode, &G.fucode[a], m * sizeof(RsxFpInsn));
+					memcpy(tieLine, &G.fline[a], m * sizeof(int));
+					tied = 1;
 				}
 			}
 			RsxFpWalkClose(w);
 		}
-		if(least < cost) {
-			memcpy(&G.fucode[a], bestCode, m * sizeof(RsxFpInsn));
-			memcpy(&G.fline[a], bestLine, m * sizeof(int));
+		if(least < cost || tied) {
+			memcpy(&G.fucode[a], tied ? tieCode : bestCode, m * sizeof(RsxFpInsn));
+			memcpy(&G.fline[a], tied ? tieLine : bestLine, m * sizeof(int));
 			WalkLines(a, b, was, line);
 			any = 1;
+			anyTied |= tied;
 		} else {
 			memcpy(&G.fucode[a], was, m * sizeof(RsxFpInsn));
 			memcpy(&G.fline[a], line, m * sizeof(int));
@@ -22950,7 +22970,7 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 	free(lo);
 	free(use);
 	free(was);
-	if(any && (cost = FpCodeCost()) < *bestCost) {
+	if(any && ((cost = FpCodeCost()) < *bestCost || (anyTied && cost == *bestCost))) {
 		if((i = FpUnusedTemp()) > G.maxTemp)
 			G.maxTemp = i;
 		FpFreeState(best);

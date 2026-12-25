@@ -134,6 +134,7 @@ typedef struct Info {
 	unsigned char dstHalf;	/* writes an H register */
 	unsigned char besideNrm;	/* a lookup a NRM goes beside: not one with a z of an input for x or y */
 	unsigned char grad;		/* TXD (FindGrad): GRAD_INPUT, coordinates from an input, or GRAD_REG */
+	unsigned char txp;		/* TXP (RsxFpWalkShadows) */
 	unsigned char kill;		/* KIL (Find: never after another instruction on SCB of its pass) */
 	unsigned char scbFirst;	/* computes on SCB only as the first on SCB in its pass: an interpolated
 							   input's ("MADR R1.xyz, f[TEX1], R1.z, R1.xyw" on SCB0 then "LG2R R2.x"
@@ -540,6 +541,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	f->cc = in->ccUpdate;
 	f->condWrite = in->cond != RSX_FP_COND_TR;
 	f->kill = in->op == RSX_FP_KIL;
+	f->txp = in->op == RSX_FP_TXP;
 	f->grad = in->op == RSX_FP_TXD ? GRAD_REG : 0;
 	/* ("TEXR R1, R1.xyyy" goes with "MADR R1.xy" on SCT; "R1.yxxx", "R1.x" and a TXP wait a pass) */
 	f->coordXY = IsLookup(in->op) && in->op != RSX_FP_TXP && in->src[0].swz[0] == 0 && in->src[0].swz[1] == 1;
@@ -2238,6 +2240,30 @@ void RsxFpWalkKeep(RsxFpWalk *w, int *first, int *last)
 		w->lastPass = w->r.s.curPass;
 	w->first = w->m;
 	w->last = -1;
+}
+
+/* How many of the TXPs kept have another instruction on SCT1 of the pass they look up in. The passes
+   are the same, but on the hardware one that compares with a depth map (one of a shadow map; code
+   generation cannot tell) then takes a cycle more: measured, 2 instead of 1 above a colour
+   texture's. What is on SCB beside it costs nothing. */
+int RsxFpWalkShadows(const RsxFpWalk *w)
+{
+	int i, j, k, n, p, count = 0;
+
+	for(i = 0; i < w->m; i++) {
+		if(!w->info[i].txp || w->at[i].pass < 0)
+			continue;
+		for(j = 0; j < w->at[i].n && w->at[i].unit[j] != TEX; j++)
+			;
+		if(j == w->at[i].n)
+			continue;
+		p = w->at[i].pass + w->at[i].dp[j];
+		for(k = 0, n = 0; k < w->m && !n; k++)
+			for(j = 0; j < w->at[k].n && k != i && w->at[k].pass >= 0; j++)
+				n |= w->at[k].unit[j] == SCT && (w->at[k].halves[j] & 2) && w->at[k].pass + w->at[k].dp[j] == p;
+		count += n;
+	}
+	return count;
 }
 
 /* prog back from the form asked for last to the one kept. */
