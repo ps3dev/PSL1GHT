@@ -21450,17 +21450,21 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
  *      elements and the other rewrites, all orders here but the first, three of the rounds, the
  *      variants with instructions of an input copied, the scalar lanes, and half of the walks.
  *      A sixth of the time, 1% more cycles.
- * -O1 (the library's default): of the rounds and variants only the first, conditions not on other
- *      halves, and one walk, which moves elements too. A twelfth of the time, 2% more cycles. The
- *      walk is what pays most: without it they are 9%.
+ * -O1 (the library's default): the first round, and of short programs, where they take little time,
+ *      two more (not -O2's: these find more for it); of the rewrites only those of copies, with the
+ *      first round as it is (FpPlainSearch); and one walk, which moves elements too. Half of
+ *      -O2's time. The walk is what pays most.
  */
+#define SHORT_PROGRAM 20
+static int FpPlainSearch;		/* the first round alone, as it is */
+
 static int AllocateAndScheduleFp(void)
 {
 	int level = Cg->options.OptLevel;
 	FpState start, best, bestCR, bestEL, bestPK, bestCL, *bp = &best;
 	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, bestCostPK = -1, bestCostCL = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
 	RsxFpInsn *tried[70];
-	int ntriedCode[70], candRegs[9];
+	int ntriedCode[70], candRegs[9], nstart = G.nfucode;
 
 	FpSaveState(&start);
 	/* rounds: as it is; output registers whole; values only H precision reads in H; that and
@@ -21470,8 +21474,9 @@ static int AllocateAndScheduleFp(void)
 	   (FpCoWindow, FpCoHalves), kept apart too (bestPK): each the scalar lanes (ScalarLanesFp) of
 	   its cheapest, then the cheapest of all. (The search by stricter rules, RsxFpStrict: the first
 	   round alone, as it is and with both copies (variant), which find nearly all it finds) */
-	for(round = 0; round < (RsxFpStrict || level < 2 ? 1 : 6) && !G.failed; round++) {
-	if(level < 3 && round != 0 && round != 2 && round != 5)
+	for(round = 0; round < (RsxFpStrict || FpPlainSearch ? 1 : 6) && !G.failed; round++) {
+	if(level < 2 ? round != 0 && (nstart > SHORT_PROGRAM || (round != 1 && round != 4)) :
+	   level < 3 && round != 0 && round != 2 && round != 5)
 		continue;
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round >= 2;
@@ -21545,7 +21550,7 @@ static int AllocateAndScheduleFp(void)
 		   with both, then with sums of a colour's product and another the other way round
 		   (ColorProductsFp), its cheapest kept apart (bestCL) */
 		FpSaveState(&asIs);
-		for(variant = 0; variant < (level < 2 ? 1 : 5) && !G.failed; variant++) {
+		for(variant = 0; variant < (FpPlainSearch || (level < 2 && round) ? 1 : 5) && !G.failed; variant++) {
 		if(level < 3 && (variant == 2 || variant == 3))
 			continue;
 		if(RsxFpStrict && (variant == 1 || variant == 2))
@@ -21583,7 +21588,7 @@ static int AllocateAndScheduleFp(void)
 
 			/* the conditions spread over elements on the same ALU halves, then also on others */
 			FpSaveState(&pre);
-			for(halves = 0; halves < (level < 2 ? 1 : 2); halves++) {
+			for(halves = 0; halves < (FpPlainSearch || (level < 2 && round) ? 1 : 2); halves++) {
 				FpState wide;
 
 				if(halves) {
@@ -23463,7 +23468,7 @@ static int FpPipelineFp(void)
 				m = 1;
 				FpLoadState(&pre);
 			}
-			if(m == 10 ? !FpSecondSearch : level < 3 && m > 1)
+			if(m == 10 ? !FpSecondSearch : level < 3 && m > 1 && (level > 1 || (m != 8 && m != 9)))
 				continue;
 			if(m == 2) {
 				if(!regsCost)
@@ -23485,7 +23490,9 @@ static int FpPipelineFp(void)
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
 			}
 			FpRegsFree = m == 1;
+			FpPlainSearch = level < 2 && m > 1;
 			cost = AllocateAndScheduleFp();
+			FpPlainSearch = 0;
 			FpRegsFree = 0;
 			if(m == 1 && cost >= 0 && !G.failed) {
 				regsCost = FpCodeCost() - cost;
