@@ -513,7 +513,7 @@ void PrintHelp()
     fprintf(CgMessageFile(), "  -O1, -O2, -O3  rsx_fp: how far to optimize the program. A higher level gives programs\n");
     fprintf(CgMessageFile(), "        that take fewer cycles, and takes longer to compile:\n");
     fprintf(CgMessageFile(), "          -O1  optimize (-O is the same)\n");
-    fprintf(CgMessageFile(), "          -O2  optimize more: about twice the compile time of -O1\n");
+    fprintf(CgMessageFile(), "          -O2  optimize more: about 2.5 times the compile time of -O1\n");
     fprintf(CgMessageFile(), "          -O3  optimize most: about ten times the compile time of -O1\n");
     fprintf(CgMessageFile(), "        Default: -O3 (the library: -O1)\n");
     fprintf(CgMessageFile(), "  -regcount n  rsx_fp: declare at least n registers (default 2). A program drawn into\n");

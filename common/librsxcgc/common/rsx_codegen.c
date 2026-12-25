@@ -20955,7 +20955,7 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
  * -O2: leaves out what takes long for what it finds: the search by stricter rules, vectors sharing
  *      elements and the other rewrites, all orders here but the first, three of the rounds, the
  *      variants with instructions of an input copied, the scalar lanes, and half of the walks.
- *      A fifth of the time, 1% more cycles.
+ *      A quarter of the time, 1% more cycles.
  * -O1 (the library's default): of the rounds and variants only the first, conditions not on other
  *      halves, and one walk, which moves elements too. A tenth of the time, 2% more cycles. The
  *      walk is what pays most: without it they are 9%.
