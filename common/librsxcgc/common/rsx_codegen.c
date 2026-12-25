@@ -12878,17 +12878,15 @@ static void SharedOutputValuesVp(void)
 				for(e = 0; e < 4; e++)
 					if(VpReadsTemp(&c[k], r, e) || VpWritesTemp(&c[k], r, e))
 						used = 1;
-			/* (nor a value written before and read after) */
-			for(k = last + 1; k < n && !used; k++) {
-				for(e = 0; e < 4; e++)
+			/* (nor an element written before and read after: until it is written again, whatever a
+			   condition says) */
+			for(e = 0; e < 4 && !used; e++)
+				for(k = last + 1; k < n && !used; k++) {
 					if(VpReadsTemp(&c[k], r, e))
 						used = 1;
-				for(e = 0; e < 4; e++)
-					if(VpWritesTemp(&c[k], r, e))
+					else if(VpWritesTemp(&c[k], r, e) && !c[k].ccTest)
 						break;
-				if(e < 4)
-					break;
-			}
+				}
 			if(!used)
 				break;
 		}
@@ -15093,6 +15091,16 @@ static void ReallocateTemps(void)
 									   sum, and the other operand must stay apart */
 			}
 			sw = srcWeb[i * 3 + acc];
+			/* the operand written again after, where a condition holds, while the sum is needed (nothing
+			   reads that: "d = t + U[0]; if(b > 0) U = T;" with only U[2] read after) */
+			for(j = i + 1; c == 4 && j < n; j++) {
+				if(dstWeb[j] < 0 || WebFind(w, dstWeb[j]) != WebFind(w, sw) ||
+				   (srcWeb[j * 3] >= 0 && FpTempCopy(&G.fucode[j]) && WebFind(w, srcWeb[j * 3]) == WebFind(w, dstWeb[i])))
+					continue;		/* (the sum itself, for a loop's next round) */
+				for(k = 0; k < nw; k++)
+					if(w[k].end > j && WebFind(w, k) == WebFind(w, dstWeb[i]))
+						c = 0;
+			}
 			if(c == 4 && !(w[WebFind(w, sw)].comps & ~ai->mask) &&
 			   w[WebFind(w, sw)].hBad == w[WebFind(w, dstWeb[i])].hBad) {	/* not an R value into an H sum */
 				join[njoin++] = dstWeb[i];
@@ -16357,6 +16365,338 @@ static void CombineScalarsVp(void)
 	free(label);
 	free(segA);
 	free(segB);
+}
+
+/*
+ * "MOV R2.x, c[0].x; MOV R2.y, c[1].x; MOV R2.z, c[2].x; MOV R2.w, c[3].x; DP4 R1.x, R2, v[8];"
+ * and the same of the elements y, z and w: mul(transpose(M), v) with the rows put together
+ * element by element. The dots' results are the sum of M's rows, each times an element of v:
+ * "MUL R1, v[8].x, c[0]; MAD R1, v[8].y, c[1], R1; ...", and the MOVs nothing else reads go.
+ * The front end does this where a variable holds the transposed matrix and only products use it
+ * (RewriteTransposedMul); here also with a row of it read, the variable assigned again, or the
+ * matrix written after (the elements are followed through copies to where they still are).
+ *
+ * The dots, of one stretch without branches and labels, write different elements of one temp,
+ * which nothing reads or writes between them, with the same v, unchanged up to the last of them,
+ * where the products go. Element k of the other source is for each dot from the same register.
+ * A program keeps the change where it gets shorter.
+ */
+typedef struct VpElement { int type, index, comp, at; } VpElement;	/* read by the MOV at */
+
+#define VP_MAX_COPIES	6
+
+/* Is temp r's element c, as read at instruction from, the same at instruction to? */
+static int VpElementKept(int r, int c, int from, int to)
+{
+	int t;
+
+	for(t = from; t < to; t++)
+		if(VpWritesTemp(&G.ucode[t], r, c))
+			return 0;
+	return 1;
+}
+
+/* Where element c of temp r, as read by instruction at, was copied from: up to VP_MAX_COPIES places
+   back through MOVs from instruction a on. */
+static int VpCopiedFrom(int r, int c, int at, int a, VpElement *from)
+{
+	int n = 0, t;
+
+	while(n < VP_MAX_COPIES) {
+		const RsxVpInsn *in;
+
+		for(t = at - 1; t >= a && !VpWritesTemp(&G.ucode[t], r, c); t--)
+			;
+		if(t < a)
+			break;
+		in = &G.ucode[t];
+		if(!VpSingleWrite(in) || in->vecOp != RSX_VEC_MOV || in->sat || in->vec.temp != r || in->src[0].neg ||
+		   in->src[0].abs || in->src[0].rel)
+			break;
+		from[n].type = in->src[0].type;
+		from[n].index = in->src[0].index;
+		from[n].comp = in->src[0].swz[c] & 3;
+		from[n].at = t;
+		n++;
+		if(in->src[0].type != RSX_SRC_TEMP)
+			break;
+		r = in->src[0].index;
+		c = in->src[0].swz[c] & 3;
+		at = t;
+	}
+	return n;
+}
+
+static int VpDotOp(const RsxVpInsn *in)
+{
+	return (in->vecOp == RSX_VEC_DP4 || in->vecOp == RSX_VEC_DP3 || in->vecOp == RSX_VEC_DPH) && VpSingleWrite(in) &&
+		   !in->sat && in->vec.temp != RSX_VP_NO_REG && !(in->vec.mask & (in->vec.mask - 1));
+}
+
+/* Puts instruction in, with its listing line, after instruction j. */
+static void VpInsertInsn(int j, const RsxVpInsn *in, const char *line)
+{
+	int i, l = G.uline[j] + 1;
+
+	if(G.nucode == G.maxucode) {
+		G.maxucode *= 2;
+		G.ucode = (RsxVpInsn *) realloc(G.ucode, G.maxucode * sizeof(RsxVpInsn));
+		G.uline = (int *) realloc(G.uline, G.maxucode * sizeof(int));
+	}
+	if(G.nlines == G.maxlines) {
+		G.maxlines *= 2;
+		G.lines = (char **) realloc(G.lines, G.maxlines * sizeof(char *));
+	}
+	memmove(&G.lines[l + 1], &G.lines[l], (G.nlines - l) * sizeof(char *));
+	G.lines[l] = strdup(line);
+	G.nlines++;
+	for(i = 0; i < G.nucode; i++)
+		if(G.uline[i] >= l)
+			G.uline[i]++;
+	memmove(&G.ucode[j + 2], &G.ucode[j + 1], (G.nucode - j - 1) * sizeof(RsxVpInsn));
+	memmove(&G.uline[j + 2], &G.uline[j + 1], (G.nucode - j - 1) * sizeof(int));
+	G.ucode[j + 1] = *in;
+	G.uline[j + 1] = l;
+	G.nucode++;
+	G.ninsns++;
+	for(i = 0; i < G.nlabels; i++)
+		if(G.labelInsn[i] > j)
+			G.labelInsn[i]++;
+	for(i = 0; i < G.nfixes; i++)
+		if(G.fixes[i].insn > j)
+			G.fixes[i].insn++;
+}
+
+/* Removes instructions of one unit that only write a temp, elements nothing reads after (also
+   where a condition holds: "MOV R4(GT.x), R8"). */
+static void VpRemoveDead(void)
+{
+	unsigned long long *live;
+	int i, c, any = 1;
+
+	while(any) {
+		any = 0;
+		live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
+		if(VpTempLiveness(live))
+			for(i = G.nucode - 1; i >= 0; i--) {
+				const RsxVpInsn *in = &G.ucode[i];
+				const RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+
+				if(G.uline[i] < 0 || VpBranchInsn(in) || (in->vecOp != RSX_VEC_NOP) == (in->scaOp != RSX_SCA_NOP) || in->ccUpdate ||
+				   in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA ||
+				   d->temp == RSX_VP_NO_REG || d->temp >= 48 || d->out != RSX_VP_NO_REG)
+					continue;
+				for(c = 0; c < 4; c++)
+					if((d->mask >> c) & 1 && (live[(i + 1) * 4 + c] >> d->temp) & 1)
+						break;
+				if(c == 4) {
+					VpRemoveInsn(i);	/* (what is live before it stays right for those above) */
+					any = 1;
+				}
+			}
+		free(live);
+	}
+}
+
+/* The dots from instruction i on, in the stretch [a, b), as products, if that is shorter: source
+   slot vs is the vector. The first time, *first is the code before, and *changed set. */
+static int VpTransposedDots(int i, int a, int b, int vs, VpSnapshot *first, int *changed)
+{
+	RsxVpInsn *c = G.ucode, add[4];
+	const RsxVpSrc *v = &c[i].src[vs];
+	int op = c[i].vecOp, r = c[i].vec.temp, ts = 1 - vs, dots = op == RSX_VEC_DP3 ? 3 : 4, terms = 3 + (op == RSX_VEC_DP4);
+	int at[4], M = 0, n = 0, last = i, t, e, k, q, nadd = 0, l;
+	VpElement from[4][VP_MAX_COPIES];
+	int nfrom[4], one;
+	VpSnapshot sn;
+	char lines[4][256], vText[64], sText[64], *p, *end;
+
+	if((op == RSX_VEC_DPH && vs) || v->rel || (v->type == RSX_SRC_TEMP && v->index == r))
+		return 0;
+	at[0] = at[1] = at[2] = at[3] = -1;
+	for(t = i; t < b; t++) {
+		const RsxVpInsn *in = &c[t];
+		const RsxVpSrc *w = &in->src[vs], *s = &in->src[ts];
+		int same = VpDotOp(in) && in->vecOp == op && in->vec.temp == r && !(in->vec.mask & M) && s->type == RSX_SRC_TEMP &&
+				   !s->neg && !s->abs && w->type == v->type && w->index == v->index && w->neg == v->neg && w->abs == v->abs && !w->rel;
+
+		for(k = 0; k < terms && same; k++)
+			if(w->swz[k] != v->swz[k] ||
+			   (v->type == RSX_SRC_TEMP && !VpElementKept(v->index, v->swz[k], i, t)))
+				same = 0;
+		/* the elements the dots before it wrote: nothing reads or writes them up to the last dot */
+		for(e = 0, q = 0; e < 4; e++)
+			if((M >> e) & 1 && (VpReadsTemp(in, r, e) || VpWritesTemp(in, r, e)))
+				q = 1;
+		if(q)
+			break;
+		if(same) {
+			for(e = 0; !((in->vec.mask >> e) & 1); e++)
+				;
+			at[e] = last = t;
+			M |= in->vec.mask;
+			n++;
+		}
+	}
+	if(n < 2)
+		return 0;
+	for(k = 0; k < dots; k++) {
+		RsxVpSrc s;
+		int found = 0;
+
+		one = -1;
+		for(e = 0; e < 4; e++) {
+			const RsxVpSrc *x;
+
+			if(at[e] < 0)
+				continue;
+			x = &c[at[e]].src[ts];
+			nfrom[e] = VpCopiedFrom(x->index, x->swz[k] & 3, at[e], a, from[e]);
+			if(!nfrom[e])
+				return 0;
+			if(one < 0)
+				one = e;
+		}
+		/* a register each dot's element k comes from, still the same at the last dot: the last found,
+		   a constant or an input where they lead to one */
+		for(q = nfrom[one] - 1; q >= 0 && !found; q--) {
+			const VpElement *f = &from[one][q];
+
+			if((f->type == RSX_SRC_TEMP && f->index == r) || (f->type != RSX_SRC_TEMP && f->type == v->type && f->index != v->index))
+				continue;
+			s = RsxVpMakeSrc(f->type, f->index);
+			for(e = 0, found = 1; e < 4 && found; e++) {
+				if(at[e] < 0)
+					continue;
+				for(l = nfrom[e] - 1; l >= 0; l--)
+					if(from[e][l].type == f->type && from[e][l].index == f->index &&
+					   (f->type != RSX_SRC_TEMP || VpElementKept(f->index, from[e][l].comp, from[e][l].at, last)))
+						break;
+				if(l < 0)
+					found = 0;
+				else
+					s.swz[e] = (unsigned char) from[e][l].comp;
+			}
+			if(found) {
+				if(!VpLineOperand(f->at, 1, &p, &end) || end - p >= (int) sizeof(sText))
+					return 0;
+				snprintf(sText, sizeof(sText), "%.*s", (int) (end - p), p);
+			}
+		}
+		if(!found)
+			return 0;
+		for(e = 0, l = one; e < 4; e++) {
+			if(at[e] >= 0)
+				l = e;
+			else
+				s.swz[e] = s.swz[l];
+		}
+		if(!VpLineOperand(i, vs + 1, &p, &end) || end - p >= (int) sizeof(vText))
+			return 0;
+		snprintf(vText, sizeof(vText), "%.*s", (int) (end - p), p);
+		RsxVpInitInsn(&add[nadd]);
+		add[nadd].vec.temp = r;
+		add[nadd].vec.mask = M;
+		if(k < terms) {
+			add[nadd].vecOp = k ? RSX_VEC_MAD : RSX_VEC_MUL;
+			add[nadd].src[0] = *v;
+			memset(add[nadd].src[0].swz, v->swz[k], 4);
+			add[nadd].src[1] = s;
+			snprintf(lines[nadd], sizeof(lines[0]), "%s     R%d, %s, %s%s;", k ? "MAD" : "MUL", r, vText, sText, k ? ", R0" : "");
+		} else {				/* DPH: the fourth times 1 */
+			add[nadd].vecOp = RSX_VEC_ADD;
+			add[nadd].src[0] = s;
+			snprintf(lines[nadd], sizeof(lines[0]), "ADD     R%d, %s, R0;", r, sText);
+		}
+		if(k) {
+			add[nadd].src[2] = RsxVpMakeSrc(RSX_SRC_TEMP, r);
+			for(e = 0, l = one; e < 4; e++) {
+				if(at[e] >= 0)
+					l = e;
+				add[nadd].src[2].swz[e] = (unsigned char) l;
+			}
+		}
+		nadd++;
+	}
+	VpTakeSnapshot(&sn);
+	for(k = nadd - 1; k >= 0; k--) {
+		VpInsertInsn(last, &add[k], lines[k]);
+		VpSetLineTempDst(last + 1);
+		for(q = 0; q < 3; q++)
+			if((RsxVpSlots(&add[k]) >> q) & 1)
+				VpSetLineSrc(last + 1, q);
+	}
+	for(t = last; t >= i; t--)
+		if(t == at[0] || t == at[1] || t == at[2] || t == at[3])
+			VpRemoveInsn(t);
+	VpRemoveDead();
+	k = G.nucode < sn.nucode;
+	if(k && !*changed) {
+		*first = sn;
+		*changed = 1;
+	} else {
+		VpEndSnapshot(&sn, !k);
+	}
+	return k;
+}
+
+/* Returns whether it changed the code, which *first then has as it was. */
+static int TransposedDotsVp(VpSnapshot *first)
+{
+	int i, l, a, b, n, vs, any = 1, changed = 0;
+
+	for(i = 0; i < G.nucode; i++)
+		if(G.uline[i] < 0 || G.ucode[i].scaOp == RSX_SCA_CAL || G.ucode[i].scaOp == RSX_SCA_RET || G.ucode[i].scaOp == RSX_SCA_BRB)
+			return 0;
+	while(any) {
+		any = 0;
+		for(i = 0; i < G.nucode && !any; i++) {
+			if(!VpDotOp(&G.ucode[i]))
+				continue;
+			/* its stretch */
+			for(a = i, b = G.nucode, l = 0; l < G.nlabels; l++)
+				if(G.labelInsn[l] > i && G.labelInsn[l] < b)
+					b = G.labelInsn[l];
+			for(n = i + 1; n < b; n++)
+				if(VpBranchInsn(&G.ucode[n]))
+					b = n;
+			for(; a > 0 && !VpBranchInsn(&G.ucode[a - 1]); a--) {
+				for(l = 0; l < G.nlabels && G.labelInsn[l] != a; l++)
+					;
+				if(l < G.nlabels)
+					break;
+			}
+			for(vs = 0; vs < 2 && !any; vs++)
+				any = G.ucode[i].src[1 - vs].type == RSX_SRC_TEMP && VpTransposedDots(i, a, b, vs, first, &changed);
+		}
+	}
+	return changed;
+}
+
+/* Registers and joined scalars of a vertex program; one TransposedDotsVp changed also as it was before,
+   which other passes may make shorter. */
+static void FinishVp(void)
+{
+	VpSnapshot before, with;
+	int changed, count, maxTemp = G.maxTemp, withTemp;
+
+	VpRemoveDead();
+	changed = TransposedDotsVp(&before);
+	VpReallocate();
+	CombineScalarsVp();
+	if(!changed)
+		return;
+	count = VpPairedCount();
+	withTemp = G.maxTemp;
+	VpTakeSnapshot(&with);
+	VpEndSnapshot(&before, 1);
+	G.maxTemp = maxTemp;
+	VpReallocate();
+	CombineScalarsVp();
+	changed = VpPairedCount() >= count;
+	VpEndSnapshot(&with, changed);
+	if(changed)
+		G.maxTemp = withTemp;
 }
 
 /* Fragment programs: drops the MOVs reallocation left copying a register onto itself (the
@@ -22989,8 +23329,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		PlaceLiteralsFp();
 	}
 	if(!G.failed && !fp) {
-		VpReallocate();
-		CombineScalarsVp();
+		FinishVp();
 	}
 	if(!G.failed)
 		fp ? FinishFp() : ResolveBranches();
