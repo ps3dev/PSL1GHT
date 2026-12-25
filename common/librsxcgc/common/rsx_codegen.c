@@ -22613,6 +22613,9 @@ static int FpPipelineFp(void)
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		FpSaveState(&pre);
 		RsxFpKillFirst = 0;
+		/* the two DP2s of a 2x2 matrix product in one unit from the start only where little else is
+		   tried: with all of it, the walks get further from code found without that */
+		RsxFpDotHalf1 = level < 3;
 		for(m = 1; !G.failed; m++) {
 			if(m > 9) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
@@ -22684,6 +22687,12 @@ static int FpPipelineFp(void)
 			}
 			if(!G.failed) {
 				RetargetValuesFp(&best, &bestCost);
+				if(!RsxFpDotHalf1) {
+					RsxFpDotHalf1 = 1;
+					RsxFpRenameForget();
+					FpLoadState(&best);
+					bestCost = FpCodeCost();
+				}
 				if(level < 2)
 					WalkFp(&best, &bestCost, WALK_RUNS + 1, 1);
 				else if(level < 3)
@@ -22706,6 +22715,7 @@ static int FpPipelineFp(void)
 		} else if(!G.failed)
 			FpLoadState(&pre);
 		FpFreeState(&pre);
+		RsxFpDotHalf1 = 1;
 		return bestCost;
 	}
 }
@@ -22948,6 +22958,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	}
 	G.loc = loc;
 	RsxFpLiteralsPlaced = 0;
+	RsxFpDotHalf1 = 1;
 	if(!G.failed && fp) {
 		FoldZeroComparesFp();
 		CompareOperandsFp();

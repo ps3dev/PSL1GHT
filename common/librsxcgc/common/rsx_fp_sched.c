@@ -122,7 +122,7 @@ typedef struct Info {
 	KeySet reads, writes;
 	unsigned long long regs;	/* R registers read (an H register counts as its R register) */
 	unsigned long long srcReg[3];	/* the one each source reads, or 0 */
-	unsigned char coordXY;	/* a lookup reading its coordinates from x and y */
+	unsigned char coordXY;	/* a lookup, not a TXP, reading its coordinates from x and y, in this order */
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
 	unsigned char lane;		/* LANE_Z, LANE_W, LANE_WADD: what costs a cycle on SCT of the last pass (Cost) */
 	unsigned char cc;		/* sets the condition register */
@@ -140,6 +140,10 @@ typedef struct Info {
 	ConstRead konst;		/* the constant elements it reads (ConstClash) */
 	ConstRead placed;		/* the same with a literal's values where they are now */
 	unsigned char zAlone;	/* computes a z alone: in half 1, through half 0's lane z */
+	unsigned char dot2;		/* a DP2: in half 1 too, whatever it writes, where half 0 leaves lane z free
+							   ("DP2R R0.x" and "DP2R R0.y" share a unit, "MULR R1.xy" and "DP2R R0.xy";
+							   not "MOVR R1.xz" or "DP3R R1.x" and a DP2), but not in half 0 behind a wAlone */
+	unsigned char wAlone;	/* a w alone or a scalar function, not a DP2: in half 1 */
 	unsigned char laneZ;	/* in half 0, takes lane z: writes or reads a z */
 	unsigned char laneZInterp;	/* interpolates a z for SCB: takes lane z in half 0 of SCT */
 	unsigned char sctDiv;	/* on SCT: SCT_DIV, SCT_INTERP, both (a DIV of an input), SCT_REG_LOOKUP or 0 */
@@ -393,6 +397,9 @@ static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int
  *                         one of RenamePasses' order)
  */
 int RsxFpStrict;
+/* May a DP2 of x or y go to half 1 (Info.dot2)? The hardware does so; the search of -O3 not until its
+   walks (FpPipelineFp). */
+int RsxFpDotHalf1 = 1;
 static int strictOrder;
 #define STRICT(rule)	((RsxFpStrict | strictOrder) & (rule))
 
@@ -499,6 +506,8 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 	}
 	if(ScbOnly(op) || BitCount(f->regs) > 2) {
 		ALT(f, SCB, 0, SCB, h);		/* SCT reads at most two registers */
+		if(op == RSX_FP_DP2 && h == 1 && RsxFpDotHalf1)
+			ALT(f, SCB, 0, SCB, 2);
 		return;
 	}
 	if(mask == 8 && !in->prec && !in->dstHalf && (!IsDot(op) || STRICT(RSX_FP_STRICT_DOT)))
@@ -507,7 +516,11 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 										   "DP2R R2.w" on SCT1 shares its pass with a lookup */
 	else
 		ALT(f, SCT, 0, SCT, h);
+	if(op == RSX_FP_DP2 && h == 1 && RsxFpDotHalf1)
+		ALT(f, SCT, 0, SCT, 2);			/* (Info.dot2) */
 	ALT(f, SCB, 0, SCB, h);
+	if(op == RSX_FP_DP2 && h == 1 && RsxFpDotHalf1)
+		ALT(f, SCB, 0, SCB, 2);
 }
 
 static void Analyse(const RsxFpInsn *in, Info *f)
@@ -523,7 +536,8 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	f->condWrite = in->cond != RSX_FP_COND_TR;
 	f->kill = in->op == RSX_FP_KIL;
 	f->grad = in->op == RSX_FP_TXD ? GRAD_REG : 0;
-	f->coordXY = IsLookup(in->op) && in->src[0].swz[0] < 2 && in->src[0].swz[1] < 2;
+	/* ("TEXR R1, R1.xyyy" goes with "MADR R1.xy" on SCT; "R1.yxxx", "R1.x" and a TXP wait a pass) */
+	f->coordXY = IsLookup(in->op) && in->op != RSX_FP_TXP && in->src[0].swz[0] == 0 && in->src[0].swz[1] == 1;
 	mask = in->op == RSX_FP_KIL ? 15 : in->mask;
 	for(k = 0; k < in->nsrc; k++) {
 		const RsxFpSrc *s = &in->src[k];
@@ -654,6 +668,8 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	   ((in->op == RSX_FP_DP2 || in->op == RSX_FP_DP2A) && OpHalves(in, mask) == 2))		/* ("DP2R R3.z" on SCB1:
 																			   "DP3R R2.z" waits) */
 		f->zAlone = 1;
+	f->dot2 = in->op == RSX_FP_DP2;
+	f->wAlone = !f->dot2 && (mask == 8 || IsScalarFn(in->op)) && OpHalves(in, mask) == 2;
 	if((input == 'f' || input == 'g') && !IsLookup(in->op))
 		for(k = 0; k < in->nsrc; k++)
 			for(c = 0; c < 4; c++)
@@ -698,6 +714,7 @@ typedef struct Pass {
 	unsigned char besideNrm;		/* SCT has a lookup a NRM goes beside */
 	unsigned char laneZ[NUNITS];	/* half 0 of the unit takes lane z */
 	unsigned char zHalf1[NUNITS];	/* half 1 of the unit computes a z alone */
+	unsigned char wHalf1[NUNITS];	/* or a w alone (Info.wAlone) */
 	int interp;						/* the input SCT interpolates, plus one, or 0 */
 } Pass;
 
@@ -802,7 +819,8 @@ static unsigned long long ScbFileOf(const Sched *s, int p)
 /* Did SCT, TEX or SRB of pass u write these parts of register reg where SCB reads them without the
    register file? One instruction all of them, or two on SCT, one the x and y, the other the z and
    w ("MOVR R4.xy" and "MOVR R4.zw", but not "MOVR R4.xyz" and "MOVR R4.w", nor behind a w alone);
-   what a lookup or a colour wrote does not go with another's. */
+   what a lookup or a colour wrote does not go with another's, nor what a DP2 in half 1 wrote:
+   "DP2R R1.y" and "DP2R R1.z" have SCB read R1.yz from the file, "DP2R R1.y" and "MULR R1.z" not. */
 static int Forwarded(const Pass *u, int reg, unsigned parts)
 {
 	int i, j;
@@ -938,10 +956,12 @@ static int Find(Sched *s, const Info *f, Place *best)
 						 !((f->sctDiv & SCT_REG_LOOKUP) && (u->sctDivs & SCT_INTERP)) &&
 						 !(f->interp && u->interp && u->interp != f->interp) &&
 						 !(f->divisor && u->divisor && u->divisor != f->divisor);
-				if(ok && f->zAlone && alt->halves[i] == 2 && (alt->unit[i] == SCT || alt->unit[i] == SCB))
+				if(ok && (f->zAlone || f->dot2) && alt->halves[i] == 2 && (alt->unit[i] == SCT || alt->unit[i] == SCB))
 					ok = !u->laneZ[alt->unit[i]];
 				if(ok && (f->laneZ || (f->laneZInterp && alt->unit[i] == SCT)) && (alt->halves[i] & 1) && (alt->unit[i] == SCT || alt->unit[i] == SCB))
 					ok = !u->zHalf1[alt->unit[i]];
+				if(ok && f->dot2 && (alt->halves[i] & 1) && (alt->unit[i] == SCT || alt->unit[i] == SCB))
+					ok = !u->wHalf1[alt->unit[i]];
 				if(ok && (alt->unit[i] == TEX || (alt->unit[i] == SCT && f->sctDiv)))
 					ok = !u->scbClash;
 			}
@@ -1109,6 +1129,8 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		GetPass(s, p + pl->dp[i])->used[pl->unit[i]] |= pl->halves[i];
 		if(f->zAlone && pl->halves[i] == 2)
 			GetPass(s, p + pl->dp[i])->zHalf1[pl->unit[i]] = 1;
+		if(f->wAlone && pl->halves[i] == 2)
+			GetPass(s, p + pl->dp[i])->wHalf1[pl->unit[i]] = 1;
 		if((f->laneZ || (f->laneZInterp && pl->unit[i] == SCT)) && (pl->halves[i] & 1))
 			GetPass(s, p + pl->dp[i])->laneZ[pl->unit[i]] = 1;
 		if(pl->unit[i] == SCT) {
@@ -1164,7 +1186,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 				continue;
 			u->fwd[i].reg = (short) (f->dreg + 1);
 			u->fwd[i].parts = (unsigned char) (parts & k);
-			u->fwd[i].joins = pl->out == SCT && !f->dstHalf;
+			u->fwd[i].joins = pl->out == SCT && !f->dstHalf && !(f->dot2 && pl->halves[0] == 2);
 		}
 	}
 	s->curPass = p;

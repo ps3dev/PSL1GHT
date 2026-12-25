@@ -60,6 +60,7 @@ extern int RsxFpKillFirst;
 #define RSX_FP_STRICT_TXP		8
 #define RSX_FP_LOOSE_COPY_W		16
 extern int RsxFpStrict;
+extern int RsxFpDotHalf1;
 
 /* The positions of source k's swizzle an instruction with op and write mask mask reads (a bit
    mask; all four where it is not sure). */
