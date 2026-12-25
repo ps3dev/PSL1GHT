@@ -382,12 +382,13 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
         }
         return 1;
     }
+    Cg->options.OptLevel = 3;
     if (library) {
         Cg->options.inStream = inStream;
         Cg->options.outStream = outStream;
         Cg->options.listStream = listStream;
         Cg->options.listfd = listStream;
-        Cg->options.QuickSearch = 1;    // (unless -effort full: it may run on the console)
+        Cg->options.OptLevel = 1;       // (the library's default: it may run on the console)
         Cg->fatalJump = &fatal;
         if (setjmp(fatal)) {
             numerrors = Cg->errorCount ? Cg->errorCount : 1;
@@ -501,7 +502,7 @@ void PrintHelp()
     slProfile *lProfile;
     int ii;
 
-    fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] [-Idir]\n           [-profile id] [-entry id] [-effort quick|full]\n           [-o ofile] [-bin] [-MD [-MF dfile] [-MP]] [file.cg]\n");
+    fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] [-Idir]\n           [-profile id] [-entry id] [-O1|-O2|-O3]\n           [-o ofile] [-bin] [-MD [-MF dfile] [-MP]] [file.cg]\n");
     fprintf(CgMessageFile(), "  -bin  write the RSX shader binary (rsxShaderProgram: .vpo for profile rsx_vp, .fpo for\n");
     fprintf(CgMessageFile(), "        rsx_fp) to ofile instead of assembly\n");
     fprintf(CgMessageFile(), "  -Idir  look for #include files in dir too: \"file\" first next to the file that\n");
@@ -509,9 +510,12 @@ void PrintHelp()
     fprintf(CgMessageFile(), "  -MD  write a make rule \"ofile: file.cg includes...\" to ofile with .d for its extension\n");
     fprintf(CgMessageFile(), "        (-MF dfile: to dfile); -MP adds an empty rule for each include. After errors\n");
     fprintf(CgMessageFile(), "        ofile is removed and the rule file kept as it was\n");
-    fprintf(CgMessageFile(), "  -effort quick|full  rsx_fp: how long to search for the fastest program. quick takes\n");
-    fprintf(CgMessageFile(), "        about a tenth of the time, for programs a few percent slower. Default: full (the\n");
-    fprintf(CgMessageFile(), "        library: quick)\n");
+    fprintf(CgMessageFile(), "  -O1, -O2, -O3  rsx_fp: how far to optimize the program. A higher level gives programs\n");
+    fprintf(CgMessageFile(), "        that take fewer cycles, and takes longer to compile:\n");
+    fprintf(CgMessageFile(), "          -O1  optimize (-O is the same)\n");
+    fprintf(CgMessageFile(), "          -O2  optimize more: about twice the compile time of -O1\n");
+    fprintf(CgMessageFile(), "          -O3  optimize most: about ten times the compile time of -O1\n");
+    fprintf(CgMessageFile(), "        Default: -O3 (the library: -O1)\n");
     fprintf(CgMessageFile(), "  -regcount n  rsx_fp: declare at least n registers (default 2). A program drawn into\n");
     fprintf(CgMessageFile(), "        n - 1 render targets needs n: COLOR1-COLOR3 are exported from R2-R4\n");
 #if defined(CGC_DEBUG_THE_COMPILER)
@@ -565,14 +569,15 @@ int CommandLineArgs(int argc, char **argv, int pass)
             } else if (!strcmp(argv[ii], "-posinv")) {
                 if (pass == 0)
                     Cg->options.PositionInvariant = 1;
-            } else if (!strcmp(argv[ii], "-effort")) {
-                ii++;
+            } else if (!strncmp(argv[ii], "-O", 2)) {
                 if (pass == 0) {
-                    if (ii >= argc || (strcmp(argv[ii], "quick") && strcmp(argv[ii], "full"))) {
-                        fprintf(CgMessageFile(), OPENSL_TAG ": \"-effort\" needs \"quick\" or \"full\"\n");
+                    const char *level = argv[ii][2] ? argv[ii] + 2 : "1";
+
+                    if (*level < '1' || *level > '3' || level[1]) {
+                        fprintf(CgMessageFile(), OPENSL_TAG ": \"%s\": the levels are -O1, -O2 and -O3\n", argv[ii]);
                         return 0;
                     }
-                    Cg->options.QuickSearch = !strcmp(argv[ii], "quick");
+                    Cg->options.OptLevel = *level - '0';
                 }
             } else if (!strcmp(argv[ii], "-regcount")) {
                 ii++;

@@ -10,35 +10,38 @@ sources in `common/`:
   (`#include <rsx/rsxcgc.h>`, link with `-lrsxcgc`). Calls from several threads wait for each
   other (`ppu/rsxcgc_ppu.c`): the compiler compiles one program at a time.
 
-## Quick or full: `-effort`
+## Optimization levels: `-O1`, `-O2`, `-O3`
 
-For a fragment program the compiler tries many instruction orders and register choices and keeps
-the fastest it finds. `-effort` says how long it searches:
+As with gcc, a higher level optimizes more and takes longer to compile: the fragment programs it
+gives take fewer cycles.
 
-| | Default of | Compile time on the PS3 | The programs |
+| | Default of | Cycles, against `-O1` | Compile time, against `-O1` |
 |---|---|---|---|
-| `-effort quick` | the library | 0.2 to 0.5 s for a typical lighting shader | about 2% more cycles over 506 test programs, 7 cycles more at worst |
-| `-effort full` | the command line | 2 to 7 s for the same shaders | the fastest the compiler finds |
+| `-O1` | the library | | 0.2 to 0.5 s for a typical lighting shader on the PS3 |
+| `-O2` | | 1% fewer on average | about twice |
+| `-O3` | the command line | 2% fewer on average | about ten times |
 
-Vertex programs compile the same with both. To have the library search as long as the command line:
+The averages are over 506 test programs; larger lighting shaders gain more (43 of them: 4% with
+`-O2`, 6% with `-O3`). All levels compute the same, and vertex programs are the same with each. To
+have the library optimize as far as the command line:
 
 ```c
-const char *args[] = { "-profile", "rsx_fp", "-effort", "full" };
+const char *args[] = { "-profile", "rsx_fp", "-O3" };
 rsxCgcResult res;
 
-if(rsxCgcCompile("shader.fcg", source, args, 4, &res) == 0) {
+if(rsxCgcCompile("shader.fcg", source, args, 3, &res) == 0) {
 	/* res.program, res.size: the rsxShaderProgram container */
 }
 rsxCgcFreeResult(&res);
 ```
 
-On the host, `rsx-cgc -effort quick` gives the program the library gives by default; with the build
-rules, add it to `CGCFLAGS`. `rsx-cgc -help` lists the other options.
+On the host, `rsx-cgc -O1` gives the program the library gives by default; with the build rules,
+add it to `CGCFLAGS`. `rsx-cgc -help` lists the other options.
 
 ## Where the sources come from
 
 `common/` is a copy of the compiler's sources from <https://github.com/shagkur/cgcomp-v2>, commit
-`22e97d9`. Develop there and copy the result here; don't change the copies. Not copied: the
+`7c59019`. Develop there and copy the result here; don't change the copies. Not copied: the
 tests, the encoder test tool `rsxvpasm.c`, the sample shaders and the build files.
 
 Two of the files are generated and copied as they are, so that no build here needs bison or a

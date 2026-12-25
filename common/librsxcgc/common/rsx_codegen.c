@@ -20265,7 +20265,7 @@ static void ScheduleCandidateFp(FpState *best, int *bestCost)
 		FpSaveState(best);
 		*bestCost = cost;
 	}
-	if(h0 && !Cg->options.QuickSearch) {
+	if(h0 && Cg->options.OptLevel >= 3) {
 		FpLoadState(&pre);
 		FpNoColorH0 = 1;
 		SchedulePassesFp();
@@ -20407,7 +20407,7 @@ static void ScalarLanesFp(FpState *best, int *bestCost)
 	FpState init, alt;
 	int cost, initCost = *bestCost;
 
-	if(Cg->options.QuickSearch)
+	if(Cg->options.OptLevel < 3)
 		return;
 	FpLoadState(best);
 	FpSaveState(&init);
@@ -20949,15 +20949,20 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
 }
 
 /*
- * With -effort quick (the library's default) the search leaves out what takes long for what it
- * finds: the search by stricter rules, vectors sharing elements and the other rewrites, all rounds
- * and orders here but the first, the variants of input copies, conditions on other halves, the
- * scalar lanes, and all walks but one, that moves elements too. Of 506 programs the cycles go up
- * 2%, for about a tenth of the time. The walk is what pays most: without it they go up 9%.
+ * What each level does for fewer cycles (Cg->options.OptLevel; times and cycles compared with -O3,
+ * for the whole compilation and over 506 programs):
+ * -O3 (the command line's default): everything.
+ * -O2: leaves out what takes long for what it finds: the search by stricter rules, vectors sharing
+ *      elements and the other rewrites, all orders here but the first, three of the rounds, the
+ *      variants with instructions of an input copied, the scalar lanes, and half of the walks.
+ *      A fifth of the time, 1% more cycles.
+ * -O1 (the library's default): of the rounds and variants only the first, conditions not on other
+ *      halves, and one walk, which moves elements too. A tenth of the time, 2% more cycles. The
+ *      walk is what pays most: without it they are 9%.
  */
 static int AllocateAndScheduleFp(void)
 {
-	int quick = Cg->options.QuickSearch;
+	int level = Cg->options.OptLevel;
 	FpState start, best, bestCR, bestEL, bestPK, bestCL, *bp = &best;
 	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, bestCostPK = -1, bestCostCL = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
 	RsxFpInsn *tried[70];
@@ -20971,7 +20976,9 @@ static int AllocateAndScheduleFp(void)
 	   (FpCoWindow, FpCoHalves), kept apart too (bestPK): each the scalar lanes (ScalarLanesFp) of
 	   its cheapest, then the cheapest of all. (The search by stricter rules, RsxFpStrict: the first
 	   round alone, as it is and with both copies (variant), which find nearly all it finds) */
-	for(round = 0; round < (RsxFpStrict || quick ? 1 : 6) && !G.failed; round++) {
+	for(round = 0; round < (RsxFpStrict || level < 2 ? 1 : 6) && !G.failed; round++) {
+	if(level < 3 && round != 0 && round != 2 && round != 5)
+		continue;
 	FpOutputsWhole = round == 1;
 	FpHalfReads = round >= 2;
 	FpCoRead = round >= 3;
@@ -20984,7 +20991,7 @@ static int AllocateAndScheduleFp(void)
 	}
 	if(round)
 		last = 8;
-	for(order = -1; order <= (quick ? -1 : last) && !G.failed; order++) {
+	for(order = -1; order <= (level < 3 ? -1 : last) && !G.failed; order++) {
 		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
 						  (candRegs[order] > 8 && candRegs[order] > minRegs)))
 			continue;		/* the one the first round kept, or one not coloured or taking too many */
@@ -21044,7 +21051,9 @@ static int AllocateAndScheduleFp(void)
 		   with both, then with sums of a colour's product and another the other way round
 		   (ColorProductsFp), its cheapest kept apart (bestCL) */
 		FpSaveState(&asIs);
-		for(variant = 0; variant < (quick ? 1 : 5) && !G.failed; variant++) {
+		for(variant = 0; variant < (level < 2 ? 1 : 5) && !G.failed; variant++) {
+		if(level < 3 && (variant == 2 || variant == 3))
+			continue;
 		if(RsxFpStrict && (variant == 1 || variant == 2))
 			continue;
 		if(variant == 4) {
@@ -21080,7 +21089,7 @@ static int AllocateAndScheduleFp(void)
 
 			/* the conditions spread over elements on the same ALU halves, then also on others */
 			FpSaveState(&pre);
-			for(halves = 0; halves < (quick ? 1 : 2); halves++) {
+			for(halves = 0; halves < (level < 2 ? 1 : 2); halves++) {
 				FpState wide;
 
 				if(halves) {
@@ -22392,7 +22401,7 @@ static int FpPipelineFp(void)
 	{
 		FpState pre, best;
 		int cost, bestCost = -1, m, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0;
-		int behind = FpLookupsAfterKill(), quick = Cg->options.QuickSearch;
+		int behind = FpLookupsAfterKill(), level = Cg->options.OptLevel;
 
 		/* as it is, searched as if registers were free (a step that takes one more can lead to the
 		   cheapest code), and by their cost too where what that finds pays for them; then with
@@ -22417,7 +22426,7 @@ static int FpPipelineFp(void)
 				m = 1;
 				FpLoadState(&pre);
 			}
-			if(quick && m > 1)
+			if(level < 3 && m > 1)
 				continue;
 			if(m == 2) {
 				if(!regsCost)
@@ -22457,7 +22466,7 @@ static int FpPipelineFp(void)
 				   TXP, for a w copied from an input): it takes other turns, and what it finds is kept
 				   where that costs less by the real ones */
 				FpLoadState(&pre);
-				if(FpHasDot() && !quick) {
+				if(FpHasDot() && level >= 3) {
 					RsxFpRenameForget();
 					RsxFpStrict = RSX_FP_STRICT_DOT | RSX_FP_STRICT_TXP | RSX_FP_LOOSE_COPY_W;
 					cost = AllocateAndScheduleFp();
@@ -22473,8 +22482,10 @@ static int FpPipelineFp(void)
 			}
 			if(!G.failed) {
 				RetargetValuesFp(&best, &bestCost);
-				if(quick)
+				if(level < 2)
 					WalkFp(&best, &bestCost, WALK_RUNS + 1, 1);
+				else if(level < 3)
+					WalkFp(&best, &bestCost, WALK_RUNS, 1 + WALK_ELEMENT_RUNS);
 				else
 					WalkFp(&best, &bestCost, 1, WALK_RUNS + WALK_ELEMENT_RUNS);
 				/* from here on literals count as movable (PlaceLiteralsFp). Not from the start: the search
@@ -22484,7 +22495,7 @@ static int FpPipelineFp(void)
 				bestCost = FpCodeCost();
 				for(m = 0; m < G.nfucode && !G.fucode[m].poolReg; m++)
 					;
-				if(m < G.nfucode && !quick)
+				if(m < G.nfucode && level >= 3)
 					WalkFp(&best, &bestCost, WALK_RUNS + WALK_ELEMENT_RUNS + 1, WALK_LITERAL_RUNS);
 				FpLoadState(&best);
 				G.npool = bestPool;

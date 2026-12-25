@@ -29,9 +29,10 @@ typedef struct rsxCgcResult {
  * "<source>"). args are the command line options, e.g. { "-profile", "rsx_fp", "-entry", "main",
  * "-DLIGHTS=2", "-quiet" }; -bin is implied. #include reads files.
  *
- * Fragment programs are compiled with "-effort", "quick" unless args say otherwise: about a tenth
- * of the time the command line takes, for programs a few percent slower. { "-effort", "full" }
- * gives the program the command line gives.
+ * args can say how far to optimize fragment programs: a higher level gives programs that take
+ * fewer cycles, and takes longer to compile. "-O1" is the default here. "-O2" saves about 1% of
+ * the cycles on average, for about twice the compile time; "-O3", the command line's default,
+ * about 2%, for about ten times.
  *
  * Returns res->errors. Free the result with rsxCgcFreeResult, also after an error.
  */
