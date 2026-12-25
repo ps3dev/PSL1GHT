@@ -22849,6 +22849,177 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 	}
 }
 
+/* Is instruction i an ADD of an input and something else; first: the input its first operand? */
+static int FpInputAdd(int i, int first)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+
+	return !in->flow && in->op == RSX_FP_ADD && in->nsrc == 2 && G.fline[i] >= 0 &&
+		   in->src[!first].type == RSX_FP_SRC_INPUT && in->src[first].type != RSX_FP_SRC_INPUT;
+}
+
+static void FpSwapOperands(int i)
+{
+	RsxFpSrc t = G.fucode[i].src[0];
+
+	G.fucode[i].src[0] = G.fucode[i].src[1];
+	G.fucode[i].src[1] = t;
+	FpSetLineAnySrc(i, 0);
+	FpSetLineAnySrc(i, 1);
+}
+
+/*
+ * Fragment programs: "ADD R0.y, f[TEX1].z, R2.x" computes on SCT, which interpolates the input;
+ * with the operands the other way round SCT interpolates for SCB, and both are taken; SCB then has
+ * what SCT computed in the same pass. In the order found, each the way that is cheaper.
+ */
+static void InputAddsFp(FpState *best, int *bestCost)
+{
+	int i, cost, any = 0;
+
+	FpLoadState(best);
+	for(i = 0; i < G.nfucode; i++) {
+		if(!FpInputAdd(i, 0) && !FpInputAdd(i, 1))
+			continue;
+		FpSwapOperands(i);
+		if((cost = FpCodeCost()) < *bestCost) {
+			*bestCost = cost;
+			any = 1;
+		} else
+			FpSwapOperands(i);
+	}
+	if(any) {
+		FpFreeState(best);
+		FpSaveState(best);
+	}
+}
+
+/*
+ * Fragment programs: an input read near the end through a copy. "ADD R0.xyz, R1, f[TEX2]" in the last
+ * pass has SCT interpolate a z for SCB, which ends the program a cycle later (the pass model's
+ * Cost); "MOV R2.xyw, f[TEX2].xyzz; ADD R0.xyz, R1, R2.xyww" does not: the copy writes no z. For the
+ * last instructions, in a register free there, kept where that is cheaper.
+ */
+#define INPUT_COPY_ENDS 4
+
+static void EndInputCopiesFp(FpState *best, int *bestCost)
+{
+	static const int to[5][4] = { { 0 }, { 0 }, { 0, 1 }, { 0, 1, 3 }, { 0, 1, 2, 3 } };
+	unsigned long long *lv, *lo;
+	int back;
+
+	for(back = 1; back <= INPUT_COPY_ENDS && !G.failed; back++) {
+		int n, i, k, p, r, c, e, cost, pos, reads = 0, count = 0, mask = 0, line, at[4], from[4] = { 0, 0, 0, 0 };
+		RsxFpInsn cp;
+		RsxFpSrc *src;
+		char buf[96], elems[8], *text;
+
+		FpLoadState(best);
+		n = G.nfucode;
+		i = n - back;
+		if(i < 1 || G.fucode[i].flow || G.fline[i] < 0 || FpJoins(i) || G.fucode[i].op == RSX_FP_MOV ||
+		   G.fucode[i].op == RSX_FP_KIL || IsFpLookup(G.fucode[i].op))
+			continue;
+		for(k = 0; k < G.fucode[i].nsrc && G.fucode[i].src[k].type != RSX_FP_SRC_INPUT; k++)
+			;
+		if(k == G.fucode[i].nsrc || G.fucode[i].input < 4 || G.fucode[i].input > 13)	/* (TEX0 .. TEX9 only) */
+			continue;
+		for(c = k + 1; c < G.fucode[i].nsrc && G.fucode[i].src[c].type != RSX_FP_SRC_INPUT; c++)
+			;
+		if(c < G.fucode[i].nsrc)
+			continue;
+		/* the elements read, and where the copy has each */
+		pos = RsxFpReadPositions(G.fucode[i].op, k, G.fucode[i].mask);
+		for(p = 0; p < 4; p++)
+			if((pos >> p) & 1)
+				reads |= 1 << G.fucode[i].src[k].swz[p];
+		for(e = 0; e < 4; e++)
+			count += (reads >> e) & 1;
+		if(!count)
+			continue;
+		for(e = 0, c = 0; e < 4; e++)
+			if((reads >> e) & 1) {
+				at[e] = to[count][c++];
+				from[at[e]] = e;
+				mask |= 1 << at[e];
+			} else
+				at[e] = -1;
+		lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+		lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+		FpLiveness(lv, lo);
+		for(r = 0; r < FP_LIVE_REGS; r++) {
+			if((G.reserved >> r) & 1)
+				continue;
+			for(c = 0; c < 4 && !(((mask >> c) & 1) && FP_LIVE_BIT(lv + i * FP_LIVE_WORDS, r * 4 + c)); c++)
+				;
+			if(c == 4)
+				break;
+		}
+		free(lv);
+		free(lo);
+		if(r == FP_LIVE_REGS)
+			continue;
+		RsxFpInitInsn(&cp);
+		cp.op = RSX_FP_MOV;
+		cp.dst = r;
+		cp.mask = mask;
+		cp.nsrc = 1;
+		cp.src[0].type = RSX_FP_SRC_INPUT;
+		for(c = 0, e = 0; c < 4; c++) {
+			if((mask >> c) & 1)
+				e = from[c];
+			cp.src[0].swz[c] = (unsigned char) e;
+		}
+		cp.input = G.fucode[i].input;
+		cp.noPersp = G.fucode[i].noPersp;
+		(void) NewFpInsn();
+		memmove(&G.fucode[i + 1], &G.fucode[i], (size_t) (n - i) * sizeof(RsxFpInsn));
+		line = G.fline[i];
+		memmove(&G.fline[i + 1], &G.fline[i], (size_t) (n - i) * sizeof(int));
+		G.fucode[i] = cp;
+		for(c = 0, p = 0; c < 4; c++)
+			if((mask >> c) & 1)
+				elems[p++] = "xyzw"[c];
+		elems[p] = 0;
+		snprintf(buf, sizeof(buf), "MOV     R%d.%s, %c[%s];", r, elems, cp.noPersp ? 'g' : 'f', FpInputName(cp.input));
+		Line(buf);
+		text = G.lines[G.nlines - 1];
+		memmove(G.lines + line + 1, G.lines + line, (G.nlines - 1 - line) * sizeof(char *));
+		G.lines[line] = text;
+		for(c = 0; c < G.nfucode; c++)
+			if(c != i && G.fline[c] >= line)
+				G.fline[c]++;
+		G.fline[i] = line;
+		FpSetLineAnySrc(i, 0);
+		CountInsn();
+		src = &G.fucode[i + 1].src[k];
+		src->type = RSX_FP_SRC_TEMP;
+		src->index = r;
+		src->half = 0;
+		for(p = 0, e = -1; p < 4; p++)			/* (positions not read: as one that is) */
+			if(at[src->swz[p]] >= 0 && e < 0)
+				e = at[src->swz[p]];
+		for(p = 0; p < 4; p++)
+			src->swz[p] = (unsigned char) (at[src->swz[p]] >= 0 ? at[src->swz[p]] : e);
+		FpSetLineAnySrc(i + 1, k);
+		if(r > G.maxTemp)
+			G.maxTemp = r;
+		for(c = 0; c < G.nfucode; c++) {		/* flow control goes to instructions by number */
+			if(G.fucode[c].flow && G.fucode[c].elseTarget > i)
+				G.fucode[c].elseTarget++;
+			if(G.fucode[c].flow && G.fucode[c].endTarget > i)
+				G.fucode[c].endTarget++;
+		}
+		if((cost = FpCodeCost()) < *bestCost) {
+			*bestCost = cost;
+			FpFreeState(best);
+			FpSaveState(best);
+			break;
+		}
+	}
+	FpLoadState(best);
+}
+
 /* Does the program compute a dot product? */
 static int FpHasDot(void)
 {
@@ -23172,6 +23343,8 @@ static int FpPipelineFp(void)
 			}
 			if(!G.failed) {
 				RetargetValuesFp(&best, &bestCost);
+				InputAddsFp(&best, &bestCost);
+				EndInputCopiesFp(&best, &bestCost);
 				if(!RsxFpDotHalf1) {
 					RsxFpDotHalf1 = 1;
 					RsxFpRenameForget();
@@ -23193,6 +23366,7 @@ static int FpPipelineFp(void)
 					;
 				if(m < G.nfucode && level >= 3)
 					WalkFp(&best, &bestCost, WALK_RUNS + WALK_ELEMENT_RUNS + 1, WALK_LITERAL_RUNS);
+				InputAddsFp(&best, &bestCost);
 				FpLoadState(&best);
 				G.npool = bestPool;
 			}

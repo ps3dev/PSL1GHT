@@ -126,6 +126,7 @@ typedef struct Info {
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
 	signed char upper;		/* it writes that register's w, or its upper half as H1, H3, ... */
 	signed char onlyW;		/* it writes w alone */
+	signed char adder;		/* it computes on the adder (LANE_WADD) */
 	signed char full;		/* in full precision */
 	unsigned char lane;		/* LANE_Z, LANE_W, LANE_WADD: what costs a cycle on SCT of the last pass (Cost) */
 	unsigned char cc;		/* sets the condition register */
@@ -258,9 +259,10 @@ static int ConstClash(const ConstRead *a, const ConstRead *b)
 }
 
 #define LANE_Z 1		/* computes a full-precision z */
-#define LANE_W 2		/* reads the z or w of an interpolated input */
+#define LANE_W 2		/* reads the w of an interpolated input */
 #define LANE_WADD 4		/* computes a w on the adder (ADD, MAD, MIN, MAX, the comparisons) */
 #define LANE_COLOR 8	/* reads a colour input */
+#define LANE_ZIN 16		/* reads the z of an interpolated input: costs where SCT interpolates it for another unit */
 
 #define TAIL_BRANCH 2	/* Cost's tail: the code ends before a branch on the condition register */
 
@@ -624,10 +626,11 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	if(in->op == RSX_FP_NRM || ((IsPerComponent(in->op) || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) &&
 								(mask & 4) && f->dreg >= 0 && !in->dstHalf && input != 'c'))
 		f->lane |= LANE_Z;
+	f->adder = in->op == RSX_FP_ADD || in->op == RSX_FP_MAD || in->op == RSX_FP_MIN || in->op == RSX_FP_MAX ||
+			   in->op == RSX_FP_SLT || in->op == RSX_FP_SGE || in->op == RSX_FP_SLE || in->op == RSX_FP_SGT ||
+			   in->op == RSX_FP_SNE || in->op == RSX_FP_SEQ;
 	if((mask & 8) && f->dreg >= 0 && input != 'c' &&
-	   (in->op == RSX_FP_ADD || in->op == RSX_FP_MAD || in->op == RSX_FP_MIN || in->op == RSX_FP_MAX ||
-		in->op == RSX_FP_SLT || in->op == RSX_FP_SGE || in->op == RSX_FP_SLE || in->op == RSX_FP_SGT ||
-		in->op == RSX_FP_SNE || in->op == RSX_FP_SEQ))
+	   f->adder)
 		f->lane |= LANE_WADD;
 	if(input == 'c')
 		f->lane |= LANE_COLOR;
@@ -639,7 +642,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 
 			for(p = 0; p < 4 && s->type == RSX_FP_SRC_INPUT; p++)
 				if((pos & (1 << p)) && s->swz[p] >= 2)
-					f->lane |= LANE_W;
+					f->lane |= s->swz[p] == 3 ? LANE_W : LANE_ZIN;
 		}
 	}
 	if(in->op != RSX_FP_KIL) {
@@ -1239,6 +1242,7 @@ static int CountInfo(const Info *f, const int *order, int n)
    (or to the same state kept elsewhere). */
 typedef struct Run {
 	Sched s, before;
+	int fence;				/* RunCost: the last instruction goes behind a FENCB */
 	const Sched *beforeOf;
 	Place *at;
 	int prevPass, lastI, n, tail;
@@ -1389,7 +1393,8 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
  * or upper half ("MOVR R2.x; MOVR R0.w" or "MOVH H1.w"; not "MOVH H0.w", nor "MOVR R0.w; MOVR
  * R2.x"), or has SCB read more than two registers counting R0 (the output). Which register the z
  * goes to does not matter.
- * A last instruction that RsxFpFinalFence puts behind a FENCB counts on SCB.
+ * A last instruction that a FENCB would put on SCB counts there, unless that costs more: "MULR
+ * R0.xy, R1, R2" has SCB read three registers, on SCT it ends the program at no cost.
  *
  * Where code ends before a branch on the condition register (tail TAIL_BRANCH), one more where the
  * last pass sets the condition register on SCT: the branch then waits a pass longer than for SCB.
@@ -1407,14 +1412,63 @@ static int Cost(const Info *f, const int *order, int n, int tail, unsigned long 
 	return c;
 }
 
+/* Does the last pass p of the instructions placed at at, s their state, end the program a cycle later
+   (Cost)? */
+static int EndCost(const Sched *s, const Place *at, const Info *f, const int *order, int n, int p, unsigned long long outputs)
+{
+	int i, j, extra = 0, lookupLast = 0, fullLookup = 0, before = -1;
+
+	for(i = 0; i < n; i++) {
+		const Info *h = &f[order ? order[i] : i];
+
+		if(at[i].pass != p)
+			continue;
+		for(j = 0; j < at[i].n; j++) {
+			if(at[i].unit[j] == TEX) {
+				lookupLast = 1;
+				fullLookup |= h->full;
+			}
+			if(at[i].unit[j] != SCT || at[i].dp[j] || at[i].out == SCB || h->dreg < 0)
+				continue;
+			if(at[i].halves[j] == 3)
+				continue;
+			extra |= before >= 0 && before != h->dreg && h->upper;
+			before = h->dreg;
+		}
+	}
+	for(i = 0; i < n && !extra; i++) {
+		const Info *h = &f[order ? order[i] : i];
+		int sct = 0, sctW = 0;
+
+		if(at[i].pass != p)
+			continue;
+		if(h->grad)
+			extra = 1;
+		for(j = 0; j < at[i].n; j++) {
+			sct |= at[i].unit[j] == SCT && !at[i].dp[j];
+			sctW |= at[i].unit[j] == SCT && (at[i].halves[j] & 2);
+		}
+		extra |= (sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
+						 (h->lane & LANE_W) || ((h->lane & LANE_ZIN) && at[i].out != SCT))) ||
+				(h->adder && at[i].out == SCT && sctW) ||
+				(h->cc && at[i].out == SCT && sctW) ||
+				((h->lane & LANE_COLOR) && at[i].out == SRB && h->dreg >= 0 && lookupLast &&
+				 (h->onlyW ? h->full && fullLookup : !((outputs >> h->dreg) & 1)));
+	}
+	if(!extra)
+		extra = BitCount((ScbFileOf(s, p) | s->pass[p].scbExtra) | 1) > 2;
+	return extra;
+}
+
 /* Cost of the instructions r placed: its passes and the extra cycle. */
 static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, unsigned long long outputs)
 {
 	Sched *s = &r->s;
-	Place pb, *at = r->at;
-	int i, j, passes, extra = 0, prevPass = r->prevPass, lastI = r->lastI, lookupLast = 0, fullLookup = 0, before = -1;
+	Place pb, plainAt, *at = r->at;
+	int i, passes, extra = 0, prevPass = r->prevPass, lastI = r->lastI;
 
 	passes = PassCount(s);
+	r->fence = 0;
 	if(tail == TAIL_BRANCH) {
 		for(i = n - 1; i >= 0 && !extra; i--) {
 			const Info *h = &f[order ? order[i] : i];
@@ -1426,7 +1480,7 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 		}
 	} else if(tail && passes && lastI == n - 1) {
 		const Info *g = &f[order ? order[n - 1] : n - 1];
-		int p = passes - 1;
+		int p = passes - 1, fenced = 0;
 
 		if(at[n - 1].out == SCT && (at[n - 1].pass > prevPass || r->alone || (g->lane & (LANE_Z | LANE_WADD))) && g->dreg >= 0 &&
 		   ((outputs >> g->dreg) & 1)) {
@@ -1434,6 +1488,8 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 			Info onScb = *g;
 			int a;
 
+			extra = EndCost(s, at, f, order, n, p, outputs);
+			plainAt = at[n - 1];
 			onScb.nalts = 0;
 			for(a = 0; a < g->nalts; a++)
 				if(g->alt[a].out == SCB)
@@ -1447,48 +1503,23 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 					if(at[i].pass >= 0)
 						Commit(s, &f[order ? order[i] : i], &at[i]);
 			}
-			if(onScb.nalts && Find(s, &onScb, &pb) && pb.pass == at[n - 1].pass)
+			if(onScb.nalts && Find(s, &onScb, &pb) && pb.pass == at[n - 1].pass) {
 				at[n - 1] = pb;
+				fenced = 1;
+			}
 			Commit(s, g, &at[n - 1]);
 		}
-		for(i = 0; i < n; i++) {
-			const Info *h = &f[order ? order[i] : i];
+		if(fenced) {
+			int plain = extra;
 
-			if(at[i].pass != p)
-				continue;
-			for(j = 0; j < at[i].n; j++) {
-				if(at[i].unit[j] == TEX) {
-					lookupLast = 1;
-					fullLookup |= h->full;
-				}
-				if(at[i].unit[j] != SCT || at[i].dp[j] || at[i].out == SCB || h->dreg < 0)
-					continue;
-				if(at[i].halves[j] == 3)
-					continue;
-				extra |= before >= 0 && before != h->dreg && h->upper;
-				before = h->dreg;
+			extra = EndCost(s, at, f, order, n, p, outputs);
+			r->fence = extra <= plain;
+			if(!r->fence) {
+				extra = plain;
+				at[n - 1] = plainAt;
 			}
-		}
-		for(i = 0; i < n && !extra; i++) {
-			const Info *h = &f[order ? order[i] : i];
-			int sct = 0, sctW = 0;
-
-			if(at[i].pass != p)
-				continue;
-			if(h->grad)
-				extra = 1;
-			for(j = 0; j < at[i].n; j++) {
-				sct |= at[i].unit[j] == SCT && !at[i].dp[j];
-				sctW |= at[i].unit[j] == SCT && (at[i].halves[j] & 2);
-			}
-			extra |= (sct && (((h->lane & (LANE_Z | LANE_WADD)) && (at[i].out == SCT || at[i].out == SRB)) ||
-							 (h->lane & LANE_W))) ||
-					(h->cc && at[i].out == SCT && sctW) ||
-					((h->lane & LANE_COLOR) && at[i].out == SRB && h->dreg >= 0 && lookupLast &&
-					 (h->onlyW ? h->full && fullLookup : !((outputs >> h->dreg) & 1)));
-		}
-		if(!extra)
-			extra = BitCount((ScbFileOf(s, p) | s->pass[p].scbExtra) | 1) > 2;
+		} else
+			extra = EndCost(s, at, f, order, n, p, outputs);
 	}
 	return passes + extra;
 }
@@ -1501,16 +1532,16 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
  * pass, which costs as much. Only for a last instruction that begins the last pass: where it
  * would share SCT with the one before, the hardware often puts both on SCB already (where the
  * model is out of step with it), and a FENCB before an instruction on SCB costs a cycle; but there
- * too for one whose z or w would cost the extra cycle on SCT (RunCost). Also the
+ * too for one whose z or w would cost the extra cycle on SCT (RunCost). Not where SCB
+ * then reads more registers than a last pass can at no cost. Also the
  * only instruction of a program ("FENCB; MOVR R0, c[0]", as the reference compiler has it).
  */
 int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
 {
 	const RsxFpInsn *last = &code[n - 1];
-	Info *f, onScb;
-	Sched s;
-	Place pl, pb;
-	int i, a, fence = 0, placed = 0;
+	Info *f;
+	Run r;
+	int i, fence;
 
 	if(n < 1 || last->flow || last->op == RSX_FP_KIL || last->dst == RSX_FP_NO_DST ||
 	   !((outputs >> (last->dstHalf ? last->dst >> 1 : last->dst)) & 1))
@@ -1519,24 +1550,14 @@ int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
 		if(code[i].flow)
 			return 0;
 	f = (Info *) malloc(n * sizeof(Info));
-	for(i = 0; i < n; i++)
+	RunInit(&r, n, 1, outputs);
+	for(i = 0; i < n; i++) {
 		Analyse(&code[i], &f[i]);
-	SchedInit(&s);
-	for(i = 0; i < n - 1; i++)
-		if(!f[i].skip && Find(&s, &f[i], &pl)) {
-			Commit(&s, &f[i], &pl);
-			placed = 1;
-		}
-	if(!f[n - 1].skip && Find(&s, &f[n - 1], &pl) && pl.out == SCT &&
-	   (pl.pass > s.curPass || !placed || (f[n - 1].lane & (LANE_Z | LANE_WADD)))) {
-		onScb = f[n - 1];
-		onScb.nalts = 0;
-		for(a = 0; a < f[n - 1].nalts; a++)
-			if(f[n - 1].alt[a].out == SCB)
-				onScb.alt[onScb.nalts++] = f[n - 1].alt[a];
-		fence = onScb.nalts && Find(&s, &onScb, &pb) && pb.pass == pl.pass;
+		RunPlace(&r, &f[i], i);
 	}
-	SchedFree(&s);
+	RunCost(&r, f, NULL, n, 1, outputs);
+	fence = r.fence;
+	RunFree(&r);
 	free(f);
 	return fence;
 }
