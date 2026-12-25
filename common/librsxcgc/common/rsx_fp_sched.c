@@ -1245,7 +1245,7 @@ static void RunPlace(Run *r, const Info *g, int i)
 	if(g->skip || !Find(&r->s, g, &pl))
 		return;
 	if(i == r->n - 1 && r->tail && r->tail != TAIL_BRANCH && pl.out == SCT &&
-	   (pl.pass > r->s.curPass || r->lastI < 0) && g->dreg >= 0 && ((r->outputs >> g->dreg) & 1)) {
+	   (pl.pass > r->s.curPass || r->lastI < 0 || (g->lane & (LANE_Z | LANE_WADD))) && g->dreg >= 0 && ((r->outputs >> g->dreg) & 1)) {
 		SchedCopy(&r->before, &r->s);
 		r->beforeOf = &r->before;
 	}
@@ -1397,7 +1397,7 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
 		const Info *g = &f[order ? order[n - 1] : n - 1];
 		int p = passes - 1;
 
-		if(at[n - 1].out == SCT && (at[n - 1].pass > prevPass || r->alone) && g->dreg >= 0 &&
+		if(at[n - 1].out == SCT && (at[n - 1].pass > prevPass || r->alone || (g->lane & (LANE_Z | LANE_WADD))) && g->dreg >= 0 &&
 		   ((outputs >> g->dreg) & 1)) {
 			/* placed again, behind a FENCB, from where it stood before */
 			Info onScb = *g;
@@ -1454,7 +1454,8 @@ static int RunCost(Run *r, const Info *f, const int *order, int n, int tail, uns
  * of the same pass can take it. Where SCB is full, the instruction would wait for SCB of the next
  * pass, which costs as much. Only for a last instruction that begins the last pass: where it
  * would share SCT with the one before, the hardware often puts both on SCB already (where the
- * model is out of step with it), and a FENCB before an instruction on SCB costs a cycle. Also the
+ * model is out of step with it), and a FENCB before an instruction on SCB costs a cycle; but there
+ * too for one whose z or w would cost the extra cycle on SCT (RunCost). Also the
  * only instruction of a program ("FENCB; MOVR R0, c[0]", as the reference compiler has it).
  */
 int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
@@ -1480,7 +1481,8 @@ int RsxFpFinalFence(const RsxFpInsn *code, int n, unsigned long long outputs)
 			Commit(&s, &f[i], &pl);
 			placed = 1;
 		}
-	if(!f[n - 1].skip && Find(&s, &f[n - 1], &pl) && pl.out == SCT && (pl.pass > s.curPass || !placed)) {
+	if(!f[n - 1].skip && Find(&s, &f[n - 1], &pl) && pl.out == SCT &&
+	   (pl.pass > s.curPass || !placed || (f[n - 1].lane & (LANE_Z | LANE_WADD)))) {
 		onScb = f[n - 1];
 		onScb.nalts = 0;
 		for(a = 0; a < f[n - 1].nalts; a++)

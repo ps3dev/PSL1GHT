@@ -22392,6 +22392,196 @@ static int FpLookupsAfterKill(void)
 	return n;
 }
 
+/* Is instruction i a plain copy of R elements ("MOV R2.xy, R1.yx")? */
+static int FpPlainCopy(int i)
+{
+	const RsxFpInsn *m = &G.fucode[i];
+
+	return !m->flow && m->op == RSX_FP_MOV && m->nsrc == 1 && !m->sat && !m->scale && !m->bx2 && !m->ccUpdate &&
+		   m->cond == RSX_FP_COND_TR && m->dst != RSX_FP_NO_DST && !m->dstHalf && !m->halfOut && m->prec < 2 && m->mask &&
+		   !m->src[0].half && m->dst < FP_LIVE_REGS && G.fline[i] >= 0;
+}
+
+/*
+ * Fragment programs: a value computed into the register it is copied to. "t = s; s += a; t.xy += b"
+ * copies s, both being changed later: "MAD R1, ...; MOV R2, R1; MAD R3.xy, ..., R1; MAD R2.xy, ...,
+ * R2". Where s is read for the last time before the copy is written again, the two are never apart:
+ * s goes to the copy's register from the start and the copy goes. (Reallocation keeps values apart
+ * whose lives overlap; ForwardMovesFp forwards only copies not written again while read.) Not always
+ * better: the copy also lets both be changed at a time. Returns whether any changed, as below.
+ */
+static int JoinCopiesFp(void)
+{
+	static const int same[4] = { 0, 1, 2, 3 };
+	int n = G.nfucode, i, d, t, c, r, s, nuse, last, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, lo);
+	for(i = 1; i < n; i++) {
+		const RsxFpInsn *m = &G.fucode[i], *x;
+
+		if(!FpPlainCopy(i) || m->src[0].type != RSX_FP_SRC_TEMP || m->src[0].neg || m->src[0].abs ||
+		   (r = m->dst) == (s = m->src[0].index) || s >= FP_LIVE_REGS || (((G.reserved >> r) | (G.reserved >> s)) & 1))
+			continue;
+		for(c = 0; c < 4 && (!((m->mask >> c) & 1) || m->src[0].swz[c] == c); c++)
+			;
+		if(c < 4)
+			continue;
+		/* the instruction that computes all of it, r not used from there to the copy */
+		for(d = i - 1; d >= 0 && !gone[d] && !G.fucode[d].flow && !FpJoins(d + 1) && !(FpWriteMask(d, s) & m->mask) &&
+			!((FpReadMask(d, r) | FpWriteMask(d, r)) & m->mask); d--)
+			;
+		if(d < 0 || gone[d] || G.fucode[d].flow || FpJoins(d + 1))
+			continue;
+		x = &G.fucode[d];
+		if(FpWriteMask(d, s) != m->mask || x->dstHalf || x->mask != m->mask || x->cond != RSX_FP_COND_TR || x->halfOut ||
+		   (m->prec && x->prec != 1) || G.fline[d] < 0)
+			continue;
+		if((nuse = FpVectorReaders(d, s, m->mask, lv, lo, use, useK, &last)) < 0)
+			continue;
+		for(t = i + 1; t < last && !(FpWriteMask(t, r) & m->mask); t++)
+			;
+		if(t < last)
+			continue;			/* s is still read when the copy is something else */
+		FpMoveVector(d, r, same, use, useK, nuse, 1);
+		gone[i] = 1;			/* a copy onto itself */
+		any = 1;
+		FpLiveness(lv, lo);
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(use);
+	free(gone);
+	return any;
+}
+
+/*
+ * Fragment programs: an instruction reading a vector of which some elements are a copy, in two:
+ * "MOV R3.zw, R2.xxxy; MAD R0, R2, c, R3" as "MAD R0.xy, R2, c, R3; MAD R0.zw, R2, c, R2.xxxy". As
+ * many instructions, but each half reads its value where it is, a pass sooner, and the two share a
+ * pass, one in each half of the ALUs. Returns whether any changed: FpPipelineFp schedules both.
+ */
+static int SplitCopyReadersFp(void)
+{
+	int n = G.nfucode, i, t, q, k, p, r, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n - 1; i++) {
+		RsxFpInsn copy = G.fucode[i], part[2];
+		const RsxFpSrc *ms = &copy.src[0];
+		int at = -1, from = 0, rest, dir, ok;
+		char name[32], *a, *b, *line;
+
+		if(!FpPlainCopy(i) || (ms->type != RSX_FP_SRC_TEMP && ms->type != RSX_FP_SRC_INPUT) ||
+		   (r = copy.dst) == (ms->type == RSX_FP_SRC_TEMP ? ms->index : -1) || ((G.reserved >> r) & 1) ||
+		   (ms->type == RSX_FP_SRC_TEMP && ms->index >= FP_LIVE_REGS))
+			continue;
+		for(q = i + 1; q < n && !G.fucode[q].flow && !FpJoins(q) && !(FpReadMask(q, r) & copy.mask) &&
+			!(FpWriteMask(q, r) & copy.mask); q++)
+			if(ms->type == RSX_FP_SRC_TEMP && FpWriteMask(q, ms->index))
+				break;
+		if(q == n || G.fucode[q].flow || FpJoins(q) || !(FpReadMask(q, r) & copy.mask) || G.fline[q] < 0)
+			continue;
+		part[0] = G.fucode[q];
+		if(!FpPerElement(&part[0], part[0].mask) || part[0].ccUpdate || part[0].cond != RSX_FP_COND_TR || part[0].dstHalf ||
+		   part[0].dst == RSX_FP_NO_DST || part[0].halfOut || part[0].prec >= 2 || (copy.prec && ms->type == RSX_FP_SRC_TEMP && !FpHalfValue(i, ms)) ||
+		   (copy.prec && ms->type == RSX_FP_SRC_INPUT && part[0].prec != 1))
+			continue;
+		for(p = 0, ok = 1; p < 4; p++)		/* read by this one alone */
+			if(((copy.mask >> p) & 1) && FP_LIVE_BIT(lo + q * FP_LIVE_WORDS, r * 4 + p) && !((FpWriteMask(q, r) >> p) & 1))
+				ok = 0;
+		for(k = 0; k < part[0].nsrc && ok; k++) {
+			const RsxFpSrc *s = &part[0].src[k];
+			int reads = 0;
+
+			if(s->type == RSX_FP_SRC_INPUT && ms->type == RSX_FP_SRC_INPUT)
+				ok = 0;
+			if(s->type != RSX_FP_SRC_TEMP || s->half || s->index != r)
+				continue;
+			for(p = 0; p < 4; p++)
+				if(((part[0].mask >> p) & 1) && ((copy.mask >> s->swz[p]) & 1))
+					reads |= 1 << p;
+			if(!reads)
+				continue;
+			if(at >= 0)
+				ok = 0;
+			at = k;
+			from = reads;
+		}
+		rest = part[0].mask & ~from;
+		if(!ok || at < 0 || !rest)
+			continue;
+		part[1] = part[0];
+		part[0].mask = rest;
+		part[1].mask = from;
+		{
+			RsxFpSrc *s = &part[1].src[at];
+
+			for(p = 0; p < 4; p++)
+				s->swz[p] = ms->swz[((from >> p) & 1) ? s->swz[p] : copy.mask & 1 ? 0 : copy.mask & 2 ? 1 : copy.mask & 4 ? 2 : 3];
+			s->type = ms->type;
+			s->index = ms->index;
+			if(!s->abs) {
+				s->abs = ms->abs;
+				s->neg ^= ms->neg;
+			}
+			if(ms->type == RSX_FP_SRC_INPUT) {
+				part[1].input = copy.input;
+				part[1].noPersp = copy.noPersp;
+			}
+		}
+		/* the first of the two must not write what the second reads */
+		for(dir = 0; dir < 2; dir++) {
+			const RsxFpInsn *x = &part[dir], *y = &part[1 - dir];
+
+			for(k = 0, ok = 1; k < y->nsrc; k++)
+				for(p = 0; p < 4; p++)
+					if(((y->mask >> p) & 1) && y->src[k].type == RSX_FP_SRC_TEMP && !y->src[k].half &&
+					   y->src[k].index == x->dst && ((x->mask >> y->src[k].swz[p]) & 1))
+						ok = 0;
+			if(ok)
+				break;
+		}
+		if(dir == 2)
+			continue;
+		/* the copy's place goes to the first: those between move up one */
+		line = G.lines[G.fline[q]];
+		for(a = strchr(line, ' '); a && *a == ' '; a++)
+			;
+		if(!a)
+			continue;
+		for(b = a; *b && *b != '.' && *b != ',' && *b != '('; b++)
+			;
+		snprintf(name, sizeof(name), "%.*s", (int) (b - a), a);
+		free(G.lines[G.fline[i]]);
+		for(t = i; t < q - 1; t++) {
+			G.fucode[t] = G.fucode[t + 1];
+			G.lines[G.fline[t]] = G.lines[G.fline[t + 1]];
+		}
+		G.lines[G.fline[q - 1]] = strdup(line);
+		G.fucode[q - 1] = part[dir];
+		G.fucode[q] = part[1 - dir];
+		for(t = q - 1; t <= q; t++) {
+			FpSetLineDstName(t, name);
+			for(k = 0; k < G.fucode[t].nsrc; k++)
+				FpSetLineAnySrc(t, k);
+		}
+		any = 1;
+		FpLiveness(lv, lo);
+		i--;
+	}
+	free(lv);
+	free(lo);
+	return any;
+}
+
 /* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
    of the code (AllocateAndScheduleFp), or -1. */
 static int FpPipelineFp(void)
@@ -22414,15 +22604,17 @@ static int FpPipelineFp(void)
 		   cheapest code), and by their cost too where what that finds pays for them; then with
 		   vectors sharing elements computed together (ShareElementsFp), in up to three elements
 		   (half 0 of an ALU) and in up to four, then with constant factors as scales
-		   (ScaleFactorsFp), with the other of two constants copied (SwapConstCopiesFp), and with
-		   the dot products of normalized vectors divided (NormalizedDotsFp). Where
+		   (ScaleFactorsFp), with the other of two constants copied (SwapConstCopiesFp), with
+		   the dot products of normalized vectors divided (NormalizedDotsFp), with the readers of
+		   partial copies in two (SplitCopyReadersFp), and with that and values in the registers they
+		   are copied to (JoinCopiesFp). Where
 		   the order kept has lookups ahead of a KIL they came after, all again with those kept
 		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		FpSaveState(&pre);
 		RsxFpKillFirst = 0;
 		for(m = 1; !G.failed; m++) {
-			if(m > 7) {
+			if(m > 9) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
 				FpLoadState(&best);
@@ -22445,7 +22637,10 @@ static int FpPipelineFp(void)
 
 				FpLoadState(&pre);
 				changed = m <= 4 ? ShareElementsFp(m) : m == 5 ? ScaleFactorsFp() :
-						  m == 6 ? SwapConstCopiesFp() : NormalizedDotsFp();
+						  m == 6 ? SwapConstCopiesFp() : m == 7 ? NormalizedDotsFp() :
+						  m == 8 ? SplitCopyReadersFp() : JoinCopiesFp();
+				if(m == 9 && changed)
+					SplitCopyReadersFp();
 				if(!changed)
 					continue;
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
