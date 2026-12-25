@@ -178,7 +178,7 @@ static int HashString(const char *s)
     int hval = 0;
 
     while (*s) {
-        hval = (hval*13507 + *s*197) ^ (hval >> 2);
+        hval = (int) ((unsigned) hval*13507u + (unsigned) (*s*197)) ^ (hval >> 2);
         s++;
     }
     return hval & 0x7fffffff;
@@ -194,7 +194,7 @@ static int HashString2(const char *s)
     int hval = 0;
 
     while (*s) {
-        hval = (hval*729 + *s*37) ^ (hval >> 1);
+        hval = (int) ((unsigned) hval*729u + (unsigned) (*s*37)) ^ (hval >> 1);
         s++;
     }
     return hval;
@@ -444,7 +444,7 @@ static int FindHashLoc(AtomTable *atable, const char *s)
         hashdelta = HashString2(s);
         count = 0;
         while (count < HASH_TABLE_MAX_COLLISIONS) {
-            hashloc = ((hashloc + hashdelta) & 0x7fffffff) % atable->htable.size;
+            hashloc = (int) (((unsigned) hashloc + (unsigned) hashdelta) & 0x7fffffff) % atable->htable.size;
             if (!Empty(&atable->htable, hashloc)) {
                 if (Match(&atable->htable, &atable->stable, s, hashloc)) {
                     return hashloc;

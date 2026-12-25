@@ -275,10 +275,10 @@ extern const int opcode_atom[];
         ((((size2) & 15) << 12) | (((size1) & 15) << 4) | ((base) & 15))
 
 #define SUBOP_Z(mask, size2, size1, base)                               \
-        (((mask) << 16) | (((size2) & 15) << 12) | (((size1) & 15) << 4) | ((base) & 15))
+        ((int) ((unsigned) (mask) << 16) | (((size2) & 15) << 12) | (((size1) & 15) << 4) | ((base) & 15))
 
 #define SUBOP_ZM(mask, sizer, size2, size1, base)                               \
-        (((mask) << 16) | (((size2) & 15) << 12) | (((sizer) & 15) << 8) | (((size1) & 15) << 4) | ((base) & 15))
+        ((int) ((unsigned) (mask) << 16) | (((size2) & 15) << 12) | (((sizer) & 15) << 8) | (((size1) & 15) << 4) | ((base) & 15))
 
 #define SUBOP_CS(base2, base1)                                          \
         ((((base2) & 15) << 8) | ((base1) & 15))

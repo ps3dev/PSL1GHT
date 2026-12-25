@@ -6250,7 +6250,7 @@ static int ConstEvalBuiltin(expr *e, int n, float *val)
 
 /*
  * The value of e if it is made of literals, variables that stand for constant expressions,
- * vector constructors, swizzles, negation, + - * /, conversions and math builtins (above); else
+ * vector constructors, swizzles, negation, + - * / %, conversions and math builtins (above); else
  * 0. Returns the length.
  */
 static int ConstEval(expr *e, float *val)
@@ -6340,6 +6340,7 @@ static int ConstEval(expr *e, float *val)
 		case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP:
 		case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP:
 		case DIV_OP: case DIV_V_OP: case DIV_SV_OP: case DIV_VS_OP:
+		case MOD_OP: case MOD_V_OP: case MOD_SV_OP: case MOD_VS_OP:
 			break;
 		case FUN_BUILTIN_OP:
 			return ConstEvalBuiltin(e, n, val);
@@ -6360,6 +6361,11 @@ static int ConstEval(expr *e, float *val)
 			case ADD_OP: case ADD_V_OP: case ADD_SV_OP: case ADD_VS_OP: val[i] = x + y; break;
 			case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP: val[i] = x - y; break;
 			case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP: val[i] = x * y; break;
+			case MOD_OP: case MOD_V_OP: case MOD_SV_OP: case MOD_VS_OP:	/* the sign of x, as in C */
+				if(!isInt || y == 0.0f)
+					return 0;
+				val[i] = fmodf(x, y) + 0.0f;		/* (no -0) */
+				break;
 			default:
 				if(y == 0.0f)
 					return 0;
@@ -15497,7 +15503,8 @@ static void VpReallocateRange(int a, int b)
 				G.lines[nl++] = G.lines[l];
 		}
 		for(i = 0; i < G.nucode; i++)
-			G.uline[i] = newLine[G.uline[i]];
+			if(G.uline[i] >= 0)			/* (a branch has none) */
+				G.uline[i] = newLine[G.uline[i]];
 		G.nlines = nl;
 		free(newLine);
 	}
