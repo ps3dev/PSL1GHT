@@ -10,10 +10,35 @@ sources in `common/`:
   (`#include <rsx/rsxcgc.h>`, link with `-lrsxcgc`). Calls from several threads wait for each
   other (`ppu/rsxcgc_ppu.c`): the compiler compiles one program at a time.
 
+## Quick or full: `-effort`
+
+For a fragment program the compiler tries many instruction orders and register choices and keeps
+the fastest it finds. `-effort` says how long it searches:
+
+| | Default of | Compile time on the PS3 | The programs |
+|---|---|---|---|
+| `-effort quick` | the library | 0.2 to 0.5 s for a typical lighting shader | about 2% more cycles over 506 test programs, 7 cycles more at worst |
+| `-effort full` | the command line | 2 to 7 s for the same shaders | the fastest the compiler finds |
+
+Vertex programs compile the same with both. To have the library search as long as the command line:
+
+```c
+const char *args[] = { "-profile", "rsx_fp", "-effort", "full" };
+rsxCgcResult res;
+
+if(rsxCgcCompile("shader.fcg", source, args, 4, &res) == 0) {
+	/* res.program, res.size: the rsxShaderProgram container */
+}
+rsxCgcFreeResult(&res);
+```
+
+On the host, `rsx-cgc -effort quick` gives the program the library gives by default; with the build
+rules, add it to `CGCFLAGS`. `rsx-cgc -help` lists the other options.
+
 ## Where the sources come from
 
 `common/` is a copy of the compiler's sources from <https://github.com/shagkur/cgcomp-v2>, commit
-`531addc`. Develop there and copy the result here; don't change the copies. Not copied: the
+`22e97d9`. Develop there and copy the result here; don't change the copies. Not copied: the
 tests, the encoder test tool `rsxvpasm.c`, the sample shaders and the build files.
 
 Two of the files are generated and copied as they are, so that no build here needs bison or a
