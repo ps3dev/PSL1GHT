@@ -7703,6 +7703,9 @@ static void GenCompare(expr *e, Dest *d, const char *op)
 		G.ccOpBase = comp;
 	} else {
 		Emit2(op, d, a, b, SL_DEST);
+		/* (a && b, a || b: AndNotFp) */
+		if(G.fp && !G.failed && (e->bin.op == BAND_OP || e->bin.op == BOR_OP))
+			G.fucode[G.nfucode - 1].tag = 1;
 	}
 	Release(&a);
 	Release(&b);
@@ -17670,6 +17673,7 @@ static void CompareOperandsFp(void)
 static int FpReadMask(int i, int r);
 static int FpWriteMask(int i, int r);
 static int IsFpLookup(int op);
+static int FpSetOp(int op);
 
 static int FpHalfValue(int i, const RsxFpSrc *s)
 {
@@ -18777,6 +18781,147 @@ static int FpMovableDef(const RsxFpInsn *in)
 		return 1;
 	}
 	return 0;
+}
+
+/* The instruction that wrote what instruction i reads at position p of its source k, in i's straight
+   run, unconditional; -1 where there is none such. */
+static int FpValueWriter(int i, int k, int p)
+{
+	const RsxFpSrc *s = &G.fucode[i].src[k];
+	int r, parts, t;
+
+	if(s->type != RSX_FP_SRC_TEMP || s->neg || s->abs)
+		return -1;
+	r = FpRegOf(s->index, s->half);
+	parts = 1 << (s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p]);
+	for(t = i - 1; t >= 0 && !FpJoins(t + 1); t--) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(q->flow || G.fline[t] < 0)
+			return -1;
+		if(!(FpWriteMask(t, r) & parts))
+			continue;
+		if(q->cond != RSX_FP_COND_TR || q->dstHalf != s->half || q->dst != s->index || !((q->mask >> s->swz[p]) & 1))
+			return -1;
+		return t;
+	}
+	return -1;
+}
+
+/* Is what instruction i reads at position p of its source k 0 or 1: a comparison's result, or a
+   product or the larger of two such? */
+static int FpIsBool(int i, int k, int p, int depth)
+{
+	int t = FpValueWriter(i, k, p), c;
+
+	if(t < 0)
+		return 0;
+	if(FpSetOp(G.fucode[t].op))
+		return !G.fucode[t].scale;
+	if((G.fucode[t].op != RSX_FP_MUL && G.fucode[t].op != RSX_FP_MAX) || G.fucode[t].scale || depth > 8)
+		return 0;
+	c = G.fucode[i].src[k].swz[p];
+	return FpIsBool(t, 0, c, depth + 1) && FpIsBool(t, 1, c, depth + 1);
+}
+
+/* Is the left operand of the && or || instruction i 0 or 1 where it counts? It is a bool: all of its
+   writes are looked at, conditional ones too, up to one that is not. Where none of them ran, what
+   is there is of no use (the condition is one of an if around all this that is not taken) and the
+   result may be either, but no other number. A uniform is what the application makes it. */
+static int FpLeftBool(int i, int p)
+{
+	const RsxFpSrc *s = &G.fucode[i].src[0];
+	int r, parts, t, k, c, any = 0;
+
+	if(s->type != RSX_FP_SRC_TEMP || s->half || s->neg || s->abs)
+		return 0;
+	r = s->index;
+	c = s->swz[p];
+	parts = 1 << c;
+	for(t = i - 1; t >= 0 && !FpJoins(t + 1); t--) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(q->flow || G.fline[t] < 0)
+			return 0;
+		if(!(FpWriteMask(t, r) & parts))
+			continue;
+		if(q->dstHalf || q->scale)
+			return 0;
+		if(q->op == RSX_FP_MOV && q->src[0].type == RSX_FP_SRC_CONST && q->constParam < 0) {
+			float v = q->constVal[q->src[0].swz[c]];
+
+			if(v != 0.0f && (v != 1.0f || q->src[0].neg))
+				return 0;
+		} else if(!FpSetOp(q->op) && !((q->op == RSX_FP_MUL || q->op == RSX_FP_MAX) && q->tag)) {
+			return 0;
+		} else if(!FpSetOp(q->op)) {
+			for(k = 0; k < 2; k++)
+				if(q->src[k].type != RSX_FP_SRC_TEMP)
+					return 0;
+		}
+		any = 1;
+		if(q->cond == RSX_FP_COND_TR)
+			return 1;
+	}
+	return any && t < 0;
+}
+
+/*
+ * Fragment programs: "a && !b" as one comparison. Conditions in registers are 0 or 1, and "SEQ
+ * R1.y, R1.z, 0; MUL R5.z, R3.w, R1.y" is "SGT R5.z, R3.w, R1.z"; "a || !b", with MAX, is SGE. The
+ * instruction does not wait for the SEQ, which often has no other reader. (Comparing what b
+ * compared the other way round would be another value for a NaN.) An if in an else, or behind a
+ * return or a break made into conditional writes, has such conditions.
+ */
+static void AndNotFp(void)
+{
+	int i, k, p, t, u, r;
+
+	for(i = 1; i < G.nfucode; i++) {
+		RsxFpInsn *q = &G.fucode[i];
+
+		if(q->flow || (q->op != RSX_FP_MUL && q->op != RSX_FP_MAX) || G.fline[i] < 0 || q->nsrc != 2 || q->scale ||
+		   !q->mask || (q->mask & (q->mask - 1)))
+			continue;
+		for(p = 0; !((q->mask >> p) & 1); p++)
+			;
+		for(k = 0; k < 2; k++) {
+			const RsxFpInsn *n;
+			RsxFpSrc b, a;
+			int c = q->src[k].swz[p], z, e;
+
+			if((t = FpValueWriter(i, k, p)) < 0)
+				continue;
+			n = &G.fucode[t];
+			if(n->op != RSX_FP_SEQ || n->scale || n->nsrc != 2)
+				continue;
+			for(z = 0; z < 2; z++)
+				if(n->src[z].type == RSX_FP_SRC_CONST && n->constParam < 0 && n->constVal[n->src[z].swz[c]] == 0.0f)
+					break;
+			if(z == 2 || !FpIsBool(t, 1 - z, c, 0) ||
+			   !(FpIsBool(i, 1 - k, p, 0) || (k == 1 && q->tag && FpLeftBool(i, p))))
+				continue;
+			/* b still as the SEQ read it */
+			b = n->src[1 - z];
+			e = b.swz[c];
+			r = FpRegOf(b.index, b.half);
+			for(u = t; u < i && !(FpWriteMask(u, r) & 1 << (b.half ? (b.index & 1) * 2 + (e >> 1) : e)); u++)
+				;
+			if(u < i)
+				continue;
+			memset(b.swz, e, sizeof(b.swz));
+			a = q->src[1 - k];
+			q->src[0] = a;
+			q->src[1] = b;
+			memcpy(G.lines[G.fline[i]], q->op == RSX_FP_MUL ? "SGT" : "SGE", 3);
+			q->op = q->op == RSX_FP_MUL ? RSX_FP_SGT : RSX_FP_SGE;
+			FpSetLineAnySrc(i, 0);
+			FpSetLineAnySrc(i, 1);
+			break;
+		}
+	}
+	for(i = 0; i < G.nfucode; i++)
+		G.fucode[i].tag = 0;
 }
 
 /*
@@ -23371,6 +23516,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	if(!G.failed && fp) {
 		FoldZeroComparesFp();
 		CompareOperandsFp();
+		AndNotFp();
 		SearchLevelsFp();
 		FenceOutputFp();
 		RsxFpLiteralsPlaced = 0;
