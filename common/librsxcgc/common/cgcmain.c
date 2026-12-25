@@ -387,6 +387,7 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
         Cg->options.outStream = outStream;
         Cg->options.listStream = listStream;
         Cg->options.listfd = listStream;
+        Cg->options.QuickSearch = 1;    // (unless -effort full: it may run on the console)
         Cg->fatalJump = &fatal;
         if (setjmp(fatal)) {
             numerrors = Cg->errorCount ? Cg->errorCount : 1;
@@ -500,7 +501,7 @@ void PrintHelp()
     slProfile *lProfile;
     int ii;
 
-    fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] [-Idir]\n           [-profile id] [-entry id] [-o ofile] [-bin] [-MD [-MF dfile] [-MP]] [file.cg]\n");
+    fprintf(CgMessageFile(), "usage: rsx-cgc [-quiet] [-nocode] [-nostdlib] [-longprogs] [-v] [-Dmacro[=value]] [-Idir]\n           [-profile id] [-entry id] [-effort quick|full]\n           [-o ofile] [-bin] [-MD [-MF dfile] [-MP]] [file.cg]\n");
     fprintf(CgMessageFile(), "  -bin  write the RSX shader binary (rsxShaderProgram: .vpo for profile rsx_vp, .fpo for\n");
     fprintf(CgMessageFile(), "        rsx_fp) to ofile instead of assembly\n");
     fprintf(CgMessageFile(), "  -Idir  look for #include files in dir too: \"file\" first next to the file that\n");
@@ -508,6 +509,9 @@ void PrintHelp()
     fprintf(CgMessageFile(), "  -MD  write a make rule \"ofile: file.cg includes...\" to ofile with .d for its extension\n");
     fprintf(CgMessageFile(), "        (-MF dfile: to dfile); -MP adds an empty rule for each include. After errors\n");
     fprintf(CgMessageFile(), "        ofile is removed and the rule file kept as it was\n");
+    fprintf(CgMessageFile(), "  -effort quick|full  rsx_fp: how long to search for the fastest program. quick takes\n");
+    fprintf(CgMessageFile(), "        about a tenth of the time, for programs a few percent slower. Default: full (the\n");
+    fprintf(CgMessageFile(), "        library: quick)\n");
     fprintf(CgMessageFile(), "  -regcount n  rsx_fp: declare at least n registers (default 2). A program drawn into\n");
     fprintf(CgMessageFile(), "        n - 1 render targets needs n: COLOR1-COLOR3 are exported from R2-R4\n");
 #if defined(CGC_DEBUG_THE_COMPILER)
@@ -561,6 +565,15 @@ int CommandLineArgs(int argc, char **argv, int pass)
             } else if (!strcmp(argv[ii], "-posinv")) {
                 if (pass == 0)
                     Cg->options.PositionInvariant = 1;
+            } else if (!strcmp(argv[ii], "-effort")) {
+                ii++;
+                if (pass == 0) {
+                    if (ii >= argc || (strcmp(argv[ii], "quick") && strcmp(argv[ii], "full"))) {
+                        fprintf(CgMessageFile(), OPENSL_TAG ": \"-effort\" needs \"quick\" or \"full\"\n");
+                        return 0;
+                    }
+                    Cg->options.QuickSearch = !strcmp(argv[ii], "quick");
+                }
             } else if (!strcmp(argv[ii], "-regcount")) {
                 ii++;
                 if (pass == 0) {

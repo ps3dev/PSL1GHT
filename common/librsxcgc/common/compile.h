@@ -75,6 +75,7 @@ typedef struct Options_Rec{
     int AllowLongPrograms;
     int PositionInvariant;
     int MinRegisterCount;       // -regcount: fragment programs declare at least this many registers
+    int QuickSearch;            // -effort quick: fragment programs searched for a short time (rsx_codegen.c)
     int argc;                   // The command line, for its -I directories (OpenIncludeFile)
     char **argv;
     const char *DepFileName;    // -MD/-MF: write the #include files the program reads here, for make
