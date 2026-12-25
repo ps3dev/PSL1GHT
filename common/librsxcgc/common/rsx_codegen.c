@@ -13021,6 +13021,8 @@ static int WriteBinary(FILE *out, Symbol *program)
 	return ok;
 }
 
+static int FpPoolRegister(const float *v, int mask, const char *left, int nleft);
+
 /* Components of an input that a fragment instruction's source k reads. */
 static int FpInputComps(const RsxFpInsn *in, int k)
 {
@@ -22292,6 +22294,109 @@ static int ScaleFactorsFp(void)
 }
 
 /*
+ * Fragment programs: a product taken times two (four, eight, a half ...) off a literal, "MUL R2, R0, R1;
+ * MAD R3, -R2, 2, 0.5", as one instruction with that as its result's scale: "MAD_M2 R3, -R0, R1, 0.25", as
+ * the reference compiler has "(0.5 - c * uv) - c * uv". The product is a value only the MAD reads, in full
+ * precision.
+ */
+static void ScaledProductsFp(void)
+{
+	static const char *suffix[] = { "", "_M2", "_M4", "_M8", "", "_D2", "_D4", "_D8" };
+	int n = G.nfucode, i, j, k, m, c, p, t, last, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i], *y;
+		RsxFpSrc s[2];
+		char buf[256], *line;
+		float v[4] = { 0, 0, 0, 0 }, factor = 0;
+		int r, code, mask = 0;
+
+		if(x->flow || x->op != RSX_FP_MUL || x->scale || x->sat || x->bx2 || x->ccUpdate || x->cond != RSX_FP_COND_TR ||
+		   x->dst == RSX_FP_NO_DST || x->dstHalf || x->prec || G.fline[i] < 0 || (r = x->dst) >= FP_LIVE_REGS ||
+		   ((G.reserved >> r) & 1) || x->src[0].type == RSX_FP_SRC_CONST || x->src[1].type == RSX_FP_SRC_CONST)
+			continue;
+		if(FpVectorReaders(i, r, x->mask, lv, lo, use, useK, &last) != 1)
+			continue;
+		j = use[0];
+		k = useK[0];
+		y = &G.fucode[j];
+		if(y->op != RSX_FP_MAD || k > 1 || y->prec || y->scale || y->bx2 || !y->poolReg || G.fline[j] < 0 || y->src[k].abs ||
+		   y->src[1 - k].type != RSX_FP_SRC_CONST || y->src[2].type != RSX_FP_SRC_CONST)
+			continue;
+		/* one factor, and the addends over it where they are now */
+		for(c = 0; c < 4; c++) {
+			float f;
+
+			if(!((y->mask >> c) & 1))
+				continue;
+			f = FpConstElement(y, 1 - k, c);
+			if(factor && f != factor)
+				break;
+			factor = f;
+		}
+		if(c < 4 || !(code = ScaleCode(fabsf(factor))))
+			continue;
+		for(c = 0; c < 4; c++)
+			if((y->mask >> c) & 1) {
+				int e = y->src[2].swz[c];
+
+				v[e] = y->constVal[e] / fabsf(factor);
+				mask |= 1 << e;
+			}
+		/* the factors as they were at the product */
+		for(m = 0; m < 2; m++) {
+			s[m] = x->src[m];
+			for(p = 0; p < 4; p++)
+				s[m].swz[p] = x->src[m].swz[y->src[k].swz[p]];
+			if(s[m].type != RSX_FP_SRC_TEMP)
+				continue;
+			for(p = 0, c = 0; p < 4; p++)
+				if((y->mask >> p) & 1)
+					c |= 1 << (s[m].half ? (s[m].index & 1) * 2 + (s[m].swz[p] >> 1) : s[m].swz[p]);
+			for(t = i + 1; t < j && !(FpWriteMask(t, FpRegOf(s[m].index, s[m].half)) & c); t++)
+				;
+			if(t < j)
+				break;
+		}
+		if(m < 2)
+			continue;
+		if((factor < 0) != (y->src[k].neg != 0))
+			s[0].neg = !s[0].neg;
+		y->src[0] = s[0];
+		y->src[1] = s[1];
+		y->input = x->input;
+		y->noPersp = x->noPersp;
+		y->scale = code;
+		y->poolReg = FpPoolRegister(v, mask, NULL, 0) + 1;
+		memcpy(y->constVal, G.pool[y->poolReg - 1].v, sizeof(y->constVal));
+		line = G.lines[G.fline[j]];
+		for(t = 0; line[t] && line[t] != ' '; t++)
+			;
+		for(m = t; line[m] == ' '; m++)
+			;
+		snprintf(buf, sizeof(buf), "%.*s%s%*s%s", t, line, suffix[code], t + 3 < 8 ? 5 - t : 1, "", line + m);
+		free(line);
+		G.lines[G.fline[j]] = strdup(buf);
+		for(m = 0; m < 3; m++)
+			FpSetLineAnySrc(j, m);
+		gone[i] = 1;
+		any = 1;
+		FpLiveness(lv, lo);
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(use);
+	free(gone);
+}
+
+/*
  * Fragment programs: the other of two constants copied. An instruction reads one constant: of the
  * two of "deferredParams.z + 1" code generation copies the literal ("MOV R0.y, 1", "ADD R0.x, c0.z,
  * R0.y"). The other way round, "MOV R0.y, c0.z" and "ADD R0.x, R0.y, 1", the sum can be in the pass
@@ -23020,6 +23125,77 @@ static void EndInputCopiesFp(FpState *best, int *bestCost)
 	FpLoadState(best);
 }
 
+/* Is w of the register instruction i writes (the H register's upper pair, for one) free from there to
+   last, but for what i writes? */
+static int FpWFree(int i, int dst, int half, int last, const unsigned long long *lv, const unsigned long long *lo)
+{
+	int r = FpRegOf(dst, half), u = half ? (dst & 1) * 2 + 1 : 3, t;
+
+	(void) lv;
+	for(t = i; t < last; t++)
+		if(FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + u) || (t > i && (FpWriteMask(t, r) & (1 << u))))
+			return 0;
+	return 1;
+}
+
+/*
+ * Fragment programs: constants copied to registers ("MOV R0, c[4]" for an instruction that reads
+ * another), only the elements read, and one alone to w: "MOV R0.w, c[4].x" for "MAD R0.xyz, R1, c[3].x,
+ * R0.w" takes half 1 of a unit, beside what computes a vector, as the reference compiler has it.
+ * Copies of inputs only the elements read too (NarrowDeadFp does not see to H registers). Returns
+ * whether any changed: FpPipelineFp schedules both.
+ */
+static int NarrowCopiesFp(void)
+{
+	int n = G.nfucode, i, j, c, p, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 3 * sizeof(int)), *useK = use + (n + 1) * 2;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i];
+		int nuse, need = 0, last, r, to[4] = { 0, 1, 2, 3 };
+
+		if(x->flow || x->op != RSX_FP_MOV || (x->src[0].type != RSX_FP_SRC_CONST && x->src[0].type != RSX_FP_SRC_INPUT) || x->sat || x->scale || x->bx2 ||
+		   x->ccUpdate || x->cond != RSX_FP_COND_TR || x->dst == RSX_FP_NO_DST || G.fline[i] < 0 ||
+		   (r = FpRegOf(x->dst, x->dstHalf)) >= FP_LIVE_REGS || ((G.reserved >> r) & 1))
+			continue;
+		nuse = x->dstHalf ? FpHalfReaders(i, x->dst, x->mask, lv, lo, use, useK, &last) :
+							FpVectorReaders(i, r, x->mask, lv, lo, use, useK, &last);
+		if(nuse <= 0)
+			continue;
+		for(j = 0; j < nuse; j++) {
+			const RsxFpInsn *q = &G.fucode[use[j]];
+			int pos = RsxFpReadPositions(q->op, useK[j], q->op == RSX_FP_KIL ? 15 : q->mask);
+
+			if(IsFpLookup(q->op))		/* (coordinates: from x on) */
+				break;
+			for(p = 0; p < 4; p++)
+				if((pos >> p) & 1)
+					need |= 1 << q->src[useK[j]].swz[p];
+		}
+		if(j < nuse || !need)
+			continue;
+		if(need != x->mask) {
+			x->mask = need;
+			FpSetLineMask(i, need);
+			any = 1;
+		}
+		if(x->src[0].type == RSX_FP_SRC_CONST && !(need & (need - 1)) && need != 8 && FpWFree(i, x->dst, x->dstHalf, last, lv, lo)) {
+			for(c = 0; c < 4; c++)
+				to[c] = 3;
+			FpMoveVector(i, x->dst, to, use, useK, nuse, 1);
+			any = 1;
+		}
+		FpLiveness(lv, lo);
+	}
+	free(lv);
+	free(lo);
+	free(use);
+	return any;
+}
+
 /* Does the program compute a dot product? */
 static int FpHasDot(void)
 {
@@ -23238,6 +23414,8 @@ static int SplitCopyReadersFp(void)
 	return any;
 }
 
+static int FpSecondSearch;		/* -O3's search as -O2 does (SearchLevelsFp) */
+
 /* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
    of the code (AllocateAndScheduleFp), or -1. */
 static int FpPipelineFp(void)
@@ -23263,8 +23441,9 @@ static int FpPipelineFp(void)
 		   (ScaleFactorsFp), with the other of two constants copied (SwapConstCopiesFp), with
 		   the dot products of normalized vectors divided (NormalizedDotsFp), with the readers of
 		   partial copies in two (SplitCopyReadersFp), and with that and values in the registers they
-		   are copied to (JoinCopiesFp). Where
-		   the order kept has lookups ahead of a KIL they came after, all again with those kept
+		   are copied to (JoinCopiesFp). In -O3's second search (SearchLevelsFp) with copies of what is
+		   read alone too (NarrowCopiesFp): in the first the walks then as often end dearer. Where the
+		   order kept has lookups ahead of a KIL they came after, all again with those kept
 		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		FpSaveState(&pre);
@@ -23273,7 +23452,7 @@ static int FpPipelineFp(void)
 		   tried: with all of it, the walks get further from code found without that */
 		RsxFpDotHalf1 = level < 3;
 		for(m = 1; !G.failed; m++) {
-			if(m > 9) {
+			if(m > 10) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
 				FpLoadState(&best);
@@ -23284,7 +23463,7 @@ static int FpPipelineFp(void)
 				m = 1;
 				FpLoadState(&pre);
 			}
-			if(level < 3 && m > 1)
+			if(m == 10 ? !FpSecondSearch : level < 3 && m > 1)
 				continue;
 			if(m == 2) {
 				if(!regsCost)
@@ -23297,7 +23476,8 @@ static int FpPipelineFp(void)
 				FpLoadState(&pre);
 				changed = m <= 4 ? ShareElementsFp(m) : m == 5 ? ScaleFactorsFp() :
 						  m == 6 ? SwapConstCopiesFp() : m == 7 ? NormalizedDotsFp() :
-						  m == 8 ? SplitCopyReadersFp() : JoinCopiesFp();
+						  m == 8 ? SplitCopyReadersFp() : m == 9 ? JoinCopiesFp() :
+						  NarrowCopiesFp();
 				if(m == 9 && changed)
 					SplitCopyReadersFp();
 				if(!changed)
@@ -23592,7 +23772,9 @@ static void SearchLevelsFp(void)
 		G.npool = npool;
 		RsxFpRenameForget();
 		Cg->options.OptLevel = 2;
+		FpSecondSearch = 1;
 		cost2 = SearchFp();
+		FpSecondSearch = 0;
 		Cg->options.OptLevel = level;
 		if(G.failed || cost2 < 0 || cost2 >= cost) {
 			FpLoadState(&full);
@@ -23691,6 +23873,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		FoldZeroComparesFp();
 		CompareOperandsFp();
 		AndNotFp();
+		ScaledProductsFp();
 		SearchLevelsFp();
 		FenceOutputFp();
 		RsxFpLiteralsPlaced = 0;
