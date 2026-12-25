@@ -1579,6 +1579,27 @@ static int pureLastRead = -1;
 static int Assigns(expr *e, VarInfo *v);
 static int LastReadWrites(int s, int u, VarInfo *y);
 
+static int IsPureLeaf(expr *e, int s);
+
+/* Does every variable e reads keep its value as IsPureLeaf wants it? */
+static int LeavesKept(expr *e, int s)
+{
+	if(!e)
+		return 1;
+	if(PlainRef(e))
+		return Resolve(PlainRef(e))->cls != VC_LOCAL || IsPureLeaf(e, s);
+	switch(e->common.kind) {
+	case UNARY_N:
+		return LeavesKept(e->un.arg, s);
+	case BINARY_N:
+		return LeavesKept(e->bin.left, s) && LeavesKept(e->bin.right, s);
+	case TRINARY_N:
+		return LeavesKept(e->tri.arg1, s) && LeavesKept(e->tri.arg2, s) && LeavesKept(e->tri.arg3, s);
+	default:
+		return 1;
+	}
+}
+
 static int IsPureLeaf(expr *e, int s)
 {
 	VarInfo *y;
@@ -1601,7 +1622,9 @@ static int IsPureLeaf(expr *e, int s)
 			if(y->defs > 0 && y->lastDef >= s && pureLastRead > s && y->first < s &&
 			   !AssignedIn(y, s, pureLastRead - 1) && LastReadWrites(s, pureLastRead, y))
 				return 1;
-			return y->lastDef < s && y->defs > 0;
+			/* (a variable another expression stands for, "b = a.zwwy", keeps its value only while
+			   what that reads does) */
+			return y->lastDef < s && y->defs > 0 && (!y->subst || LeavesKept(y->subst, s));
 		default:
 			return 0;
 		}
@@ -7593,6 +7616,16 @@ static void GenDiv(expr *e, Dest *d)
 			Release(&b);
 			return;
 		}
+		for(i = 0; i < n && val[i] == -1.0f; i++)
+			;
+		if(i == n && !G.fp) {	/* -1 / y: RCP of -y */
+			b = Gen(e->bin.right);
+			a = Elem1(b, 0);
+			a.neg = !a.neg;
+			Emit1("RCP", d, a, SL_SCALAR);
+			Release(&b);
+			return;
+		}
 	}
 	if(G.fp && TypeLen(e->bin.right->common.type) == 1) {
 		expr *y, *y2;
@@ -8127,7 +8160,8 @@ static void GenGradLookup(VarInfo *v, expr *coord, expr *ex, expr *ey, Dest *d, 
  * element first for *proj (its reciprocal kept where the level goes), and TXL reads that temp
  * with a swizzle putting each value in place: float2 for 2D is "TXL t.xyxz", float for 1D
  * "TXL t.xxxy". The text form of a plain 2D lookup stays TEX, which cgcomp assembles the same
- * way.
+ * way. TXL only writes temps (on the RSX an output it writes keeps its default value): a lookup
+ * for an output goes through one, as in the reference compiler's programs.
  */
 static void GenVpLookup(int op, VarInfo *v, expr *coord, Dest *d)
 {
@@ -8135,6 +8169,20 @@ static void GenVpLookup(int op, VarInfo *v, expr *coord, Dest *d)
 	Dest td;
 	int dim, m, t, i;
 
+	if(d->kind == RK_OUTPUT) {
+		s = OpTemp(NewTemp(), d->len);
+		s.owned = 1;
+		td = *d;
+		td.kind = RK_TEMP;
+		td.index = s.index;
+		td.ccTest = 0;
+		GenVpLookup(op, v, coord, &td);
+		for(i = 0; i < d->len; i++)
+			s.swz[i] = d->comp[i] >= 0 ? d->comp[i] : 0;
+		Emit1("MOV", d, s, SL_DEST);
+		Release(&s);
+		return;
+	}
 	switch(GetBase(v->type)) {
 	case TYPE_BASE_SAMPLER1D: dim = 1; break;
 	case TYPE_BASE_SAMPLER3D: case TYPE_BASE_SAMPLERCUBE: dim = 3; break;
@@ -8167,7 +8215,14 @@ static void GenVpLookup(int op, VarInfo *v, expr *coord, Dest *d)
 	m = op == RSX_BI_TEXPROJ ? a.len - 1 : a.len;
 	if(m > 3)
 		m = 3;
-	t = NewTemp();
+	for(i = 0; i < m && a.swz[i] == i; i++)
+		;
+	if(op == RSX_BI_TEX && a.kind == RK_TEMP && a.owned && i == m && !a.neg && !a.abs) {
+		t = a.index;			/* computed for this lookup: the level goes beside it */
+		a.owned = 0;
+	} else {
+		t = NewTemp();
+	}
 	if(op == RSX_BI_TEXPROJ) {
 		td = DestTemp(t, 1);
 		td.comp[0] = m;
@@ -8176,7 +8231,7 @@ static void GenVpLookup(int op, VarInfo *v, expr *coord, Dest *d)
 		s = OpTemp(t, 1);
 		s.swz[0] = m;
 		Emit2("MUL", &td, a, s, SL_NATURAL);
-	} else {
+	} else if(a.kind != RK_TEMP || a.index != t) {
 		td = DestTemp(t, m);
 		Emit1("MOV", &td, a, SL_NATURAL);
 	}
@@ -12726,6 +12781,8 @@ static void JoinOutputWritesVp(void)
 static int VpBranchInsn(const RsxVpInsn *in);
 static int VpWritesTemp(const RsxVpInsn *in, int r, int c);
 static int VpReadsTemp(const RsxVpInsn *in, int r, int c);
+static int VpSrcComps(const RsxVpInsn *in, int slot);
+static int VpTempLiveness(unsigned long long *live, int resolved);
 
 /*
  * "DP4 R0.x, ...; DP4 R0.y, ...; ...; MAD R0.y, R0.y, ...; MOV o[0], R0": the instruction that
@@ -12780,7 +12837,7 @@ static void SplitOutputCopiesVp(void)
 					continue;
 				x = &c[w[e]];
 				if(x->vecOp == RSX_VEC_NOP || x->scaOp != RSX_SCA_NOP || x->vecOp == RSX_VEC_ARL ||
-				   x->vecOp == RSX_VEC_ARR || x->vecOp == RSX_VEC_ARA || x->ccTest || x->ccUpdate ||
+				   x->vecOp == RSX_VEC_ARR || x->vecOp == RSX_VEC_ARA || x->vecOp == RSX_VEC_TXL || x->ccTest || x->ccUpdate ||
 				   x->vec.temp != r || x->vec.out != RSX_VP_NO_REG || (x->vec.mask & ~M))
 					ok = 0;
 				/* it is the last writer of all it writes */
@@ -12984,6 +13041,703 @@ static void PairRenamed(void)
 	free(bestLines);
 }
 
+/*
+ * What a vertex program can still do in fewer instructions, once its registers are settled (TidyVp):
+ * the instructions have their branch targets, and one unit each. Every step works in one straight
+ * stretch, from an instruction to where the next one starts (VpStretches).
+ */
+
+/* start[i]: instruction i starts a stretch: a branch is one of its own, a branch target starts one. */
+static char *VpStretches(void)
+{
+	const RsxVpInsn *c = G.ucode;
+	int n = G.nucode, i;
+	char *start = (char *) calloc(n + 2, 1);
+
+	start[0] = start[n] = 1;
+	for(i = 0; i < n; i++)
+		if(VpBranchInsn(&c[i])) {
+			start[i] = start[i + 1] = 1;
+			if(c[i].scaOp != RSX_SCA_RET && c[i].target >= 0 && c[i].target <= n)
+				start[c[i].target] = 1;
+		}
+	return start;
+}
+
+static void VpDropInsn(int j)
+{
+	int i;
+
+	memmove(&G.ucode[j], &G.ucode[j + 1], (G.nucode - j - 1) * sizeof(RsxVpInsn));
+	memmove(&G.uline[j], &G.uline[j + 1], (G.nucode - j - 1) * sizeof(int));
+	G.nucode--;
+	for(i = 0; i < G.nucode; i++)
+		if(VpBranchInsn(&G.ucode[i]) && G.ucode[i].target > j)
+			G.ucode[i].target--;
+}
+
+/* Puts in before instruction j, in its stretch. */
+static void VpPutInsn(int j, const RsxVpInsn *in)
+{
+	int i;
+
+	if(G.nucode == G.maxucode) {
+		G.maxucode *= 2;
+		G.ucode = (RsxVpInsn *) realloc(G.ucode, G.maxucode * sizeof(RsxVpInsn));
+		G.uline = (int *) realloc(G.uline, G.maxucode * sizeof(int));
+	}
+	memmove(&G.ucode[j + 1], &G.ucode[j], (G.nucode - j) * sizeof(RsxVpInsn));
+	memmove(&G.uline[j + 1], &G.uline[j], (G.nucode - j) * sizeof(int));
+	G.ucode[j] = *in;
+	G.nucode++;
+	for(i = 0; i < G.nucode; i++)
+		if(VpBranchInsn(&G.ucode[i]) && G.ucode[i].target > j)
+			G.ucode[i].target++;
+}
+
+/* A temp the program does not mention, -1 without one. */
+static int VpUnusedTemp(void)
+{
+	TempMask used = 0;
+	int i, k;
+
+	for(i = 0; i < G.nucode; i++) {
+		const RsxVpInsn *in = &G.ucode[i];
+
+		for(k = 0; k < 3; k++)
+			if(in->src[k].type == RSX_SRC_TEMP)
+				used |= TBIT(in->src[k].index);
+		if(in->vec.temp != RSX_VP_NO_REG)
+			used |= TBIT(in->vec.temp);
+		if(in->sca.temp != RSX_VP_NO_REG)
+			used |= TBIT(in->sca.temp);
+	}
+	for(i = 0; i < 32; i++)
+		if(!(used & TBIT(i)))
+			return i;
+	return -1;
+}
+
+/* An operation of the vector unit (lookups too) that writes a temp, an output or both, always. */
+static int VpPlainWrite(const RsxVpInsn *in)
+{
+	return VpSingleWrite(in) || (in->vecOp == RSX_VEC_TXL && in->scaOp == RSX_SCA_NOP && !in->ccTest && !in->ccUpdate);
+}
+
+/* Is element e of temp r, written before instruction t, still read from t on? live: VpTempLiveness's. */
+static int VpReadLater(int t, int r, int e, const char *start, const unsigned long long *live)
+{
+	for(; !start[t]; t++) {
+		if(VpReadsTemp(&G.ucode[t], r, e))
+			return 1;
+		if(VpWritesTemp(&G.ucode[t], r, e) && !G.ucode[t].ccTest)
+			return 0;
+	}
+	return (int) ((live[t * 4 + e] >> r) & 1);
+}
+
+/* Does an instruction from a up to b (not b) write one of what x reads? */
+static int VpSourcesWritten(const RsxVpInsn *x, int a, int b)
+{
+	VpUse rd, wr, r, w;
+
+	VpUses(x, &rd, &wr);
+	for(; a < b; a++) {
+		VpUses(&G.ucode[a], &r, &w);
+		if(UsesMeet(&w, &rd))
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * "MOV R0.xy, c[7]; MOV o[0], R0.xyxy": the readers of a copy read what it copied, where all of
+ * them can, and the copy goes.
+ */
+static int VpForwardCopy(int i, const char *start, const unsigned long long *live)
+{
+	RsxVpInsn *c = G.ucode, x[8];
+	const RsxVpSrc *s = &c[i].src[0];
+	int r = c[i].vec.temp, left = c[i].vec.mask, lost = 0, at[8], nx = 0, t, k, e, m;
+
+	if(!VpSingleWrite(&c[i]) || c[i].vecOp != RSX_VEC_MOV || c[i].sat || r == RSX_VP_NO_REG ||
+	   c[i].vec.out != RSX_VP_NO_REG || s->rel || (s->type == RSX_SRC_TEMP && s->index == r))
+		return 0;
+	for(t = i + 1; !start[t] && left; t++) {
+		int changed = 0;
+
+		if(nx == 8)
+			return 0;
+		x[nx] = c[t];
+		for(k = 0; k < 3; k++) {
+			RsxVpSrc *o = &x[nx].src[k];
+
+			if(o->type != RSX_SRC_TEMP || o->index != r || !((m = VpSrcComps(&c[t], k)) & left))
+				continue;
+			if((m & ~left) || (m & lost))
+				return 0;
+			for(e = 0; e < 4; e++)
+				o->swz[e] = s->swz[o->swz[e] & 3];
+			if(!o->abs) {
+				o->neg ^= s->neg;
+				o->abs = s->abs;
+			}
+			o->type = s->type;
+			o->index = s->index;
+			changed = 1;
+		}
+		if(changed) {
+			unsigned int w[RSX_VP_UCODE_WORDS];
+
+			if(RsxVpEncode(&x[nx], w))
+				return 0;
+			at[nx++] = t;
+		}
+		for(e = 0; e < 4; e++) {
+			if((left >> e) & 1 && VpWritesTemp(&c[t], r, e)) {
+				if(c[t].ccTest)
+					return 0;
+				left &= ~(1 << e);
+			}
+			if(s->type == RSX_SRC_TEMP && VpWritesTemp(&c[t], s->index, s->swz[e] & 3))
+				lost |= 1 << e;
+		}
+	}
+	for(e = 0; e < 4; e++)
+		if((left >> e) & 1 && (live[t * 4 + e] >> r) & 1)
+			return 0;
+	for(k = 0; k < nx; k++)
+		c[at[k]] = x[k];
+	VpDropInsn(i);
+	return 1;
+}
+
+/*
+ * "MOV o[0], v[0]; MOV o[0](NE.x), v[8]; MUL o[0](EQ.x), ...": of two writes of the same elements
+ * where a condition holds and where not, the first can always write: the second still wins where
+ * it writes. And a write of what is written again before anything reads it goes.
+ */
+static int VpWrittenAgain(int i, const char *start)
+{
+	RsxVpInsn *c = G.ucode;
+	const RsxVpDst *d = c[i].vecOp != RSX_VEC_NOP ? &c[i].vec : &c[i].sca;
+	int t, e, left = d->mask, both = c[i].ccTest && (c[i].cond == RSX_COND_NE || c[i].cond == RSX_COND_EQ);
+
+	if(VpBranchInsn(&c[i]) || (c[i].vecOp != RSX_VEC_NOP) == (c[i].scaOp != RSX_SCA_NOP) || c[i].ccUpdate ||
+	   c[i].vecOp == RSX_VEC_ARL || c[i].vecOp == RSX_VEC_ARR || c[i].vecOp == RSX_VEC_ARA || d->out >= 16 ||
+	   (d->temp == RSX_VP_NO_REG) == (d->out == RSX_VP_NO_REG))
+		return 0;
+	for(t = i + 1; !start[t]; t++) {
+		const RsxVpDst *w = c[t].vecOp != RSX_VEC_NOP ? &c[t].vec : &c[t].sca;
+		int same = w->temp == d->temp && w->out == d->out && c[t].vecOp != RSX_VEC_ARL && c[t].vecOp != RSX_VEC_ARR &&
+				   c[t].vecOp != RSX_VEC_ARA && (c[t].vecOp == RSX_VEC_NOP || c[t].scaOp == RSX_SCA_NOP);
+
+		if(d->temp != RSX_VP_NO_REG)
+			for(e = 0; e < 4; e++)
+				if((d->mask >> e) & 1 && VpReadsTemp(&c[t], d->temp, e))
+					return 0;
+		if(both && same && c[t].ccTest && c[t].ccReg == c[i].ccReg && w->mask == d->mask &&
+		   c[t].cond == (c[i].cond == RSX_COND_NE ? RSX_COND_EQ : RSX_COND_NE)) {
+			for(e = 0; e < 4; e++)
+				if((d->mask >> e) & 1 && c[t].ccSwz[e] != c[i].ccSwz[e])
+					break;
+			if(e == 4) {
+				c[i].ccTest = 0;
+				c[i].cond = RSX_COND_TR;
+				for(e = 0; e < 4; e++)
+					c[i].ccSwz[e] = (unsigned char) e;
+				return 1;
+			}
+		}
+		if(c[t].ccUpdate && c[t].ccReg == c[i].ccReg)
+			both = 0;
+		if(same && (w->mask & d->mask)) {
+			both = 0;
+			if(!c[t].ccTest)
+				left &= ~w->mask;
+			if(!left) {
+				VpDropInsn(i);
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+/* A write of a temp that nothing reads goes. */
+static int VpDeadWrite(int i, const char *start, const unsigned long long *live)
+{
+	const RsxVpInsn *in = &G.ucode[i];
+	const RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+	int e;
+
+	if(VpBranchInsn(in) || (in->vecOp != RSX_VEC_NOP) == (in->scaOp != RSX_SCA_NOP) || in->ccUpdate ||
+	   in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA ||
+	   d->temp == RSX_VP_NO_REG || d->out != RSX_VP_NO_REG)
+		return 0;
+	for(e = 0; e < 4; e++)
+		if((d->mask >> e) & 1 && VpReadLater(i + 1, d->temp, e, start, live))
+			return 0;
+	VpDropInsn(i);
+	return 1;
+}
+
+/* Where element e of the coordinate of the lookup at t comes from, through copies in its stretch:
+   an input or constant element, 0 (RSX_SRC_NONE), or a temp's, by the instruction that wrote it
+   (-1: before the stretch). */
+typedef struct VpLeaf { int type, index, comp, at; } VpLeaf;
+
+static VpLeaf VpCoordLeaf(int t, int e, const char *start)
+{
+	const RsxVpInsn *in = &G.ucode[t];
+	VpLeaf l;
+
+	for(;;) {
+		l.type = in->src[0].type;
+		l.index = in->src[0].index;
+		l.comp = in->src[0].swz[e] & 3;
+		l.at = -1;
+		if(l.type != RSX_SRC_TEMP)
+			return l;
+		while(!start[t]) {
+			t--;
+			if(VpWritesTemp(&G.ucode[t], l.index, l.comp)) {
+				l.at = t;
+				break;
+			}
+		}
+		if(l.at < 0)
+			return l;
+		in = &G.ucode[t];
+		if(!VpSingleWrite(in))
+			return l;
+		if(in->vecOp == RSX_VEC_SFL) {
+			memset(&l, 0, sizeof(l));
+			return l;
+		}
+		if(in->vecOp != RSX_VEC_MOV || in->sat || in->src[0].neg || in->src[0].abs || in->src[0].rel)
+			return l;
+		e = l.comp;
+	}
+}
+
+/*
+ * Lookups at the same coordinate: a second one in the same texture copies what the first reads,
+ * and one in another reads the coordinate the first does, put together once.
+ */
+static int VpSameCoordinate(int i, int j, const char *start, const unsigned long long *live)
+{
+	RsxVpInsn *c = G.ucode, x;
+	int e, t, f, r, w[4];
+
+	if(c[i].ccUpdate || c[j].ccUpdate || c[i].src[0].rel || c[j].src[0].rel || c[i].src[0].neg != c[j].src[0].neg ||
+	   c[i].src[0].abs != c[j].src[0].abs)
+		return 0;
+	for(e = 0; e < 4; e++) {
+		VpLeaf a = VpCoordLeaf(i, e, start), b = VpCoordLeaf(j, e, start);
+
+		if(memcmp(&a, &b, sizeof(a)))
+			return 0;
+	}
+	if((f = VpUnusedTemp()) < 0)
+		return 0;
+	if(c[i].texUnit == c[j].texUnit) {
+		x = c[i];
+		x.ccTest = x.sat = 0;
+		x.cond = RSX_COND_TR;
+		for(e = 0; e < 4; e++)
+			x.ccSwz[e] = (unsigned char) e;
+		x.vec.temp = f;
+		x.vec.out = RSX_VP_NO_REG;
+		x.vec.mask = 15;
+		for(t = i; t <= j; t += j - i) {
+			c[t].vecOp = RSX_VEC_MOV;
+			c[t].texUnit = 0;
+			c[t].src[0] = RsxVpMakeSrc(RSX_SRC_TEMP, f);
+			c[t].src[1] = c[t].src[2] = RsxVpMakeSrc(RSX_SRC_TEMP, 0);
+		}
+		VpPutInsn(i, &x);
+		return 1;
+	}
+	if(c[i].src[0].type != RSX_SRC_TEMP)
+		return 0;
+	/* the instructions that put it together, for the first alone: into a temp that stays */
+	r = c[i].src[0].index;
+	for(e = 0; e < 4; e++) {
+		int k = c[i].src[0].swz[e] & 3, q;
+
+		for(w[e] = -1, t = i; !start[t] && w[e] < 0; )
+			if(VpWritesTemp(&c[--t], r, k))
+				w[e] = t;
+		if(w[e] < 0 || !VpPlainWrite(&c[w[e]]) || c[w[e]].vec.out != RSX_VP_NO_REG)
+			return 0;
+		for(q = 0; q < 4; q++) {
+			if(!((c[w[e]].vec.mask >> q) & 1))
+				continue;
+			for(t = w[e] + 1; t < i; t++)
+				if(VpReadsTemp(&c[t], r, q) || VpWritesTemp(&c[t], r, q))
+					return 0;
+			if(!(VpWritesTemp(&c[i], r, q) && !c[i].ccTest) && VpReadLater(i + 1, r, q, start, live))
+				return 0;
+		}
+	}
+	for(e = 0; e < 4; e++)
+		c[w[e]].vec.temp = f;
+	c[i].src[0].index = f;
+	c[j].src[0] = c[i].src[0];
+	return 1;
+}
+
+/* A literal register that holds v[0..n-1], or has room for what it lacks (0 without); their elements. */
+static int VpLiteral(const float *v, int n, int only, int *elem)
+{
+	int r, i, k, need;
+
+	for(r = only >= 0 ? only : 0; r < (only >= 0 ? only + 1 : G.npool); r++) {
+		PoolReg *p = &G.pool[r];
+
+		for(i = need = 0; i < n; i++) {
+			for(k = 0; k < p->n && memcmp(&p->v[k], &v[i], sizeof(float)); k++)
+				;
+			elem[i] = k < p->n ? k : p->n + need++;
+		}
+		if(p->n + need > 4)
+			continue;
+		for(i = 0; i < n; i++)
+			p->v[elem[i]] = v[i];
+		p->n += need;
+		return G.firstConst + r + 1;
+	}
+	return 0;
+}
+
+/* The literal in element e of constant source s; 0 if it is none. */
+static int VpLiteralValue(const RsxVpSrc *s, int e, float *v)
+{
+	int r = s->index - G.firstConst;
+
+	if(s->type != RSX_SRC_CONST || s->rel || r < 0 || r >= G.npool || (s->swz[e] & 3) >= G.pool[r].n)
+		return 0;
+	*v = G.pool[r].v[s->swz[e] & 3];
+	if(s->abs)
+		*v = *v < 0 ? -*v : *v;
+	if(s->neg)
+		*v = -*v;
+	return 1;
+}
+
+/* Can instructions i and j (i first) be one where j is (at = j) or where i is? -1 if neither. */
+static int VpMeetingPlace(int i, int j)
+{
+	VpUse ri, wi, rj, wj, r, w;
+	int t, up = 1, down = 1;
+
+	VpUses(&G.ucode[i], &ri, &wi);
+	VpUses(&G.ucode[j], &rj, &wj);
+	if(VpDepends(&ri, &wi, &rj, &wj))
+		return -1;
+	for(t = i + 1; t < j; t++) {
+		VpUses(&G.ucode[t], &r, &w);
+		if(VpDepends(&ri, &wi, &r, &w))
+			down = 0;
+		if(VpDepends(&r, &w, &rj, &wj))
+			up = 0;
+	}
+	return up ? i : down ? j : -1;
+}
+
+/*
+ * "ADD o[7].y, R0.y, -c[3].x; MOV o[7].x, R0.x": a sum with a literal in some elements and a copy
+ * in others, "float2(t.x, t.y - 1)". One ADD, of 0 where it copied.
+ */
+static int VpSumAndCopy(int i, int j)
+{
+	RsxVpInsn *c = G.ucode, x;
+	int a = c[i].vecOp == RSX_VEC_ADD ? i : j, m = i + j - a, k, e, at, reg, el[5], same = 1;
+	const RsxVpSrc *s = &c[m].src[0], *t;
+	unsigned int w[RSX_VP_UCODE_WORDS];
+	float v[4];
+
+	if(c[a].vecOp != RSX_VEC_ADD || c[m].vecOp != RSX_VEC_MOV || !VpSingleWrite(&c[a]) || !VpSingleWrite(&c[m]) ||
+	   c[a].sat != c[m].sat || c[a].vec.temp != c[m].vec.temp || c[a].vec.out != c[m].vec.out || (c[a].vec.mask & c[m].vec.mask))
+		return 0;
+	k = c[a].src[0].type == RSX_SRC_CONST ? 0 : 2;
+	t = &c[a].src[2 - k];
+	if(s->type == RSX_SRC_CONST || s->rel || t->type != s->type || t->index != s->index || t->neg != s->neg || t->abs != s->abs)
+		return 0;
+	x = c[a];
+	for(e = 0; e < 4; e++) {
+		v[e] = 0;
+		if((c[a].vec.mask >> e) & 1 && !VpLiteralValue(&c[a].src[k], e, &v[e]))
+			return 0;
+		if((c[m].vec.mask >> e) & 1)
+			x.src[2 - k].swz[e] = s->swz[e];
+	}
+	if((at = VpMeetingPlace(i, j)) < 0)
+		return 0;
+	for(e = 0; e < 4 && same; e++)		/* its own register, a sign for all, if that has a 0 or room */
+		same = !x.src[k].abs;
+	reg = 0;
+	if(same) {
+		for(e = 0; e < 4; e++)
+			v[e] = v[e] == 0 ? 0.0f : x.src[k].neg ? -v[e] : v[e];
+		reg = VpLiteral(v, 4, x.src[k].index - G.firstConst, el);
+		if(!reg)
+			for(e = 0; e < 4; e++)
+				v[e] = v[e] == 0 ? 0.0f : x.src[k].neg ? -v[e] : v[e];
+	}
+	if(!reg) {
+		x.src[k].neg = x.src[k].abs = 0;
+		if(!(reg = VpLiteral(v, 4, -1, el)))
+			return 0;
+	}
+	x.src[k].index = reg - 1;
+	for(e = 0; e < 4; e++)
+		x.src[k].swz[e] = (unsigned char) el[e];
+	x.vec.mask |= c[m].vec.mask;
+	if(RsxVpEncode(&x, w))
+		return 0;
+	c[at] = x;
+	VpDropInsn(i + j - at);
+	return 1;
+}
+
+/* "ADD R2.x, p, q; MUL d.x, R2.x, l" with R2.x read there alone and l a power of two: the ADD's
+   index, -1 if the MUL at i is none. *lit: l. */
+static int VpHalfSum(int i, const char *start, const unsigned long long *live, float *lit)
+{
+	const RsxVpInsn *c = G.ucode, *m = &c[i], *a;
+	int k, e, r, el, t;
+	float v;
+
+	if(m->vecOp != RSX_VEC_MUL || !VpSingleWrite(m) || m->sat || (m->vec.mask & (m->vec.mask - 1)))
+		return -1;
+	for(e = 0; !((m->vec.mask >> e) & 1); e++)
+		;
+	k = m->src[0].type == RSX_SRC_CONST;
+	if(m->src[k].type != RSX_SRC_TEMP || m->src[k].neg || m->src[k].abs || !VpLiteralValue(&m->src[1 - k], e, &v))
+		return -1;
+	for(*lit = v; v != 0 && v < 1 && v > 1e-6f; v *= 2)
+		;
+	for(; v > 1 && v < 1e6f; v /= 2)
+		;
+	if(v != 1)
+		return -1;
+	r = m->src[k].index;
+	el = m->src[k].swz[e] & 3;
+	for(t = i; !start[t]; ) {
+		a = &c[--t];
+		if(VpWritesTemp(a, r, el))
+			break;
+		if(VpReadsTemp(a, r, el))
+			return -1;
+	}
+	a = &c[t];
+	if(t == i || !VpWritesTemp(a, r, el) || a->vecOp != RSX_VEC_ADD || !VpSingleWrite(a) || a->sat || a->vec.mask != 1 << el ||
+	   a->vec.out != RSX_VP_NO_REG || a->src[0].type == RSX_SRC_CONST || a->src[2].type == RSX_SRC_CONST ||
+	   a->src[0].abs || a->src[2].abs || (!(m->vec.temp == r && m->vec.mask == 1 << el) && VpReadLater(i + 1, r, el, start, live)))
+		return -1;
+	return t;
+}
+
+/*
+ * "ADD R2.x, R1.w, R1.x; MUL o[9].x, R2.x, 0.5; ADD R2.x, R1.w, -R1.y; MUL o[9].y, R2.x, 0.5", a
+ * position on the screen: "MUL R2.xy, R1, (0.5, -0.5); MAD o[9].xy, R1.w, 0.5, R2". The same
+ * numbers: a power of two rounds nothing.
+ */
+static int VpHalfSums(int i, int j, const char *start, const unsigned long long *live)
+{
+	RsxVpInsn *c = G.ucode, mul, mad;
+	int s[2], at[2], k, q, e[2], f, reg, el[2], t, p, el1;
+	float l[2], v[2];
+	const RsxVpSrc *x[2], *y[2];
+	unsigned int w[RSX_VP_UCODE_WORDS];
+	VpUse rd, wr, r, u;
+
+	at[0] = i;
+	at[1] = j;
+	if(c[i].vecOp != RSX_VEC_MUL || c[j].vecOp != RSX_VEC_MUL || c[i].vec.temp != c[j].vec.temp || c[i].vec.out != c[j].vec.out ||
+	   (c[i].vec.mask & c[j].vec.mask))
+		return 0;
+	for(k = 0; k < 2; k++) {
+		if((s[k] = VpHalfSum(at[k], start, live, &l[k])) < 0)
+			return 0;
+		for(e[k] = 0; !((c[at[k]].vec.mask >> e[k]) & 1); e[k]++)
+			;
+	}
+	if(l[0] != l[1] || s[0] == s[1])
+		return 0;
+	/* p: which of the first ADD's sources goes to the MAD; q: the second's */
+	for(p = 0; p < 4; p++) {
+		q = p >> 1;
+		x[0] = &c[s[0]].src[(p & 1) * 2];
+		y[0] = &c[s[0]].src[2 - (p & 1) * 2];
+		x[1] = &c[s[1]].src[q * 2];
+		y[1] = &c[s[1]].src[2 - q * 2];
+		if(x[0]->type == x[1]->type && x[0]->index == x[1]->index && x[0]->neg == x[1]->neg &&
+		   y[0]->type == y[1]->type && y[0]->index == y[1]->index)
+			break;
+	}
+	if(p == 4 || (f = VpUnusedTemp()) < 0)
+		return 0;
+	/* what the sums read stays up to the second MUL, what the first MUL writes is not touched */
+	if(VpSourcesWritten(&c[s[0]], s[0], j) || VpSourcesWritten(&c[s[1]], s[1], j))
+		return 0;
+	VpUses(&c[i], &rd, &wr);
+	for(t = i + 1; t < j; t++) {
+		VpUses(&c[t], &r, &u);
+		if(UsesMeet(&wr, &r) || UsesMeet(&wr, &u))
+			return 0;
+	}
+	v[0] = y[0]->neg ? -l[0] : l[0];
+	v[1] = y[1]->neg ? -l[1] : l[1];
+	RsxVpInitInsn(&mul);
+	mul.src[0] = mul.src[1] = mul.src[2] = RsxVpMakeSrc(RSX_SRC_TEMP, 0);
+	mad = mul;
+	mul.vecOp = RSX_VEC_MUL;
+	mul.vec.temp = f;
+	mul.vec.mask = c[i].vec.mask | c[j].vec.mask;
+	mul.src[0] = *y[0];
+	mul.src[0].neg = 0;
+	mad.vecOp = RSX_VEC_MAD;
+	mad.vec = c[i].vec;
+	mad.vec.mask = mul.vec.mask;
+	mad.src[0] = *x[0];
+	mad.src[2] = RsxVpMakeSrc(RSX_SRC_TEMP, f);
+	if(!(reg = VpLiteral(v, 2, -1, el)))
+		return 0;
+	mul.src[1] = RsxVpMakeSrc(RSX_SRC_CONST, reg - 1);
+	memset(mul.src[1].swz, el[0], 4);
+	memset(mul.src[0].swz, y[0]->swz[0], 4);
+	if(!(reg = VpLiteral(l, 1, -1, &el1)))
+		return 0;
+	mad.src[1] = RsxVpMakeSrc(RSX_SRC_CONST, reg - 1);
+	memset(mad.src[1].swz, el1, 4);
+	for(k = 0; k < 2; k++) {
+		int b;			/* the element the ADD computed */
+
+		for(b = 0; !((c[s[k]].vec.mask >> b) & 1); b++)
+			;
+		mul.src[0].swz[e[k]] = y[k]->swz[b];
+		mul.src[1].swz[e[k]] = (unsigned char) el[k];
+		mad.src[0].swz[e[k]] = x[k]->swz[b];
+	}
+	if(RsxVpEncode(&mul, w) || RsxVpEncode(&mad, w))
+		return 0;
+	c[j] = mad;
+	VpPutInsn(j, &mul);
+	VpDropInsn(i);
+	for(k = 0; k < 2; k++)
+		s[k] -= s[k] > i;
+	t = s[0] > s[1] ? s[0] : s[1];
+	VpDropInsn(t);
+	VpDropInsn(s[0] + s[1] - t);
+	return 1;
+}
+
+/* One step at instruction i: whether something changed. */
+static int VpTidyStep(int i, const char *start, const unsigned long long *live)
+{
+	const RsxVpInsn *c = G.ucode;
+	int j;
+
+	if(VpBranchInsn(&c[i]))
+		return 0;
+	if(VpDeadWrite(i, start, live) || VpWrittenAgain(i, start) || VpForwardCopy(i, start, live))
+		return 1;
+	if(c[i].vecOp != RSX_VEC_TXL && c[i].vecOp != RSX_VEC_ADD && c[i].vecOp != RSX_VEC_MOV && c[i].vecOp != RSX_VEC_MUL)
+		return 0;
+	for(j = i + 1; !start[j]; j++) {
+		if(c[i].vecOp == RSX_VEC_TXL ? c[j].vecOp == RSX_VEC_TXL && VpSameCoordinate(i, j, start, live) :
+		   c[i].vecOp == RSX_VEC_MUL ? VpHalfSums(i, j, start, live) : VpSumAndCopy(i, j))
+			return 1;
+	}
+	return 0;
+}
+
+/* The final instructions: joined outputs and paired units. */
+static void SettleVp(void)
+{
+	SharedOutputValuesVp();
+	JoinOutputWritesVp();
+	SplitOutputCopiesVp();
+	PairRenamed();
+}
+
+/* The steps above as long as they find something, and SettleVp; without them where that is as short. */
+static void TidyVp(void)
+{
+	int n = G.nucode, npool = G.npool, i, k, changed = 0, any = 1, branches = 0, *lines, *lines2 = NULL, plain;
+	unsigned long long *live;
+	RsxVpInsn *code, *code2 = NULL;
+	PoolReg *pool;
+	char *start;
+
+	if(n <= 0)
+		return;
+	code = (RsxVpInsn *) malloc(n * sizeof(RsxVpInsn));
+	lines = (int *) malloc(n * sizeof(int));
+	pool = (PoolReg *) malloc((npool + 1) * sizeof(PoolReg));
+	memcpy(code, G.ucode, n * sizeof(RsxVpInsn));
+	memcpy(lines, G.uline, n * sizeof(int));
+	if(npool)
+		memcpy(pool, G.pool, npool * sizeof(PoolReg));
+	for(i = 0; i < n && ((G.ucode[i].vecOp == RSX_VEC_NOP) != (G.ucode[i].scaOp == RSX_SCA_NOP)); i++)
+		;
+	while(any && i == n) {
+		any = 0;
+		live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
+		start = VpStretches();
+		if(VpTempLiveness(live, 1))
+			for(k = 0; k < G.nucode && !any; k++)
+				any = VpTidyStep(k, start, live);
+		free(live);
+		free(start);
+		changed |= any;
+	}
+	if(changed) {
+		/* the temps the steps took: back into the registers there were, where they fit */
+		for(i = plain = 0; i < n; i++) {
+			for(k = 0; k < 3; k++)
+				if(code[i].src[k].type == RSX_SRC_TEMP && code[i].src[k].index >= plain)
+					plain = code[i].src[k].index + 1;
+			if(VpBranchInsn(&code[i]))
+				branches = 1;
+		}
+		for(k = 1; k <= plain && !branches && !VpRename(k); k++)
+			;
+		SettleVp();
+		plain = G.nucode;
+		code2 = (RsxVpInsn *) malloc((plain + 1) * sizeof(RsxVpInsn));
+		lines2 = (int *) malloc((plain + 1) * sizeof(int));
+		pool = (PoolReg *) realloc(pool, (npool + 1) * 2 * sizeof(PoolReg));
+		memcpy(code2, G.ucode, plain * sizeof(RsxVpInsn));
+		memcpy(lines2, G.uline, plain * sizeof(int));
+		if(npool) {
+			memcpy(pool + npool + 1, G.pool, npool * sizeof(PoolReg));
+			memcpy(G.pool, pool, npool * sizeof(PoolReg));
+		}
+		memcpy(G.ucode, code, n * sizeof(RsxVpInsn));
+		memcpy(G.uline, lines, n * sizeof(int));
+		G.nucode = n;
+		SettleVp();
+		if(plain < G.nucode) {
+			memcpy(G.ucode, code2, plain * sizeof(RsxVpInsn));
+			memcpy(G.uline, lines2, plain * sizeof(int));
+			G.nucode = plain;
+			if(npool)
+				memcpy(G.pool, pool + npool + 1, npool * sizeof(PoolReg));
+		}
+	} else {
+		SettleVp();
+	}
+	free(code);
+	free(lines);
+	free(code2);
+	free(lines2);
+	free(pool);
+}
+
 static int WriteBinary(FILE *out, Symbol *program)
 {
 	RsxCgBinary bin;
@@ -12996,10 +13750,7 @@ static int WriteBinary(FILE *out, Symbol *program)
 		Internal("program without instructions");
 		return 0;
 	}
-	SharedOutputValuesVp();
-	JoinOutputWritesVp();
-	SplitOutputCopiesVp();
-	PairRenamed();
+	TidyVp();
 	G.ucode[G.nucode - 1].last = 1;
 	words = (unsigned int *) malloc((unsigned) G.nucode * RSX_VP_UCODE_WORDS * sizeof(unsigned int));
 	for(i = 0; i < G.nucode; i++) {
@@ -15063,7 +15814,7 @@ static void ReallocateTemps(void)
 	   every check sees the groups as they were. */
 	{
 		int *readers = (int *) calloc(nw + 1, sizeof(int)), *join = (int *) malloc((2 * n + 1) * sizeof(int));
-		int njoin = 0;
+		int njoin = 0, *joinMask = (int *) malloc((n + 1) * sizeof(int));
 
 		for(i = 0; i < n * 3; i++) {
 			if(srcWeb[i] >= 0)
@@ -15108,16 +15859,35 @@ static void ReallocateTemps(void)
 			}
 			if(c == 4 && !(w[WebFind(w, sw)].comps & ~ai->mask) &&
 			   w[WebFind(w, sw)].hBad == w[WebFind(w, dstWeb[i])].hBad) {	/* not an R value into an H sum */
+				joinMask[njoin / 2] = ai->mask;
 				join[njoin++] = dstWeb[i];
 				join[njoin++] = sw;
 			}
 		}
 		for(i = 0; i < njoin; i += 2) {
-			if(WebFind(w, join[i]) != WebFind(w, join[i + 1]))
-				WebUnion(w, WebFind(w, join[i]), WebFind(w, join[i + 1]));
+			int sum = WebFind(w, join[i]), acc = WebFind(w, join[i + 1]), sumComps = 0, x, y, clash = 0;
+
+			if(sum == acc)
+				continue;
+			/* elements of the operand's group the sum does not write (written unread, "MOV R2, v[0]"
+			   with R2.xy added) must not come where the sum's group holds others ("b.xy = t.xy *
+			   a.xy + p.xy" with b.zw kept) */
+			for(x = 0; x < nw; x++)
+				if(WebFind(w, x) == sum)
+					sumComps |= w[x].comps;
+			for(x = 0; x < nw && !clash; x++) {
+				if(!(w[x].comps & sumComps & ~joinMask[i / 2]) || WebFind(w, x) != acc)
+					continue;
+				for(y = 0; y < nw && !clash; y++)
+					clash = (w[x].comps & w[y].comps & ~joinMask[i / 2]) && w[x].start < w[y].end &&
+							w[y].start <= w[x].end && WebFind(w, y) == sum;
+			}
+			if(!clash)
+				WebUnion(w, sum, acc);
 		}
 		free(readers);
 		free(join);
+		free(joinMask);
 	}
 	/* a plain copy of a temp in the same components ("MOV R0.xyz, R1.xyz"): the copy and its
 	   source become one group when no component of the two groups holds two values at once,
@@ -15650,7 +16420,7 @@ static int VpSplitStretchValues(int a, int b, TempMask outside, const unsigned l
 				return moved;
 			f = (*fresh)++;
 			moved++;
-			for(k = i; k <= j; k++) {
+			for(k = i; k <= j && k < b; k++) {	/* (not the instruction after the stretch) */
 				RsxVpInsn *in = &G.ucode[k];
 				int slot;
 
@@ -15661,8 +16431,6 @@ static int VpSplitStretchValues(int a, int b, TempMask outside, const unsigned l
 							VpSetLineSrc(k, slot);
 						}
 				}
-				if(k >= b)
-					break;
 				if(k < j) {
 					if(in->vecOp != RSX_VEC_NOP && in->vecOp != RSX_VEC_ARL && in->vecOp != RSX_VEC_ARR &&
 					   in->vecOp != RSX_VEC_ARA && in->vec.temp == r) {
@@ -15710,7 +16478,7 @@ static int VpTempsUsed(void)
  * label's instruction, and also on unless it always branches. Returns 0 for code this does not
  * follow (calls, returns, boolean branches).
  */
-static int VpTempLiveness(unsigned long long *live)
+static int VpTempLiveness(unsigned long long *live, int resolved)
 {
 	int n = G.nucode, i, k, c, r, changed, *target;
 
@@ -15725,7 +16493,9 @@ static int VpTempLiveness(unsigned long long *live)
 			return 0;
 		}
 	}
-	for(k = 0; k < G.nfixes; k++) {
+	for(i = 0; i < n && resolved; i++)
+		target[i] = G.ucode[i].target;
+	for(k = 0; k < G.nfixes && !resolved; k++) {
 		i = G.fixes[k].insn;
 		if(i >= 0 && i < n)
 			target[i] = G.labelInsn[G.fixes[k].label];
@@ -15961,7 +16731,7 @@ static void VpReallocate(void)
 		unsigned long long *live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
 		TempMask liveMask = 0;
 
-		if(!VpTempLiveness(live)) {
+		if(!VpTempLiveness(live, 0)) {
 			free(live);
 			break;
 		}
@@ -16329,7 +17099,7 @@ static void CombineScalarsVp(void)
 	/* with branches: in each straight stretch, values that do not live past it */
 	n = G.nucode;
 	live = (unsigned long long *) malloc((n + 1) * 4 * sizeof(unsigned long long));
-	if(!VpTempLiveness(live)) {
+	if(!VpTempLiveness(live, 0)) {
 		free(live);
 		return;
 	}
@@ -16482,7 +17252,7 @@ static void VpRemoveDead(void)
 	while(any) {
 		any = 0;
 		live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
-		if(VpTempLiveness(live))
+		if(VpTempLiveness(live, 0))
 			for(i = G.nucode - 1; i >= 0; i--) {
 				const RsxVpInsn *in = &G.ucode[i];
 				const RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
