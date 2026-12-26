@@ -70,7 +70,8 @@ typedef struct RsxFpSrc {
 typedef struct RsxFpInsn {
 	int op;
 	int flow;					/* op is a flow control opcode */
-	int prec;					/* 0 R, 1 H, 2 X */
+	int prec;					/* 0 R, 1 H, 2 X, 3 B */
+	int fixedSrc;				/* X: all the operands are fixed values (cut to its range where they are not) */
 	int sat, ccUpdate, scale, bx2;
 	int dst, dstHalf, mask;		/* dst RSX_FP_NO_DST: writes only the condition register */
 	int cond;

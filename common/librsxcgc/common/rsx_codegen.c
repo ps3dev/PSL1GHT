@@ -301,6 +301,7 @@ static struct {
 	int copyFirst;					/* Legalize: of two registers of one file, copy the first */
 	int prec;						/* fragment programs: precision of the value being computed,
 									   0 float (R), 1 half (H), 2 fixed (X); from the node's type */
+	int fixedSrc;					/* and all it is computed from is fixed */
 } G;
 
 /* The temps the current profile has. */
@@ -5222,6 +5223,7 @@ static void AddFpUcode(const char *opname, const Dest *d, int nsrc, const Operan
 	in->sat = sat;
 	in->scale = scale;
 	in->prec = prec;
+	in->fixedSrc = prec == 2 && G.prec == 2 && G.fixedSrc;
 	in->ccUpdate = cc;
 	in->texUnit = texUnit >= 0 ? texUnit : 0;
 	in->mask = 0;
@@ -6665,14 +6667,50 @@ static int PrecOf(expr *e)
 	return 0;
 }
 
+/* Is all a fixed value is computed from fixed too (constants: in its range)? Down to the leaves, as one
+   instruction may do several nodes. */
+static int FixedOperands(expr *e)
+{
+	float val[MAX_ELEMS];
+	expr *x;
+	int n, i;
+
+	if(!e)
+		return 1;
+	if((n = ConstEval(e, val)) > 0) {
+		for(i = 0; i < n; i++)
+			if(!(val[i] >= -2.0f && val[i] < 2.0f))
+				return 0;
+		return 1;
+	}
+	if(PrecOf(e) != 2)
+		return 0;
+	switch(e->common.kind) {
+	case SYMB_N:
+		x = Unsubst(e);
+		return x == e || FixedOperands(x);
+	case UNARY_N:
+		return FixedOperands(e->un.arg);
+	case BINARY_N:
+		if(e->bin.op == MEMBER_SELECTOR_OP || e->bin.op == ARRAY_INDEX_OP)
+			return 1;
+		return e->bin.op != FUN_CALL_OP && e->bin.op != FUN_BUILTIN_OP && e->bin.op != EXPR_LIST_OP &&
+			   FixedOperands(e->bin.left) && FixedOperands(e->bin.right);
+	default:
+		return 0;
+	}
+}
+
 static Operand Gen(expr *e)
 {
-	int prec = G.prec;
+	int prec = G.prec, fixedSrc = G.fixedSrc;
 	Operand o;
 
 	G.prec = PrecOf(e);
+	G.fixedSrc = G.prec == 2 && FixedOperands(e);
 	o = GenNode(e);
 	G.prec = prec;
+	G.fixedSrc = fixedSrc;
 	return o;
 }
 
@@ -9433,11 +9471,13 @@ static void GenIntoNode(expr *e, Dest *d);
 
 static void GenInto(expr *e, Dest *d)
 {
-	int prec = G.prec;
+	int prec = G.prec, fixedSrc = G.fixedSrc;
 
 	G.prec = PrecOf(e);
+	G.fixedSrc = G.prec == 2 && FixedOperands(e);
 	GenIntoNode(e, d);
 	G.prec = prec;
+	G.fixedSrc = fixedSrc;
 }
 
 /* GenInto(Unsubst(e), d), errors in what a variable stands for where it was written. */
@@ -14281,7 +14321,7 @@ static int FpSameInsn(int i, int j, const int *vn, const FpWeb *w)
 			   x.sca.out == y.sca.out && x.vec.mask == y.vec.mask && x.sca.mask == y.sca.mask &&
 			   x.vec.temp == y.vec.temp && x.sca.temp == y.sca.temp && !memcmp(x.src, y.src, sizeof(x.src));
 	}
-	if(a->op != b->op || a->prec != b->prec || a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2 ||
+	if(a->op != b->op || a->prec != b->prec || a->fixedSrc != b->fixedSrc || a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2 ||
 	   a->halfOut != b->halfOut)
 		return 0;
 	for(k = 0; k < a->nsrc; k++) {
@@ -17549,7 +17589,7 @@ static int FpDotTwin(int i, int j)
 	if(a->flow || b->flow || a->op != b->op || (a->op != RSX_FP_DP2 && a->op != RSX_FP_DP3 && a->op != RSX_FP_DP4) ||
 	   a->dst == RSX_FP_NO_DST || a->dst != b->dst || a->dstHalf != b->dstHalf || (a->mask & b->mask) ||
 	   a->cond != RSX_FP_COND_TR || b->cond != RSX_FP_COND_TR || a->ccUpdate || b->ccUpdate ||
-	   a->prec != b->prec || a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2 ||
+	   a->prec != b->prec || a->fixedSrc != b->fixedSrc || a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2 ||
 	   a->nsrc != b->nsrc || G.fline[i] < 0 || G.fline[j] < 0)
 		return 0;
 	for(k = 0; k < a->nsrc; k++) {
@@ -19121,7 +19161,7 @@ static int JoinScalars(int i, int j, const RsxFpInsn *x, const RsxFpInsn *y, cha
 	int d = x->dst, k, c, t, both, ok = 1, nconst = 0, copyWas, dr, ym = 0;
 	RsxFpInsn *z;
 
-	if(y->op != x->op || y->dst != d || y->dstHalf != x->dstHalf || (y->mask & x->mask) || y->prec != x->prec ||
+	if(y->op != x->op || y->dst != d || y->dstHalf != x->dstHalf || (y->mask & x->mask) || y->prec != x->prec || y->fixedSrc != x->fixedSrc ||
 	   y->sat != x->sat || y->scale != x->scale || y->bx2 != x->bx2 || y->cond != RSX_FP_COND_TR ||
 	   y->ccUpdate || y->nsrc != x->nsrc || G.fline[j] < 0 || y->halfOut != x->halfOut)
 		return 0;
@@ -19409,7 +19449,7 @@ static void MergeLookupsFp(void)
 		for(i = j - 1; i >= 0 && !G.fucode[i].flow && G.fline[i] >= 0 && !FpJoins(i + 1); i--) {
 			RsxFpInsn *a = &G.fucode[i];
 
-			if(gone[i] || a->op != b->op || a->texUnit != b->texUnit || a->prec != b->prec || a->halfOut != b->halfOut ||
+			if(gone[i] || a->op != b->op || a->texUnit != b->texUnit || a->prec != b->prec || a->fixedSrc != b->fixedSrc || a->halfOut != b->halfOut ||
 			   a->nsrc != b->nsrc || a->dst == RSX_FP_NO_DST || a->dstHalf || a->cond != RSX_FP_COND_TR ||
 			   a->ccUpdate || a->sat || a->scale || (r1 = a->dst) >= FP_LIVE_REGS || ((G.reserved >> r1) & 1))
 				continue;
@@ -22951,7 +22991,7 @@ static int FpSharedShape(int i, int j)
 	const RsxFpInsn *x = &G.fucode[i], *y = &G.fucode[j];
 	int k, nconst = 0;
 
-	if(y->flow || y->op != x->op || y->dst == RSX_FP_NO_DST || y->dstHalf != x->dstHalf || y->prec != x->prec ||
+	if(y->flow || y->op != x->op || y->dst == RSX_FP_NO_DST || y->dstHalf != x->dstHalf || y->prec != x->prec || y->fixedSrc != x->fixedSrc ||
 	   y->sat != x->sat || y->scale != x->scale || y->bx2 != x->bx2 || y->cond != RSX_FP_COND_TR || y->ccUpdate ||
 	   y->nsrc != x->nsrc || y->halfOut != x->halfOut || !FpPerElement(y, y->mask))
 		return 0;
