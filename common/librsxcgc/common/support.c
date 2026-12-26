@@ -52,6 +52,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string.h>
 
 #include "slglobals.h"
+#include "rsx_codegen.h"    // half and fixed
 
 static Symbol *lMethodThis;         // in a method's body: its "this"
 static Scope *lMethodLocals;        // ... and its scope
@@ -4405,6 +4406,8 @@ static int lBaseCost(int tbase, int fbase)
         return 0;
     if (fbase == TYPE_BASE_BOOLEAN)
         return tbase == TYPE_BASE_FLOAT ? 1 : 2;
+    if (tbase == TYPE_BASE_BOOLEAN && (fbase == TYPE_BASE_CFLOAT || fbase == TYPE_BASE_CINT || fbase == TYPE_BASE_INT))
+        return 1;
     return Cg->theHAL->GetBinOpBase(ADD_OP, tbase, fbase, 0, 0) == fbase ? 2 : 1;
 } // lBaseCost
 
@@ -4432,9 +4435,34 @@ static int lArgumentCost(Type *toType, Type *fromType)
 } // lArgumentCost
 
 /*
- * lCheapestOverload() - The overload all actuals can be passed to at the lowest total cost, if
- *         one is cheaper than all others; NULL if none is.
+ * lArgumentRank() - Among overloads of the same cost ("min(0.3, 0.4)" can be any of float, half and
+ *         fixed), the one with the lowest sum of these is meant, as measured on the reference
+ *         compiler: float comes before bool, half, fixed and int, but an integer is an int first;
+ *         each element a vector has more or less than the actual counts two.
  */
+
+static int lArgumentRank(Type *toType, Type *fromType)
+{
+    static const signed char rank[5][5] = {
+        // to float, bool, half, fixed, int; from
+        { 0, 12, 14, 16, 18 },    // a constant without a type
+        { 8, 14, 16, 18, 0 },    // an integer
+        { 0, 0, 3, 5, 7 },      // a bool
+        { 0, 6, 8, 10, 12 },    // a float
+        { 0, 6, 0, 8, 10 },     // half, fixed
+    };
+    int tbase = GetBase(toType), fbase = GetBase(fromType), from, to, flen, flen2, tlen, tlen2;
+
+    from = fbase == TYPE_BASE_CFLOAT ? 0 : fbase == TYPE_BASE_CINT || fbase == TYPE_BASE_INT ? 1 :
+           fbase == TYPE_BASE_BOOLEAN ? 2 : fbase == TYPE_BASE_FLOAT ? 3 : 4;
+    to = tbase == TYPE_BASE_FLOAT ? 0 : tbase == TYPE_BASE_BOOLEAN ? 1 : tbase == TYPE_BASE_HALF ? 2 :
+         tbase == TYPE_BASE_FIXED ? 3 : 4;
+    if (lShapeOf(fromType, &flen, &flen2) == 2)
+        flen *= flen2;
+    if (lShapeOf(toType, &tlen, &tlen2) == 2)
+        tlen *= tlen2;
+    return (tbase == fbase ? 0 : rank[from][to]) + 2 * abs(tlen - flen);
+} // lArgumentRank
 
 /*
  * lHasDefaults() - Do the parameters of the function after its first n all have default values?
@@ -4476,15 +4504,44 @@ static expr *lAddDefaultArguments(SourceLoc *loc, Symbol *fSymb, expr *actuals)
     return actuals;
 } // lAddDefaultArguments
 
+/*
+ * lIntCost() - What making an argument, the paramno-th, an int costs in addition where another
+ *         version of the function takes it as a float: a real number loses what it is there for
+ *         ("clamp(i, 1, 2.5)" means the float version, however many arguments are ints), a Boolean
+ *         is an int as readily as a float.
+ */
+
+static int lIntCost(Symbol *fSymb, int paramno, Type *toType, Type *fromType)
+{
+    int fbase = GetBase(fromType), ii;
+    TypeList *lFormals;
+
+    if (GetBase(toType) != TYPE_BASE_INT || fbase == TYPE_BASE_INT || fbase == TYPE_BASE_CINT)
+        return 0;
+    for (; fSymb; fSymb = fSymb->details.fun.overload) {
+        lFormals = fSymb->type->fun.paramtypes;
+        for (ii = 0; lFormals && ii < paramno; ii++)
+            lFormals = lFormals->next;
+        if (lFormals && GetBase(lFormals->type) == TYPE_BASE_FLOAT)
+            return fbase == TYPE_BASE_BOOLEAN ? -1 : 8;
+    }
+    return 0;
+} // lIntCost
+
+/*
+ * lCheapestOverload() - The overload all actuals can be passed to at the lowest total cost, if
+ *         one is cheaper than all others or, at the same cost, ranks before them; NULL if none is.
+ */
+
 static Symbol *lCheapestOverload(Symbol *fSymb, expr *actuals)
 {
     Symbol *lSymb, *lBest = NULL;
     TypeList *lFormals;
     expr *lActual;
-    int cost, c, best = -1, ties = 0, n, defaults, bestDefaults = 0;
+    int cost, c, best = -1, ties = 0, n, defaults, bestDefaults = 0, rank, bestRank = 0;
 
     for (lSymb = fSymb; lSymb; lSymb = lSymb->details.fun.overload) {
-        cost = 0;
+        cost = rank = 0;
         n = 0;
         lFormals = lSymb->type->fun.paramtypes;
         for (lActual = actuals; lActual && cost >= 0; lActual = lActual->bin.right, n++) {
@@ -4494,17 +4551,23 @@ static Symbol *lCheapestOverload(Symbol *fSymb, expr *actuals)
             }
             c = lArgumentCost(lFormals->type, lActual->common.type);
             cost = c < 0 ? -1 : cost + c;
+            if (c >= 0) {
+                cost += lIntCost(fSymb, n, lFormals->type, lActual->common.type);
+                rank += lArgumentRank(lFormals->type, lActual->common.type);
+            }
             lFormals = lFormals->next;
         }
         defaults = lFormals != NULL;    // at the same cost, one that needs no default values
         if (cost < 0 || (defaults && !lHasDefaults(lSymb, n)))
             continue;
-        if (best < 0 || cost < best || (cost == best && defaults < bestDefaults)) {
+        if (best < 0 || cost < best || (cost == best && (defaults < bestDefaults ||
+                                                         (defaults == bestDefaults && rank < bestRank)))) {
             best = cost;
             bestDefaults = defaults;
+            bestRank = rank;
             lBest = lSymb;
             ties = 0;
-        } else if (cost == best && defaults == bestDefaults) {
+        } else if (cost == best && defaults == bestDefaults && rank == bestRank) {
             ties++;
         }
     }

@@ -169,6 +169,7 @@ typedef enum { VC_LOCAL, VC_UNIFORM, VC_INPUT, VC_OUTPUT, VC_SAMPLER, VC_UNSUPPO
 
 typedef struct VarInfo {
 	struct VarInfo *next;
+	struct VarInfo *hnext;		/* the next one in its list of G.varHash (GetVar) */
 	Symbol *sym, *member;		/* member set for "$vin.X", "$vout.X" and fields of local structs */
 	Type *type;
 	VarClass cls;
@@ -232,6 +233,7 @@ static struct {
 	int renameInLoop;				/* RenameVersions: the statement walked is inside a loop */
 	int cur;						/* statement being generated */
 	VarInfo *vars;
+	VarInfo *varHash[256];			/* the variables themselves, without the versions of them */
 	NodeVer *nodeVer;				/* open-addressing hash table, nodeVerCap entries */
 	int nodeVerCap, nodeVerCount;
 	int renameConflict;
@@ -277,6 +279,7 @@ static struct {
 	int nfucode, maxfucode;
 	int *fline;						/* listing line of each fragment instruction, -1 if none */
 	int *uline;						/* listing line of each vertex instruction, -1 if none */
+	int tablesPlaced;				/* const tables have their registers (PlaceTables) */
 	int ccBase;						/* the CC component a scalar condition was set in */
 	int ccOpBase;					/* ccBase when ccOp was put in CC */
 	FlowOpen *open;					/* structured instructions not yet closed, innermost last */
@@ -474,6 +477,19 @@ static int PlaceTable(expr *list)
 	return G.firstConst + first;
 }
 
+/* The first register of v's table: another variable's, if that is the same table (each call of a
+   function inlined has its own variable). */
+static int TableHome(VarInfo *v)
+{
+	VarInfo *w;
+
+	for(w = G.vars; w; w = w->next)
+		if(w != v && w->sym->kind == VARIABLE_S && w->homeIndex >= 0 && w->homeKind == RK_CONST && w->hasHome &&
+		   w->sym->details.var.consttable == v->sym->details.var.consttable)
+			return w->homeIndex;
+	return PlaceTable(v->sym->details.var.consttable);
+}
+
 static void ClassifyVar(VarInfo *v)
 {
 	slHAL *hal = Cg->theHAL;
@@ -527,7 +543,7 @@ static void ClassifyVar(VarInfo *v)
 			v->cls = VC_UNIFORM;	/* read-only constant registers, like a uniform array */
 			v->hasHome = 1;
 			v->homeKind = RK_CONST;
-			v->homeIndex = PlaceTable(v->sym->details.var.consttable);
+			v->homeIndex = G.tablesPlaced ? TableHome(v) : -1;	/* (PlaceTables) */
 		} else if(b && (b->none.properties & BIND_UNIFORM)) {
 			if(b->none.kind == BK_TEXUNIT) {
 				v->cls = VC_SAMPLER;
@@ -547,10 +563,11 @@ static void ClassifyVar(VarInfo *v)
 
 static VarInfo *GetVar(Symbol *sym, Symbol *member)
 {
-	VarInfo *v;
+	VarInfo *v, **list;
 
-	for(v = G.vars; v; v = v->next) {
-		if(v->sym == sym && v->member == member && !v->base)
+	list = &G.varHash[(((size_t) sym >> 4) ^ ((size_t) sym >> 12) ^ ((size_t) member >> 5)) & 255];
+	for(v = *list; v; v = v->hnext) {
+		if(v->sym == sym && v->member == member)
 			return v;
 	}
 	v = (VarInfo *) calloc(1, sizeof(VarInfo));
@@ -560,6 +577,8 @@ static VarInfo *GetVar(Symbol *sym, Symbol *member)
 	ClassifyVar(v);
 	v->next = G.vars;
 	G.vars = v;
+	v->hnext = *list;
+	*list = v;
 	return v;
 }
 
@@ -922,6 +941,7 @@ static int StmtReads(expr *e, VarInfo *v)
 #define MAX_GUARDS 8
 
 static int ConstEval(expr *e, float *val);
+static int ConstBools(expr *e, float *val);
 static int ConstIndex(expr *e, int *idx);
 
 /* Is the value of c at statement s a constant ("$if1_1 = b" with "b = false" before)? Such a
@@ -997,12 +1017,40 @@ static int MentionedFrom(int t, VarInfo *v)
 	return 0;
 }
 
+/* Notes statement s in the symbols e names (UncondLocalWrites: the last one stays). */
+static void NoteMentions(expr *e, int s)
+{
+	if(!e)
+		return;
+	switch(e->common.kind) {
+	case SYMB_N:
+		e->sym.symbol->tempptr = (void *) (size_t) s;
+		break;
+	case UNARY_N:
+		NoteMentions(e->un.arg, s);
+		break;
+	case BINARY_N:
+		NoteMentions(e->bin.left, s);
+		NoteMentions(e->bin.right, s);
+		break;
+	case TRINARY_N:
+		NoteMentions(e->tri.arg1, s);
+		NoteMentions(e->tri.arg2, s);
+		NoteMentions(e->tri.arg3, s);
+		break;
+	default:
+		break;
+	}
+}
+
 static void UncondLocalWrites(void)
 {
 	VarInfo *x, *c, *gv[MAX_GUARDS], *w;
 	expr *e, *f;
 	int s, t, neg, gneg[MAX_GUARDS], ng, i, seen, len, guarded, selfRead;
 
+	for(s = 0; s < G.nstmts; s++)
+		NoteMentions(StmtExpr(s), s);
 	for(s = 0; s < G.nstmts; s++) {
 		e = StmtExpr(s);
 		if(!e || G.info[s].kind != SK_STMT || e->common.kind != TRINARY_N ||
@@ -1040,8 +1088,8 @@ static void UncondLocalWrites(void)
 				break;
 			}
 			f = G.stmts[t]->exprst.exp;
-			if(!f)
-				continue;
+			if(!f || t > (int) (size_t) x->sym->tempptr)
+				continue;		/* (past the last statement naming x only control flow counts) */
 			w = NULL;
 			if(f->common.kind == BINARY_N && IsAssignOp(f->bin.op))
 				w = LValueBase(f->bin.left);
@@ -2776,7 +2824,31 @@ static int BroadcastCtor(expr *e, int s)
 	return 1;
 }
 
+/* Gives the const tables still read their registers, once the elements at known indices have
+   become constants (ConstEval). */
+static void PlaceTables(void)
+{
+	VarInfo *v;
+	stmt *st;
+	int s;
+
+	G.tablesPlaced = 1;
+	for(v = G.vars; v; v = v->next) {
+		if(v->sym->kind != VARIABLE_S || !v->sym->details.var.consttable)
+			continue;
+		for(s = 0; s < G.nstmts; s++) {
+			st = G.stmts[s];
+			if(!G.removed[s] && G.info[s].kind != SK_LABEL &&
+			   (st->commonst.kind != EXPR_STMT || ReadsVar(st->exprst.exp, v))) {
+				v->homeIndex = TableHome(v);
+				break;
+			}
+		}
+	}
+}
+
 static expr *WholeOfElements(expr *e);
+static expr *ConstNodeOf(expr *e, float *val, int n);
 
 static void PropagateCopies(void)
 {
@@ -2815,6 +2887,9 @@ static void PropagateCopies(void)
 		if(!y) {
 			float kv[4];
 
+			if(TypeLen(x->type) >= 1 && e->bin.right->common.kind != CONST_N &&
+			   ConstBools(e->bin.right, kv) == TypeLen(x->type))
+				e->bin.right = ConstNodeOf(e->bin.right, kv, TypeLen(x->type));		/* "b = 1 < 2": true */
 			if((IsPureLeaf(e->bin.right, s) || IsHomogeneousSubst(x, e->bin.right, s) || IsIndexCast(x, e->bin.right, s) ||
 				(TypeLen(x->type) >= 1 && ConstEval(e->bin.right, kv) == TypeLen(e->bin.right->common.type)) ||
 				ForwardIntoCtor(x, e->bin.right, s) || BroadcastCtor(e->bin.right, s)) &&
@@ -3048,6 +3123,8 @@ static int ConstCond(expr *e, float *val)
 		v = Resolve(v);
 		return v->subst && ConstCond(v->subst, val);
 	}
+	if(ConstBools(e, val) == 1 || ConstEval(e, val) == 1)
+		return 1;
 	switch(e->common.kind) {
 	case CONST_N:
 		return ConstValues(e, val) == 1;
@@ -3520,6 +3597,9 @@ static void FoldConstExprs(expr **pe)
 			FoldConstExprs(&e->bin.right);
 			return;
 		}
+		if(e->bin.op == ARRAY_INDEX_OP && (n = TypeLen(e->common.type)) >= 1 && n <= 4 &&
+		   IsFloatLikeBase(GetBase(e->common.type)) && ConstEval(e, val) == n)
+			*pe = ConstNodeOf(e, val, n);
 		if(e->bin.op == ARRAY_INDEX_OP || e->bin.op == MEMBER_SELECTOR_OP)
 			return;
 		if(e->bin.op == FUN_CALL_OP) {
@@ -3539,17 +3619,19 @@ static void FoldConstExprs(expr **pe)
 		FoldConstExprs(&e->tri.arg1);
 		FoldConstExprs(&e->tri.arg2);
 		FoldConstExprs(&e->tri.arg3);
-		return;
+		break;
 	default:
 		return;
 	}
 	n = TypeLen(e->common.type);
 	if(n < 1 || n > 4 || !IsFloatLikeBase(GetBase(e->common.type)))
 		return;
-	if(e->common.kind == BINARY_N && ConstEval(e, val) == n) {
+	if((e->common.kind == BINARY_N || e->common.kind == TRINARY_N) && ConstEval(e, val) == n) {
 		*pe = ConstNodeOf(e, val, n);
 		return;
 	}
+	if(e->common.kind == TRINARY_N)
+		return;
 	/* x * 0, dot(x, 0): 0, and saturate() of a constant (the reference compiler does not keep
 	   x * 0 for an x that is not a number) */
 	if(e->common.kind == BINARY_N && (IsMul(e) || IsBuiltinCall(e, RSX_BI_DOT, &x, &y))) {
@@ -3707,6 +3789,7 @@ static void FoldConstExprs(expr **pe)
 			px = &d->bin.right->bin.right->bin.left;
 		if(px && (foldDef < 0 || SameValueLater(*px, foldDef))) {
 			*px = (expr *) NewUnopSubNode(NEG_OP, SUBOP_S(GetBase((*px)->common.type)), *px);
+			(*px)->un.type = (*px)->un.arg->common.type;
 			if(foldDef >= 0)
 				G.removed[foldDef] = 1;		/* read only here: computed here now */
 			*pe = cast ? cast : d;
@@ -3732,10 +3815,12 @@ static void FoldConstExprs(expr **pe)
 			expr *m = (expr *) NewBinopSubNode(n == 1 ? MUL_OP : MUL_V_OP, n == 1 ? SUBOP_S(base) : SUBOP_V(n, base),
 											   e->bin.right, ConstNodeOf(e, two, n));
 
+			m->bin.type = e->common.type;
 			if(foldDef >= 0)
 				G.removed[foldDef] = 1;		/* read only here: computed here now */
 			*pe = (expr *) NewBinopSubNode(n == 1 ? SUB_OP : SUB_V_OP, n == 1 ? SUBOP_S(base) : SUBOP_V(n, base),
 										   ConstNodeOf(e, kv, n), m);
+			(*pe)->bin.type = e->common.type;
 			return;
 		}
 	}
@@ -5924,7 +6009,7 @@ static int IsIntegralValue(expr *e, int depth)
 			return IsIntegralValue(v->subst, depth + 1);
 		/* an int variable or uniform (a loop's counter): a whole number, as the reference
 		   compiler takes it */
-		if((v->cls == VC_LOCAL || v->cls == VC_UNIFORM) && v->type && IsScalar(v->type) &&
+		if((v->cls == VC_LOCAL || v->cls == VC_UNIFORM) && v->type && (IsScalar(v->type) || IsVector(v->type, &n)) &&
 		   (GetBase(v->type) == TYPE_BASE_INT || GetBase(v->type) == TYPE_BASE_CINT))
 			return 1;
 		if(v->cls != VC_LOCAL || v->defs != 1 || v->lastDef < 0 || !(d = StmtExpr(v->lastDef)) ||
@@ -5967,7 +6052,11 @@ static int IsIntegralValue(expr *e, int depth)
 		case FUN_BUILTIN_OP: {
 			expr *a0, *a1;
 
-			return IsBuiltinCall(e, RSX_BI_FLOOR, &a0, &a1);	/* "int s = floor(x * 5)" */
+			if(IsBuiltinCall(e, RSX_BI_FLOOR, &a0, &a1) ||		/* "int s = floor(x * 5)" */
+			   IsBuiltinCall(e, RSX_BI_SIGN, &a0, &a1))
+				return 1;
+			return (IsBuiltinCall(e, RSX_BI_MIN, &a0, &a1) || IsBuiltinCall(e, RSX_BI_MAX, &a0, &a1)) &&
+				   IsIntegralValue(a0, depth + 1) && IsIntegralValue(a1, depth + 1);
 		}
 		default:
 			return 0;
@@ -6283,7 +6372,8 @@ static int IsBuiltinCall(expr *e, int index, expr **a0, expr **a1);
 static int ConstEvalBuiltin(expr *e, int n, float *val)
 {
 	static const int one[] = { RSX_BI_RSQRT, RSX_BI_SQRT, RSX_BI_ABS, RSX_BI_FLOOR, RSX_BI_FRAC, RSX_BI_SATURATE,
-							   RSX_BI_EXP2, RSX_BI_LOG2, RSX_BI_SIN, RSX_BI_COS, RSX_BI_NORMALIZE };
+							   RSX_BI_EXP2, RSX_BI_LOG2, RSX_BI_SIN, RSX_BI_COS, RSX_BI_NORMALIZE,
+							   RSX_BI_SIGN };
 	static const int two[] = { RSX_BI_DOT, RSX_BI_MAX, RSX_BI_MIN, RSX_BI_POW };
 	expr *x, *y;
 	float a[4], b[4], d = 0.0f;
@@ -6331,6 +6421,7 @@ static int ConstEvalBuiltin(expr *e, int n, float *val)
 			case RSX_BI_LOG2: val[i] = log2f(p); break;
 			case RSX_BI_SIN: val[i] = sinf(p); break;
 			case RSX_BI_COS: val[i] = cosf(p); break;
+			case RSX_BI_SIGN: val[i] = (float) ((p > 0.0f) - (p < 0.0f)); break;
 			case RSX_BI_MAX: val[i] = p > q ? p : q; break;
 			case RSX_BI_MIN: val[i] = p < q ? p : q; break;
 			default: val[i] = powf(p, q); break;
@@ -6343,10 +6434,116 @@ static int ConstEvalBuiltin(expr *e, int n, float *val)
 	return n;
 }
 
+/* A comparison of any shape: its scalar operator, 0 for others. */
+static int CompareKind(int op)
+{
+	switch(op) {
+	case LT_OP: case LT_V_OP: case LT_SV_OP: case LT_VS_OP: return LT_OP;
+	case GT_OP: case GT_V_OP: case GT_SV_OP: case GT_VS_OP: return GT_OP;
+	case LE_OP: case LE_V_OP: case LE_SV_OP: case LE_VS_OP: return LE_OP;
+	case GE_OP: case GE_V_OP: case GE_SV_OP: case GE_VS_OP: return GE_OP;
+	case EQ_OP: case EQ_V_OP: case EQ_SV_OP: case EQ_VS_OP: return EQ_OP;
+	case NE_OP: case NE_V_OP: case NE_SV_OP: case NE_VS_OP: return NE_OP;
+	case BAND_OP: case BAND_V_OP: case BAND_SV_OP: case BAND_VS_OP: return BAND_OP;
+	case BOR_OP: case BOR_V_OP: case BOR_SV_OP: case BOR_VS_OP: return BOR_OP;
+	default: return 0;
+	}
+}
+
+/*
+ * The value of a boolean e (0 or 1 for each element) if it is made of comparisons of constants
+ * (ConstEval), !, &&, ||, constructors, swizzles and conversions, as "(float)(x < 0)" of acos()
+ * needs for a constant x; else 0. Returns the length.
+ */
+static int ConstBools(expr *e, float *val)
+{
+	VarInfo *v;
+	expr *l;
+	float a[4], b[4];
+	int n, na, nb, i, c, op, mask;
+
+	if(!e)
+		return 0;
+	n = TypeLen(e->common.type);
+	if(n < 1 || n > 4 || GetBase(e->common.type) != TYPE_BASE_BOOLEAN)
+		return 0;
+	if((v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		return v->subst && ConstBools(v->subst, val) == n ? n : 0;
+	}
+	switch(e->common.kind) {
+	case CONST_N:
+		return ConstValues(e, val);
+	case UNARY_N:
+		switch(e->un.op) {
+		case VECTOR_V_OP:
+			na = 0;
+			for(l = e->un.arg; l; l = l->bin.right) {
+				if(na >= 4 || (nb = ConstBools(l->bin.left, a)) == 0 || na + nb > 4)
+					return 0;
+				for(i = 0; i < nb; i++)
+					val[na++] = a[i];
+			}
+			return na == n ? n : 0;
+		case SWIZZLE_Z_OP:
+			mask = SUBOP_GET_MASK(e->un.subop);
+			if((na = ConstBools(e->un.arg, a)) == 0)
+				return 0;
+			for(i = 0; i < n; i++) {
+				c = na == 1 ? 0 : (mask >> (2 * i)) & 3;
+				if(c >= na)
+					return 0;
+				val[i] = a[c];
+			}
+			return n;
+		case BNOT_OP: case BNOT_V_OP:
+			if(ConstBools(e->un.arg, val) != n)
+				return 0;
+			for(i = 0; i < n; i++)
+				val[i] = val[i] == 0.0f;
+			return n;
+		case CAST_CS_OP: case CAST_CV_OP:
+			if(ConstBools(e->un.arg, val) != n && ConstEval(e->un.arg, val) != n)
+				return 0;
+			for(i = 0; i < n; i++)
+				val[i] = val[i] != 0.0f;
+			return n;
+		default:
+			return 0;
+		}
+	case BINARY_N:
+		if((op = CompareKind(e->bin.op)) == 0)
+			return 0;
+		if((na = ConstBools(e->bin.left, a)) == 0 && (na = ConstEval(e->bin.left, a)) == 0)
+			return 0;
+		if((nb = ConstBools(e->bin.right, b)) == 0 && (nb = ConstEval(e->bin.right, b)) == 0)
+			return 0;
+		if((na != n && na != 1) || (nb != n && nb != 1))
+			return 0;
+		for(i = 0; i < n; i++) {
+			float x = a[na == 1 ? 0 : i], y = b[nb == 1 ? 0 : i];
+
+			switch(op) {
+			case LT_OP: val[i] = x < y; break;
+			case GT_OP: val[i] = x > y; break;
+			case LE_OP: val[i] = x <= y; break;
+			case GE_OP: val[i] = x >= y; break;
+			case EQ_OP: val[i] = x == y; break;
+			case NE_OP: val[i] = x != y; break;
+			case BAND_OP: val[i] = x != 0.0f && y != 0.0f; break;
+			default: val[i] = x != 0.0f || y != 0.0f; break;
+			}
+		}
+		return n;
+	default:
+		return 0;
+	}
+}
+
 /*
  * The value of e if it is made of literals, variables that stand for constant expressions,
- * vector constructors, swizzles, negation, + - * / %, conversions and math builtins (above); else
- * 0. Returns the length.
+ * vector constructors, swizzles, negation, + - * / %, conversions, math builtins and selections
+ * by a constant condition (above); else 0. Returns the length.
  */
 static int ConstEval(expr *e, float *val)
 {
@@ -6417,7 +6614,8 @@ static int ConstEval(expr *e, float *val)
 			return n;
 		case CAST_CS_OP: case CAST_CV_OP:
 			isInt = GetBase(e->common.type) == TYPE_BASE_INT;
-			if((!isInt && !IsFloatLikeBase(GetBase(e->common.type))) || ConstEval(e->un.arg, val) != n)
+			if((!isInt && !IsFloatLikeBase(GetBase(e->common.type))) ||
+			   (ConstEval(e->un.arg, val) != n && ConstBools(e->un.arg, val) != n))
 				return 0;
 			/* to int, a division of ints too (TruncateIntDivisions): toward zero */
 			for(i = 0; i < n && isInt; i++) {
@@ -6441,14 +6639,37 @@ static int ConstEval(expr *e, float *val)
 			break;
 		case FUN_BUILTIN_OP:
 			return ConstEvalBuiltin(e, n, val);
+		case ARRAY_INDEX_OP:		/* an element of a const table */
+			l = e->bin.left;
+			if(l->common.kind != SYMB_N || l->sym.op != VARIABLE_OP || l->sym.symbol->kind != VARIABLE_S ||
+			   (l = l->sym.symbol->details.var.consttable) == NULL || ConstEval(e->bin.right, a) != 1 || a[0] < 0.0f)
+				return 0;
+			for(i = (int) a[0]; l && i > 0; i--)
+				l = l->bin.right;
+			return l && ConstValues(l->bin.left, val) == n ? n : 0;
 		default:
 			return 0;
 		}
 		isInt = !IsFloatLikeBase(GetBase(e->common.type));
 		if(isInt && (e->bin.op == DIV_OP || e->bin.op == DIV_V_OP || e->bin.op == DIV_SV_OP || e->bin.op == DIV_VS_OP))
 			return 0;				/* (truncated: TruncateIntDivisions) */
-		if((na = ConstEval(e->bin.left, a)) == 0 || (nb = ConstEval(e->bin.right, b)) == 0)
-			return 0;
+		na = ConstEval(e->bin.left, a);
+		nb = ConstEval(e->bin.right, b);
+		if(na == 0 || nb == 0) {
+			/* 0 * x, x * 0, 0 / x: 0 whatever x is, as the reference compiler (which does not
+			   keep it for an x that is not a number, or 0 / 0) */
+			if(!IsMul(e) && (na == 0 || (e->bin.op != DIV_OP && e->bin.op != DIV_V_OP && e->bin.op != DIV_SV_OP &&
+										 e->bin.op != DIV_VS_OP)))
+				return 0;
+			for(i = 0; i < na + nb; i++)
+				if((na ? a : b)[i] != 0.0f)
+					return 0;
+			if(na + nb == 0)
+				return 0;
+			for(i = 0; i < n; i++)
+				val[i] = 0.0f;
+			return n;
+		}
 		if((na != n && na != 1) || (nb != n && nb != 1))
 			return 0;
 		for(i = 0; i < n; i++) {
@@ -6473,6 +6694,16 @@ static int ConstEval(expr *e, float *val)
 			if(isInt && (x != floorf(x) || y != floorf(y) || !(fabsf(val[i]) <= 16777216.0f)))
 				return 0;
 		}
+		return n;
+	case TRINARY_N:
+		if(e->tri.op != COND_OP && e->tri.op != COND_V_OP && e->tri.op != COND_SV_OP)
+			return 0;
+		if(((nb = ConstBools(e->tri.arg1, b)) != n && nb != 1) || ConstEval(e->tri.arg2, a) != n ||
+		   ConstEval(e->tri.arg3, val) != n)
+			return 0;
+		for(i = 0; i < n; i++)
+			if(b[nb == 1 ? 0 : i] != 0.0f)
+				val[i] = a[i];
 		return n;
 	default:
 		return 0;
@@ -6539,9 +6770,32 @@ static int IsOpNode(expr *e)
 	}
 }
 
+static int IsZeroConst(expr *e);
+static int IsZeroValue(expr *e);
+
+/* x of "x + 0", "0 + x" and "x - 0", which are computed as x alone: the first iteration of an
+   unrolled "acc = 0; acc += ...", also of elements known to hold 0 ("r = 0; r.x += a; r.y += b");
+   else NULL. */
+static expr *WithoutZero(expr *e)
+{
+	int n = TypeLen(e->common.type), sub;
+
+	if(!IsAddSub(e, &sub))
+		return NULL;
+	if((IsZeroConst(e->bin.right) || IsZeroValue(e->bin.right)) && TypeLen(e->bin.left->common.type) == n)
+		return e->bin.left;
+	if(!sub && (IsZeroConst(e->bin.left) || IsZeroValue(e->bin.left)) && TypeLen(e->bin.right->common.type) == n)
+		return e->bin.right;
+	return NULL;
+}
+
 /* Expressions that write their destination more than once (so it must not be one of their inputs). */
 static int WritesDestTwice(expr *e)
 {
+	expr *x;
+
+	if((x = WithoutZero(e)) != NULL)
+		return WritesDestTwice(Unsubst(x));
 	if(e->common.kind == UNARY_N && e->un.op == VECTOR_V_OP)
 		return IsOpNode(e);
 	if(e->common.kind == TRINARY_N)
@@ -7175,14 +7429,8 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 	expr *l = e->bin.left, *r = e->bin.right, *x;
 	int n = TypeLen(e->common.type);
 
-	/* x + 0, 0 + x, x - 0: the first iteration of an unrolled "acc = 0; acc += ...", also of
-	   elements known to hold 0 ("r = 0; r.x += a; r.y += b") */
-	if((IsZeroConst(r) || IsZeroValue(r)) && TypeLen(l->common.type) == n) {
-		GenInto(l, d);
-		return;
-	}
-	if(!isSub && (IsZeroConst(l) || IsZeroValue(l)) && TypeLen(r->common.type) == n) {
-		GenInto(r, d);
+	if((x = WithoutZero(e)) != NULL) {
+		GenInto(x, d);
 		return;
 	}
 	if(isSub && (IsZeroConst(l) || IsZeroValue(l)) && TypeLen(r->common.type) == n) {
@@ -9876,6 +10124,8 @@ static void GenAssign(expr *e)
 	}
 	if(!GenLValue(lhs, &lv))
 		return;
+	for(; WithoutZero(rhs); rhs = WithoutZero(rhs))
+		;
 	base = Resolve(LValueBase(lhs));
 	if(base && base->pointSize) {
 		GenPointSize(rhs, &lv);
@@ -9981,6 +10231,8 @@ static void GenCondAssign(expr *e)
 	}
 	if(!GenLValue(e->tri.arg1, &lv))
 		return;
+	while(WithoutZero(e->tri.arg3))
+		e->tri.arg3 = WithoutZero(e->tri.arg3);
 	if(e->tri.op != ASSIGN_COND_V_OP) {
 		int tmp[MAX_ELEMS], groups = 0;
 		VarInfo *base;
@@ -10890,7 +11142,8 @@ static void CollectLoop(stmt *st)
 /*
  * Temporary registers cannot be indexed through A0, so a local array (an initialized array, or a
  * varying array copied element by element from its input registers) indexed by a value only
- * known at run time is lowered before the passes:
+ * known at run time is lowered before the passes, and so is a const table in a fragment program,
+ * whose constants are part of the instructions:
  *
  *     a[i]        ->  i < 1 ? a[0] : i < 2 ? a[1] : ... : a[n - 1]
  *     a[i] = v;   ->  t = v; a[0]@@(i == 0) = t; ... a[n - 1]@@(i == n - 1) = t;
@@ -10915,8 +11168,8 @@ static int IsDynLocalIndex(expr *e)
 		return 0;
 	s = e->bin.left->sym.symbol;
 	t = e->bin.left->common.type;
-	if(!s || s->kind != VARIABLE_S || s->details.var.consttable || !IsArray(t) || IsVector(t, &len))
-		return 0;
+	if(!s || s->kind != VARIABLE_S || (s->details.var.consttable && !G.fp) || !IsArray(t) || IsVector(t, &len))
+		return 0;		/* (a vertex program indexes a const table in the constant registers) */
 	b = s->details.var.bind;
 	if(b && (b->none.properties & BIND_UNIFORM))
 		return 0;
@@ -10928,8 +11181,19 @@ static int IsDynLocalIndex(expr *e)
 	return t->arr.numels >= 1 && t->arr.numels <= RSX_VP_MAX_DYN_LOCAL;
 }
 
+/* a[k]; of a const table the value itself. */
 static expr *ElementRef(expr *a, int k)
 {
+	expr *l;
+	int i;
+
+	if(a->common.kind == SYMB_N && a->sym.symbol->kind == VARIABLE_S &&
+	   (l = a->sym.symbol->details.var.consttable) != NULL) {
+		for(i = 0; l && i < k; i++)
+			l = l->bin.right;
+		if(l)
+			return DupExpr(l->bin.left);
+	}
 	return NewIndexOperator(Cg->tokenLoc, DupExpr(a), (expr *) NewIConstNode(ICONST_OP, k, TYPE_BASE_INT));
 }
 
@@ -11695,9 +11959,38 @@ static expr *CtorPrecCasts(expr *e, void *arg1, int arg2)
 	return e;
 }
 
+/* +x: x, so that nothing after it has to look through the plus. */
+static expr *StripPlus(expr *e, void *arg1, int arg2)
+{
+	return e && e->common.kind == UNARY_N && (e->un.op == POS_OP || e->un.op == POS_V_OP) ? e->un.arg : e;
+}
+
 static expr *StripPrecCasts(expr *e, void *arg1, int arg2)
 {
+	e = PostApplyToNodes(StripPlus, e, NULL, 0);
 	return PostApplyToNodes(CtorPrecCasts, PostApplyToNodes(StripPrecCast, e, NULL, 0), NULL, 0);
+}
+
+/* "float4(i, j)" of ints: the ints themselves, held in float registers, so that what computes them
+   can write into the vector. (After the divisions are truncated, which go by the types.) */
+static expr *CtorIntCast(expr *e, void *arg1, int arg2)
+{
+	expr *l, *x;
+
+	if(!e || e->common.kind != UNARY_N || e->un.op != VECTOR_V_OP)
+		return e;
+	for(l = e->un.arg; l; l = l->bin.right) {
+		x = l->bin.left;
+		if(x->common.kind == UNARY_N && (x->un.op == CAST_CS_OP || x->un.op == CAST_CV_OP) &&
+		   SUBOP_GET_T1(x->un.subop) == TYPE_BASE_INT && IsFloatLikeBase(SUBOP_GET_T2(x->un.subop)))
+			l->bin.left = x->un.arg;
+	}
+	return e;
+}
+
+static expr *CtorIntCasts(expr *e, void *arg1, int arg2)
+{
+	return PostApplyToNodes(CtorIntCast, e, NULL, 0);
 }
 
 /*
@@ -12245,7 +12538,8 @@ static void CollectStatements(stmt *st)
 }
 
 /* Emits "BRI(<test>.x) L" on the condition code set just before: the test GenCC left in G.ccCond
-   (BR_IF_TRUE) or its inverse (BR_IF_FALSE); or "BRI(TR) L" (BR_ALWAYS). */
+   (BR_IF_TRUE) or its inverse (BR_IF_FALSE), of the element the condition was set in (G.ccBase); or
+   "BRI(TR) L" (BR_ALWAYS). */
 static void EmitBranch(int label, int when)
 {
 	RsxVpInsn *in;
@@ -12253,7 +12547,8 @@ static void EmitBranch(int label, int when)
 	if(when == BR_ALWAYS)
 		Line("BRA     L%d (TR);", label);
 	else
-		Line("BRA     L%d (%s.x);", label, CondName(when == BR_IF_TRUE ? G.ccCond : InverseCond(G.ccCond)));
+		Line("BRA     L%d (%s.%c);", label, CondName(when == BR_IF_TRUE ? G.ccCond : InverseCond(G.ccCond)),
+			 "xyzw"[G.ccBase]);
 	if(G.nucode == G.maxucode) {
 		G.maxucode = G.maxucode ? G.maxucode * 2 : 256;
 		G.ucode = (RsxVpInsn *) realloc(G.ucode, G.maxucode * sizeof(RsxVpInsn));
@@ -12265,7 +12560,7 @@ static void EmitBranch(int label, int when)
 	in->scaOp = RSX_SCA_BRI;
 	in->cond = when == BR_ALWAYS ? RSX_COND_TR : when == BR_IF_TRUE ? G.ccCond : InverseCond(G.ccCond);
 	if(when != BR_ALWAYS)
-		memset(in->ccSwz, 0, sizeof(in->ccSwz));
+		memset(in->ccSwz, G.ccBase, sizeof(in->ccSwz));
 	if(G.nfixes == G.maxfixes) {
 		G.maxfixes = G.maxfixes ? G.maxfixes * 2 : 8;
 		G.fixes = (BranchFix *) realloc(G.fixes, G.maxfixes * sizeof(BranchFix));
@@ -15318,21 +15613,26 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	peak = live;
 	/* anc[t]: the instructions t waits for, directly or not (the original order is a schedule) */
 	anc = (unsigned *) calloc((size_t) m * words, sizeof(unsigned));
-	for(i = 0; i < m; i++) {
-		for(j = 0; j < i; j++) {
-			if(edge[j * m + i]) {
-				for(k = 0; k < words; k++)
-					anc[i * words + k] |= anc[j * words + k];
-				anc[i * words + j / 32] |= 1u << (j % 32);
-			}
+	for(j = 0; j < m; j++) {
+		const char *row = edge + (size_t) j * m, *at;
+
+		for(i = j + 1; i < m && (at = (const char *) memchr(row + i, 1, m - i)) != NULL; i++) {
+			i = (int) (at - row);
+			for(k = 0; k <= j / 32; k++)
+				anc[i * words + k] |= anc[j * words + k];
+			anc[i * words + j / 32] |= 1u << (j % 32);
 		}
 	}
 	if(FpSchedRule & FP_SCHED_PASS) {
 		height = (int *) calloc(m + 1, sizeof(int));
 		for(i = m - 1; i >= 0; i--) {
-			for(k = i + 1; k < m; k++)
-				if(edge[i * m + k] && height[k] > height[i])
+			const char *row = edge + (size_t) i * m, *at;
+
+			for(k = i + 1; k < m && (at = (const char *) memchr(row + k, 1, m - k)) != NULL; k++) {
+				k = (int) (at - row);
+				if(height[k] > height[i])
 					height[i] = height[k];
+			}
 			height[i] += IsFpLookup(G.fucode[a + i].op) ? 2 : 1;
 		}
 	}
@@ -26058,6 +26358,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	ApplyToTopExpressions(StripPrecCasts, program->details.fun.statements, NULL, 0);
 	ApplyToTopExpressions(ExpandModulos, program->details.fun.statements, NULL, 0);	/* first: its divisions */
 	ApplyToTopExpressions(TruncateIntDivisions, program->details.fun.statements, NULL, 0);
+	ApplyToTopExpressions(CtorIntCasts, program->details.fun.statements, NULL, 0);
 	RsxSamplerUnits(program);
 	if(G.failed)
 		return 0;
@@ -26085,6 +26386,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		PropagateCopies();
 		FoldConstConds();
 	}
+	PlaceTables();
 	if(ForwardMatrixRows()) {
 		CountRefs();
 		PropagateCopies();

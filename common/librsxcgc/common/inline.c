@@ -215,6 +215,8 @@ static expr *ConvertLocalReferences(expr *fExpr, void *arg1, int arg2)
                     nSymb = DefineVar(&lSymb->loc, lFunData->masterScope, name, lType);
                     nSymb->properties = lSymb->properties;
                     nSymb->flags = IN_MASTER_SCOPE;
+                    // a const table has its values here, not in assignments:
+                    nSymb->details.var.consttable = lSymb->details.var.consttable;
                     lSymb->tempptr = (void *) nSymb;
                     lSymb->flags = ALREADY_DUPLICATED;
                     break;

@@ -555,6 +555,17 @@ fixed1 clamp(fixed1 x, fixed1 a, fixed1 b) { return max(a, min(x, b)); }
 fixed2 clamp(fixed2 x, fixed2 a, fixed2 b) { return max(a, min(x, b)); }
 fixed3 clamp(fixed3 x, fixed3 a, fixed3 b) { return max(a, min(x, b)); }
 fixed4 clamp(fixed4 x, fixed4 a, fixed4 b) { return max(a, min(x, b)); }
+// of ints an int, as the reference compiler has these two (min and max of ints are floats)
+int  clamp(int  x, int  a, int  b) { return max(a, min(x, b)); }
+int1 clamp(int1 x, int1 a, int1 b) { return max(a, min(x, b)); }
+int2 clamp(int2 x, int2 a, int2 b) { return max(a, min(x, b)); }
+int3 clamp(int3 x, int3 a, int3 b) { return max(a, min(x, b)); }
+int4 clamp(int4 x, int4 a, int4 b) { return max(a, min(x, b)); }
+int  sign(int  x) { return sign(float(x)); }
+int1 sign(int1 x) { return sign(float1(x)); }
+int2 sign(int2 x) { return sign(float2(x)); }
+int3 sign(int3 x) { return sign(float3(x)); }
+int4 sign(int4 x) { return sign(float4(x)); }
 #if defined(PROFILE_RSX_VP) || defined(PROFILE_RSX_FP)
 float  length(float  v) { return abs(v); }
 float  length(float1 v) { return sqrt(dot(v, v)); }
