@@ -1539,9 +1539,40 @@ static void FoldPointW(void)
 	}
 }
 
+/* The variables e reads are read up to statement last. */
+static void ReadUpTo(expr *e, int last)
+{
+	VarInfo *v;
+
+	if(!e)
+		return;
+	if((v = PlainRef(e)) != NULL) {
+		if((v = Resolve(v))->last < last)
+			v->last = last;
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		ReadUpTo(e->un.arg, last);
+		break;
+	case BINARY_N:
+		ReadUpTo(e->bin.left, last);
+		ReadUpTo(e->bin.right, last);
+		break;
+	case TRINARY_N:
+		ReadUpTo(e->tri.arg1, last);
+		ReadUpTo(e->tri.arg2, last);
+		ReadUpTo(e->tri.arg3, last);
+		break;
+	default:
+		break;
+	}
+}
+
 static void CountRefs(void)
 {
 	VarInfo *v;
+	expr *e;
 	int s;
 
 	for(v = G.vars; v; v = v->next) {
@@ -1551,6 +1582,13 @@ static void CountRefs(void)
 	for(s = 0; s < G.nstmts; s++) {
 		if(!G.removed[s] && G.stmts[s]->commonst.kind == EXPR_STMT)
 			ScanExpr(G.stmts[s]->exprst.exp, s);
+	}
+	/* what an expression standing for a variable reads ("c = r <= x", c tested later) is read
+	   where the variable is; from the last on, as such an expression may read another's */
+	for(s = G.nstmts - 1; s >= 0; s--) {
+		e = G.removed[s] && G.stmts[s]->commonst.kind == EXPR_STMT ? G.stmts[s]->exprst.exp : NULL;
+		if(e && e->common.kind == BINARY_N && (v = PlainRef(e->bin.left)) != NULL && v->subst && v->subst == e->bin.right)
+			ReadUpTo(v->subst, v->last);
 	}
 }
 
@@ -2792,6 +2830,8 @@ static void PropagateCopies(void)
 		   unrolled into copies of its body reuses its locals) */
 		if(y->cls == VC_LOCAL && y->lastDef > s && (x->last < 0 || AssignedIn(y, s + 1, x->last)))
 			continue;
+		if(y->subst && !LeavesKept(y->subst, s))
+			continue;		/* and so must what an expression standing for y reads */
 		x->alias = y;
 		G.removed[s] = 1;
 	}
@@ -15869,18 +15909,20 @@ static void ReallocateTemps(void)
 
 			if(sum == acc)
 				continue;
-			/* elements of the operand's group the sum does not write (written unread, "MOV R2, v[0]"
-			   with R2.xy added) must not come where the sum's group holds others ("b.xy = t.xy *
-			   a.xy + p.xy" with b.zw kept) */
+			/* the operand's group must not come where the sum's holds other values: in elements the sum
+			   does not write (written unread, "MOV R2, v[0]" with R2.xy added; "b.xy = t.xy * a.xy +
+			   p.xy" with b.zw kept), or in those it does ("d.x = a.x + (b.x + d.x)": b.x joined to
+			   the inner sum, and that to d, which it reads) */
 			for(x = 0; x < nw; x++)
 				if(WebFind(w, x) == sum)
 					sumComps |= w[x].comps;
 			for(x = 0; x < nw && !clash; x++) {
-				if(!(w[x].comps & sumComps & ~joinMask[i / 2]) || WebFind(w, x) != acc)
+				if(!(w[x].comps & sumComps) || WebFind(w, x) != acc)
 					continue;
 				for(y = 0; y < nw && !clash; y++)
-					clash = (w[x].comps & w[y].comps & ~joinMask[i / 2]) && w[x].start < w[y].end &&
-							w[y].start <= w[x].end && WebFind(w, y) == sum;
+					clash = (w[x].comps & w[y].comps) && w[x].start < w[y].end &&
+							w[y].start < w[x].end + ((w[x].comps & w[y].comps & ~joinMask[i / 2]) != 0) &&
+							WebFind(w, y) == sum;
 			}
 			if(!clash)
 				WebUnion(w, sum, acc);
@@ -17644,13 +17686,14 @@ static int FpReadsReg(int i, int r, int c)
 	return 0;
 }
 
-/* Fragment programs: does instruction i write element c of R register r (or an H register in it)? */
+/* Fragment programs: does instruction i write element c of R register r (or an H register in it:
+   the R element's halves, H3.zw being R1.w and not R1.xyz)? */
 static int FpWritesReg(int i, int r, int c)
 {
 	const RsxFpInsn *in = &G.fucode[i];
 
 	return !in->flow && in->op != RSX_FP_KIL && in->dst != RSX_FP_NO_DST && FpRegOf(in->dst, in->dstHalf) == r &&
-		   (in->dstHalf || (in->mask >> c) & 1);
+		   (in->dstHalf ? (in->dst & 1) == (c >> 1) && ((in->mask >> ((c & 1) * 2)) & 3) : (in->mask >> c) & 1);
 }
 
 /* Fragment programs: does instruction i test the condition register (and with all it tests,
@@ -18314,8 +18357,11 @@ static int FpMoveValue(int i, int r, int f, int dry)
 			}
 		}
 		for(c = 0; c < 4; c++)
-			if(FpWritesReg(t, r, c))
+			if(((left >> c) & 1) && FpWritesReg(t, r, c)) {
+				if(q->dstHalf || q->cond != RSX_FP_COND_TR)
+					ok = 0;			/* may leave some of it, read later */
 				left &= ~(1 << c);
+			}
 	}
 	if(ok && left && t <= n) {
 		lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long) * 2);
@@ -18602,8 +18648,12 @@ static void ForwardMovesFp(int inPlaceOnly)
 		   ((G.reserved >> FpRegOf(m->dst, m->dstHalf)) & 1) && (live || condOver))
 			continue;
 		if(live) {
-			/* what is left of the copy: read nowhere after */
+			/* what is left of the copy: read nowhere after (nor put out, "MOV R0, |R0|" in the
+			   output register with R0.yz not written again) */
 			int r = FpRegOf(d, m->dstHalf), c;
+
+			if(t == n && ((G.reserved >> r) & 1))
+				continue;
 
 			for(c = 0; c < 4 && ok; c++) {
 				int e = m->dstHalf ? (d & 1) * 2 + (c >> 1) : c;
@@ -18876,13 +18926,18 @@ static void FpSetLineAnySrc(int i, int k)
    (where its sources are read)? */
 static int FpPerElement(const RsxFpInsn *in, int mask)
 {
-	int k;
+	int k, c;
 
 	if(in->flow || in->op == RSX_FP_KIL || IsFpLookup(in->op))
 		return 0;
-	for(k = 0; k < in->nsrc; k++)
+	for(k = 0; k < in->nsrc; k++) {
 		if(RsxFpReadPositions(in->op, k, mask) != mask)
 			return 0;
+		/* a normalize or dot product of .xyz reads .xyz too, for each of them */
+		for(c = 0; c < 4; c++)
+			if(((mask >> c) & 1) && RsxFpReadPositions(in->op, k, 1 << c) != 1 << c)
+				return 0;
+	}
 	return 1;
 }
 
@@ -19314,10 +19369,13 @@ static void MergeLookupsFp(void)
 			/* the coordinates as they were, the first's elements kept, the new ones free */
 			add = need & ~a->mask;
 			ok = 1;
-			for(t = i + 1; t < j && ok; t++) {
+			for(t = i + 1; t < j && ok; t++)
 				for(k = 0; k < a->nsrc; k++)
 					if(a->src[k].type == RSX_FP_SRC_TEMP && FpWriteMask(t, FpRegOf(a->src[k].index, a->src[k].half)))
 						ok = 0;
+			if(!ok)
+				break;			/* another place looked up */
+			for(t = i + 1; t < j && ok; t++) {
 				if(FpWriteMask(t, r1) & (need & a->mask))
 					ok = 0;
 				for(c = 0; c < 4; c++)
@@ -20690,9 +20748,9 @@ static int FpValueReaders(int i, int r, int m, const unsigned long long *lv, con
 		}
 		for(c = 0; c < 4; c++)
 			if(((left >> c) & 1) && (FpWritesReg(t, r, c) || !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c))) {
-				if(FpWritesReg(t, r, c) && G.fucode[t].cond != RSX_FP_COND_TR &&
+				if(FpWritesReg(t, r, c) && (G.fucode[t].cond != RSX_FP_COND_TR || G.fucode[t].dstHalf) &&
 				   FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, r * 4 + c))
-					return -1;		/* a write keeping it where it does not run */
+					return -1;		/* a write keeping it where it does not run, or half of it */
 				left &= ~(1 << c);
 			}
 		if(!left)
