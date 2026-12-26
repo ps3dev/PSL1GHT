@@ -281,6 +281,7 @@ static struct {
 	int ccOpBase;					/* ccBase when ccOp was put in CC */
 	FlowOpen *open;					/* structured instructions not yet closed, innermost last */
 	int nopen, maxopen;
+	int hasFlow;					/* fragment programs: a flow instruction was emitted */
 	int texTarget[RSX_FP_MAX_TEXUNITS];	/* sampler type base of each texture unit read */
 	int kill;						/* the program has a KIL */
 	int *paramReg;					/* binary output: the uniform register of each record, or -1 */
@@ -10161,6 +10162,7 @@ static RsxFpInsn *EmitFlow(int op)
 	RsxFpInsn *in = NewFpInsn();
 
 	in->flow = 1;
+	G.hasFlow = 1;
 	in->op = op;
 	in->prec = 1;
 	in->mask = 0;
@@ -15390,7 +15392,7 @@ static int FpJoins(int t)
 {
 	int i;
 
-	for(i = 0; i < G.nfucode; i++)
+	for(i = 0; G.hasFlow && i < G.nfucode; i++)
 		if(G.fucode[i].flow && (G.fucode[i].endTarget == t || G.fucode[i].elseTarget == t))
 			return 1;
 	return 0;
@@ -17750,9 +17752,9 @@ static int FpDeadAfter(int from, int r, int c, int skip, const char *gone, const
 		if(t == loopEnd[from - 1] || FpReadsReg(t, r, c) || (q->flow && (q->op == RSX_FP_RET || q->op == RSX_FP_CAL)))
 			return 0;
 		if(FpWritesReg(t, r, c) && !q->dstHalf && q->cond == RSX_FP_COND_TR) {
-			for(k = from; k < t && !G.fucode[k].flow; k++)
+			for(k = from; k < t && !G.fucode[k].flow && !FpJoins(k + 1); k++)
 				;
-			if(k == t)
+			if(k == t && !FpJoins(from))
 				return 1;		/* overwritten in the same straight run */
 		}
 	}
@@ -17764,13 +17766,14 @@ static int FpDeadAfter(int from, int r, int c, int skip, const char *gone, const
    loop's way back, reads that element before it is set again. */
 static int FpCCFree(int from, int k, int skip, const int *test, int ntest, const char *gone, const int *loopEnd)
 {
-	int t, i, depth = 0, ends[64];
+	int t, i, depth = 0, joined = 0, ends[64];
 
 	for(t = from; t < G.nfucode; t++) {
 		const RsxFpInsn *q = &G.fucode[t];
 
 		while(depth && ends[depth - 1] <= t)
 			depth--;
+		joined |= FpJoins(t);		/* set after that (in the else part): not on every path */
 		if(t == loopEnd[from - 1] || (q->flow && (q->op == RSX_FP_RET || q->op == RSX_FP_CAL || q->op == RSX_FP_BRK)))
 			return 0;
 		if(gone[t] || t == skip)
@@ -17784,7 +17787,7 @@ static int FpCCFree(int from, int k, int skip, const int *test, int ntest, const
 		}
 		if(q->flow && q->op == RSX_FP_IFE && depth < 64)
 			ends[depth++] = q->endTarget;
-		if(!q->flow && q->op != RSX_FP_KIL && q->ccUpdate && (q->mask >> k) & 1 && q->cond == RSX_FP_COND_TR && !depth)
+		if(!q->flow && q->op != RSX_FP_KIL && q->ccUpdate && (q->mask >> k) & 1 && q->cond == RSX_FP_COND_TR && !depth && !joined)
 			return 1;
 	}
 	return 1;
@@ -17915,6 +17918,10 @@ static void FoldZeroComparesFp(void)
 		for(j = i - 1; j >= 0; j--) {
 			const RsxFpInsn *q = &G.fucode[j];
 
+			if(FpJoins(j + 1)) {
+				j = -1;
+				break;
+			}
 			if(gone[j])
 				continue;
 			if(q->flow || G.fline[j] < 0 || q->cond != RSX_FP_COND_TR || q->ccUpdate || FpWritesReg(j, x, c))
@@ -18078,73 +18085,99 @@ static void FpLiveSets(int i, unsigned long long *use, unsigned long long *def)
 	}
 }
 
+/* Where the program goes on. Instructions that have other successors than the one after them
+   (first[i] < first[i + 1]) have theirs in succ from first[i] on. */
+typedef struct FpFlow { int *first, *succ, nsucc, maxsucc; const int *flow; int nflow; } FpFlow;
+
+static void FpAddSucc(FpFlow *F, int t)
+{
+	if(F->nsucc == F->maxsucc) {
+		F->maxsucc = F->maxsucc ? F->maxsucc * 2 : 64;
+		F->succ = (int *) realloc(F->succ, F->maxsucc * sizeof(int));
+	}
+	F->succ[F->nsucc++] = t;
+}
+
+/* Adds where the program is after reaching t from i, with last the last flow instruction (of
+   F->flow) that can be around i. Where t ends the body of a loop around i, that is the body's start
+   too; where it ends a then part, it is not the else part that begins at t but the end of both. From
+   the inside out: a loop can end a then part, that one a loop. */
+static void FpGoesTo(FpFlow *F, int i, int t, int last)
+{
+	for(; last >= 0; last--) {
+		int f = F->flow[last];
+		const RsxFpInsn *in = &G.fucode[f];
+
+		if(in->op == RSX_FP_IFE) {
+			if(in->elseTarget == t && in->elseTarget < in->endTarget && i < t)
+				t = in->endTarget;
+		} else if(in->endTarget == t && i < t)
+			FpAddSucc(F, f + 1);
+	}
+	FpAddSucc(F, t);
+}
+
+static void FpFlowOf(FpFlow *F)
+{
+	int n = G.nfucode, i, k, a;
+	int *flow = (int *) malloc((n + 1) * sizeof(int));	/* the IFE, LOOP and REP instructions */
+
+	memset(F, 0, sizeof(*F));
+	F->first = (int *) malloc((n + 1) * sizeof(int));
+	F->flow = flow;
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &G.fucode[i];
+		int opens = in->flow && (in->op == RSX_FP_IFE || in->op == RSX_FP_LOOP || in->op == RSX_FP_REP);
+
+		F->first[i] = F->nsucc;
+		if(opens)
+			flow[F->nflow++] = i;
+		if(!F->nflow && !in->flow)
+			continue;
+		if(in->flow && in->op == RSX_FP_BRK) {
+			for(a = F->nflow - 1; a >= 0; a--)
+				if(G.fucode[flow[a]].op != RSX_FP_IFE && i < G.fucode[flow[a]].endTarget)
+					break;
+			if(a >= 0)
+				FpGoesTo(F, flow[a], G.fucode[flow[a]].endTarget, a - 1);
+		} else if(in->flow && in->op == RSX_FP_RET)
+			FpAddSucc(F, n);
+		else if(opens)
+			FpGoesTo(F, i, in->op == RSX_FP_IFE ? in->elseTarget : in->endTarget, F->nflow - 2);
+		if(!in->flow || in->cond != RSX_FP_COND_TR || (in->op != RSX_FP_BRK && in->op != RSX_FP_RET))
+			FpGoesTo(F, i, i + 1, F->nflow - 1);
+		k = F->first[i];
+		if(F->nsucc == k + 1 && F->succ[k] == i + 1)
+			F->nsucc = k;
+	}
+	F->first[n] = F->nsucc;
+	free(flow);
+	F->flow = NULL;
+}
+
 static void FpLiveness(unsigned long long *live, unsigned long long *liveOut)
 {
-	int n = G.nfucode, i, j, w, changed, nsucc, succ[4];
+	int n = G.nfucode, i, j, w, changed;
 	unsigned long long use[FP_LIVE_WORDS], def[FP_LIVE_WORDS], out[FP_LIVE_WORDS], exitLive[FP_LIVE_WORDS];
-	int *loopOf = (int *) malloc((n + 1) * sizeof(int));	/* the innermost loop instruction around i */
-	int *nextOf = (int *) malloc((n + 1) * sizeof(int));	/* where i goes on without a jump */
+	FpFlow F;
 
 	memset(exitLive, 0, sizeof(exitLive));
 	for(i = 0; i < FP_LIVE_REGS && i < 32; i++)
 		if((G.reserved >> i) & 1)
 			exitLive[(i * 4) >> 6] |= 15ull << ((i * 4) & 63);	/* (never across a word) */
-	for(i = 0; i < n; i++) {
-		loopOf[i] = -1;
-		nextOf[i] = i + 1;
-	}
-	/* the end of a then part goes on past the else part (and past an outer one it ends too) */
-	do {
-		changed = 0;
-		for(i = 0; i < n; i++) {
-			const RsxFpInsn *f = &G.fucode[i];
-
-			if(!f->flow || f->op != RSX_FP_IFE || f->elseTarget >= f->endTarget || f->elseTarget <= i + 1)
-				continue;
-			for(j = i + 1; j < f->elseTarget; j++) {
-				if(nextOf[j] == f->elseTarget) {
-					nextOf[j] = f->endTarget;
-					changed = 1;
-				}
-			}
-		}
-	} while(changed);
-	for(i = 0; i < n; i++)
-		if(G.fucode[i].flow && (G.fucode[i].op == RSX_FP_LOOP || G.fucode[i].op == RSX_FP_REP))
-			for(j = i + 1; j < G.fucode[i].endTarget && j < n; j++)
-				loopOf[j] = i;
+	FpFlowOf(&F);
 	memset(live, 0, (size_t) n * FP_LIVE_WORDS * sizeof(*live));
 	do {
 		changed = 0;
 		for(i = n - 1; i >= 0; i--) {
-			const RsxFpInsn *in = &G.fucode[i];
-			int next = nextOf[i], a;
-
-			/* where it goes on; the end of a loop's body goes back to its start as well */
-			nsucc = 0;
-			if(in->flow && in->op == RSX_FP_BRK) {
-				if(loopOf[i] >= 0)
-					succ[nsucc++] = G.fucode[loopOf[i]].endTarget;
-				if(in->cond == RSX_FP_COND_TR)
-					next = -1;
-			} else if(in->flow && in->op == RSX_FP_RET) {
-				succ[nsucc++] = n;
-				if(in->cond == RSX_FP_COND_TR)
-					next = -1;
-			} else if(in->flow && in->op == RSX_FP_IFE) {
-				succ[nsucc++] = in->elseTarget;
-			} else if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
-				succ[nsucc++] = in->endTarget;
+			if(F.first[i] == F.first[i + 1])
+				memcpy(out, i + 1 >= n ? exitLive : live + (i + 1) * FP_LIVE_WORDS, sizeof(out));
+			else {
+				memset(out, 0, sizeof(out));
+				for(j = F.first[i]; j < F.first[i + 1]; j++)
+					for(w = 0; w < FP_LIVE_WORDS; w++)
+						out[w] |= F.succ[j] >= n || F.succ[j] < 0 ? exitLive[w] : live[F.succ[j] * FP_LIVE_WORDS + w];
 			}
-			for(a = loopOf[i]; next >= 0 && a >= 0; a = loopOf[a])
-				if(next == G.fucode[a].endTarget)
-					succ[nsucc++] = a + 1;		/* back to the body's start */
-			if(next >= 0)
-				succ[nsucc++] = next;
-			memset(out, 0, sizeof(out));
-			for(j = 0; j < nsucc; j++)
-				for(w = 0; w < FP_LIVE_WORDS; w++)
-					out[w] |= succ[j] >= n || succ[j] < 0 ? exitLive[w] : live[succ[j] * FP_LIVE_WORDS + w];
 			FpLiveSets(i, use, def);
 			if(liveOut)
 				memcpy(liveOut + i * FP_LIVE_WORDS, out, sizeof(out));
@@ -18158,8 +18191,8 @@ static void FpLiveness(unsigned long long *live, unsigned long long *liveOut)
 			}
 		}
 	} while(changed);
-	free(loopOf);
-	free(nextOf);
+	free(F.first);
+	free(F.succ);
 }
 
 /*
@@ -18367,7 +18400,7 @@ static int FpMoveValue(int i, int r, int f, int dry)
 		lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long) * 2);
 		FpLiveness(lv, lv + ((size_t) n + 1) * FP_LIVE_WORDS);
 		for(c = 0; c < 4; c++)
-			if(((left >> c) & 1) && FP_LIVE_BIT(lv + (size_t) t * FP_LIVE_WORDS, r * 4 + c))
+			if(((left >> c) & 1) && FP_LIVE_BIT(lv + (size_t) (n + t) * FP_LIVE_WORDS, r * 4 + c))
 				ok = 0;
 		free(lv);
 	}
@@ -18500,7 +18533,7 @@ static int FpHalfValue(int i, const RsxFpSrc *s)
 	for(t = i - 1; t >= 0 && need; t--) {
 		const RsxFpInsn *q = &G.fucode[t];
 
-		if(q->flow || G.fline[t] < 0)
+		if(q->flow || G.fline[t] < 0 || FpJoins(t + 1))
 			return 0;
 		if(!(w = FpWriteMask(t, r) & need))
 			continue;
@@ -18515,10 +18548,11 @@ static void ForwardMovesFp(int inPlaceOnly)
 {
 	int n = G.nfucode, i, t, k, p, live, condOver, srcGone, ok, any = 0, nuse;
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	int *useT = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = useT + (n + 1) * 3;
 	char *gone = (char *) calloc(n + 1, 1);
 
-	FpLiveness(lv, NULL);
+	FpLiveness(lv, lo);
 	for(i = 0; i < n; i++) {
 		RsxFpInsn *m = &G.fucode[i];
 		const RsxFpSrc *ms = &m->src[0];
@@ -18555,6 +18589,8 @@ static void ForwardMovesFp(int inPlaceOnly)
 		for(t = i + 1; t < n && live && ok; t++) {
 			RsxFpInsn *q = &G.fucode[t];
 
+			if(FpJoins(t))
+				break;
 			if(gone[t])
 				continue;
 			if(q->flow)
@@ -18658,7 +18694,7 @@ static void ForwardMovesFp(int inPlaceOnly)
 			for(c = 0; c < 4 && ok; c++) {
 				int e = m->dstHalf ? (d & 1) * 2 + (c >> 1) : c;
 
-				if(((live >> c) & 1) && t < n && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + e))
+				if(((live >> c) & 1) && FP_LIVE_BIT(lo + (t - 1) * FP_LIVE_WORDS, r * 4 + e))
 					ok = 0;
 			}
 			if(!ok)
@@ -18680,11 +18716,12 @@ static void ForwardMovesFp(int inPlaceOnly)
 		}
 		gone[i] = 1;
 		any = 1;
-		FpLiveness(lv, NULL);
+		FpLiveness(lv, lo);
 	}
 	if(any)
 		RemoveFpInsns(gone);
 	free(lv);
+	free(lo);
 	free(useT);
 	free(gone);
 }
@@ -18813,8 +18850,8 @@ static void LookupsIntoHalvesFp(void)
 			const RsxFpInsn *q = &G.fucode[j];
 			int reads = 0;
 
-			if(q->flow || gone[j]) {
-				ok = !q->flow;
+			if(q->flow || gone[j] || FpJoins(j)) {
+				ok = !q->flow && !FpJoins(j);
 				continue;
 			}
 			for(k = 0; k < q->nsrc; k++) {
@@ -19036,8 +19073,10 @@ static void FpInputAsCopy(int i, int j, RsxFpInsn *in, const RsxFpInsn *other)
 		for(t = i - 1; t >= 0; t--) {
 			const RsxFpInsn *m = &G.fucode[t];
 
-			if(m->flow)
+			if(m->flow || FpJoins(t + 1)) {
+				t = -1;
 				break;
+			}
 			if(!FpWriteMask(t, r))
 				continue;
 			if(m->op == RSX_FP_MOV && m->dst == r && !m->dstHalf && !m->halfOut && (m->prec == 0 || (m->prec == 1 && in->prec >= 1)) &&
@@ -19206,6 +19245,8 @@ static void CombineScalarsFp(void)
 		for(j = i + 1; j < n; j++) {
 			RsxFpInsn *y = &G.fucode[j], xc, yc;
 
+			if(FpJoins(j))
+				break;
 			if(gone[j])
 				continue;
 			if(y->flow)
@@ -19299,7 +19340,7 @@ static int LookupIntoOther(int i, int j, int need, const unsigned long long *lv,
 		if(!((m1 >> c) & 1) || (inRun && FpWritesReg(stop, r1, c)))
 			continue;
 		if(inRun ? FP_LIVE_BIT(lo + (size_t) stop * FP_LIVE_WORDS, r1 * 4 + c) :
-			stop < n && FP_LIVE_BIT(lv + (size_t) stop * FP_LIVE_WORDS, r1 * 4 + c)) {
+			FP_LIVE_BIT(lo + (size_t) (stop - 1) * FP_LIVE_WORDS, r1 * 4 + c)) {
 			free(use);
 			return 0;
 		}
@@ -19779,7 +19820,7 @@ static int FpScalarReaders(int i, int r, int c, const unsigned long long *lv, co
 			const RsxFpInsn *q = &G.fucode[t];
 
 			if(q->flow || FpJoins(t)) {
-				ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + c);
+				ok = !FP_LIVE_BIT(lo + (t - 1) * FP_LIVE_WORDS, r * 4 + c);
 				break;
 			}
 			for(k = 0; k < q->nsrc; k++) {
@@ -20018,7 +20059,7 @@ static int FpVectorReaders(int i, int r, int mask, const unsigned long long *lv,
 
 		if(q->flow || FpJoins(t)) {
 			for(c = 0; c < 4; c++)
-				if(((mask >> c) & 1) && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + c))
+				if(((mask >> c) & 1) && FP_LIVE_BIT(lo + (t - 1) * FP_LIVE_WORDS, r * 4 + c))
 					ok = 0;
 			break;
 		}
@@ -20220,7 +20261,7 @@ static int FpHalfReaders(int i, int h, int mask, const unsigned long long *lv, c
 
 		if(q->flow || FpJoins(t)) {
 			for(c = 0; c < 4; c++)
-				if(((rmask >> c) & 1) && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + c))
+				if(((rmask >> c) & 1) && FP_LIVE_BIT(lo + (t - 1) * FP_LIVE_WORDS, r * 4 + c))
 					ok = 0;
 			break;
 		}
@@ -20725,7 +20766,7 @@ static int FpValueReaders(int i, int r, int m, const unsigned long long *lv, con
 
 		if(q->flow || G.fline[t] < 0 || FpJoins(t)) {
 			for(c = 0; c < 4; c++)
-				if(((left >> c) & 1) && FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + c))
+				if(((left >> c) & 1) && FP_LIVE_BIT(lo + (t - 1) * FP_LIVE_WORDS, r * 4 + c))
 					return -1;
 			break;
 		}
@@ -20927,7 +20968,7 @@ static int SpreadCCFp(int otherHalves)
 			int tm = FpTestedCC(t);
 
 			if(FpJoins(t)) {
-				ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, FP_LIVE_CC + c);
+				ok = !FP_LIVE_BIT(lo + (t - 1) * FP_LIVE_WORDS, FP_LIVE_CC + c);
 				break;
 			}
 			if(tm & (1 << c)) {
@@ -20935,7 +20976,7 @@ static int SpreadCCFp(int otherHalves)
 					ok = 0;
 				lastTest = t;
 			} else if(G.fucode[t].flow) {
-				ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, FP_LIVE_CC + c);
+				ok = !FP_LIVE_BIT(lo + (t - 1) * FP_LIVE_WORDS, FP_LIVE_CC + c);
 				break;
 			}
 			if(G.fucode[t].flow || (FpSetCC(t) & (1 << c)) || !FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, FP_LIVE_CC + c))
@@ -20953,7 +20994,7 @@ static int SpreadCCFp(int otherHalves)
 				const RsxFpInsn *q = &G.fucode[t];
 
 				if(q->flow || FpJoins(t)) {
-					ok = !FP_LIVE_BIT(lv + t * FP_LIVE_WORDS, r * 4 + rbit);
+					ok = !FP_LIVE_BIT(lo + (t - 1) * FP_LIVE_WORDS, r * 4 + rbit);
 					break;
 				}
 				for(k = 0; k < q->nsrc; k++) {
@@ -21144,7 +21185,7 @@ static int ReuseSavedCCFp(void)
 			int tm;
 
 			if(FpJoins(u) || G.fucode[u].flow) {
-				ok = !FP_LIVE_BIT(lv + (size_t) u * FP_LIVE_WORDS, FP_LIVE_CC + c);
+				ok = !FP_LIVE_BIT(lo + (size_t) (u - 1) * FP_LIVE_WORDS, FP_LIVE_CC + c);
 				break;
 			}
 			tm = FpTestedCC(u);
@@ -22615,7 +22656,7 @@ static int SumWriter(int i, int r)
 	for(j = i - 1; j >= 0; j--) {
 		const RsxFpInsn *J = &G.fucode[j];
 
-		if(J->flow)
+		if(J->flow || FpJoins(j + 1))
 			return -1;
 		if(J->dst != RSX_FP_NO_DST && FpRegOf(J->dst, J->dstHalf) == r)
 			return j;
@@ -22631,10 +22672,12 @@ static int SumOnlyReader(int w, int u, int readers, int v, int vReaders, const u
 	const RsxFpInsn *W = &G.fucode[w], *U = &G.fucode[u];
 	int r = W->dst, j, k, c;
 
+	if(FpJoins(u))
+		return 0;
 	for(j = w + 1; j < u; j++) {
 		const RsxFpInsn *J = &G.fucode[j];
 
-		if(J->flow || (J->dst != RSX_FP_NO_DST && FpRegOf(J->dst, J->dstHalf) == r))
+		if(J->flow || FpJoins(j) || (J->dst != RSX_FP_NO_DST && FpRegOf(J->dst, J->dstHalf) == r))
 			return 0;
 		for(k = 0; k < J->nsrc; k++)
 			if(J->src[k].type == RSX_FP_SRC_TEMP && FpRegOf(J->src[k].index, J->src[k].half) == r &&

@@ -3666,6 +3666,13 @@ expr *NewVectorConstructor(SourceLoc *loc, Type *fType, expr *fExpr)
     {
         return lExpr;
     }
+    // "float(e)" is a scalar, not a vector of one element, which would cut the other operand short
+    // ("dot(v, float(2.0))")
+    if (fType && IsScalar(fType) && fExpr) {
+        if (fExpr->bin.right)
+            SemanticError(loc, ERROR___TOO_MUCH_DATA_TYPE_FUN);
+        return NewCastOperator(loc, fExpr->bin.left, fType);
+    }
     if (fType && IsMatrix(fType, &vlen, &vlen2) && fExpr)
         return lMatrixConstructor(loc, fType, fExpr, 0);
     if (fType) {
