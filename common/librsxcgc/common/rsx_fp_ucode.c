@@ -63,6 +63,11 @@ static unsigned int FloatBits(float f)
 	return u;
 }
 
+static int IsLookup(int op)
+{
+	return op == RSX_FP_TEX || op == RSX_FP_TXP || op == RSX_FP_TXB || op == RSX_FP_TXL || op == RSX_FP_TXD;
+}
+
 int RsxFpEncode(const RsxFpInsn *ins, int n, unsigned int *words, int *wordOffset, const char **err)
 {
 	int i, k, pos = 0, readsInput;
@@ -103,9 +108,12 @@ int RsxFpEncode(const RsxFpInsn *ins, int n, unsigned int *words, int *wordOffse
 		/* how the operands are read, three bits each (19-21, 22-24, 25-27): 0 in the instruction's own
 		   precision, cut to [-2, 2] in X and [-1, 1] in B; 5 as they are ("fixed f = 0.5 - 3 * k * 0.01"
 		   with k = 2 read the 6 as 2 without). As the reference compiler: a NRM of an R register never
-		   shares its pass with a lookup without them, and a copy's operand is its result */
-		if(in->op == RSX_FP_NRM || (in->prec >= 2 && !in->fixedSrc && (in->op != RSX_FP_MOV || in->scale)))
-			w[2] |= in->nsrc > 2 ? 0x16du << 19 : in->nsrc > 1 ? 0x2du << 19 : 5u << 19;
+		   shares its pass with a lookup without them, and a copy's operand is its result. A lookup's
+		   coordinate has none */
+		if(in->op == RSX_FP_NRM || (in->prec >= 2 && !in->fixedSrc && !IsLookup(in->op) && (in->op != RSX_FP_MOV || in->scale)))
+			for(k = 0; k < in->nsrc; k++)
+				if(!in->src[k].cut)
+					w[2] |= 5u << (19 + k * 3);
 		w[3] = SrcBits(s[2]) | (s[2]->abs & 1) << 18 | (readsInput ? 0x7fcu << 19 : 0) |
 			   (unsigned int) (readsInput && in->noPersp) << 31;
 		if(in->flow) {

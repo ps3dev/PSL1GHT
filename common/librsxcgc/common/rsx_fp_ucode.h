@@ -65,6 +65,7 @@ typedef struct RsxFpSrc {
 	int half;
 	unsigned char swz[4];
 	int neg, abs;
+	int cut;					/* X: cut to its range as it is read (with fixedSrc all are) */
 } RsxFpSrc;
 
 typedef struct RsxFpInsn {

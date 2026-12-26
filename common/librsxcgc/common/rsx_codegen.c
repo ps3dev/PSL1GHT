@@ -1608,6 +1608,7 @@ static expr *StmtExpr(int s)
  * for swizzles, members and constant indexing of variables that keep their value from s on.
  */
 static int ConstIndex(expr *e, int *idx);
+static int IsFixedCut(expr *e);
 static int CastNeedsCode(expr *e);
 static int AssignedIn(VarInfo *v, int from, int to);
 
@@ -3154,6 +3155,9 @@ static int IsMul(expr *e)
 		   (e->bin.op == MUL_OP || e->bin.op == MUL_V_OP || e->bin.op == MUL_SV_OP || e->bin.op == MUL_VS_OP);
 }
 
+static int PrecOf(expr *e);
+static int CutsFixed(expr *e);
+
 /*
  * One side of e (+, -, *) a constant k, the other x: *x, k (n components, a scalar repeated) and
  * the sign of x (-1 for "k - x"). 0 if neither side is constant, or both are.
@@ -3232,7 +3236,7 @@ static void OneMinusTimes(expr **pe, int n)
 	for(i = 0; i < 2; i++) {
 		a = i ? e->bin.left : e->bin.right;
 		y = i ? e->bin.right : e->bin.left;
-		if(!IsAddSub(y, &sub) || !sub || TypeLen(a->common.type) != n ||
+		if(!IsAddSub(y, &sub) || !sub || CutsFixed(y) || TypeLen(a->common.type) != n ||
 		   !(PlainRef(a) || (a->common.kind == UNARY_N && a->un.op == SWIZZLE_Z_OP && PlainRef(a->un.arg))) ||
 		   (nk = ConstEval(y->bin.left, one)) < 1 || ConstEval(y->bin.right, k))
 			continue;
@@ -3370,13 +3374,13 @@ static expr *NormalizedOf(expr *e)
 /* The factors of the product tree e (its own multiplication nodes): constants into k, folded
    (scalars repeated over n elements; 0 if one has another length), the others in f (at most 8).
    *nk counts the constants. 0 if a factor does not fit. */
-static int ProductFactors(expr *e, int n, float *k, int *nk, expr **f, int *nf)
+static int ProductFactors(expr *e, int n, float *k, int *nk, expr **f, int *nf, int nested)
 {
 	float v[4];
 	int m, i;
 
-	if(IsMul(e))
-		return ProductFactors(e->bin.left, n, k, nk, f, nf) && ProductFactors(e->bin.right, n, k, nk, f, nf);
+	if(IsMul(e) && !(nested && CutsFixed(e)))
+		return ProductFactors(e->bin.left, n, k, nk, f, nf, 1) && ProductFactors(e->bin.right, n, k, nk, f, nf, 1);
 	if((m = ConstEval(e, v)) >= 1) {
 		if(m != 1 && m != n)
 			return 0;
@@ -3464,7 +3468,7 @@ static expr *FoldProductConsts(expr *e, int n)
 
 	for(i = 0; i < 4; i++)
 		k[i] = 1.0f;
-	if(!IsMul(e) || !ProductFactors(e, n, k, &nk, f, &nf) || nk < 1 || nf < 1)
+	if(!IsMul(e) || !ProductFactors(e, n, k, &nk, f, &nf, 0) || nk < 1 || nf < 1)
 		return NULL;
 	for(i = 0; i < nf; i++) {
 		if((flip = FlippedSub(f[i])) != NULL) {
@@ -3618,7 +3622,7 @@ static void FoldConstExprs(expr **pe)
 	if(IsAddSub(e, &sub) && TypeLen(e->bin.left->common.type) == n && TypeLen(e->bin.right->common.type) == n &&
 	   IsMul(e->bin.left) && IsMul(e->bin.right) && SplitConstSide(e->bin.left, n, &x, k1, &s1) &&
 	   SplitConstSide(e->bin.right, n, &y, k2, &s2) && TypeLen(x->common.type) == n &&
-	   TypeLen(y->common.type) == n && !memcmp(k1, k2, n * sizeof(float))) {
+	   TypeLen(y->common.type) == n && !memcmp(k1, k2, n * sizeof(float)) && PrecOf(e) != 2) {
 		int base = GetBase(e->common.type);
 		expr *sum, *m;
 
@@ -3665,7 +3669,7 @@ static void FoldConstExprs(expr **pe)
 			if((i && e->bin.op == DIV_OP) || ConstEval(other, val) != 1)
 				continue;
 			d = SubstOnce(d);
-			if(!IsBuiltinCall(d, RSX_BI_DOT, &a, &b) || !a || !b || Unsubst(d) != d ||
+			if(!IsBuiltinCall(d, RSX_BI_DOT, &a, &b) || !a || !b || Unsubst(d) != d || CutsFixed(d) ||
 			   (foldDef >= 0 && (!SameValueLater(a, foldDef) || !SameValueLater(b, foldDef))))
 				continue;
 			pc = ConstEval(b, c) > 0 ? &d->bin.right->bin.right->bin.left : ConstEval(a, c) > 0 ? &d->bin.right->bin.left : NULL;
@@ -3779,7 +3783,7 @@ static void FoldConstExprs(expr **pe)
 	if(!SplitConstSide(e, n, &y, k2, &s2) || TypeLen(y->common.type) != n)
 		return;
 	y = SubstOnce(y);
-	if(!SplitConstSide(y, n, &x, k1, &s1) || TypeLen(x->common.type) != n)
+	if(!SplitConstSide(y, n, &x, k1, &s1) || TypeLen(x->common.type) != n || CutsFixed(y))
 		return;
 	if(foldDef >= 0 && !SameValueLater(x, foldDef))
 		return;
@@ -5294,6 +5298,21 @@ static void CountInsn(void)
 	}
 }
 
+static Operand InputInTemp(Operand a, int inPrec);
+
+/* Is the input register that of a varying declared fixed, or a color (in range)? */
+static int IsFixedInput(int index)
+{
+	VarInfo *v;
+
+	if(index == REG_FPIN_COL0 || index == REG_FPIN_COL1)
+		return 1;
+	for(v = G.vars; v; v = v->next)
+		if(v->cls == VC_INPUT && v->homeIndex == index && IsTypeBase(v->type, TYPE_BASE_FIXED))
+			return 1;
+	return 0;
+}
+
 /* Does MOV d, o leave every component as it is? */
 static int IsSelfCopy(const Dest *d, const Operand *o)
 {
@@ -5319,8 +5338,18 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 
 	if(!WritesSomething(d))
 		return;
-	if(!strcmp(opname, "MOV") && nsrc == 1 && IsSelfCopy(d, &src[0]) && (prec == 0 || (d->prec >= 1 && prec < 2)))
+	if(!strcmp(opname, "MOV") && nsrc == 1 && IsSelfCopy(d, &src[0]) && (prec == 0 || (d->prec == 1 && prec < 2)))
 		return;			/* "x = x * 1": the value is in place already (not a MOVX: it clamps) */
+	/* a copy to fixed cuts what it reads from a register, not an input (one of a varying declared
+	   fixed is left so, as the reference compiler has it); arithmetic cuts neither the inputs it
+	   reads nor, if it reads one, its result */
+	if(G.fp && prec == 2 && nsrc == 1 && !strcmp(opname, "MOV") && !d->scale && src[0].kind == RK_INPUT &&
+	   (src[0].abs || !IsFixedInput(src[0].index)))
+		src[0] = InputInTemp(src[0], 0);
+	if(G.fp && prec == 2 && texUnit < 0 && strcmp(opname, "KIL") && (strcmp(opname, "MOV") || d->scale))
+		for(i = 0; i < nsrc; i++)
+			if(src[i].kind == RK_INPUT)
+				src[i] = InputInTemp(src[i], G.prec == 2 && G.fixedSrc ? 2 : 0);
 	if(G.fp && prec && texUnit < 0 && strcmp(opname, "KIL")) {
 		/* MULH, DP3HC: the precision goes before the condition code flag */
 		char p = prec == 1 ? 'H' : prec == 2 ? 'X' : 'B';
@@ -6396,6 +6425,8 @@ static int ConstEval(expr *e, float *val)
 					return 0;
 				val[i] = truncf(val[i]) + 0.0f;		/* (no -0) */
 			}
+			for(i = 0; i < n && IsFixedCut(e); i++)
+				val[i] = val[i] < -2.0f ? -2.0f : val[i] > 2.0f - 1.0f / 1024 ? 2.0f - 1.0f / 1024 : val[i];
 			return n;
 		default:
 			return 0;
@@ -6459,6 +6490,14 @@ static int IsVectorConstructorConst(expr *e)
 	return 1;
 }
 
+/* A conversion to fixed that StripPrecCast kept: it cuts its operand to the range. */
+static int IsFixedCut(expr *e)
+{
+	return G.fp && e->common.kind == UNARY_N && (e->un.op == CAST_CS_OP || e->un.op == CAST_CV_OP) &&
+		   SUBOP_GET_T2(e->un.subop) == TYPE_BASE_FIXED && SUBOP_GET_T1(e->un.subop) != TYPE_BASE_FIXED &&
+		   IsFloatLikeBase(SUBOP_GET_T1(e->un.subop));
+}
+
 static int CastNeedsCode(expr *e)
 {
 	int from = SUBOP_GET_T1(e->un.subop), to = SUBOP_GET_T2(e->un.subop);
@@ -6467,7 +6506,7 @@ static int CastNeedsCode(expr *e)
 		return from != TYPE_BASE_BOOLEAN;
 	if(to == TYPE_BASE_INT || to == TYPE_BASE_CINT)		/* a whole number already: as it is */
 		return IsFloatLikeBase(from) && !IsIntegralValue(e->un.arg, 0);
-	return 0;
+	return IsFixedCut(e);
 }
 
 /* Expressions that need instructions and can write their result into a given destination. */
@@ -6507,6 +6546,8 @@ static int WritesDestTwice(expr *e)
 		return IsOpNode(e);
 	if(e->common.kind == TRINARY_N)
 		return 1;
+	if(IsFixedCut(e))				/* its operand computed straight into the destination */
+		return WritesDestTwice(Unsubst(e->un.arg));
 	return 0;
 }
 
@@ -6672,6 +6713,7 @@ static int PrecOf(expr *e)
 static int FixedOperands(expr *e)
 {
 	float val[MAX_ELEMS];
+	Symbol *f;
 	expr *x;
 	int n, i;
 
@@ -6685,6 +6727,8 @@ static int FixedOperands(expr *e)
 	}
 	if(PrecOf(e) != 2)
 		return 0;
+	if(IsFixedCut(e))
+		return 1;
 	switch(e->common.kind) {
 	case SYMB_N:
 		x = Unsubst(e);
@@ -6694,7 +6738,13 @@ static int FixedOperands(expr *e)
 	case BINARY_N:
 		if(e->bin.op == MEMBER_SELECTOR_OP || e->bin.op == ARRAY_INDEX_OP)
 			return 1;
-		return e->bin.op != FUN_CALL_OP && e->bin.op != FUN_BUILTIN_OP && e->bin.op != EXPR_LIST_OP &&
+		if(e->bin.op == FUN_BUILTIN_OP) {		/* one instruction */
+			f = e->bin.left->sym.symbol;
+			return f->details.fun.group == RSX_BUILTIN_GROUP && e->bin.right && e->bin.right->bin.right &&
+				   (f->details.fun.index == RSX_BI_MIN || f->details.fun.index == RSX_BI_MAX) &&
+				   FixedOperands(e->bin.right->bin.left) && FixedOperands(e->bin.right->bin.right->bin.left);
+		}
+		return e->bin.op != FUN_CALL_OP && e->bin.op != EXPR_LIST_OP &&
 			   FixedOperands(e->bin.left) && FixedOperands(e->bin.right);
 	default:
 		return 0;
@@ -6910,13 +6960,13 @@ static expr *Squared(expr *e)
 
 /* The factors of a product through regenerated values: constant scalars (and vectors of one
    value) multiplied into *k, the others in f (at most 4). 0 if there are more. */
-static int MulFactors(expr *e, float *k, expr **f, int *n)
+static int MulFactors(expr *e, float *k, expr **f, int *n, int nested)
 {
 	float v[4];
 
 	e = Unsubst(e);
-	if(IsMulNode(e))
-		return MulFactors(e->bin.left, k, f, n) && MulFactors(e->bin.right, k, f, n);
+	if(IsMulNode(e) && !(nested && CutsFixed(e)))
+		return MulFactors(e->bin.left, k, f, n, 1) && MulFactors(e->bin.right, k, f, n, 1);
 	if(SameConstElems(e, v)) {
 		*k *= v[0];
 		return 1;
@@ -6952,7 +7002,7 @@ static int GenScaledMad(expr *m, expr *z, Dest *d, int isSub, int mulFirst)
 	int n = 0, code, i;
 	Operand a, b, c;
 
-	if(!G.fp || !MulFactors(m, &k, f, &n) || n != 2 || k == 1.0f ||
+	if(!G.fp || !MulFactors(m, &k, f, &n, 0) || n != 2 || k == 1.0f ||
 	   TypeLen(f[0]->common.type) != TypeLen(f[1]->common.type))
 		return 0;
 	if(!(code = ScaleCode(k))) {
@@ -7024,7 +7074,7 @@ static expr *ScaledElem(expr *e, float *k)
 		*k = -*k;
 		e = Unsubst(e->un.arg);
 	}
-	if(!MulFactors(e, k, f, &n) || n != 1 || TypeLen(f[0]->common.type) != 1 || IsOpNode(f[0]) ||
+	if(!MulFactors(e, k, f, &n, 0) || n != 1 || TypeLen(f[0]->common.type) != 1 || IsOpNode(f[0]) ||
 	   ConstEval(f[0], cv))
 		return NULL;
 	return f[0];
@@ -7117,6 +7167,8 @@ static Operand GenElemwiseOperand(expr *e, const Dest *d)
 	return skip && skip != 15 ? GenSparseOperand(e, skip) : Gen(e);
 }
 
+static int IsMergedMul(expr *m, expr *e);
+
 static void GenAddSub(expr *e, Dest *d, int isSub)
 {
 	Operand a, b, c;
@@ -7162,7 +7214,7 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 			z = k ? l : r;
 			if(!IsDivNode(q) || TypeLen(q->common.type) != n || TypeLen(q->bin.left->common.type) != n ||
 			   ConstEval(q->bin.right, kv) != 1 || kv[0] == 0.0f ||
-			   ConstEval(q->bin.left, kv + 1))
+			   ConstEval(q->bin.left, kv + 1) || (PrecOf(e) == 2 && fabsf(kv[0]) <= 0.5f))	/* (X would cut 1/k) */
 				continue;
 			kv[0] = 1.0f / kv[0];
 			c = Gen(z);
@@ -7222,12 +7274,12 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 			expr *m = Unsubst(k ? r : l), *one, *f;
 
 			z = k ? l : r;
-			if(!IsMulNode(m) || TypeLen(m->common.type) != n)
+			if(!IsMergedMul(m, e) || TypeLen(m->common.type) != n)
 				continue;
 			for(i = 0; i < 2; i++) {
 				one = Unsubst(i ? m->bin.right : m->bin.left);
 				f = i ? m->bin.left : m->bin.right;
-				if(one->common.kind == BINARY_N && (one->bin.op == SUB_OP || one->bin.op == SUB_V_OP ||
+				if(!CutsFixed(one) && one->common.kind == BINARY_N && (one->bin.op == SUB_OP || one->bin.op == SUB_V_OP ||
 					one->bin.op == SUB_SV_OP) && TypeLen(one->bin.right->common.type) == n &&
 				   (TypeLen(f->common.type) == n || TypeLen(f->common.type) == 1) &&
 				   ConstEval(one->bin.left, kv) >= 1 && kv[0] == 1.0f &&
@@ -7264,14 +7316,14 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 	/* a product through a variable read only here that stands for it ("floor(x + 0.5)" of
 	   round(v * 255), x computed where it is read): a MAD too. Not a normalize, a DIVSQ
 	   (GenDivSq). */
-	if(!IsMulNode(l) && !IsMulNode(r) && PlainRef(l) && Resolve(PlainRef(l))->sunk && IsMulNode(Unsubst(l)) &&
+	if(!IsMergedMul(l, e) && !IsMergedMul(r, e) && PlainRef(l) && Resolve(PlainRef(l))->sunk && IsMulNode(Unsubst(l)) &&
 	   !RsqrtDotFactor(Unsubst(l)) && TypeLen(Unsubst(l)->common.type) == TypeLen(l->common.type))
 		l = Unsubst(l);
-	else if(!IsMulNode(l) && !IsMulNode(r) && PlainRef(r) && Resolve(PlainRef(r))->sunk && IsMulNode(Unsubst(r)) &&
+	else if(!IsMergedMul(l, e) && !IsMergedMul(r, e) && PlainRef(r) && Resolve(PlainRef(r))->sunk && IsMulNode(Unsubst(r)) &&
 			!RsqrtDotFactor(Unsubst(r)) && TypeLen(Unsubst(r)->common.type) == TypeLen(r->common.type))
 		r = Unsubst(r);
-	if((IsMulNode(l) && TypeLen(l->common.type) == n && GenScaledMad(l, r, d, isSub, 1)) ||
-	   (IsMulNode(r) && TypeLen(r->common.type) == n && GenScaledMad(r, l, d, isSub, 0)))
+	if((IsMergedMul(l, e) && TypeLen(l->common.type) == n && GenScaledMad(l, r, d, isSub, 1)) ||
+	   (IsMergedMul(r, e) && TypeLen(r->common.type) == n && GenScaledMad(r, l, d, isSub, 0)))
 		return;
 	/* a sum of two products written to an output: the MAD takes the one reading an input, as
 	   the reference compiler has it ("albedo.rgb * diffuse + materialSpecular.rgb * specular":
@@ -7279,21 +7331,21 @@ static void GenAddSub(expr *e, Dest *d, int isSub)
 	   its input through SCT half 1 and a result of SCT, where the other way it reads the MUL's
 	   result from SCB of the pass before, which the hardware hands over through SCT: a pass
 	   more for the output */
-	if(G.fp && !isSub && d->kind == RK_OUTPUT && IsMulNode(l) && IsMulNode(r) &&
+	if(G.fp && !isSub && d->kind == RK_OUTPUT && IsMergedMul(l, e) && IsMergedMul(r, e) &&
 	   !ProductReadsInput(l) && ProductReadsInput(r)) {
 		expr *x = l;
 
 		l = r;
 		r = x;
 	}
-	if(IsMulNode(l)) {								/* x*y + z, x*y - z */
+	if(IsMergedMul(l, e)) {								/* x*y + z, x*y - z */
 		a = Gen(l->bin.left);
 		b = Gen(l->bin.right);
 		c = GenElemwiseOperand(r, d);
 		if(isSub)
 			c.neg = !c.neg;
 		Emit3("MAD", d, a, b, c);
-	} else if(IsMulNode(r)) {						/* z + x*y, z - x*y */
+	} else if(IsMergedMul(r, e)) {						/* z + x*y, z - x*y */
 		c = GenElemwiseOperand(l, d);
 		a = Gen(r->bin.left);
 		b = Gen(r->bin.right);
@@ -7512,7 +7564,7 @@ static int GenOneMinusMul(expr *e, Dest *d)
 	for(i = 0; i < 2; i++) {
 		one = Unsubst(i ? e->bin.right : e->bin.left);
 		f = i ? e->bin.left : e->bin.right;
-		if(one->common.kind == BINARY_N && (one->bin.op == SUB_OP || one->bin.op == SUB_V_OP ||
+		if(!CutsFixed(one) && one->common.kind == BINARY_N && (one->bin.op == SUB_OP || one->bin.op == SUB_V_OP ||
 			one->bin.op == SUB_SV_OP) && TypeLen(one->bin.right->common.type) == n &&
 		   (TypeLen(f->common.type) == n || TypeLen(f->common.type) == 1) &&
 		   ConstEval(one->bin.left, kv) >= 1 && kv[0] == 1.0f &&
@@ -7656,7 +7708,7 @@ static void GenDiv(expr *e, Dest *d)
 	Operand a, b, rcp;
 	Dest td;
 	float val[4];
-	int i, n, t;
+	int i, n, t, prec = G.prec;
 
 	if(!G.fp && TypeLen(e->bin.right->common.type) == 1) {
 		expr *y, *y2;
@@ -7730,7 +7782,12 @@ static void GenDiv(expr *e, Dest *d)
 		if(i == n) {
 			for(i = 0; i < n; i++)
 				val[i] = 1.0f / val[i];
+			/* a fixed value by one in half precision, as the reference compiler: X precision would
+			   cut the reciprocal too ("a / 0.3": 3.33) */
+			if(G.prec == 2 && G.fixedSrc)
+				G.prec = 1;
 			Emit2("MUL", d, a, OpConst(val, n), SL_DEST);
+			G.prec = prec;
 			Release(&a);
 			return;
 		}
@@ -9219,13 +9276,63 @@ static void GenCond(expr *e, Dest *d)
 	Release(&b);
 }
 
+/* The input operand a copied to a temporary: X precision cuts what it reads from a register, not
+   what is interpolated, a copy ("MOVX H0, f[TEX0]", as the console showed) no more than arithmetic. */
+static Operand InputInTemp(Operand a, int inPrec)
+{
+	int t = NewTemp(), i, prec = G.prec;
+	Dest td = DestTemp(t, a.len);
+	Operand o = a;
+
+	o.neg = o.abs = 0;
+	G.prec = inPrec;
+	Emit1("MOV", &td, o, SL_DEST);
+	G.prec = prec;
+	Release(&a);
+	o = OpTemp(t, a.len);
+	o.neg = a.neg;
+	o.abs = a.abs;
+	for(i = a.len; i < 4; i++)
+		o.swz[i] = o.swz[a.len - 1];
+	return o;
+}
+
 static void GenCast(expr *e, Dest *d)
 {
 	Operand a, f, s;
 	Dest td;
 	float zero = 0.0f;
-	int to = SUBOP_GET_T2(e->un.subop), t1, t2, n;
+	int to = SUBOP_GET_T2(e->un.subop), t1, t2, n, own = 0;
 
+	if(IsFixedCut(e)) {		/* what computes the operand does it in X precision, else a MOVX */
+		td = *d;
+		if(td.prec < 2)
+			td.prec = 2;
+		if(IsOpNode(Unsubst(e->un.arg)) && !IsTexLookup(Unsubst(e->un.arg)) && !d->ccTest) {
+			GenIntoUnsubst(e->un.arg, &td);
+			return;
+		}
+		if(IsTexLookup(Unsubst(e->un.arg)) && d->kind == RK_TEMP && !d->ccTest && !d->cond && !d->sat && !d->scale) {
+			/* in place: the lookup's result stays for the instructions reading it, which may do
+			   the cutting (ForwardMovesFp) */
+			td.prec = 0;
+			GenIntoUnsubst(e->un.arg, &td);
+			a = OpTemp(d->index, d->len);
+			own = 1;
+			for(t1 = 0; t1 < 4; t1++)
+				a.swz[t1] = (unsigned char) (t1 < d->len && d->comp[t1] >= 0 ? d->comp[t1] : 0);
+			td.prec = 2;
+		} else {
+			a = Gen(e->un.arg);
+		}
+		t2 = G.fixedSrc;
+		G.fixedSrc = 0;
+		Emit1("MOV", &td, a, SL_DEST);
+		G.fixedSrc = t2;
+		if(!own)		/* (the destination is not ours to free) */
+			Release(&a);
+		return;
+	}
 	a = Gen(e->un.arg);
 	if(to == TYPE_BASE_BOOLEAN) {
 		Emit2("SNE", d, a, OpConst(&zero, 1), SL_DEST);
@@ -11160,19 +11267,436 @@ static expr *ScalarizeTop(expr *e, void *arg1, int arg2)
 	return e ? PostApplyToNodes(ScalarizeElement, e, NULL, 0) : e;
 }
 
+/* The interval all elements of e are in, where its operations tell it: a fixed value is within its
+   range, a uniform is taken to be too (as the reference compiler, which never cuts one). With vars,
+   also through variables (once CountRefs has run); at depth -1 without e's own type. */
+typedef struct { float lo, hi; } Range;
+
+static Range ValueRange(expr *e, int vars, int depth)
+{
+	Range r = { -INFINITY, INFINITY }, x, y;
+	float val[MAX_ELEMS], p[4];
+	expr *l, *d, *a0, *a1;
+	VarInfo *v;
+	Binding *b;
+	int i, n;
+
+	if(!e || depth > 12)
+		return r;
+	if(depth >= 0 && IsTypeBase(e->common.type, TYPE_BASE_FIXED) && !(e->common.kind == UNARY_N && e->un.op == VECTOR_V_OP)) {
+		r.lo = -2.0f;
+		r.hi = 2.0f;
+	}
+	if(e->common.kind == CONST_N) {
+		n = ConstValues(e, val);
+		if(n > 0)
+			r.lo = r.hi = val[0];
+		for(i = 1; i < n; i++) {
+			r.lo = val[i] < r.lo ? val[i] : r.lo;
+			r.hi = val[i] > r.hi ? val[i] : r.hi;
+		}
+		return r;
+	}
+	if(vars && (v = PlainRef(e)) != NULL) {
+		v = Resolve(v);
+		if(v->subst)
+			x = ValueRange(v->subst, vars, depth + 1);
+		else if(v->cls == VC_INPUT && (v->homeIndex == REG_FPIN_COL0 || v->homeIndex == REG_FPIN_COL1))
+			x.lo = 0.0f, x.hi = 1.0f;
+		else if(v->cls == VC_LOCAL && v->defs == 1 && v->lastDef >= 0 && (d = StmtExpr(v->lastDef)) != NULL &&
+				d->common.kind == BINARY_N && (d->bin.op == ASSIGN_OP || d->bin.op == ASSIGN_V_OP) && PlainRef(d->bin.left))
+			x = ValueRange(d->bin.right, vars, depth + 1);
+		else
+			return r;
+		r.lo = x.lo > r.lo ? x.lo : r.lo;
+		r.hi = x.hi < r.hi ? x.hi : r.hi;
+		return r;
+	}
+	x = y = r;
+	switch(e->common.kind) {
+	case SYMB_N:
+		b = e->sym.op == VARIABLE_OP && e->sym.symbol->kind == VARIABLE_S ? e->sym.symbol->details.var.bind : NULL;
+		if(b && (b->none.properties & BIND_UNIFORM))
+			r.lo = -2.0f, r.hi = 2.0f;
+		return r;
+	case UNARY_N:
+		switch(e->un.op) {
+		case SWIZZLE_Z_OP: case POS_OP: case POS_V_OP:
+			x = ValueRange(e->un.arg, vars, depth + 1);
+			break;
+		case CAST_CS_OP: case CAST_CV_OP:
+			if(SUBOP_GET_T1(e->un.subop) == TYPE_BASE_BOOLEAN)
+				x.lo = 0.0f, x.hi = 1.0f;
+			else
+				x = ValueRange(e->un.arg, vars, depth + 1);
+			break;
+		case NEG_OP: case NEG_V_OP:
+			y = ValueRange(e->un.arg, vars, depth + 1);
+			x.lo = -y.hi, x.hi = -y.lo;
+			break;
+		case VECTOR_V_OP:
+			x.lo = INFINITY, x.hi = -INFINITY;
+			for(l = e->un.arg; l; l = l->bin.right) {
+				y = ValueRange(l->bin.left, vars, depth + 1);
+				x.lo = y.lo < x.lo ? y.lo : x.lo;
+				x.hi = y.hi > x.hi ? y.hi : x.hi;
+			}
+			break;
+		default:
+			break;
+		}
+		break;
+	case BINARY_N:
+		switch(e->bin.op) {
+		case ARRAY_INDEX_OP:
+			return ValueRange(e->bin.left, vars, depth + 1);
+		case MEMBER_SELECTOR_OP:
+			l = e->bin.left;
+			b = e->bin.right->common.kind == SYMB_N ? e->bin.right->sym.symbol->details.var.bind : NULL;
+			if(l->common.kind == SYMB_N && l->sym.symbol == Cg->theHAL->varyingIn && b && b->none.kind == BK_CONNECTOR &&
+			   (b->conn.regno == REG_FPIN_COL0 || b->conn.regno == REG_FPIN_COL1))
+				x.lo = 0.0f, x.hi = 1.0f;
+			break;
+		case MUL_OP: case MUL_V_OP: case MUL_SV_OP: case MUL_VS_OP:
+			x = ValueRange(e->bin.left, vars, depth + 1);
+			y = ValueRange(e->bin.right, vars, depth + 1);
+			if(!isfinite(x.lo) || !isfinite(x.hi) || !isfinite(y.lo) || !isfinite(y.hi)) {
+				x = r;
+				break;
+			}
+			p[0] = x.lo * y.lo, p[1] = x.lo * y.hi, p[2] = x.hi * y.lo, p[3] = x.hi * y.hi;
+			x.lo = x.hi = p[0];
+			for(i = 1; i < 4; i++) {
+				x.lo = p[i] < x.lo ? p[i] : x.lo;
+				x.hi = p[i] > x.hi ? p[i] : x.hi;
+			}
+			break;
+		case ADD_OP: case ADD_V_OP: case ADD_SV_OP: case ADD_VS_OP:
+		case SUB_OP: case SUB_V_OP: case SUB_SV_OP: case SUB_VS_OP:
+			x = ValueRange(e->bin.left, vars, depth + 1);
+			y = ValueRange(e->bin.right, vars, depth + 1);
+			if(e->bin.op == SUB_OP || e->bin.op == SUB_V_OP || e->bin.op == SUB_SV_OP || e->bin.op == SUB_VS_OP) {
+				x.lo -= y.hi;
+				x.hi -= y.lo;
+			} else {
+				x.lo += y.lo;
+				x.hi += y.hi;
+			}
+			break;
+		case FUN_BUILTIN_OP:
+			if(e->bin.left->sym.symbol->details.fun.group != RSX_BUILTIN_GROUP || !e->bin.right)
+				break;
+			a0 = e->bin.right->bin.left;
+			a1 = e->bin.right->bin.right ? e->bin.right->bin.right->bin.left : NULL;
+			switch(e->bin.left->sym.symbol->details.fun.index) {
+			case RSX_BI_SATURATE: case RSX_BI_FRAC:
+				x.lo = 0.0f, x.hi = 1.0f;
+				break;
+			case RSX_BI_SIN: case RSX_BI_COS: case RSX_BI_NORMALIZE: case RSX_BI_SIGN:
+				x.lo = -1.0f, x.hi = 1.0f;
+				break;
+			case RSX_BI_MAX: case RSX_BI_MIN:
+				x = ValueRange(a0, vars, depth + 1);
+				y = ValueRange(a1, vars, depth + 1);
+				if(e->bin.left->sym.symbol->details.fun.index == RSX_BI_MAX) {
+					x.lo = y.lo > x.lo ? y.lo : x.lo;
+					x.hi = y.hi > x.hi ? y.hi : x.hi;
+				} else {
+					x.lo = y.lo < x.lo ? y.lo : x.lo;
+					x.hi = y.hi < x.hi ? y.hi : x.hi;
+				}
+				break;
+			default:
+				break;
+			}
+			break;
+		default:
+			break;
+		}
+		break;
+	case TRINARY_N:
+		if(e->tri.op == COND_OP || e->tri.op == COND_V_OP || e->tri.op == COND_SV_OP) {
+			x = ValueRange(e->tri.arg2, vars, depth + 1);
+			y = ValueRange(e->tri.arg3, vars, depth + 1);
+			x.lo = y.lo < x.lo ? y.lo : x.lo;
+			x.hi = y.hi > x.hi ? y.hi : x.hi;
+		}
+		break;
+	default:
+		break;
+	}
+	r.lo = x.lo > r.lo ? x.lo : r.lo;
+	r.hi = x.hi < r.hi ? x.hi : r.hi;
+	return r;
+}
+
+/* Is e fixed arithmetic whose result may leave the range, which cuts it? */
+static int CutsResult(expr *e)
+{
+	Range r;
+
+	if(!G.fp || PrecOf(e) != 2)
+		return 0;
+	r = ValueRange(e, 1, -1);
+	return !(r.lo >= -2.0f && r.hi <= 2.0f);
+}
+
+static int ReadsUncutVarying(expr *e);
+
+/* Does the fixed operation e cut its result, or a varying it reads? It is not to be folded into the
+   operation that reads it then ("(v * 2) * 0.2" is not v * 0.4). */
+static int CutsFixed(expr *e)
+{
+	return PrecOf(e) == 2 && (ReadsUncutVarying(e) || CutsResult(e));
+}
+
+static int InFixedRange(expr *e, int vars)
+{
+	Range r = ValueRange(e, vars, 0);
+
+	return r.lo >= -2.0f && r.hi <= 2.0f;
+}
+
+static int IsFixedVarying(expr *e);
+
+/* Is a varying declared fixed computed with in e (its copy is not cut, see PlaceFixedCuts)? */
+static int ReadsUncutVarying(expr *e)
+{
+	expr *l;
+
+	if(!e)
+		return 0;
+	if(IsFixedVarying(e))
+		return 1;
+	if(IsFixedCut(e))
+		return IsFixedVarying(e->un.arg);
+	if(PlainRef(e))
+		return Unsubst(e) != e && ReadsUncutVarying(Unsubst(e));
+	switch(e->common.kind) {
+	case UNARY_N:
+		if(e->un.op == VECTOR_V_OP) {
+			for(l = e->un.arg; l; l = l->bin.right)
+				if(ReadsUncutVarying(l->bin.left))
+					return 1;
+			return 0;
+		}
+		return ReadsUncutVarying(e->un.arg);
+	case BINARY_N:
+		if(e->bin.op == MEMBER_SELECTOR_OP || e->bin.op == FUN_CALL_OP || e->bin.op == FUN_BUILTIN_OP)
+			return 0;
+		return ReadsUncutVarying(e->bin.left) || ReadsUncutVarying(e->bin.right);
+	default:
+		return 0;
+	}
+}
+
+/* Is the product m a MAD's in the sum e? Not a fixed one in a sum more precise, unless it is known
+   to be in range: it is cut before the addition. */
+static int IsMergedMul(expr *m, expr *e)
+{
+	Range x, y;
+	float a, b;
+
+	if(!IsMulNode(m))
+		return 0;
+	if(!G.fp || PrecOf(m) != 2 || PrecOf(e) == 2)
+		return 1;
+	if(ReadsUncutVarying(m))		/* (the fixed product cuts it) */
+		return 0;
+	x = ValueRange(m->bin.left, 1, 0);
+	y = ValueRange(m->bin.right, 1, 0);
+	a = fmaxf(fabsf(x.lo), fabsf(x.hi));
+	b = fmaxf(fabsf(y.lo), fabsf(y.hi));
+	return a * b <= 2.0f;		/* (not where one is infinite and the other 0: NaN) */
+}
+
+static int IsPrecCast(expr *e)
+{
+	return e && e->common.kind == UNARY_N && (e->un.op == CAST_CS_OP || e->un.op == CAST_CV_OP) &&
+		   IsFloatLikeBase(SUBOP_GET_T1(e->un.subop)) && IsFloatLikeBase(SUBOP_GET_T2(e->un.subop));
+}
+
+static int usesFixedCuts, fixedCutsMoved;
+
+/* e converted from float to fixed. */
+static expr *FixedCut(expr *e)
+{
+	int n = TypeLen(e->common.type);
+	expr *c = (expr *) NewUnopSubNode(n > 1 ? CAST_CV_OP : CAST_CS_OP,
+									  n > 1 ? SUBOP_CV(TYPE_BASE_FIXED, n, TYPE_BASE_FLOAT) : SUBOP_CS(TYPE_BASE_FIXED, TYPE_BASE_FLOAT),
+									  e);
+
+	usesFixedCuts = 1;
+	c->un.type = GetStandardType(TYPE_BASE_FIXED, IsScalar(e->common.type) ? 0 : n, 0);
+	return c;
+}
+
 /* Conversions between float, half and fixed need no code: they only get in the way of copy
-   propagation and of writing results straight into their destination. */
+   propagation and of writing results straight into their destination. But one to fixed cuts the
+   value to [-2, 2): kept (GenCast) where the value may be outside. */
 static expr *StripPrecCast(expr *e, void *arg1, int arg2)
 {
-	while(e && e->common.kind == UNARY_N && (e->un.op == CAST_CS_OP || e->un.op == CAST_CV_OP) &&
-		  IsFloatLikeBase(SUBOP_GET_T1(e->un.subop)) && IsFloatLikeBase(SUBOP_GET_T2(e->un.subop)))
-		e = e->un.arg;
+	expr *x;
+
+	if(!e)
+		return e;
+	if(!G.fp) {
+		while(IsPrecCast(e))
+			e = e->un.arg;
+		return e;
+	}
+	if(IsPrecCast(e)) {
+		x = e->un.arg;		/* (its own conversions are done: at most one is left, to fixed) */
+		if(SUBOP_GET_T2(e->un.subop) != TYPE_BASE_FIXED || IsPrecCast(x) || InFixedRange(x, 0) || TypeLen(x->common.type) < 1)
+			return x;
+		return FixedCut(x);
+	}
+	return e;
+}
+
+/* Is e a varying declared fixed whose value may be outside its range (not a color), or elements of
+   one, also through a variable that stands for it ("fmod(x, IN.size.x)": its parameter)? */
+static int IsFixedVarying(expr *e)
+{
+	VarInfo *v;
+
+	if(TypeLen(e->common.type) < 1)
+		return 0;
+	for(e = Unsubst(e); e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP; e = Unsubst(e->un.arg))
+		;
+	v = PlainRef(e);
+	return v && (v = Resolve(v))->cls == VC_INPUT && IsTypeBase(v->type, TYPE_BASE_FIXED) &&
+		   v->homeIndex != REG_FPIN_COL0 && v->homeIndex != REG_FPIN_COL1;
+}
+
+/* e with the varyings declared fixed it reads cut to the range, and without the cuts of values known
+   by now to be in it. Not cut: a lookup's coordinate, a constructor's element (as the reference
+   compiler). The cut of a varying is a copy, "MOVX H0, f[TEX1]", which leaves it as it is: what
+   fixed arithmetic reads of it is cut then, what float arithmetic reads is not (as the reference). */
+static expr *PlaceFixedCuts(expr *e, int cut)
+{
+	expr *l;
+	int inner;
+
+	if(!e)
+		return e;
+	if(PlainRef(e)) {
+		if(!cut || !IsFixedVarying(e))
+			return e;
+		fixedCutsMoved = 1;
+		return FixedCut(e);
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		if(IsFixedCut(e)) {
+			if(InFixedRange(e->un.arg, 1)) {
+				fixedCutsMoved = 1;
+				return PlaceFixedCuts(e->un.arg, cut);
+			}
+			e->un.arg = PlaceFixedCuts(e->un.arg, 0);
+			return e;
+		}
+		if(e->un.op == VECTOR_V_OP) {
+			for(l = e->un.arg; l; l = l->bin.right)
+				l->bin.left = PlaceFixedCuts(l->bin.left, 0);
+			return e;
+		}
+		e->un.arg = PlaceFixedCuts(e->un.arg, cut);
+		return e;
+	case BINARY_N:
+		if(e->bin.op == MEMBER_SELECTOR_OP)
+			return e;
+		if(IsAssignOp(e->bin.op)) {		/* (one to a fixed variable cuts what it copies) */
+			e->bin.right = PlaceFixedCuts(e->bin.right, !IsTypeBase(e->bin.left->common.type, TYPE_BASE_FIXED));
+			return e;
+		}
+		if(e->bin.op == FUN_BUILTIN_OP || e->bin.op == FUN_CALL_OP) {
+			inner = !IsTexLookup(e);
+			for(l = e->bin.right; l; l = l->bin.right)
+				l->bin.left = PlaceFixedCuts(l->bin.left, inner);
+			return e;
+		}
+		e->bin.left = PlaceFixedCuts(e->bin.left, 1);
+		e->bin.right = PlaceFixedCuts(e->bin.right, 1);
+		return e;
+	case TRINARY_N:
+		if(!IsCondAssignOp(e->tri.op))
+			e->tri.arg1 = PlaceFixedCuts(e->tri.arg1, 1);
+		e->tri.arg2 = PlaceFixedCuts(e->tri.arg2, 1);
+		e->tri.arg3 = PlaceFixedCuts(e->tri.arg3, 1);
+		return e;
+	default:
+		return e;
+	}
+}
+
+/* PlaceFixedCuts for the program, once copies are propagated (and again after). */
+static void PlaceFixedCutsFp(void)
+{
+	VarInfo *v;
+	int s, any = usesFixedCuts;
+
+	for(v = G.vars; v && !any; v = v->next)
+		any = v->cls == VC_INPUT && IsTypeBase(v->type, TYPE_BASE_FIXED);
+	if(!any)
+		return;
+	CountRefs();
+	fixedCutsMoved = 0;
+	for(s = 0; s < G.nstmts; s++)
+		if(!G.removed[s] && G.stmts[s]->commonst.kind == EXPR_STMT)
+			G.stmts[s]->exprst.exp = PlaceFixedCuts(G.stmts[s]->exprst.exp, 0);
+	if(fixedCutsMoved) {
+		CountRefs();
+		PropagateCopies();
+	}
+}
+
+/* Those of a constructor's elements: "uv + fixed2(v.z, v.w)", where they are read as they are, no
+   conversions, only what is computed for them (as the reference compiler); assigned to a fixed
+   variable each is one, or the whole vector where all are plain values. */
+static expr *CtorPrecCasts(expr *e, void *arg1, int arg2)
+{
+	expr *c, *l, *x;
+	float val[MAX_ELEMS];
+	int plain = 1, n = 0;
+
+	if(!G.fp || !e)
+		return e;
+	if(e->common.kind == UNARY_N && e->un.op == VECTOR_V_OP) {
+		for(l = e->un.arg; l; l = l->bin.right)
+			if(IsFixedCut(l->bin.left) && !IsOpNode(l->bin.left->un.arg))
+				l->bin.left = l->bin.left->un.arg;
+		return e;
+	}
+	if(e->common.kind != BINARY_N || (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) ||
+	   !IsTypeBase(e->bin.left->common.type, TYPE_BASE_FIXED))
+		return e;
+	c = e->bin.right;
+	if(c->common.kind != UNARY_N || c->un.op != VECTOR_V_OP)
+		return e;
+	for(l = c->un.arg; l; l = l->bin.right) {
+		x = l->bin.left;
+		if(ConstEval(x, val) > 0 || IsOpNode(x) || InFixedRange(x, 0))
+			plain = 0;
+		else
+			n++;
+	}
+	if(plain && n > 1) {
+		c->un.type = GetStandardType(TYPE_BASE_FLOAT, TypeLen(c->common.type), 0);
+		e->bin.right = FixedCut(c);
+		return e;
+	}
+	for(l = c->un.arg; l; l = l->bin.right) {
+		x = l->bin.left;
+		if(!IsOpNode(x) && ConstEval(x, val) <= 0 && !InFixedRange(x, 0))
+			l->bin.left = FixedCut(x);
+	}
 	return e;
 }
 
 static expr *StripPrecCasts(expr *e, void *arg1, int arg2)
 {
-	return PostApplyToNodes(StripPrecCast, e, NULL, 0);
+	return PostApplyToNodes(CtorPrecCasts, PostApplyToNodes(StripPrecCast, e, NULL, 0), NULL, 0);
 }
 
 /*
@@ -14325,7 +14849,7 @@ static int FpSameInsn(int i, int j, const int *vn, const FpWeb *w)
 	   a->halfOut != b->halfOut)
 		return 0;
 	for(k = 0; k < a->nsrc; k++) {
-		if(memcmp(a->src[k].swz, b->src[k].swz, 4) || a->src[k].neg != b->src[k].neg ||
+		if(memcmp(a->src[k].swz, b->src[k].swz, 4) || a->src[k].neg != b->src[k].neg || a->src[k].cut != b->src[k].cut ||
 		   a->src[k].abs != b->src[k].abs)
 			return 0;
 		if(a->src[k].type == RSX_FP_SRC_INPUT && (a->input != b->input || a->noPersp != b->noPersp))
@@ -14335,6 +14859,14 @@ static int FpSameInsn(int i, int j, const int *vn, const FpWeb *w)
 			return 0;
 	}
 	return 1;
+}
+
+/* The X instruction's source k, read from a copy to fixed, takes what the copy reads: it cuts it. */
+static void FpCutSource(RsxFpInsn *in, int k)
+{
+	in->src[k].cut = 1;
+	if(in->op == RSX_FP_MOV)
+		in->fixedSrc = 0;		/* a copy of a fixed value no more */
 }
 
 static int InputCopy(const RsxFpInsn *in, int dw)
@@ -15799,6 +16331,7 @@ static void ReallocateTemps(void)
 				cj->src[0].type = RSX_FP_SRC_TEMP;
 				cj->src[0].index = cj->dst;
 				cj->src[0].half = cj->dstHalf;
+				cj->prec = 0;			/* the first copy has done any rounding */
 			}
 		}
 		free(defs);
@@ -15880,7 +16413,9 @@ static void ReallocateTemps(void)
 					/* a half precision copy only for a reader as coarse, reading it as the same
 					   register */
 					if(other || unsure || cover || rj->src[k].half != ci->dstHalf || j < i ||
-					   (ci->prec && rj->prec < ci->prec)) {
+					   (ci->prec && rj->prec < ci->prec) ||
+					   /* (X precision cuts a register, not an input) */
+					   (rj->prec == 2 && !IsFpLookup(rj->op) && rj->op != RSX_FP_KIL)) {
 						left++;
 						continue;
 					}
@@ -16212,7 +16747,7 @@ static void ReallocateTemps(void)
 					in->src[k].swz[c] = (unsigned char) o->perm[in->src[k].swz[c]];
 			FpSetLineSwz(i, k);
 		}
-		if(in->op == RSX_FP_MOV && in->prec && srcWeb[i * 3] >= 0 && !in->dstHalf && !in->src[0].half &&
+		if(in->op == RSX_FP_MOV && in->prec && (in->prec == 1 || in->fixedSrc) && srcWeb[i * 3] >= 0 && !in->dstHalf && !in->src[0].half &&
 		   in->src[0].index == in->dst &&
 		   (!w[WebFind(w, srcWeb[i * 3])].hBad || ((G.reserved >> in->dst) & 1)))
 			in->prec = 0;		/* copies a value fp16 holds exactly onto itself, or a result onto
@@ -17595,7 +18130,7 @@ static int FpDotTwin(int i, int j)
 	for(k = 0; k < a->nsrc; k++) {
 		const RsxFpSrc *s = &a->src[k], *t = &b->src[k];
 
-		if(s->type != t->type || s->neg != t->neg || s->abs != t->abs || memcmp(s->swz, t->swz, 4))
+		if(s->type != t->type || s->neg != t->neg || s->abs != t->abs || s->cut != t->cut || memcmp(s->swz, t->swz, 4))
 			return 0;
 		if(s->type == RSX_FP_SRC_TEMP && (s->index != t->index || s->half != t->half ||
 										  FpRegOf(t->index, t->half) == FpRegOf(a->dst, a->dstHalf)))
@@ -17652,8 +18187,9 @@ static int FpZeroInit(int i, const int *written, const char *inLoop)
 
 	if(in->flow || in->op != RSX_FP_MOV || in->nsrc != 1 || in->ccUpdate || in->dst == RSX_FP_NO_DST ||
 	   inLoop[i] || G.fline[i] < 0 || in->src[0].type != RSX_FP_SRC_CONST || in->constParam >= 0 ||
-	   (written[FpRegOf(in->dst, in->dstHalf)] & (in->dstHalf ? 15 : in->mask)))
-		return 0;			/* H2n is Rn.xy, H2n+1 Rn.zw: for a half, all of Rn */
+	   (written[FpRegOf(in->dst, in->dstHalf)] & (in->dstHalf ? 15 | in->mask << (in->dst & 1 ? 8 : 4) :
+												  in->mask | 0xff0)))
+		return 0;			/* H2n is Rn.xy, H2n+1 Rn.zw: for a half, all of Rn as a full one */
 	for(c = 0; c < 4; c++) {
 		if((in->mask & (1 << c)) && in->constVal[in->src[0].swz[c]] != 0.0f)
 			return 0;
@@ -17689,7 +18225,8 @@ static void RemoveSelfMoves(void)
 			continue;
 		}
 		if(!in->flow && in->dst != RSX_FP_NO_DST && FpRegOf(in->dst, in->dstHalf) < MAX_TEMPS)
-			written[FpRegOf(in->dst, in->dstHalf)] |= in->dstHalf ? 15 : in->mask;
+			/* bits 0-3 the full register's elements, 4-7 the even half's, 8-11 the odd one's */
+			written[FpRegOf(in->dst, in->dstHalf)] |= in->dstHalf ? in->mask << (in->dst & 1 ? 8 : 4) : in->mask;
 		/* "DP2 R1.x, a, b; DP2 R1.y, a, b": "DP2 R1.xy, a, b" */
 		for(j = i + 1; j < n && FpDotTwin(i, j); j++) {
 			in->mask |= G.fucode[j].mask;
@@ -17700,7 +18237,7 @@ static void RemoveSelfMoves(void)
 		   !in->ccUpdate && in->cond == RSX_FP_COND_TR && in->dst != RSX_FP_NO_DST && G.fline[i] >= 0 &&
 		   in->src[0].type == RSX_FP_SRC_TEMP && in->src[0].index == in->dst &&
 		   in->src[0].half == in->dstHalf && !in->src[0].neg && !in->src[0].abs &&
-		   (in->prec == 0 || in->dstHalf)) {
+		   (in->prec == 0 || (in->dstHalf && (in->prec == 1 || in->fixedSrc)))) {	/* (not one that cuts) */
 			for(c = 0; c < 4 && (!(in->mask & (1 << c)) || in->src[0].swz[c] == c); c++)
 				;
 			if(c == 4) {
@@ -18594,6 +19131,13 @@ static int FpHalfValue(int i, const RsxFpSrc *s)
 	return !need;
 }
 
+/* Can the instruction cut what it reads to the range of fixed? (A copy cuts its result.) */
+static int FpCutsOperands(const RsxFpInsn *q)
+{
+	return q->prec == 2 && q->op != RSX_FP_KIL && !IsFpLookup(q->op);
+}
+
+/* (A copy to fixed, "MOVX H0, R1": where all its readers cut their operands to the range.) */
 static void ForwardMovesFp(int inPlaceOnly)
 {
 	int n = G.nfucode, i, t, k, p, live, condOver, srcGone, ok, any = 0, nuse;
@@ -18610,8 +19154,8 @@ static void ForwardMovesFp(int inPlaceOnly)
 
 		if(gone[i] || m->flow || m->op != RSX_FP_MOV || m->nsrc != 1 || m->sat || m->scale || m->bx2 ||
 		   m->ccUpdate || m->cond != RSX_FP_COND_TR || m->dst == RSX_FP_NO_DST || G.fline[i] < 0 ||
-		   ms->type != RSX_FP_SRC_TEMP || ms->half != m->dstHalf || m->prec >= 2 ||
-		   (m->prec && !m->dstHalf && !FpHalfValue(i, ms)) ||
+		   ms->type != RSX_FP_SRC_TEMP || ms->half != m->dstHalf || m->prec > 2 ||
+		   (m->prec == 1 && !m->dstHalf && !FpHalfValue(i, ms)) ||
 		   FpRegOf(m->dst, m->dstHalf) >= FP_LIVE_REGS)
 			continue;
 		if(inPlaceOnly && FpRegOf(ms->index, ms->half) != FpRegOf(m->dst, m->dstHalf))
@@ -18619,7 +19163,7 @@ static void ForwardMovesFp(int inPlaceOnly)
 		if(FpRegOf(ms->index, ms->half) == FpRegOf(m->dst, m->dstHalf)) {
 			/* in place, "MOVH H0.xyz, |H0|": its readers may take |H0| themselves (also in an
 			   output register: the elements must be dead after the readers, see below) */
-			if(ms->index != m->dst || !(ms->abs || ms->neg))
+			if(ms->index != m->dst || !(ms->abs || ms->neg || m->prec == 2))
 				continue;
 			for(k = 0; k < 4 && (!((m->mask >> k) & 1) || ms->swz[k] == k); k++)
 				;
@@ -18684,6 +19228,8 @@ static void ForwardMovesFp(int inPlaceOnly)
 					if(((pos >> p) & 1) && (!((live >> s->swz[p]) & 1) || ((condOver >> s->swz[p]) & 1) ||
 											 ((srcGone >> ms->swz[s->swz[p]]) & 1)))
 						ok = 0;
+				if(m->prec == 2 && !FpCutsOperands(q))
+					ok = 0;
 				useT[nuse] = t;
 				useK[nuse++] = k;
 			}
@@ -18753,6 +19299,8 @@ static void ForwardMovesFp(int inPlaceOnly)
 		for(k = 0; k < nuse; k++) {
 			RsxFpSrc *s = &G.fucode[useT[k]].src[useK[k]];
 
+			if(m->prec == 2)
+				FpCutSource(&G.fucode[useT[k]], useK[k]);
 			s->index = sr;
 			for(p = 0; p < 4; p++)
 				s->swz[p] = ms->swz[s->swz[p]];
@@ -19171,7 +19719,7 @@ static int JoinScalars(int i, int j, const RsxFpInsn *x, const RsxFpInsn *y, cha
 	for(k = 0; k < x->nsrc && ok; k++) {
 		const RsxFpSrc *a = &x->src[k], *b = &y->src[k];
 
-		if(a->type != b->type)
+		if(a->type != b->type || a->cut != b->cut)
 			ok = 0;
 		else if(a->type == RSX_FP_SRC_CONST) {
 			nconst++;
@@ -22998,7 +23546,7 @@ static int FpSharedShape(int i, int j)
 	for(k = 0; k < x->nsrc; k++) {
 		const RsxFpSrc *a = &x->src[k], *b = &y->src[k];
 
-		if(a->type != b->type)
+		if(a->type != b->type || a->cut != b->cut)
 			return 0;
 		if(a->type == RSX_FP_SRC_CONST) {
 			if(nconst++ || (x->poolReg != 0) != (y->poolReg != 0) ||
@@ -24768,6 +25316,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		return 0;
 	}
 
+	usesFixedCuts = 0;
 	ApplyToTopExpressions(StripPrecCasts, program->details.fun.statements, NULL, 0);
 	ApplyToTopExpressions(ExpandModulos, program->details.fun.statements, NULL, 0);	/* first: its divisions */
 	ApplyToTopExpressions(TruncateIntDivisions, program->details.fun.statements, NULL, 0);
@@ -24802,6 +25351,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		CountRefs();
 		PropagateCopies();
 	}
+	if(fp)
+		PlaceFixedCutsFp();
 	if(fp)
 		MergeKills();
 	if(fp)
