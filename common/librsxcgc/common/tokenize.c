@@ -76,6 +76,7 @@ int CloseOutputFiles(const char *mess) { assert(0); return 0; }
 FILE *CgMessageFile(void) { return stdout; }
 int IsTypedef(const Symbol *s) { assert(0); return 0; }
 Symbol *LookUpSymbol(Scope *scope, int atom) { assert(0); return 0; }
+Symbol *RareTypedef(int atom) { assert(0); return 0; }
 int MacroExpand(int atom) { assert(0); return 0; }
 void readCPPline() { assert(0); }
 void MarkErrorPosHit(SourceLoc *loc) { assert(0); }

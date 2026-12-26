@@ -636,15 +636,35 @@ static stmt *CopyWithCounter(stmt *st, Symbol *s, Type *t, double v)
 	return c;
 }
 
+/*
+ * The rest of a step such as "i++, j--, x += i", next to the one of s: the parts before it, which
+ * read the counter's old value, and those after it.
+ */
+static void SplitStep(SourceLoc *loc, expr *e, Symbol *s, stmt **pre, stmt **post, int *past)
+{
+	stmt **list;
+
+	if(e->common.kind == BINARY_N && e->bin.op == COMMA_OP) {
+		SplitStep(loc, e->bin.left, s, pre, post, past);
+		SplitStep(loc, e->bin.right, s, pre, post, past);
+	} else if(IsAssign(e) && TargetSymbol(AssignTarget(e)) == s) {
+		*past = 1;
+	} else {
+		list = *past ? post : pre;
+		*list = Append(*list, (stmt *) NewExprStmt(loc, DupExpr(e)));
+	}
+}
+
 /* Unrolls one for statement; returns the statements replacing it, or NULL to keep it. */
 static stmt *UnrollFor(stmt *st)
 {
 	expr *ctr, *lhs;
 	stmt *init, *head = NULL, *last = NULL, *body, *s2;
 	Symbol *s;
-	double start = 0, bound, step = 0, v;
+	double start = 0, bound, step = 0, v, next;
 	stmt *copies = NULL, *lastCopy = NULL;
-	int op, ok, n, nsteps = 0, found = 0, isFloat, hasBreak;
+	stmt *stepPre = NULL, *stepPost = NULL;
+	int op, ok, n, nsteps = 0, found = 0, isFloat, hasBreak, past = 0;
 
 	hasBreak = HasJump(st->forst.body, BREAK_STMT);
 	if(hasBreak && !U.allowBreak)
@@ -675,6 +695,8 @@ static stmt *UnrollFor(stmt *st)
 	}
 	if(nsteps != 1 || step == 0 || AssignsIn(st->forst.body, s))
 		return NULL;
+	for(s2 = st->forst.step; s2; s2 = s2->commonst.next)
+		SplitStep(&st->commonst.loc, s2->exprst.exp, s, &stepPre, &stepPost, &past);
 
 	st->forst.body = RemoveContinue(st->forst.body);	/* the copies run one after the other */
 	head = CopyStatements(st->forst.init);
@@ -695,6 +717,9 @@ static stmt *UnrollFor(stmt *st)
 			s2->commonst.next = body;
 			body = s2;
 		}
+		next = isFloat ? (double) (float) (v + step) : v + step;	/* as the program would count */
+		body = Append(body, CopyWithCounter(stepPre, s, ctr->common.type, v));
+		body = Append(body, CopyWithCounter(stepPost, s, ctr->common.type, next));
 		if(body) {
 			if(copies)
 				lastCopy->commonst.next = body;
@@ -703,7 +728,7 @@ static stmt *UnrollFor(stmt *st)
 			for(lastCopy = body; lastCopy->commonst.next; lastCopy = lastCopy->commonst.next)
 				;
 		}
-		v = isFloat ? (double) (float) (v + step) : v + step;	/* as the program would count */
+		v = next;
 	}
 	/* The counter's value after the loop. */
 	s2 = NewSimpleAssignmentStmt(&st->commonst.loc, DupExpr(ctr), ValueNode(ctr->common.type, v), 0);

@@ -79,6 +79,11 @@ int InitCgStruct(void)
     Cg->allProfiles = NULL;
     Cg->theHAL = NULL;
     Cg->fatalJump = NULL;
+    Cg->valueAssigns = 0;
+    Cg->errorFun = NULL;
+    Cg->funMessages = NULL;
+    Cg->funText = NULL;
+    Cg->funErrorList = NULL;
 
     // Initialize private members:
 

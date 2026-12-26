@@ -215,8 +215,15 @@ int IsUniformStructType(Type *fType)
     return IsCategory(fType, TYPE_CATEGORY_STRUCT);
 } // IsUniformStructType
 
-static void lAddUniformLeaves(Symbol *fRoot, const char *prefix, Type *fType, int gname,
-                              int IsParameter, SymbolList ***fTail)
+static int lIsSampler(Type *fType)
+{
+    return IsScalar(fType) && Cg->theHAL->IsTexobjBase(GetBase(fType));
+} // lIsSampler
+
+// ("semantics": a sampler's texture unit)
+
+static void lAddUniformLeaves(Symbol *fRoot, const char *prefix, Type *fType, int semantics,
+                              int gname, int IsParameter, SymbolList ***fTail)
 {
     char name[512];
     Symbol *lSymb;
@@ -229,18 +236,21 @@ static void lAddUniformLeaves(Symbol *fRoot, const char *prefix, Type *fType, in
             return;
         for (lSymb = fType->str.members->symbols; lSymb; lSymb = lSymb->next) {
             snprintf(name, sizeof(name), "%s.%s", prefix, GetAtomString(atable, lSymb->name));
-            lAddUniformLeaves(fRoot, name, lSymb->type, gname, IsParameter, fTail);
+            lAddUniformLeaves(fRoot, name, lSymb->type,
+                              lIsSampler(lSymb->type) ? lSymb->details.var.semantics : 0, gname,
+                              IsParameter, fTail);
         }
     } else if (IsCategory(fType, TYPE_CATEGORY_ARRAY) && IsUniformStructType(fType)) {
         for (ii = 0; ii < fType->arr.numels; ii++) {
             snprintf(name, sizeof(name), "%s[%d]", prefix, ii);
-            lAddUniformLeaves(fRoot, name, fType->arr.eltype, gname, IsParameter, fTail);
+            lAddUniformLeaves(fRoot, name, fType->arr.eltype, 0, gname, IsParameter, fTail);
         }
     } else {
         lType = DupType(fType);
         lType->properties = (lType->properties & ~TYPE_DOMAIN_MASK) | TYPE_DOMAIN_UNIFORM;
         lSymb = NewSymbol(&fRoot->loc, GlobalScope, LookUpAddString(atable, prefix), lType, VARIABLE_S);
         lSymb->properties = fRoot->properties & SYMB_IS_PARAMETER;
+        lSymb->details.var.semantics = semantics;
         if (lBindUniformVariable(lSymb, gname, IsParameter)) {
             lList = (SymbolList *) malloc(sizeof(SymbolList));
             lList->next = NULL;
@@ -512,7 +522,7 @@ static int lBindUniformVariable(Symbol *fSymb, int gname, int IsParameter)
             // its members instead, each a uniform of its own
             SymbolList **lTail = &fSymb->details.var.leaves;
 
-            lAddUniformLeaves(fSymb, GetAtomString(atable, fSymb->name), fSymb->type, gname,
+            lAddUniformLeaves(fSymb, GetAtomString(atable, fSymb->name), fSymb->type, 0, gname,
                               IsParameter, &lTail);
             return 0;
         }
@@ -575,6 +585,46 @@ int IsVaryingArray(Type *fType)
 } // IsVaryingArray
 
 /*
+ * VaryingType() - The type a varying has in its register, and for the application: an int or a
+ *         bool is a float there, as with the reference compiler (read, a number other than 0 is
+ *         true, and an int is what the application gave, a fraction not dropped).
+ */
+
+Type *VaryingType(Type *fType)
+{
+    Type *lType;
+    int len = 0, base = GetBase(fType);
+
+    if (base != TYPE_BASE_INT && base != TYPE_BASE_BOOLEAN)
+        return fType;
+    if (IsVaryingArray(fType)) {
+        lType = DupType(fType);
+        lType->arr.eltype = VaryingType(fType->arr.eltype);
+        lType->properties = (lType->properties & ~TYPE_BASE_MASK) | TYPE_BASE_FLOAT;
+        return lType;
+    }
+    if (!IsScalar(fType) && !IsVector(fType, &len))
+        return fType;
+    return GetStandardType(TYPE_BASE_FLOAT, len, 0);
+} // VaryingType
+
+/*
+ * lConvertVarying() - A varying's value as its register's type, or back.
+ */
+
+static expr *lConvertVarying(expr *fExpr, Type *fType)
+{
+    int len = 0;
+
+    if (GetBase(fType) == TYPE_BASE_INT && GetBase(fExpr->common.type) == TYPE_BASE_FLOAT) {
+        IsVector(fExpr->common.type, &len);
+        fExpr->common.type = GetStandardType(TYPE_BASE_INT, len, 0);
+    } else if (GetBase(fExpr->common.type) != GetBase(fType) && (IsScalar(fType) || IsVector(fType, &len)))
+        ConvertType(fExpr, GetStandardType(GetBase(fType), len, 0), fExpr->common.type, &fExpr, 0, 1);
+    return fExpr;
+} // lConvertVarying
+
+/*
  * ArrayElementSemantic() - The semantics of element k of a varying array bound to "semantics":
  *         the elements take consecutive registers, so TEXCOORD3 gives TEXCOORD5 for k = 2.
  */
@@ -635,9 +685,11 @@ static void lAppendArrayCopies(SourceLoc *loc, expr *var, Symbol *fSymb, Binding
         elExpr = NewIndexOperator(loc, DupExpr(var), (expr *) NewIConstNode(ICONST_OP, k, TYPE_BASE_INT));
         cExpr = GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, conn), mSymb);
         if (IsInput)
-            AppendStatements(instmts, NewSimpleAssignmentStmt(loc, elExpr, cExpr, 0));
+            AppendStatements(instmts, NewSimpleAssignmentStmt(loc, elExpr,
+                                          lConvertVarying(cExpr, elExpr->common.type), 0));
         else
-            AppendStatements(outstmts, NewSimpleAssignmentStmt(loc, cExpr, elExpr, 0));
+            AppendStatements(outstmts, NewSimpleAssignmentStmt(loc, cExpr,
+                                           lConvertVarying(elExpr, cExpr->common.type), 0));
     }
 } // lAppendArrayCopies
 
@@ -652,12 +704,57 @@ static void lAppendArrayCopies(SourceLoc *loc, expr *var, Symbol *fSymb, Binding
 
 #define MAX_DEFAULT_VARYINGS 64
 
+/*
+ * lNoteNamed() - Mark the variables and struct members the function and those it calls name.
+ */
+
+#define VARYING_NAMED 0x7a12
+
+static void lNoteNamed(Symbol *fFun);
+
+static expr *lNoteName(expr *fExpr, void *arg1, int arg2)
+{
+    Symbol *lSymb;
+    SymbolList *leaf;
+    const char *str;
+
+    // "b.c" of a parameter split (lSplitVaryings): that leaf. (The struct as a whole comes here
+    // first as the path's left end: details.var.addr counts those that are not.)
+    if (fExpr->common.kind == SYMB_N && fExpr->sym.op == VARIABLE_OP &&
+        (fExpr->sym.symbol->properties & SYMB_SPLIT_VARYING)) {
+        fExpr->sym.symbol->details.var.addr++;
+    } else if (fExpr->common.kind == BINARY_N && fExpr->bin.op == MEMBER_SELECTOR_OP &&
+               fExpr->bin.left->common.kind == SYMB_N && fExpr->bin.left->sym.op == VARIABLE_OP &&
+               (fExpr->bin.left->sym.symbol->properties & SYMB_SPLIT_VARYING)) {
+        fExpr->bin.left->sym.symbol->details.var.addr--;
+        for (leaf = fExpr->bin.left->sym.symbol->details.var.leaves; leaf; leaf = leaf->next) {
+            str = strrchr(GetAtomString(atable, leaf->symb->name), '.');
+            if (str && !strcmp(str + 1, GetAtomString(atable, fExpr->bin.right->sym.symbol->name)))
+                leaf->symb->flags = VARYING_NAMED;
+        }
+    }
+    if (fExpr->common.kind == SYMB_N && (lSymb = fExpr->sym.symbol) != NULL &&
+        lSymb->flags != VARYING_NAMED) {
+        lSymb->flags = VARYING_NAMED;
+        if (IsFunction(lSymb))
+            lNoteNamed(lSymb);
+    }
+    return fExpr;
+} // lNoteName
+
+static void lNoteNamed(Symbol *fFun)
+{
+    PostApplyToExpressions(lNoteName, fFun->details.fun.statements, NULL, 0);
+} // lNoteNamed
+
 static void lAssignDefaultSemantics(Symbol *program)
 {
-    Symbol *items[MAX_DEFAULT_VARYINGS], *formal, *member, retSymb;
+    Symbol *items[MAX_DEFAULT_VARYINGS], *formal, *member, retSymb, lItem;
     int out[MAX_DEFAULT_VARYINGS], gnames[MAX_DEFAULT_VARYINGS], n = 0, nbound = 0, i, IsOut, sem;
     Symbol *bound[MAX_DEFAULT_VARYINGS];
     int boundOut[MAX_DEFAULT_VARYINGS];
+    int skipUnread = 0, k;
+    SymbolList *leaf;
     Type *rettype;
 
     // the varyings: parameters, members of struct parameters, members of a struct returned
@@ -675,8 +772,18 @@ static void lAssignDefaultSemantics(Symbol *program)
             }
             break;
         case TYPE_CATEGORY_STRUCT:
+            if (formal->properties & SYMB_SPLIT_VARYING) {
+                for (leaf = formal->details.var.leaves; leaf; leaf = leaf->next) {
+                    if (n < MAX_DEFAULT_VARYINGS) {
+                        gnames[n] = program->name;
+                        out[n] = IsOut;
+                        items[n++] = leaf->symb;
+                    }
+                }
+                break;
+            }
             for (member = formal->type->str.members->symbols; member; member = member->next) {
-                if (n < MAX_DEFAULT_VARYINGS) {
+                if (n < MAX_DEFAULT_VARYINGS && (IsOut || GetDomain(member->type) != TYPE_DOMAIN_UNIFORM)) {
                     gnames[n] = formal->type->str.tag;
                     out[n] = IsOut;
                     items[n++] = member;
@@ -704,6 +811,7 @@ static void lAssignDefaultSemantics(Symbol *program)
         out[n] = 1;
         items[n++] = &retSymb;
     }
+retry:
     // those with a semantic first, then the others in order
     for (i = 0; i < n; i++) {
         if (items[i]->details.var.semantics) {
@@ -714,12 +822,44 @@ static void lAssignDefaultSemantics(Symbol *program)
     for (i = 0; i < n; i++) {
         if (items[i]->details.var.semantics || (gnames[i] && LookupBinding(gnames[i], items[i]->name)))
             continue;
-        if (GetCategory(items[i]->type) != TYPE_CATEGORY_SCALAR &&
-            GetCategory(items[i]->type) != TYPE_CATEGORY_ARRAY)
+        if ((GetCategory(items[i]->type) != TYPE_CATEGORY_SCALAR &&
+             GetCategory(items[i]->type) != TYPE_CATEGORY_ARRAY) || lIsSampler(items[i]->type))
             continue;
-        sem = Cg->theHAL->DefaultVaryingSemantic(&items[i]->loc, items[i], out[i], bound, boundOut, nbound);
-        if (sem < 0)
+        if (skipUnread && items[i]->flags != VARYING_NAMED) {
+            items[i]->properties |= SYMB_DEFAULT_SEMANTIC;  // no register, and none missed
+            continue;
+        }
+        lItem = *items[i];
+        lItem.type = VaryingType(lItem.type);
+        sem = Cg->theHAL->DefaultVaryingSemantic(&items[i]->loc, &lItem, out[i], bound, boundOut, nbound);
+        if (sem < 0 && !skipUnread) {
+            // Too few registers: only those the program names get one
+            for (k = 0; k < n; k++) {
+                if (items[k]->properties & SYMB_DEFAULT_SEMANTIC)
+                    items[k]->details.var.semantics = 0;
+                items[k]->properties &= ~SYMB_DEFAULT_SEMANTIC;
+            }
+            SetSymbolFlagsList(GlobalScope, 0);
+            for (formal = program->details.fun.params; formal; formal = formal->next) {
+                if (formal->properties & SYMB_SPLIT_VARYING)
+                    formal->details.var.addr = 0;
+            }
+            lNoteNamed(program);
+            for (formal = program->details.fun.params; formal; formal = formal->next) {
+                if ((formal->properties & SYMB_SPLIT_VARYING) && formal->details.var.addr) {
+                    for (leaf = formal->details.var.leaves; leaf; leaf = leaf->next)
+                        leaf->symb->flags = VARYING_NAMED;      // used as a whole
+                }
+            }
+            skipUnread = 1;
+            nbound = 0;
+            goto retry;
+        }
+        if (sem < 0) {
+            SemanticError(&items[i]->loc, ERROR_S_PARAMETER_BINDING_ERROR,
+                          GetAtomString(atable, items[i]->name));
             items[i]->properties |= SYMB_DEFAULT_SEMANTIC;  // reported: not again when bound
+        }
         if (sem <= 0)
             continue;
         items[i]->details.var.semantics = sem;
@@ -734,9 +874,10 @@ static void lAssignDefaultSemantics(Symbol *program)
  *
  */
 
-static Symbol *lBindVaryingVariable(Symbol *fSymb, int gname, int IsOutVal, int IsStructMember,
+static Symbol *lBindVaryingVariable(Symbol *fVar, int gname, int IsOutVal, int IsStructMember,
                                     int structSemantics)
 {
+    Symbol lVarying = *fVar, *fSymb = &lVarying;
     int category, domain, qualifiers;
     Symbol *lSymb, *mSymb;
     BindingTree *ltree;
@@ -745,6 +886,7 @@ static Symbol *lBindVaryingVariable(Symbol *fSymb, int gname, int IsOutVal, int 
     int lname;
 
     lSymb = NULL;
+    lVarying.type = VaryingType(fVar->type);
     category = GetCategory(fSymb->type);
     domain = GetDomain(fSymb->type);
     qualifiers = GetQualifiers(fSymb->type);
@@ -814,7 +956,7 @@ static Symbol *lBindVaryingVariable(Symbol *fSymb, int gname, int IsOutVal, int 
         }
         if (lScope) {
             lBind->none.lname = lname;
-            fSymb->details.var.bind = lBind;
+            fVar->details.var.bind = lBind;
             if (!(lBind->none.properties & BIND_HIDDEN)) {
                 if (IsVaryingArray(fSymb->type) && fSymb->details.var.semantics) {
                     // A varying array: one connector member per element, each with the
@@ -887,24 +1029,115 @@ static void lVerifyConnectorDirection(SourceLoc *loc, int semantics, int IsOutPa
 } // lVerifyConnectorDirection
 
 /*
+ * lConnectVarying() - Bind a varying (a parameter, a member of a struct) and copy it from its
+ *         $vin member at the start of the program, or to its $vout member at the end. fExpr is
+ *         the program's variable for it.
+ */
+
+static void lConnectVarying(Symbol *program, Symbol *fSymb, expr *fExpr, int gname, int IsOut,
+                            int IsStructMember, int structSemantics, StmtList *instmts,
+                            StmtList *outstmts)
+{
+    Symbol *lSymb;
+    Binding *lBind;
+    expr *cExpr;
+    int len, rlen;
+
+    lSymb = lBindVaryingVariable(fSymb, gname, IsOut, IsStructMember, structSemantics);
+    if (!lSymb || !(lBind = lSymb->details.var.bind) || (lBind->none.properties & BIND_HIDDEN))
+        return;
+    if (IsScalar(fSymb->type) || IsVector(fSymb->type, &len)) {
+        if (lBind->none.properties & BIND_INPUT) {
+            // Assign $vin member to bound variable:
+            cExpr = GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, Cg->theHAL->varyingIn), lSymb);
+            if (IsVector(lSymb->type, &rlen))
+                cExpr = GenConvertVectorLength(cExpr, GetBase(lSymb->type), rlen, len);
+            cExpr = lConvertVarying(cExpr, fSymb->type);
+            AppendStatements(instmts, NewSimpleAssignmentStmt(&program->loc, fExpr, cExpr, 0));
+        } else {
+            // Assign bound variable to $vout member:
+            cExpr = GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, Cg->theHAL->varyingOut), lSymb);
+            fExpr = lConvertVarying(fExpr, lSymb->type);
+            if (IsVector(lSymb->type, &rlen))
+                fExpr = GenConvertVectorLength(fExpr, GetBase(lSymb->type), len, rlen);
+            AppendStatements(outstmts, NewSimpleAssignmentStmt(&program->loc, cExpr, fExpr, 0));
+        }
+    } else if (IsVaryingArray(fSymb->type) && fSymb->details.var.semantics) {
+        lAppendArrayCopies(&program->loc, fExpr, fSymb, lBind, instmts, outstmts);
+    } else {
+        FatalError("Parameter of unsupported type");
+        // xxx
+    }
+} // lConnectVarying
+
+/*
+ * lSplitVaryings() - "main(I a, I b)" with members of I given no semantic: each parameter's are
+ *         varyings of their own, but the members' symbols, which keep a varying's semantic and
+ *         register, belong to the type. So the members of the second become variables of the
+ *         program, "b.c" (as a uniform struct's: details.var.leaves), and so do those of a
+ *         parameter of the type the program returns.
+ */
+
+static void lSplitVaryings(Symbol *program)
+{
+    Symbol *formal, *other, *member, *lSymb;
+    SymbolList **lTail;
+    Type *lType, *rettype = program->type->fun.rettype;
+    char name[512];
+
+    for (formal = program->details.fun.params; formal; formal = formal->next) {
+        if (GetDomain(formal->type) == TYPE_DOMAIN_UNIFORM || !IsStruct(formal->type))
+            continue;
+        for (other = program->details.fun.params; other != formal; other = other->next) {
+            if (IsStruct(other->type) && GetDomain(other->type) != TYPE_DOMAIN_UNIFORM &&
+                other->type->str.members == formal->type->str.members)
+                break;
+        }
+        if (other == formal &&
+            !(IsStruct(rettype) && rettype->str.members == formal->type->str.members))
+            continue;
+        for (member = formal->type->str.members->symbols; member; member = member->next) {
+            if (!member->details.var.semantics && !lIsSampler(member->type) &&
+                GetDomain(member->type) != TYPE_DOMAIN_UNIFORM)
+                break;
+        }
+        if (!member)
+            continue;
+        lTail = &formal->details.var.leaves;
+        for (member = formal->type->str.members->symbols; member; member = member->next) {
+            if (lIsSampler(member->type) || GetDomain(member->type) == TYPE_DOMAIN_UNIFORM)
+                continue;
+            snprintf(name, sizeof(name), "%s.%s", GetAtomString(atable, formal->name),
+                     GetAtomString(atable, member->name));
+            lType = member->type;
+            lSymb = DefineVar(&formal->loc, program->details.fun.locals, LookUpAddString(atable, name), lType);
+            lSymb->details.var.semantics = member->details.var.semantics;
+            *lTail = (SymbolList *) malloc(sizeof(SymbolList));
+            (*lTail)->next = NULL;
+            (*lTail)->symb = lSymb;
+            lTail = &(*lTail)->next;
+        }
+        formal->properties |= SYMB_SPLIT_VARYING;
+    }
+} // lSplitVaryings
+
+/*
  * BuildSemanticStructs() - Build the three global semantic type structure,  Check main for
  *         type errors in its arguments.
  */
 
 void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
 {
-    int category, domain, qualifiers, len, rlen;
+    int category, domain, qualifiers;
     Scope *vinScope, *voutScope, *lScope;
     Type *vinType, *voutType;
     Symbol *vinVar, *voutVar;
     int vinTag, voutTag;
     Symbol *formal, *member, *lSymb;
-    expr *lExpr, *rExpr, *vExpr;
     Type *lType, *rettype;
     StmtList instmts, outstmts;
-    Binding *lBind;
     int IsOutParam;
-    stmt *lStmt;
+    SymbolList **lTail;
 
     // Define pseudo type structs for semantics:
 
@@ -931,6 +1164,16 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
     instmts.first = instmts.last = NULL;
     outstmts.first = outstmts.last = NULL;
 
+    // A sampler is a uniform, declared so or not
+
+    for (formal = program->details.fun.params; formal; formal = formal->next) {
+        if (lIsSampler(formal->type) && !(GetQualifiers(formal->type) & TYPE_QUALIFIER_OUT)) {
+            formal->type = DupType(formal->type);
+            formal->type->properties = (formal->type->properties & ~TYPE_DOMAIN_MASK) | TYPE_DOMAIN_UNIFORM;
+        }
+    }
+
+    lSplitVaryings(program);
     lAssignDefaultSemantics(program);
 
     // Walk list of formals creating semantic struct members for all parameters:
@@ -965,76 +1208,38 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
             switch (category) {
             case TYPE_CATEGORY_SCALAR:
             case TYPE_CATEGORY_ARRAY:
-                lSymb = lBindVaryingVariable(formal, program->name, IsOutParam, 0, 0);
-                if (lSymb) {
-                    lBind = lSymb->details.var.bind;
-                    if (lBind && !(lBind->none.properties & BIND_HIDDEN)) {
-                        lExpr = GenSymb(formal);
-                        if (IsScalar(formal->type) || IsVector(formal->type, &len)) {
-                            if (lBind->none.properties & BIND_INPUT) {
-                                // Assign $vin member to bound variable:
-                                vExpr = (expr *) NewSymbNode(VARIABLE_OP, vinVar);
-                                rExpr = GenMemberReference(vExpr, lSymb);
-                                if (IsVector(lSymb->type, &rlen))
-                                    rExpr = GenConvertVectorLength(rExpr, GetBase(lSymb->type), rlen, len);
-                                lStmt = NewSimpleAssignmentStmt(&program->loc, lExpr, rExpr, 0);
-                                AppendStatements(&instmts, lStmt);
-                            } else {
-                                // Assign bound variable to $vout member:
-                                vExpr = (expr *) NewSymbNode(VARIABLE_OP, voutVar);
-                                rExpr = GenMemberReference(vExpr, lSymb);
-                                if (IsVector(lSymb->type, &rlen))
-                                    lExpr = GenConvertVectorLength(lExpr, GetBase(formal->type), len, rlen);
-                                lStmt = NewSimpleAssignmentStmt(&program->loc, rExpr, lExpr, 0);
-                                AppendStatements(&outstmts, lStmt);
-                            }
-                        } else if (IsVaryingArray(formal->type) && formal->details.var.semantics) {
-                            lAppendArrayCopies(&program->loc, lExpr, formal, lBind, &instmts, &outstmts);
-                        } else {
-                            FatalError("Parameter of unsupported type");
-                            // xxx
-                        }
-                    }
-                }
+                lConnectVarying(program, formal, GenSymb(formal), program->name, IsOutParam, 0, 0,
+                                &instmts, &outstmts);
                 break;
             case TYPE_CATEGORY_STRUCT:
                 lType = formal->type;
                 lVerifyConnectorDirection(&formal->loc, lType->str.semantics, IsOutParam);
                 lScope = lType->str.members;
                 member = lScope->symbols;
+                for (lTail = &formal->details.var.leaves; *lTail; lTail = &(*lTail)->next) {
+                    // (one split: its members' own variables)
+                    lConnectVarying(program, (*lTail)->symb, GenSymb((*lTail)->symb), program->name,
+                                    IsOutParam, 0, 0, &instmts, &outstmts);
+                }
                 while (member) {
-                    lSymb = lBindVaryingVariable(member, lType->str.tag, IsOutParam, 1,
-                                                 lType->str.semantics);
-                    if (lSymb) {
-                        lBind = lSymb->details.var.bind;
-                        if (lBind && !(lBind->none.properties & BIND_HIDDEN)) {
-                            lExpr = GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, formal), member);
-                            if (IsScalar(member->type) || IsVector(member->type, &len)) {
-                                if (lBind->none.properties & BIND_INPUT) {
-                                    // Assign $vin member to bound variable:
-                                    vExpr = (expr *) NewSymbNode(VARIABLE_OP, vinVar);
-                                    rExpr = GenMemberReference(vExpr, lSymb);
-                                    if (IsVector(lSymb->type, &rlen))
-                                        rExpr = GenConvertVectorLength(rExpr, GetBase(lSymb->type), rlen, len);
-                                    lStmt = NewSimpleAssignmentStmt(&program->loc, lExpr, rExpr, 0);
-                                    AppendStatements(&instmts, lStmt);
-                                } else {
-                                    // Assign bound variable to $vout member:
-                                    vExpr = (expr *) NewSymbNode(VARIABLE_OP, voutVar);
-                                    rExpr = GenMemberReference(vExpr, lSymb);
-                                    if (IsVector(lSymb->type, &rlen))
-                                        lExpr = GenConvertVectorLength(lExpr, GetBase(member->type), len, rlen);
-                                    lStmt = NewSimpleAssignmentStmt(&program->loc, rExpr, lExpr, 0);
-                                    AppendStatements(&outstmts, lStmt);
-                                }
-                            } else if (IsVaryingArray(member->type) && member->details.var.semantics) {
-                                lAppendArrayCopies(&program->loc, lExpr, member, lBind, &instmts, &outstmts);
-                            } else {
-                                FatalError("Parameter of unsupported type");
-                                // xxx
-                            }
-                        }
+                    if ((lIsSampler(member->type) || GetDomain(member->type) == TYPE_DOMAIN_UNIFORM) &&
+                        !IsOutParam) {
+                        // a sampler or a "uniform" member in a struct of varyings: a uniform of
+                        // its own, "i.tex"
+                        char name[512];
+
+                        snprintf(name, sizeof(name), "%s.%s", GetAtomString(atable, formal->name),
+                                 GetAtomString(atable, member->name));
+                        lAddUniformLeaves(formal, name, member->type, member->details.var.semantics,
+                                          program->name, 1, &lTail);
+                        member = member->next;
+                        continue;
                     }
+                    if (!(formal->properties & SYMB_SPLIT_VARYING))
+                        lConnectVarying(program, member,
+                                        GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, formal), member),
+                                        lType->str.tag, IsOutParam, 1, lType->str.semantics,
+                                        &instmts, &outstmts);
                     member = member->next;
                 }
                 break;

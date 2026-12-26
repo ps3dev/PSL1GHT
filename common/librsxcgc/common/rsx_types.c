@@ -97,9 +97,7 @@ int RsxIsValidScalarCast(int toBase, int fromBase, int Explicit)
 	case TYPE_BASE_HALF: case TYPE_BASE_FIXED:
 		if(RsxIsNumericBase(fromBase))
 			return 1;
-		if(fromBase == TYPE_BASE_BOOLEAN)
-			return toBase == TYPE_BASE_BOOLEAN || Explicit;
-		return 0;
+		return fromBase == TYPE_BASE_BOOLEAN;	/* 0 or 1 */
 	default:
 		return 0;
 	}

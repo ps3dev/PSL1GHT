@@ -879,8 +879,7 @@ int DefaultVaryingSemanticHAL(SourceLoc *loc, Symbol *fSymb, int IsOutVal, Symbo
             return LookUpAddString(atable, name);
         }
     }
-    SemanticError(loc, ERROR_S_PARAMETER_BINDING_ERROR, GetAtomString(atable, fSymb->name));
-    return -1;
+    return -1;                  // none left
 } // DefaultVaryingSemanticHAL
 
 /*

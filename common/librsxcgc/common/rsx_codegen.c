@@ -12136,13 +12136,13 @@ static void AddVarying(RsxCgBinary *bin, const char *name, Symbol *s, int paramn
 	}
 	if(G.fp) {
 		RsxCgAddParam(bin, name, VaryingSemanticName(s),
-					  CgTypeOf(s->type), FpVaryingResource(b->conn.regno, (b->none.properties & BIND_INPUT) != 0),
+					  CgTypeOf(VaryingType(s->type)), FpVaryingResource(b->conn.regno, (b->none.properties & BIND_INPUT) != 0),
 					  RSX_CG_VARYING, -1, (b->none.properties & BIND_INPUT) ? RSX_CG_IN : RSX_CG_OUT, paramno,
 					  (b->none.properties & BIND_INPUT) ? InputReferenced(b->conn.regno) :
 					  OutputWritten(b->conn.regno, b->conn.regno == REG_FPOUT_DEPTH ? 1 << RSX_FP_DEPTH_COMPONENT : 15));
 	} else if(b->none.properties & BIND_INPUT) {
 		RsxCgAddParam(bin, name, VaryingSemanticName(s),
-					  CgTypeOf(s->type), RSX_CG_ATTR0 + b->conn.regno, RSX_CG_VARYING, -1, RSX_CG_IN,
+					  CgTypeOf(VaryingType(s->type)), RSX_CG_ATTR0 + b->conn.regno, RSX_CG_VARYING, -1, RSX_CG_IN,
 					  paramno, InputReferenced(b->conn.regno));
 	} else {
 		res = OutputResource(b->conn.regno, &reg, &mask);
@@ -12150,7 +12150,7 @@ static void AddVarying(RsxCgBinary *bin, const char *name, Symbol *s, int paramn
 		   the reference compiler does */
 		RsxCgAddParam(bin, name, VaryingSemanticName(s),
 					  b->conn.regno >= REG_V2FR_CLP0 && TypeLen(s->type) == 1 ? CgFloatVector(RSX_VP_CLP_COMPONENT(b->conn.regno - REG_V2FR_CLP0) + 1) :
-					  CgTypeOf(s->type), res, RSX_CG_VARYING, -1, RSX_CG_OUT, paramno,
+					  CgTypeOf(VaryingType(s->type)), res, RSX_CG_VARYING, -1, RSX_CG_OUT, paramno,
 					  OutputWritten(reg, mask));
 	}
 }
@@ -12164,13 +12164,23 @@ static void CollectParameters(RsxCgBinary *bin, Symbol *program)
 	int paramno = 0, i;
 
 	for(s = program->details.fun.params; s; s = s->next, paramno++) {
-		if((GetDomain(s->type) & TYPE_DOMAIN_UNIFORM) && s->details.var.leaves) {
-			SymbolList *l;	/* a uniform struct: its members, each a uniform of its own */
+		if(s->details.var.leaves) {
+			SymbolList *l;	/* a uniform struct: its members, each a uniform of its own (of a varying
+							   one, its samplers) */
 
-			for(l = s->details.var.leaves; l; l = l->next)
+			if(!(GetDomain(s->type) & TYPE_DOMAIN_UNIFORM) && !(s->properties & SYMB_SPLIT_VARYING))
+				AddVarying(bin, GetAtomString(atable, s->name), s, paramno);
+			for(l = s->details.var.leaves; l; l = l->next) {
+				if(GetDomain(l->symb->type) != TYPE_DOMAIN_UNIFORM) {	/* a variable of the program's */
+					if(s->properties & SYMB_SPLIT_VARYING)
+						AddVarying(bin, GetAtomString(atable, l->symb->name), l->symb, paramno);
+					continue;
+				}
 				AddUniform(bin, GetAtomString(atable, l->symb->name), l->symb->type, l->symb->details.var.bind,
 						   l->symb->details.var.bind ? l->symb->details.var.bind->reg.regno : 0, paramno,
-						   NULL, l->symb->name);
+						   l->symb->details.var.semantics ? GetAtomString(atable, l->symb->details.var.semantics) : NULL,
+						   l->symb->name);
+			}
 		} else if(GetDomain(s->type) & TYPE_DOMAIN_UNIFORM) {
 			AddUniform(bin, GetAtomString(atable, s->name), s->type, s->details.var.bind,
 					   s->details.var.bind ? s->details.var.bind->reg.regno : 0, paramno,

@@ -262,6 +262,8 @@ compilation_unit:         external_declaration
 external_declaration:     declaration
                               { $$ = GlobalInitStatements(CurrentScope, $1); }
                         | function_definition
+                        | ';'
+                              { $$ = 0; }
 ;
 
 declaration:              declaration_specifiers ';'
@@ -595,6 +597,10 @@ initializer:              expression
                               { $$ = Initializer(Cg->tokenLoc, $2); }
                         | '{' initializer_list ',' '}'
                               { $$ = Initializer(Cg->tokenLoc, $2); }
+                        | type_specifier '[' ']' '(' initializer_list ')'
+                              { $$ = Initializer(Cg->tokenLoc, $5); }
+                        | type_specifier '[' INTCONST_SY ']' '(' initializer_list ')'
+                              { $$ = Initializer(Cg->tokenLoc, $6); }
 ;
 
 initializer_list:         initializer
@@ -641,9 +647,9 @@ primary_expression:       variable
 
 postfix_expression:       primary_expression
                         | postfix_expression PLUSPLUS_SY
-                              { $$ = (expr *) NewUnopNode(POSTINC_OP, $1); }
+                              { $$ = NewIncDecOperator(POSTINC_OP, $1); }
                         | postfix_expression MINUSMINUS_SY
-                              { $$ = (expr *) NewUnopNode(POSTDEC_OP, $1); }
+                              { $$ = NewIncDecOperator(POSTDEC_OP, $1); }
                         | postfix_expression '.' member_identifier
                               { $$ = NewMemberSelectorOrSwizzleOrWriteMaskOperator(Cg->tokenLoc, $1, $3); }
                         | postfix_expression '[' expression ']'
@@ -665,9 +671,9 @@ non_empty_argument_list:  expression
 
 /* "(a, b, c)": the comma operator, its value the last one ("const float3 c = (0.2, 0.2, 0.2);" is 0.2) */
 comma_expression:         expression ',' expression
-                              { $$ = $3; }
+                              { $$ = NewCommaOperator(Cg->tokenLoc, $1, $3); }
                         | comma_expression ',' expression
-                              { $$ = $3; }
+                              { $$ = NewCommaOperator(Cg->tokenLoc, $1, $3); }
 ;
 
 expression_list:          expression
@@ -682,9 +688,9 @@ expression_list:          expression
 
 unary_expression:         postfix_expression
                         | PLUSPLUS_SY unary_expression
-                              { $$ = (expr *) NewUnopNode(PREINC_OP, $2); }
+                              { $$ = NewIncDecOperator(PREINC_OP, $2); }
                         | MINUSMINUS_SY unary_expression
-                              { $$ = (expr *) NewUnopNode(PREDEC_OP, $2); }
+                              { $$ = NewIncDecOperator(PREDEC_OP, $2); }
                         | '+' unary_expression
                               { $$ = NewUnaryOperator(Cg->tokenLoc, POS_OP, '+', $2, 0); }
                         | '-' unary_expression
@@ -831,10 +837,18 @@ conditional_test:         logical_OR_expression
 /***********************/
 
 expression:               conditional_expression
-/***
-                        | basic_variable '=' expression
-                              { $$ = (expr *) NewBinopNode(ASSIGN_OP, $1, $3); }
-***/
+                        | postfix_expression /* basic_variable */ '=' expression
+                              { $$ = NewAssignmentExpr(Cg->tokenLoc, ASSIGN_OP, $1, $3); }
+                        | postfix_expression ASSIGNMINUS_SY expression
+                              { $$ = NewAssignmentExpr(Cg->tokenLoc, ASSIGNMINUS_OP, $1, $3); }
+                        | postfix_expression ASSIGNMOD_SY expression
+                              { $$ = NewAssignmentExpr(Cg->tokenLoc, ASSIGNMOD_OP, $1, $3); }
+                        | postfix_expression ASSIGNPLUS_SY expression
+                              { $$ = NewAssignmentExpr(Cg->tokenLoc, ASSIGNPLUS_OP, $1, $3); }
+                        | postfix_expression ASSIGNSLASH_SY expression
+                              { $$ = NewAssignmentExpr(Cg->tokenLoc, ASSIGNSLASH_OP, $1, $3); }
+                        | postfix_expression ASSIGNSTAR_SY expression
+                              { $$ = NewAssignmentExpr(Cg->tokenLoc, ASSIGNSTAR_OP, $1, $3); }
 ;
 
 /***********************/
@@ -955,25 +969,14 @@ block_item:               declaration
 /* Expression Stetement */
 /************************/
 
-expression_statement:     expression_statement2 ';'
+expression_statement:     for_expression ';'     /* "a = 1, b = 2;" too: one after the other */
+                              { $$ = $1 && $1->exprst.next ? (stmt *) NewBlockStmt(Cg->tokenLoc, $1) : $1; }
                         | ';'
                               { $$ = NULL; }
 ;
 
-expression_statement2:    postfix_expression /* basic_variable */ '=' expression
-                              { $$ = NewSimpleAssignmentStmt(Cg->tokenLoc, $1, $3, 0); }
-                        | expression
-                              { $$ = (stmt *) NewExprStmt(Cg->tokenLoc, $1); }
-                        | postfix_expression ASSIGNMINUS_SY expression
-                              { $$ = NewCompoundAssignmentStmt(Cg->tokenLoc, ASSIGNMINUS_OP, $1, $3); }
-                        | postfix_expression ASSIGNMOD_SY expression
-                              { $$ = NewCompoundAssignmentStmt(Cg->tokenLoc, ASSIGNMOD_OP, $1, $3); }
-                        | postfix_expression ASSIGNPLUS_SY expression
-                              { $$ = NewCompoundAssignmentStmt(Cg->tokenLoc, ASSIGNPLUS_OP, $1, $3); }
-                        | postfix_expression ASSIGNSLASH_SY expression
-                              { $$ = NewCompoundAssignmentStmt(Cg->tokenLoc, ASSIGNSLASH_OP, $1, $3); }
-                        | postfix_expression ASSIGNSTAR_SY expression
-                              { $$ = NewCompoundAssignmentStmt(Cg->tokenLoc, ASSIGNSTAR_OP, $1, $3); }
+expression_statement2:    expression
+                              { $$ = ExpressionStmt(Cg->tokenLoc, $1); }
 ;
 
 /***********************/
@@ -981,17 +984,17 @@ expression_statement2:    postfix_expression /* basic_variable */ '=' expression
 /***********************/
 
 iteration_statement:      WHILE_SY '(' boolean_scalar_expression ')' balanced_statement
-                              { $$ = (stmt *) NewWhileStmt(Cg->tokenLoc, WHILE_STMT, $3, $5); }
+                              { $$ = NewLoopStmt(Cg->tokenLoc, WHILE_STMT, NULL, $3, NULL, $5); }
                         | DO_SY statement WHILE_SY '(' boolean_scalar_expression ')' ';'
-                              { $$ = (stmt *) NewWhileStmt(Cg->tokenLoc, DO_STMT, $5, $2); }
+                              { $$ = NewLoopStmt(Cg->tokenLoc, DO_STMT, NULL, $5, NULL, $2); }
                         | for_header for_init_opt ';' boolean_expression_opt ';' for_expression_opt ')' balanced_statement
-                              { $$ = (stmt *) NewForStmt(Cg->tokenLoc, $2, $4, $6, $8); PopScope(); }
+                              { $$ = NewLoopStmt(Cg->tokenLoc, FOR_STMT, $2, $4, $6, $8); PopScope(); }
 ;
 
 dangling_iteration:       WHILE_SY '(' boolean_scalar_expression ')' dangling_statement
-                              { $$ = (stmt *) NewWhileStmt(Cg->tokenLoc, WHILE_STMT, $3, $5); }
+                              { $$ = NewLoopStmt(Cg->tokenLoc, WHILE_STMT, NULL, $3, NULL, $5); }
                         | for_header for_init_opt ';' boolean_expression_opt ';' for_expression_opt ')' dangling_statement
-                              { $$ = (stmt *) NewForStmt(Cg->tokenLoc, $2, $4, $6, $8); PopScope(); }
+                              { $$ = NewLoopStmt(Cg->tokenLoc, FOR_STMT, $2, $4, $6, $8); PopScope(); }
 ;
 
 /* The loop gets its own scope, for variables declared in its init part: for (int i = 0; ...) */

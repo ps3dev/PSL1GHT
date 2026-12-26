@@ -479,6 +479,7 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
     CloseOutputFiles("End of program");
 done:
     FreeStdlibStream();
+    ResetFunctionMessages();
     if (library) {
         Cg->fatalJump = NULL;
         if (inputSet)

@@ -327,6 +327,10 @@ int GetErrorCount(void)
 
 void bumpErrorCount(void)
 {
+    if (Cg->funMessages) {
+        Cg->funErrors++;
+        return;
+    }
     Cg->errorCount++;
     if (Cg->options.TrapOnError) {
         DBG_BREAKPOINT();
@@ -340,16 +344,156 @@ void bumpErrorCount(void)
 
 void bumpWarningCount(void)
 {
+    if (Cg->funMessages) {
+        Cg->funWarnings++;
+        return;
+    }
     Cg->warningCount++;
     if (Cg->options.TrapOnError) {
         DBG_BREAKPOINT();
     }
 } // bumpWarningCount
 
+/*
+ * Messages of functions the program never calls. An undefined name or a call no function fits is
+ * an error only where the program gets to it, as with the reference compiler: a file of helpers
+ * may hold one written for another profile or language. The first such error in the body of a
+ * function (not the program, nor a method) and the function's messages after it are kept with the
+ * function; ReportFunctionErrors prints those of the functions the program calls. A syntax error
+ * is one in any function, and prints what was kept.
+ */
+
+typedef struct FunErrors_Rec {
+    struct FunErrors_Rec *next;
+    Symbol *fun;
+    char *text;
+    int errors, warnings, reported;
+} FunErrors;
+
+static int lWaitsForCall(int num)
+{
+    switch (num) {
+    case 1008:      // undefined variable
+    case 1101: case 1102: case 1103: case 1104: case 1105: case 1115:   // calls
+        return 1;
+    default:
+        return 0;
+    }
+} // lWaitsForCall
+
+void BeginFunctionMessages(Symbol *fun)
+{
+    Cg->errorFun = fun;
+} // BeginFunctionMessages
+
+static void lStartFunctionMessages(void)
+{
+    FILE *fd = open_memstream(&Cg->funText, &Cg->funTextSize);
+
+    if (!fd)
+        return;                 // no memory: they are printed at once
+    fseek(fd, 0, SEEK_SET);     // (newlib: rsxCgcCompile)
+    Cg->savedListfd = Cg->options.listfd;
+    Cg->options.listfd = Cg->funMessages = fd;
+    Cg->funErrors = Cg->funWarnings = 0;
+} // lStartFunctionMessages
+
+// The stream closed, its text in Cg->funText
+static void lStopFunctionMessages(void)
+{
+    fclose(Cg->funMessages);
+    Cg->funMessages = NULL;
+    Cg->options.listfd = Cg->savedListfd;
+} // lStopFunctionMessages
+
+static void lPrintFunctionMessages(const char *text, int errors, int warnings)
+{
+    fputs(text, Cg->options.listfd);
+    Cg->errorCount += errors;
+    Cg->warningCount += warnings;
+} // lPrintFunctionMessages
+
+void EndFunctionMessages(void)
+{
+    FunErrors *lErrors, **last;
+
+    if (Cg->funMessages) {
+        lStopFunctionMessages();
+        lErrors = (FunErrors *) (malloc)(sizeof(FunErrors));
+        if (lErrors) {
+            lErrors->next = NULL;
+            lErrors->fun = Cg->errorFun;
+            lErrors->text = Cg->funText;
+            lErrors->errors = Cg->funErrors;
+            lErrors->warnings = Cg->funWarnings;
+            lErrors->reported = 0;
+            for (last = &Cg->funErrorList; *last; last = &(*last)->next)
+                ;
+            *last = lErrors;
+        } else {
+            lPrintFunctionMessages(Cg->funText, Cg->funErrors, Cg->funWarnings);
+            (free)(Cg->funText);
+        }
+        Cg->funText = NULL;
+    }
+    Cg->errorFun = NULL;
+} // EndFunctionMessages
+
+// A syntax or fatal error: what the function's messages hold is printed, the rest at once
+static void lFlushFunctionMessages(void)
+{
+    if (Cg->funMessages) {
+        lStopFunctionMessages();
+        lPrintFunctionMessages(Cg->funText, Cg->funErrors, Cg->funWarnings);
+        (free)(Cg->funText);
+        Cg->funText = NULL;
+    }
+    Cg->errorFun = NULL;
+} // lFlushFunctionMessages
+
+/*
+ * ReportFunctionMessages() - Print what was kept of a function the program calls (once).
+ */
+
+void ReportFunctionMessages(Symbol *fun)
+{
+    FunErrors *lErrors;
+
+    for (lErrors = Cg->funErrorList; lErrors; lErrors = lErrors->next) {
+        if (lErrors->fun == fun && !lErrors->reported) {
+            lPrintFunctionMessages(lErrors->text, lErrors->errors, lErrors->warnings);
+            lErrors->reported = 1;
+        }
+    }
+} // ReportFunctionMessages
+
+/*
+ * ResetFunctionMessages() - Free what is kept (also after a fatal error).
+ */
+
+void ResetFunctionMessages(void)
+{
+    FunErrors *lErrors, *lNext;
+
+    if (Cg->funMessages) {
+        lStopFunctionMessages();
+        (free)(Cg->funText);
+        Cg->funText = NULL;
+    }
+    for (lErrors = Cg->funErrorList; lErrors; lErrors = lNext) {
+        lNext = lErrors->next;
+        (free)(lErrors->text);
+        (free)(lErrors);
+    }
+    Cg->funErrorList = NULL;
+    Cg->errorFun = NULL;
+} // ResetFunctionMessages
+
 // Called by yyparse on an error:
 
 void yyerror(const char *s)
 {
+    lFlushFunctionMessages();
     if (!Cg->options.ErrorMode) {
         if (Cg->ltokenLoc.file) {
             fprintf(Cg->options.listfd, "%s(%d) : error C0000: ",
@@ -404,6 +548,8 @@ void SemanticError(SourceLoc *loc, int num, const char *mess, ...)
     va_list args;
 
     if (!Cg->options.ErrorMode) {
+        if (Cg->errorFun && !Cg->funMessages && lWaitsForCall(num))
+            lStartFunctionMessages();
         if (loc->file) {
             fprintf(Cg->options.listfd, "%s(%d) : error C%04d: ",
                     GetAtomString(atable, loc->file), loc->line, num);
@@ -451,6 +597,7 @@ void FatalError(const char *mess, ...)
 {
     va_list args;
 
+    lFlushFunctionMessages();
     fprintf(Cg->options.listfd, "(%d) : fatal error C9999: ", Cg->lineCount);
     va_start(args, mess);
     vfprintf(Cg->options.listfd, mess, args);
@@ -1034,6 +1181,8 @@ int yylex(void)
             Cg->mostRecentToken = yylval.sc_ident;
             if (yylval.sc_ident >= FIRST_USER_TOKEN_SY) {
                 Symbol *pSymb = LookUpSymbol(NULL, yylval.sc_ident);
+                if (!pSymb)
+                    pSymb = RareTypedef(yylval.sc_ident);
                 if (pSymb && IsTypedef(pSymb))
                     token = TYPEIDENT_SY;
             } else {

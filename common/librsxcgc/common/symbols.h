@@ -123,6 +123,8 @@ typedef enum StrorageClass {
 #define SYMB_IS_THIS                0x000200    // Symbol is the object a method is called on: its first parameter
 #define SYMB_DEFAULT_SEMANTIC       0x000400    // A varying given no semantic: the profile chose one
 
+#define SYMB_SPLIT_VARYING          0x000800    // A program's struct whose members are leaves, not bound by its type
+
 // Typedefs for things defined in "support.h":
 
 union stmt_rec;
@@ -365,6 +367,7 @@ Type *GetStandardType(int tbase, int tlen, int tlen2);
 Type *GetElementType(const Type *fType);
 
 void SetStructMemberOffsets(Type *fType);
+Symbol *RareTypedef(int fAtom);
 Type *SetStructMembers(SourceLoc *loc, Type *fType, Scope *members);
 
 void AddParameter(Scope *fScope, Symbol *param);

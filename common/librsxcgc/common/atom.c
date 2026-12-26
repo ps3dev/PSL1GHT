@@ -212,9 +212,10 @@ static int AddString(StringTable *stable, const char *s)
 
     len = strlen(s);
     if (stable->nextFree + len + 1 >= stable->size) {
-        assert(stable->size < 1000000);
-        str = (char *) malloc(stable->size*2);
-        memcpy(str, stable->strings, stable->size);
+        while (stable->nextFree + len + 1 >= stable->size)
+            stable->size *= 2;
+        str = (char *) malloc(stable->size);
+        memcpy(str, stable->strings, stable->nextFree);
         free(stable->strings);
         stable->strings = str;
     }

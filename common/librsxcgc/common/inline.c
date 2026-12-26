@@ -190,7 +190,7 @@ static expr *ConvertLocalReferences(expr *fExpr, void *arg1, int arg2)
     Symbol *lSymb, *nSymb;
     Type *lType;
     int qualifiers;
-    int name;
+    int name, root, ii;
 
     lExpr = fExpr;
     if (fExpr) {
@@ -201,17 +201,10 @@ static expr *ConvertLocalReferences(expr *fExpr, void *arg1, int arg2)
                 switch (lSymb->flags) {
                 case NOT_DUPLICATED:
                     name = GetNumberedAtom(GetAtomString(atable, lSymb->name), lFunData->funInlineIndex, 4, '-');
-                    if (LookUpLocalSymbol(lFunData->masterScope, name)) {
-                        InternalError(Cg->pLastSourceLoc, 9999, "Name \"%s\"-%04d shouldn't be defined, but is!",
-                                      GetAtomString(atable, lSymb->name), lFunData->funInlineIndex);
-                        if (Cg->options.DumpParseTree) {
-                            InternalError(Cg->pLastSourceLoc, 9999, "*** Scope %d definitions ***",
-                                          lFunData->masterScope->level);
-                            PrintSymbolTree(lFunData->masterScope->symbols);
-                            InternalError(Cg->pLastSourceLoc, 9999, "*** End of Scope %d ***",
-                                          lFunData->masterScope->level);
-                        }
-                    }
+                    // the function's blocks may each have a variable of this name: a number more
+                    root = name;
+                    for (ii = 1; LookUpLocalSymbol(lFunData->masterScope, name); ii++)
+                        name = GetNumberedAtom(GetAtomString(atable, root), ii, 3, '-');
                     // Remove qualifiers if any present:
                     lType = lSymb->type;
                     qualifiers = GetQualifiers(lType);

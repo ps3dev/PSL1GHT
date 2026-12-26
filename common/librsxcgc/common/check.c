@@ -190,6 +190,48 @@ static stmt *BuildProgramReturnAssignments(stmt *fStmt, void *arg1, int arg2)
 } // BuildProgramReturnAssignments
 
 /*
+ * ReportFunctionErrors() - Print the messages kept of the functions the program calls
+ *         (scanner.c), directly or through others.
+ */
+
+#define CALL_REPORTED 0x7a11
+
+static void lReportCalls(stmt *fStmt);
+
+static expr *lReportCall(expr *fExpr, void *arg1, int arg2)
+{
+    Symbol *fun;
+
+    if (fExpr->common.kind != BINARY_N || fExpr->bin.op != FUN_CALL_OP || !fExpr->bin.left ||
+        fExpr->bin.left->common.kind != SYMB_N)
+        return fExpr;
+    fun = fExpr->bin.left->sym.symbol;
+    if (!fun || !IsFunction(fun) || (fun->properties & SYMB_IS_BUILTIN) || fun->flags == CALL_REPORTED)
+        return fExpr;
+    fun->flags = CALL_REPORTED;
+    ReportFunctionMessages(fun);
+    lReportCalls(fun->details.fun.statements);
+    return fExpr;
+} // lReportCall
+
+static void lReportCalls(stmt *fStmt)
+{
+    PostApplyToExpressions(lReportCall, fStmt, NULL, 0);
+} // lReportCalls
+
+void ReportFunctionErrors(Scope *fScope)
+{
+    if (Cg->funErrorList) {
+        if (fScope->programs) {
+            SetSymbolFlagsList(fScope, 0);
+            lReportCalls(fScope->initStmts);
+            lReportCalls(fScope->programs->symb->details.fun.statements);
+        }
+        ResetFunctionMessages();
+    }
+} // ReportFunctionErrors
+
+/*
  * CheckNodeForUndefinedFunctions() - Check an expression nodefor calls to undefined functions.
  *
  */
@@ -322,6 +364,59 @@ static expr *CheckForUnsupportedVariables(expr *fExpr, void *arg1, int arg2)
     }
     return fExpr;
 } // CheckForUnsupportedVariables
+
+/*
+ * FindGlobalCopies() - "I in_global; ... main(uniform I IN) { in_global = IN; ... }": a global
+ *         struct or sampler the program assigns before anything reads it is a variable of its
+ *         own, no parameter.
+ */
+
+static expr *lFindReader(expr *fExpr, void *arg1, int arg2)
+{
+    Symbol *lSymb;
+
+    if (fExpr->common.kind == SYMB_N && fExpr->sym.op == VARIABLE_OP) {
+        lSymb = fExpr->sym.symbol;
+        if (lSymb == ((Symbol **) arg1)[0] ||
+            (lSymb && IsFunction(lSymb) && !(lSymb->properties & SYMB_IS_BUILTIN)))
+            ((Symbol **) arg1)[1] = lSymb;
+    }
+    return fExpr;
+} // lFindReader
+
+void FindGlobalCopies(Scope *fScope, Symbol *program)
+{
+    stmt *lStmt, *lBefore;
+    expr *lExpr;
+    Symbol *lSymb, *lFound[2];
+
+    for (lStmt = program->details.fun.statements; lStmt; lStmt = lStmt->commonst.next) {
+        lExpr = lStmt->commonst.kind == EXPR_STMT ? lStmt->exprst.exp : NULL;
+        if (!lExpr || lExpr->common.kind != BINARY_N ||
+            (lExpr->bin.op != ASSIGN_OP && lExpr->bin.op != ASSIGN_GEN_OP) ||
+            lExpr->bin.left->common.kind != SYMB_N || lExpr->bin.left->sym.op != VARIABLE_OP)
+            continue;
+        lSymb = lExpr->bin.left->sym.symbol;
+        if (!(lSymb->properties & SYMB_NEEDS_BINDING) ||
+            !(IsStruct(lSymb->type) ||
+              (IsScalar(lSymb->type) && Cg->theHAL->IsTexobjBase(GetBase(lSymb->type)))))
+            continue;
+        lFound[0] = lSymb;
+        lFound[1] = NULL;
+        PostApplyToNodes(lFindReader, lExpr->bin.right, lFound, 0);
+        PostApplyToExpressions(lFindReader, fScope->initStmts, lFound, 0);
+        for (lBefore = program->details.fun.statements; lBefore != lStmt && !lFound[1];
+             lBefore = lBefore->commonst.next) {
+            stmt *lNext = lBefore->commonst.next;
+
+            lBefore->commonst.next = NULL;      // this one alone
+            PostApplyToExpressions(lFindReader, lBefore, lFound, 0);
+            lBefore->commonst.next = lNext;
+        }
+        if (!lFound[1])
+            lSymb->properties &= ~SYMB_NEEDS_BINDING;
+    }
+} // FindGlobalCopies
 
 /*
  * CheckForGlobalUniformReferences() - Check for references to previously unreferenced non-static
@@ -610,6 +705,11 @@ int CheckFunctionDefinitions(SourceLoc *loc, Scope *fScope, Symbol *program)
 
     SetSymbolFlagsList(fScope, NOT_CHECKED);
     count = CheckFunctionDefinition(fScope, program, 1);
+    // what the values of static globals name and call: "static float3 t = float3(k, f(k), 1);"
+    ApplyToTopExpressions(CheckExpressionForUndefinedFunctions, fScope->initStmts, &count, 0);
+    PostApplyToExpressions(CheckNodeForUnsupportedOperators, fScope->initStmts, &count, 0);
+    PostApplyToExpressions(CheckForUnsupportedVariables, fScope->initStmts, &count, 0);
+    PostApplyToExpressions(CheckForGlobalUniformReferences, fScope->initStmts, 0, 0);
     SetStructMemberOffsets(Cg->theHAL->varyingIn->type);
     SetStructMemberOffsets(Cg->theHAL->varyingOut->type);
     BindUnboundUniformMembers(Cg->theHAL->uniformParam);

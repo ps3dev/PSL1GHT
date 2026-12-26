@@ -172,12 +172,15 @@ static int CPPdefine()
     while (token != '\n' && token > 0) {
         while (token == '\\') {
             token = Cg->currentInput->scan(Cg->currentInput);
-            if (token == '\n')
+            if (token == '\n') {
                 token = Cg->currentInput->scan(Cg->currentInput);
-            else
+                if (token == '\n')
+                    break;      // the line continued on is empty: the end
+            } else {
                 RecordToken(mac.body, '\\');
+            }
         }
-        if (token <= 0)
+        if (token <= 0 || token == '\n')
             break;
         RecordToken(mac.body, token);
         token = Cg->currentInput->scan(Cg->currentInput);
@@ -369,7 +372,8 @@ int eval(int token, int prec, int *res, int *err)
             token = Cg->currentInput->scan(Cg->currentInput);
             return eval(token, prec, res, err);
         } else {
-            goto error;
+            *res = 0;           // not a macro (C)
+            token = Cg->currentInput->scan(Cg->currentInput);
         }
     } else if (token == INTCONST_SY) {
         *res = yylval.sc_int;

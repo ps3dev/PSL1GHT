@@ -50,6 +50,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program);
 void BindDefaultSemantic(Symbol *lSymb, int category, int gname);
 int IsVaryingArray(Type *fType);
+Type *VaryingType(Type *fType);
 int IsUniformStructType(Type *fType);
 expr *StructLeafExpr(expr *fExpr, void *arg1, int arg2);
 expr *StructLeftExpr(expr *fExpr, void *arg1, int arg2);

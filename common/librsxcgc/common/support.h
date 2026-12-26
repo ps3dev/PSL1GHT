@@ -611,6 +611,11 @@ expr *NewFunctionCallOperator(SourceLoc *loc, expr *funExpr, expr *actuals);
 expr *NewSimpleAssignment(SourceLoc *loc, expr *fvar, expr *fExpr, int InInit);
 stmt *NewSimpleAssignmentStmt(SourceLoc *loc, expr *fvar, expr *fExpr, int InInit);
 stmt *NewCompoundAssignmentStmt(SourceLoc *loc, opcode op, expr *fvar, expr *fExpr);
+expr *NewAssignmentExpr(SourceLoc *loc, opcode op, expr *fvar, expr *fExpr);
+expr *NewIncDecOperator(opcode op, expr *fExpr);
+expr *NewCommaOperator(SourceLoc *loc, expr *lExpr, expr *rExpr);
+stmt *ExpressionStmt(SourceLoc *loc, expr *fExpr);
+stmt *NewLoopStmt(SourceLoc *loc, stmtkind kind, stmt *init, expr *cond, stmt *step, stmt *body);
 /***
 stmt *NewMaskedAssignment(SourceLoc *loc, int mask, expr *fExpr, stmt *fStmt);
 stmt *NewConditionalAssignment(SourceLoc *loc, expr *fCond, expr *fExpr, stmt *fStmt);

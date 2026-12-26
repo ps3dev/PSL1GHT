@@ -1068,6 +1068,49 @@ Type *LookUpTypeSymbol(Scope *fScope, int atom)
 } // LookUpTypeSymbol
 
 /*
+ * RareTypedef() - The type names few programs use, defined when one does (a program compiled at
+ *         run time pays for every typedef): "short", "double" and its vectors and matrices (no
+ *         profile has more than int and float), and matrices of int and bool, "bool3x3".
+ */
+
+Symbol *RareTypedef(int fAtom)
+{
+    static const struct { const char *name; int base; } bases[] = {
+        { "bool", TYPE_BASE_BOOLEAN }, { "int", TYPE_BASE_INT }, { "double", TYPE_BASE_FLOAT },
+    };
+    const char *name = GetAtomString(atable, fAtom), *p;
+    SourceLoc dummyLoc = { 0, 0 };
+    Type *lType = NULL;
+    int ii;
+
+    if (*name != 'b' && *name != 'i' && *name != 'd' && *name != 's')
+        return NULL;
+    if (!strcmp(name, "short"))
+        lType = IntType;
+    if (!strcmp(name, "sampler")) {     // any kind's: a 2D texture's, as good as all are
+        Symbol *lSymb = LookUpSymbol(NULL, LookUpAddString(atable, "sampler2D"));
+
+        lType = lSymb ? lSymb->type : NULL;
+    }
+    for (ii = 0; !lType && ii < 3; ii++) {
+        if (strncmp(name, bases[ii].name, strlen(bases[ii].name)))
+            continue;
+        p = name + strlen(bases[ii].name);
+        if (!*p)
+            lType = GetStandardType(bases[ii].base, 0, 0);
+        else if (*p < '1' || *p > '4')
+            return NULL;
+        else if (!p[1])
+            lType = GetStandardType(bases[ii].base, *p - '0', 0);
+        else if (p[1] == 'x' && p[2] >= '1' && p[2] <= '4' && !p[3])
+            lType = GetStandardType(bases[ii].base, p[2] - '0', *p - '0');
+    }
+    if (!lType || !GlobalScope)
+        return NULL;
+    return AddSymbol(&dummyLoc, GlobalScope, fAtom, lType, TYPEDEF_S);
+} // RareTypedef
+
+/*
  * GetStandardType()
  *
  * Scalar: len = 0.
@@ -1161,13 +1204,29 @@ void SetStructMemberOffsets(Type *fType)
  *
  */
 
+static int lSameMembers(Scope *fScope, Scope *members)
+{
+    Symbol *a = fScope->symbols, *b = members->symbols;
+
+    for (; a && b; a = a->next, b = b->next) {
+        if (a->name != b->name || a->kind != VARIABLE_S || b->kind != VARIABLE_S ||
+            a->details.var.semantics != b->details.var.semantics || !IsSameUnqualifiedType(a->type, b->type) ||
+            GetDomain(a->type) != GetDomain(b->type) || GetQualifiers(a->type) != GetQualifiers(b->type))
+            return 0;
+    }
+    return !a && !b;
+} // lSameMembers
+
 Type *SetStructMembers(SourceLoc *loc, Type *fType, Scope *members)
 {
     Symbol *lSymb;
     const char *tagname;
 
     if (fType) {
-        if (fType->str.members && fType->str.members != members) {
+        if (fType->str.members && fType->str.members != members &&
+            lSameMembers(fType->str.members, members)) {
+            // the same struct once more ("struct input { ... };" in two included files)
+        } else if (fType->str.members && fType->str.members != members) {
             SemanticError(loc, ERROR_SSD_STRUCT_ALREADY_DEFINED,
                             GetAtomString(atable, fType->str.tag),
                             GetAtomString(atable, fType->str.loc.file),
@@ -1276,6 +1335,22 @@ int GetSwizzleOrWriteMask(SourceLoc *loc, int atom, int *FIsLValue, int *flen)
         case 'a':
             bit = 3;
             group = 2;
+            break;
+        case 's':
+            bit = 0;
+            group = 4;
+            break;
+        case 't':
+            bit = 1;
+            group = 4;
+            break;
+        case 'p':
+            bit = 2;
+            group = 4;
+            break;
+        case 'q':
+            bit = 3;
+            group = 4;
             break;
         default:
             SemanticError(loc, ERROR_CS_INVALID_SWIZZLE_CHAR, ch, t);

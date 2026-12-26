@@ -123,6 +123,8 @@ int OpenListFile(void)
 
 FILE *CgMessageFile(void)
 {
+    if (Cg && Cg->funMessages)
+        return Cg->funMessages;
     return Cg && Cg->options.listStream ? Cg->options.listStream : stdout;
 } // CgMessageFile
 
@@ -1445,6 +1447,7 @@ expr *ExpandIncDecExpr(expr *fExpr, void *arg1, int arg2)
         if (idxAssigns)
             result = (expr *) NewBinopNode(COMMA_OP, idxAssigns, result);
     }
+    result->common.type = fExpr->un.arg->common.type;
 
     return result;
 
@@ -1517,6 +1520,7 @@ expr *ExpandCompoundAssignmentExpr(expr *fExpr, void *arg1, int arg2)
     result = NewSimpleAssignment(Cg->pLastSourceLoc, DupNode(lexpr), result, 0);
     if (idxAssigns)
         result = (expr *) NewBinopNode(COMMA_OP, idxAssigns, result);
+    result->common.type = lexpr->common.type;
 
     return result;
 } // ExpandCompoundAssignmentExpr
@@ -1524,6 +1528,71 @@ expr *ExpandCompoundAssignmentExpr(expr *fExpr, void *arg1, int arg2)
 ///////////////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////// Flatten Chained Assignment Statements ///////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * ExpandAssignmentValuesStmt() - Assignments whose value is used, "(a = b) * 2", as comma
+ * expressions, "(a = b, a) * 2" (FlattenCommasStmt then makes statements of them).
+ */
+
+static expr *lExpandAssignmentValue(expr *fExpr, int IsValue)
+{
+    expr *idxAssigns = NULL, *lExpr;
+
+    if (!fExpr)
+        return fExpr;
+    switch (fExpr->common.kind) {
+    case UNARY_N:
+        fExpr->un.arg = lExpandAssignmentValue(fExpr->un.arg, 1);
+        break;
+    case BINARY_N:
+        if (fExpr->bin.op == COMMA_OP) {
+            fExpr->bin.left = lExpandAssignmentValue(fExpr->bin.left, 0);
+            fExpr->bin.right = lExpandAssignmentValue(fExpr->bin.right, IsValue);
+            break;
+        }
+        fExpr->bin.left = lExpandAssignmentValue(fExpr->bin.left, 1);
+        fExpr->bin.right = lExpandAssignmentValue(fExpr->bin.right, 1);
+        if (IsValue && (fExpr->bin.op == ASSIGN_OP || fExpr->bin.op == ASSIGN_V_OP ||
+                        fExpr->bin.op == ASSIGN_GEN_OP)) {
+            if (IsArrayIndex(fExpr->bin.left))
+                idxAssigns = PutIndexEpxrsInTemps(fExpr->bin.left);
+            lExpr = (expr *) NewBinopNode(COMMA_OP, fExpr, DupExpr(fExpr->bin.left));
+            lExpr->common.type = fExpr->common.type;
+            if (idxAssigns) {
+                lExpr = (expr *) NewBinopNode(COMMA_OP, idxAssigns, lExpr);
+                lExpr->common.type = fExpr->common.type;
+            }
+            fExpr = lExpr;
+        }
+        break;
+    case TRINARY_N:
+        fExpr->tri.arg1 = lExpandAssignmentValue(fExpr->tri.arg1, 1);
+        fExpr->tri.arg2 = lExpandAssignmentValue(fExpr->tri.arg2, 1);
+        fExpr->tri.arg3 = lExpandAssignmentValue(fExpr->tri.arg3, 1);
+        break;
+    default:
+        break;
+    }
+    return fExpr;
+} // lExpandAssignmentValue
+
+static stmt *ExpandAssignmentValuesStmt(stmt *fStmt, void *arg1, int arg2)
+{
+    switch (fStmt->commonst.kind) {
+    case EXPR_STMT:
+        fStmt->exprst.exp = lExpandAssignmentValue(fStmt->exprst.exp, 0);
+        break;
+    case IF_STMT:
+        fStmt->ifst.cond = lExpandAssignmentValue(fStmt->ifst.cond, 1);
+        break;
+    case DISCARD_STMT:
+        fStmt->discardst.cond = lExpandAssignmentValue(fStmt->discardst.cond, 1);
+        break;
+    default:            // (returns are assignments by now; loop conditions have none: NewLoopStmt)
+        break;
+    }
+    return fStmt;
+} // ExpandAssignmentValuesStmt
 
 typedef struct MData_rec {
     Scope *scope;
@@ -1734,7 +1803,9 @@ static expr *LinearizeCommasExpr(expr *fExpr, void *arg1, int arg2)
 {
     stmt ** fStmts = (stmt **) arg1;
     while (IsComma(fExpr)) {
-        stmt * fStmt = (stmt *) NewExprStmt(Cg->pLastSourceLoc, fExpr->bin.left);
+        // (the left one may be another: "a = b = c = d")
+        expr *lExpr = LinearizeCommasExpr(fExpr->bin.left, arg1, arg2);
+        stmt * fStmt = (stmt *) NewExprStmt(Cg->pLastSourceLoc, lExpr);
         *fStmts = ConcatStmts(*fStmts, fStmt);
         fExpr = fExpr->bin.right;
     }
@@ -1971,7 +2042,20 @@ stmt *FlattenStructAssignment(stmt *fStmt, void *arg1, int flevel)
             eExpr = fStmt->exprst.exp;
             if (IsAssignSVOp(eExpr)) {
                 lType = eExpr->bin.type;
-                if (IsStruct(lType)) {
+                if (IsVaryingArray(lType)) {
+                    // an array: element by element
+                    lStatements.first = NULL;
+                    lStatements.last = NULL;
+                    if (IsAssignCondSVOp(eExpr)) {
+                        cExpr = eExpr->tri.arg2;
+                        AssignValue(&lStatements, eExpr->tri.op, lType, eExpr->tri.arg1, eExpr->tri.arg3,
+                                    cExpr, !IsScalar(cExpr->common.type));
+                    } else {
+                        AssignValue(&lStatements, eExpr->bin.op, lType, eExpr->bin.left, eExpr->bin.right,
+                                    NULL, 0);
+                    }
+                    rStmt = lStatements.first;
+                } else if (IsStruct(lType)) {
                     if (IsAssignCondSVOp(eExpr)) {
                         lop = eExpr->tri.op;
                         lExpr = eExpr->tri.arg1;
@@ -2688,8 +2772,10 @@ static void lPrintVaryingVariableDescription(FILE *out, const char *symbolName,
     switch (category) {
     case TYPE_CATEGORY_SCALAR:
     case TYPE_CATEGORY_ARRAY:
+        if (IsScalar(lType) && Cg->theHAL->IsTexobjBase(GetBase(lType)))
+            return;                     // a uniform: its struct's leaves
         if (IsScalar(lType) || IsVector(lType, &len) || IsMatrix(lType, &len, &len2)) {
-            FormatTypeStringRT(str1, sizeof(str1), str2, sizeof(str1), lType, 1);
+            FormatTypeStringRT(str1, sizeof(str1), str2, sizeof(str1), VaryingType(lType), 1);
             if (lBind) {
                 if (lBind->none.properties & BIND_HIDDEN)
                     return;
@@ -2719,7 +2805,7 @@ static void lPrintVaryingVariableDescription(FILE *out, const char *symbolName,
             Binding *eBind;
             int k, esem;
 
-            FormatTypeStringRT(str1, sizeof(str1), str2, sizeof(str1), lType->arr.eltype, 1);
+            FormatTypeStringRT(str1, sizeof(str1), str2, sizeof(str1), VaryingType(lType->arr.eltype), 1);
             for (k = 0; k < lType->arr.numels; k++) {
                 esem = ArrayElementSemantic(semantics, k);
                 lSymb = LookUpLocalSymbol(conn->type->str.members, esem);
@@ -2737,6 +2823,10 @@ static void lPrintVaryingVariableDescription(FILE *out, const char *symbolName,
     case TYPE_CATEGORY_STRUCT:
         lSymb = lType->str.members->symbols;
         while (lSymb) {
+            if (GetDomain(lSymb->type) == TYPE_DOMAIN_UNIFORM && !strcmp(scopeName, "$vin")) {
+                lSymb = lSymb->next;    // printed with the samplers (the struct's leaves)
+                continue;
+            }
             if (*symbolName != '\0') {
                 sprintf(newSymbolName, "%s.%s", symbolName, GetAtomString(atable, lSymb->name));
             } else {
@@ -2812,10 +2902,21 @@ static void lOutputParameterTypes(FILE *out, Symbol *program)
     lSymb = program->details.fun.params;
     while (lSymb) {
         symbolName = GetAtomString(atable, lSymb->name);
-        if ((GetDomain(lSymb->type) & TYPE_DOMAIN_UNIFORM) && lSymb->details.var.leaves) {
-            SymbolList *lLeaf;  // a uniform struct: its members, each a uniform of its own
+        if (lSymb->details.var.leaves) {
+            SymbolList *lLeaf;  // a uniform struct: its members, each a uniform of its own (of a
+                                // varying one, its samplers)
 
+            varyingScopeName = GetQualifiers(lSymb->type) & TYPE_QUALIFIER_OUT ? "$vout" : "$vin";
+            if (!(GetDomain(lSymb->type) & TYPE_DOMAIN_UNIFORM) && !(lSymb->properties & SYMB_SPLIT_VARYING))
+                lPrintVaryingVariableDescription(out, symbolName, lSymb, varyingScopeName, paramNo);
             for (lLeaf = lSymb->details.var.leaves; lLeaf; lLeaf = lLeaf->next) {
+                if (GetDomain(lLeaf->symb->type) != TYPE_DOMAIN_UNIFORM) {
+                    // (others are variables of the program's)
+                    if ((lSymb->properties & SYMB_SPLIT_VARYING) && lLeaf->symb->details.var.bind)
+                        lPrintVaryingVariableDescription(out, GetAtomString(atable, lLeaf->symb->name),
+                                                         lLeaf->symb, varyingScopeName, paramNo);
+                    continue;
+                }
                 lPrintUniformVariableDescription(out, GetAtomString(atable, lLeaf->symb->name),
                                 lLeaf->symb->type, lLeaf->symb->details.var.bind, 0, "", paramNo);
             }
@@ -2937,11 +3038,13 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
     stmt *lStmt;
     int lResolved, lUnrolled;
 
+    ReportFunctionErrors(fScope);
     if (GetErrorCount() == 0) {
         if (fScope->programs) {
             theHAL->globalScope = fScope;
             program = fScope->programs->symb;
             BuildSemanticStructs(loc, fScope, program);
+            FindGlobalCopies(fScope, program);
             CheckFunctionDefinitions(loc, fScope, program);
             if (GetErrorCount() != 0)
                 goto done;
@@ -2991,6 +3094,8 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
                 lStmt = ConvertDebugCalls(loc, lScope, lStmt, Cg->options.DebugMode);
                 PostApplyToExpressions(ExpandIncDecExpr, lStmt, NULL, 0);
                 PostApplyToExpressions(ExpandCompoundAssignmentExpr, lStmt, NULL, 0);
+                if (Cg->valueAssigns > 0)
+                    lStmt = PostApplyToStatements(ExpandAssignmentValuesStmt, lStmt, NULL, 0);
                 lStmt = PostApplyToStatements(FlattenCommasStmt, lStmt, NULL, 0);
                 lStmt = PostApplyToStatements(RemoveEmptyStatementsStmt, lStmt, NULL, 0);
                 lStmt = PostApplyToStatements(FlattenChainedAssignmentsStmt, lStmt, NULL, 0);

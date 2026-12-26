@@ -50,6 +50,8 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define __CHECK_H
 
 int CheckFunctionDefinitions(SourceLoc *loc, Scope *fScope, Symbol *program);
+void ReportFunctionErrors(Scope *fScope);
+void FindGlobalCopies(Scope *fScope, Symbol *program);
 void CheckConnectorUsageMain(Symbol *program, stmt *fStmt);
 expr *CheckForHiddenVaryingReferences(expr *fExpr, void *arg1, int arg2);
 stmt *LowerEarlyReturns(stmt *fList, Scope *fScope);

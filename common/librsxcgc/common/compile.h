@@ -119,6 +119,14 @@ struct CgStruct_Rec {
     int warningCount;
     int lineCount;
     int AllowSemanticParseErrors;// Allow exactly one after each parse error.
+    int valueAssigns;           // Assignments whose value is used: "a = b = c", "(a = b) * 2"
+    Symbol *errorFun;           // Function whose body is being parsed, if not the program
+    FILE *funMessages;          // Its messages after the first one that waits (SemanticError)
+    FILE *savedListfd;
+    char *funText;
+    size_t funTextSize;
+    int funErrors, funWarnings; // Counts in funMessages
+    struct FunErrors_Rec *funErrorList; // The functions that have such messages
 
 };
 
