@@ -11128,6 +11128,7 @@ typedef struct LocalArray {
 } LocalArray;
 
 static LocalArray *localArrays;
+static int splitNested;			/* the arrays of matrices or arrays are looked for, not those of scalars or vectors */
 
 static LocalArray *FindLocalArray(Symbol *s, Symbol *member)
 {
@@ -11145,8 +11146,8 @@ static LocalArray *FindLocalArray(Symbol *s, Symbol *member)
 	t = member ? member->type : s->type;
 	if(member && (!IsStruct(s->type) || IsArray(s->type)))
 		return NULL;
-	if(!IsArray(t) || IsVector(t, &len) || !(IsScalar(t->arr.eltype) || IsVector(t->arr.eltype, &len)) ||
-	   t->arr.numels < 1 || t->arr.numels > RSX_VP_MAX_DYN_LOCAL)
+	if(!IsArray(t) || IsVector(t, &len) || (IsScalar(t->arr.eltype) || IsVector(t->arr.eltype, &len)) == splitNested ||
+	   (splitNested && !IsArray(t->arr.eltype)) || t->arr.numels < 1 || t->arr.numels > RSX_VP_MAX_DYN_LOCAL)
 		return NULL;
 	b = s->details.var.bind;
 	if((b && (b->none.properties & BIND_UNIFORM)) || s == Cg->theHAL->varyingIn ||
@@ -12156,21 +12157,12 @@ static stmt *SplitWholeCopy(stmt *st, void *arg1, int arg2)
 	return list.first;
 }
 
-static void LowerDynamicLocalIndexing(Scope *scope, Symbol *program)
+/* The local arrays only used by elements with constant indices: a variable for each element. */
+static void SplitLocalArrays(Symbol *program, int nested)
 {
 	LocalArray *a, *n;
 
-	dynScope = scope;
-	dynTemps = 0;
-	nwriteCounts = 0;
-	ApplyToTopExpressions(CountWritesTop, program->details.fun.statements, NULL, 0);
-	program->details.fun.statements =
-		PreApplyToStatements(SplitWholeCopy, program->details.fun.statements, NULL, 0);
-	free(writeCounts);
-	writeCounts = NULL;
-	nwriteCounts = maxwriteCounts = 0;
-	program->details.fun.statements =
-		PreApplyToStatements(LowerDynStmt, program->details.fun.statements, NULL, 0);
+	splitNested = nested;
 	localArrays = NULL;
 	ApplyToTopExpressions(NoteArrayUsesTop, program->details.fun.statements, NULL, 0);
 	ApplyToTopExpressions(ScalarizeTop, program->details.fun.statements, NULL, 0);
@@ -12186,6 +12178,23 @@ static void LowerDynamicLocalIndexing(Scope *scope, Symbol *program)
 		free(wholeStructs);
 		wholeStructs = w;
 	}
+}
+
+static void LowerDynamicLocalIndexing(Scope *scope, Symbol *program)
+{
+	dynScope = scope;
+	dynTemps = 0;
+	SplitLocalArrays(program, 1);		/* "w[1][0]" of matrices: those below see a matrix's row */
+	nwriteCounts = 0;
+	ApplyToTopExpressions(CountWritesTop, program->details.fun.statements, NULL, 0);
+	program->details.fun.statements =
+		PreApplyToStatements(SplitWholeCopy, program->details.fun.statements, NULL, 0);
+	free(writeCounts);
+	writeCounts = NULL;
+	nwriteCounts = maxwriteCounts = 0;
+	program->details.fun.statements =
+		PreApplyToStatements(LowerDynStmt, program->details.fun.statements, NULL, 0);
+	SplitLocalArrays(program, 0);
 }
 
 static void CollectStatements(stmt *st)
@@ -14581,7 +14590,7 @@ static int FpOutputsWhole;
 static int VpViewBase;				/* VpReallocateRange: the vertex instruction the view's first stands for */
 static int FpReallocKept;			/* ReallocateTemps: the new order and registers were kept */
 
-typedef struct FpWeb { int parent, start, end, startDef, comps, color, hBad, hsel, units, reg, pref, shared, joined, coloured;
+typedef struct FpWeb { int parent, start, end, startDef, comps, color, hBad, exact, hsel, units, reg, pref, shared, joined, coloured;
 					   int perm[4], permuted, partner;
 					   int es[4], ee[4], edef[4];	/* each element's lifetime (FpElementLives) */ } FpWeb;
 
@@ -14621,7 +14630,7 @@ static int NewWeb(FpWeb *w, int *n, int i, int def, int comp, int reg)
 	w[*n].startDef = def;
 	w[*n].comps = 1 << comp;
 	w[*n].color = -1;
-	w[*n].hBad = 0;
+	w[*n].hBad = w[*n].exact = 0;
 	w[*n].hsel = -1;
 	w[*n].units = 0;
 	w[*n].pref = -1;
@@ -14773,8 +14782,10 @@ static int FpOldValueDead(int i, int r, int c)
    FP_SCHED_PASS orders for the passes instead: the ready instruction with the longest chain of
    instructions still waiting on it first (a lookup counting two), the order kept whatever its
    registers (the reference compiler's FXAA starts the long chain through the direction and its
-   lookups early, and leaves the centre's lookup and the contrast test for the passes after) */
-enum { FP_SCHED_PARTIAL = 1, FP_SCHED_NET = 2, FP_SCHED_PASS = 4 };
+   lookups early, and leaves the centre's lookup and the contrast test for the passes after);
+   FP_SCHED_UP builds the order from its end (ScheduleUpwards), with FP_SCHED_UP_LAST by the value
+   read last more than by what is live */
+enum { FP_SCHED_PARTIAL = 1, FP_SCHED_NET = 2, FP_SCHED_PASS = 4, FP_SCHED_UP = 8, FP_SCHED_UP_LAST = 16 };
 static int IsFpLookup(int op);
 static int FpSchedRule;
 
@@ -14904,6 +14915,164 @@ static int AccumGroup(FpWeb *w, const int *dstWeb, const int *srcWeb, int i)
 			return -1;
 	}
 	return g;
+}
+
+/* The elements (group * 4 + element) instruction i reads and writes, each once; how many. */
+static int InsnElements(FpWeb *w, const int *dstWeb, const int *srcWeb, int i, int *el)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, c, x, n = 0, e, pos;
+
+	for(k = 0; k <= in->nsrc; k++) {
+		int web = k < in->nsrc ? srcWeb[i * 3 + k] : dstWeb[i];
+
+		if(web < 0)
+			continue;
+		web = WebFind(w, web);
+		pos = k == in->nsrc ? in->mask : RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : in->mask);
+		for(c = 0; c < 4; c++) {
+			if(!((pos >> c) & 1))
+				continue;
+			e = web * 4 + (k < in->nsrc ? in->src[k].swz[c] : c);
+			for(x = 0; x < n && el[x] != e; x++)
+				;
+			if(x == n)
+				el[n++] = e;
+		}
+	}
+	return n;
+}
+
+/*
+ * The condition register's values in the stretch of m instructions from a on: of[i] = the number
+ * of the one instruction a + i sets or tests, in the order they come, -1 if none. A value starts
+ * where nothing set before is still needed; its instructions keep their order, but whole values
+ * may change places ("MOVC RC, R1; MOV R2(LT), -R2;" twice). *in, *out: the first may hold what
+ * came before the stretch, the last may be needed after it. Returns how many there are.
+ */
+static int CondValues(int a, int m, int *of, int *in, int *out)
+{
+	int i, c, live, n = 0, *need = (int *) malloc((m + 1) * sizeof(int));
+
+	live = *out = a + m < G.nfucode ? 15 : 0;
+	for(i = m - 1; i >= 0; i--) {
+		const RsxFpInsn *x = &G.fucode[a + i];
+
+		if(x->ccUpdate && x->cond == RSX_FP_COND_TR)
+			live &= ~x->mask;
+		if(x->cond != RSX_FP_COND_TR || x->op == RSX_FP_KIL)
+			for(c = 0; c < 4; c++)
+				if(x->op == RSX_FP_KIL || ((x->mask >> c) & 1))
+					live |= 1 << x->ccSwz[c];
+		need[i] = live;
+	}
+	*in = live;
+	for(i = 0; i < m; i++) {
+		const RsxFpInsn *x = &G.fucode[a + i];
+
+		of[i] = -1;
+		if(!x->ccUpdate && x->cond == RSX_FP_COND_TR && x->op != RSX_FP_KIL)
+			continue;
+		if(!n || !need[i])
+			n++;
+		of[i] = n - 1;
+	}
+	free(need);
+	return n;
+}
+
+/*
+ * ScheduleSegment's order built from its end: of the instructions nothing left waits for, the
+ * one that leaves the fewest units live before it goes next, and of those the one computing the
+ * value whose reader was placed last, so that a value is computed just before it is read and one
+ * expression is finished before the next is begun (upwards). Going forwards, the lookups all
+ * look alike: which one an expression needs first is seen from its end. The condition register
+ * holds one of its values (CondValues) at a time: one is begun only when no other is, and when
+ * every one that waits for it, directly or not, is placed. before, later: the groups live
+ * before and after the stretch; anc: what each instruction waits for.
+ */
+static int ScheduleUpwards(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, int a, int m, const char *edge,
+							const unsigned *anc, int words, const int *gu, const int *before, const int *later, int *perm)
+{
+	int *el = (int *) malloc((size_t) m * 17 * sizeof(int)), *left = (int *) calloc((size_t) nw * 4, sizeof(int));
+	int *opened = (int *) calloc((size_t) nw * 4, sizeof(int)), *succs = (int *) calloc(m, sizeof(int));
+	char *done = (char *) calloc(m, 1), *wait;
+	int *cv = (int *) malloc(m * sizeof(int)), *cvLeft, *cvWait, ncv, cvIn, cvOut, cvOpen = -1;
+	int i, j, k, best;
+
+	ncv = CondValues(a, m, cv, &cvIn, &cvOut);
+	cvLeft = (int *) calloc(ncv + 1, sizeof(int));
+	cvWait = (int *) calloc(ncv + 1, sizeof(int));		/* the values to place before each */
+	wait = (char *) calloc((size_t) ncv * ncv + 1, 1);
+	for(i = 0; i < m; i++) {
+		if(cv[i] < 0)
+			continue;
+		cvLeft[cv[i]]++;
+		for(j = 0; j < i; j++)
+			if(cv[j] >= 0 && cv[j] != cv[i] && ((anc[i * words + j / 32] >> (j % 32)) & 1))
+				wait[cv[j] * ncv + cv[i]] = 1;
+	}
+	for(i = 1; i < ncv && cvIn; i++)
+		wait[i] = 1;			/* the first one stays the first */
+	for(i = 0; i < ncv - 1 && cvOut; i++)
+		wait[i * ncv + ncv - 1] = 1;
+	for(i = 0; i < ncv * ncv; i++)
+		cvWait[i / ncv] += wait[i];
+	for(i = 0; i < m; i++) {
+		el[i * 17] = InsnElements(w, dstWeb, srcWeb, a + i, el + i * 17 + 1);
+		for(k = 1; k <= el[i * 17]; k++)
+			left[el[i * 17 + k]]++;
+		for(j = 0; j < m; j++)
+			succs[i] += edge[i * m + j];
+	}
+	for(j = m - 1; j >= 0; j--) {
+		int bestAdd = 0, bestAge = 0;
+
+		best = -1;
+		for(i = m - 1; i >= 0; i--) {
+			int add = 0, age = 0;
+
+			if(done[i] || succs[i])
+				continue;
+			if(cv[i] >= 0 && cv[i] != cvOpen && (cvOpen >= 0 || cvWait[cv[i]]))
+				continue;
+			for(k = 1; k <= el[i * 17]; k++) {
+				int e = el[i * 17 + k], g = e >> 2;
+
+				if(!opened[e] && !later[g])
+					add += gu[g];
+				if(left[e] == 1 && !before[g])
+					add -= gu[g];
+				if(opened[e] > age && dstWeb[a + i] >= 0 && WebFind(w, dstWeb[a + i]) == g)
+					age = opened[e];
+			}
+			if((FpSchedRule & FP_SCHED_UP_LAST) && add > 0)
+				add = 1;
+			if(best < 0 || add < bestAdd || (add == bestAdd && age > bestAge)) {
+				best = i;
+				bestAdd = add;
+				bestAge = age;
+			}
+		}
+		if(best < 0)
+			break;			/* cannot happen: the original order is a schedule */
+		perm[j] = best;
+		done[best] = 1;
+		if(cv[best] >= 0) {
+			cvOpen = --cvLeft[cv[best]] ? cv[best] : -1;
+			for(i = 0; i < ncv && cvOpen < 0; i++)
+				cvWait[i] -= wait[i * ncv + cv[best]];
+		}
+		for(i = 0; i < m; i++)
+			succs[i] -= edge[i * m + best];
+		for(k = 1; k <= el[best * 17]; k++) {
+			left[el[best * 17 + k]]--;
+			if(!opened[el[best * 17 + k]])
+				opened[el[best * 17 + k]] = m - j;
+		}
+	}
+	free(el); free(left); free(opened); free(succs); free(done); free(cv); free(cvLeft); free(cvWait); free(wait);
+	return j < 0;
 }
 
 static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt, int a, int b)
@@ -15061,13 +15230,22 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 		free(accG);
 	}
 	/* the condition register, and what tag bit 0 marks (VpReallocate: outputs, A0): kept in order */
+	{
+	int *cv = (int *) malloc(m * sizeof(int)), x;
+
+	if(FpSchedRule & FP_SCHED_UP)
+		CondValues(a, m, cv, &x, &g);
 	for(i = a, j = -1; i < b; i++) {
 		in = &G.fucode[i];
+		if((FpSchedRule & FP_SCHED_UP) && j >= 0 && cv[i - a] != cv[j - a] && cv[i - a] >= 0)
+			j = -1;				/* (ScheduleUpwards keeps the values apart) */
 		if(in->ccUpdate || in->cond != RSX_FP_COND_TR || in->op == RSX_FP_KIL || (in->tag & 1)) {
 			if(j >= 0)
 				edge[(j - a) * m + (i - a)] = 1;
 			j = i;
 		}
+	}
+	free(cv);
 	}
 	/* a lookup after a KIL stays after it, where asked */
 	for(i = 0; i < m && G.fp && RsxFpKillFirst; i++) {
@@ -15158,7 +15336,14 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 			height[i] += IsFpLookup(G.fucode[a + i].op) ? 2 : 1;
 		}
 	}
-	if(height && RsxFpPassOrder(G.fucode + a, m, edge, height, perm))
+	if(FpSchedRule & FP_SCHED_UP) {
+		int *each = (int *) calloc(nw, sizeof(int));	/* the units of one element */
+
+		for(g = 0; g < nw; g++)
+			each[g] = w[g].hBad && !w[g].exact ? 2 : 1;
+		j = ScheduleUpwards(w, nw, dstWeb, srcWeb, a, m, edge, anc, words, each, isLive, later, perm) ? m : 0;
+		free(each);
+	} else if(height && RsxFpPassOrder(G.fucode + a, m, edge, height, perm))
 		j = m;		/* (the pass model's order; else the heights alone) */
 	else
 		j = 0;
@@ -15366,7 +15551,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	}
 	/* kept if its peak is lower, or as high but clearly less (a tenth) is live over the stretch:
 	   the units only estimate the colouring, so a small gain may be none */
-	if(j == m && (height || peak < origPeak || (peak == origPeak && area * 10 <= origArea * 9))) {
+	if(j == m && (height || (FpSchedRule & FP_SCHED_UP) || peak < origPeak || (peak == origPeak && area * 10 <= origArea * 9))) {
 		code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 		lineSlot = (int *) malloc(m * sizeof(int));
 		tmp = (int *) malloc(m * 5 * sizeof(int));
@@ -15585,14 +15770,126 @@ static int FpPlaceR(FpWeb *w, const int *order, int ncol, int g, int rr, const i
 	return 0;
 }
 
+#define TIGHT_REGS 8		/* more registers than this are too many: they are worth work to avoid */
+static int FpNoTight, FpTightUsed;	/* not to be used; it was, instead of so many registers */
+static int FpTight;			/* ColourGroupsOnce: into as few registers as it can */
+
+static int *FpTightLive, FpTightLives, FpTightSeen;	/* the groups coloured that may still be in the way, of the first Seen */
+
+/* FpTight: the register below nreg group g (the first ncol of order coloured) goes to: the one
+   with the most units taken when g starts, so that whole registers stay free for vectors; where
+   g's elements are, else in others (FpGroupMovesTo). -1: none has room. *half, *units, perm:
+   where in it. */
+static int FpTightPlace(FpWeb *w, const int *order, int ncol, int g, int nreg, const int *dstWeb,
+						int *half, int *units, int *perm)
+{
+	/* of each register: the units taken while g lives, and those each element of g cannot use */
+	static unsigned char taken[RSX_FP_MAX_TEMPS], blocked[RSX_FP_MAX_TEMPS][4];
+	const FpWeb *v = &w[g];
+	int cs[4], nc = 0, c, e, m, h, j, rr, best = -1, bestFull = -1, u;
+	signed char movable[256];
+
+	for(c = 0; c < 4; c++)
+		if((v->comps >> c) & 1)
+			cs[nc++] = c;
+	memset(movable, -1, sizeof(movable));
+	memset(taken, 0, nreg);
+	memset(blocked, 0, nreg * sizeof(blocked[0]));
+	/* the groups come in the order they start: one that ended before g starts is no more in the way */
+	for(; FpTightSeen < ncol; FpTightSeen++)
+		FpTightLive[FpTightLives++] = order[FpTightSeen];
+	for(j = 0, m = 0; j < FpTightLives; j++) {
+		const FpWeb *o = &w[FpTightLive[j]];
+
+		if(o->end < v->start)
+			continue;
+		FpTightLive[m++] = FpTightLive[j];
+		if(o->color >= nreg || !FpGroupsMeet(o, v))
+			continue;
+		taken[o->color] |= o->units;
+		for(u = 0; u < 8; u++) {
+			int a;
+
+			if(!((o->units >> u) & 1))
+				continue;
+			a = FpElementAt(o, o->perm, o->hsel, u);
+			for(e = 0; e < nc; e++) {			/* (as FpGroupsClash has it) */
+				c = cs[e];
+				if(a >= 0) {
+					if(o->es[a] > o->ee[a] || v->es[c] > v->ee[c])
+						continue;
+					if(!(o->ee[a] >= v->es[c] && v->ee[c] >= o->es[a]) || (o->ee[a] == v->es[c] && v->edef[c]) ||
+					   (v->ee[c] == o->es[a] && o->edef[a]))
+						continue;
+				}
+				blocked[o->color][e] |= 1 << u;
+			}
+		}
+	}
+	FpTightLives = m;
+	for(rr = 0; rr < nreg; rr++) {
+		int full = BitCount(taken[rr]);
+
+		if(((G.reserved >> rr) & 1) || full <= bestFull)
+			continue;
+		for(h = v->hBad && !(FpTight > 1 && v->exact) ? -1 : 1; h >= -1; h--) {
+			int can[4];				/* the elements of the register each of g's could be */
+
+			if(h >= 0 && 2 * rr + h >= RSX_FP_MAX_HALF_TEMPS)
+				continue;
+			for(e = 0; e < nc; e++) {
+				can[e] = 0;
+				for(c = 0; c < 4; c++)
+					if(!(blocked[rr][e] & (h < 0 ? 3 << (2 * c) : 1 << (4 * h + c))))
+						can[e] |= 1 << c;
+				if(!can[e])
+					break;
+			}
+			if(e < nc)
+				continue;
+			for(m = 0; m < 256 && !(m >> (2 * nc)); m++) {
+				int pm[4], used = 0, moved = 0;
+
+				for(c = 0; c < 4; c++)
+					pm[c] = c;
+				for(e = 0; e < nc; e++) {
+					int to = (cs[e] + ((m >> (2 * e)) & 3)) & 3;
+
+					if(((used >> to) & 1) || !((can[e] >> to) & 1))
+						break;
+					pm[cs[e]] = to;
+					used |= 1 << to;
+					moved |= to != cs[e];
+				}
+				if(e < nc)
+					continue;
+				if(moved && movable[m] < 0)
+					movable[m] = FpGroupMovesTo(w, g, dstWeb, pm);
+				if(moved && !movable[m])
+					continue;
+				best = rr;
+				bestFull = full;
+				*half = h;
+				*units = WebUnits(used, h);
+				memcpy(perm, pm, sizeof(pm));
+				break;
+			}
+			if(best == rr)
+				break;
+		}
+	}
+	return best;
+}
+
 /* Fragment programs: lifetimes of the groups in the code's current order, then a register (or
    half register) for each. Returns the registers used, or -1 if they do not fit. */
-static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
+static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
 {
 	enum { NREG = RSX_FP_MAX_TEMPS };
 	RsxFpInsn *in;
 	int n = G.nfucode, i, j, k, c, r, a, b, changed, g, ng, maxTemp, x0;
 
+	FpTightLives = FpTightSeen = 0;
 	/* lifetimes, in the scheduled order: a group starting with an unconditional write that does
 	   not also read it may share a register with one whose last read is that instruction */
 	for(i = 0; i < nw; i++) {
@@ -15790,6 +16087,15 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 
 		if(w[g].coloured)
 			continue;		/* placed with its partner */
+		if(FpTight && w[g].pref < 0 && (r = FpTightPlace(w, order, i, g, maxTemp, dstWeb, &h, &units, w[g].perm)) >= 0) {
+			w[g].color = r;
+			w[g].hsel = h;
+			w[g].units = units;
+			w[g].coloured = 1;
+			for(c = 0; c < 4; c++)
+				w[g].permuted |= w[g].perm[c] != c;
+			continue;
+		}
 		if(FpCoRead && G.fp && w[g].partner >= 0 && !w[w[g].partner].coloured) {
 			int p = w[g].partner, pg[4], pp[4], ug, up, rr;
 
@@ -15959,6 +16265,39 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 	return maxTemp;
 }
 
+/* ColourGroupsOnce, and where a fragment program takes many registers, which slow it, again as
+   tight as it goes (FpTight): kept if that takes fewer. */
+static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
+{
+	int regs = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order), best = 0, i, k, t, lives = FpElementLives;
+
+	if(!G.fp || (regs >= 0 && (regs <= TIGHT_REGS || FpNoTight)))
+		return regs;
+	i = regs;
+	FpTightLive = (int *) malloc((nw + 1) * sizeof(int));
+	/* 1: tight, 2: also values fp16 holds exactly in H registers; that may cost passes: for a
+	   single register less only in a program that takes many */
+	FpElementLives = 1;
+	for(k = 1; k <= 2 && (regs < 0 || regs > TIGHT_REGS); k++) {
+		FpTight = k;
+		t = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order);
+		if(t >= 0 && (regs < 0 || t < regs - (k == 2 && regs <= 12))) {
+			regs = t;
+			best = k;
+		}
+	}
+	if(best && i > 0 && (!FpTightUsed || i < FpTightUsed))
+		FpTightUsed = i;
+	FpTight = best;
+	FpElementLives = best ? 1 : lives;
+	if(best < 2)
+		regs = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order);
+	FpTight = 0;
+	FpElementLives = lives;
+	free(FpTightLive);
+	return regs;
+}
+
 /* A plain copy of a temp: it holds what its source holds (a value fp16 represents exactly, where
    the source does). */
 static int FpTempCopy(const RsxFpInsn *in)
@@ -16004,6 +16343,81 @@ static void CopyPrecision(FpWeb *w, const int *dstWeb, const int *srcWeb)
 }
 
 static int IsFpLookup(int op);
+
+/* What is known of the constant source k of an instruction in the elements it reads: 2: each 0 or
+   1, 1: each a value fp16 holds exactly, 0: neither. */
+static int FpConstExact(const RsxFpInsn *in, int k)
+{
+	int c, pos = RsxFpReadPositions(in->op, k, in->mask), known = 2;
+	union { float f; unsigned u; } v;
+
+	if(in->constParam >= 0)
+		return 0;
+	for(c = 0; c < 4; c++) {
+		if(!((pos >> c) & 1))
+			continue;
+		v.f = in->constVal[in->src[k].swz[c]];
+		if(v.f == 0.0f || (v.f == 1.0f && !in->src[k].neg))
+			continue;
+		if((v.u & 0x1fff) || !(fabsf(v.f) >= 6.103515625e-05f && fabsf(v.f) <= 65504.0f))
+			return 0;
+		known = 1;
+	}
+	return known;
+}
+
+/* The groups whose every value fp16 holds exactly (exact): conditions (0 or 1), their products,
+   the larger or smaller of two, copies of these and of such constants. In an H register they take
+   half the room, whatever precision writes and reads them. */
+static void FpExactGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb)
+{
+	unsigned char *known = (unsigned char *) malloc(nw + 1), *def = (unsigned char *) calloc(nw + 1, 1);
+	int i, k, g, v, x, changed;
+
+	memset(known, 2, nw + 1);
+	do {
+		changed = 0;
+		for(i = 0; i < G.nfucode; i++) {
+			const RsxFpInsn *in = &G.fucode[i];
+
+			if(in->flow || dstWeb[i] < 0)
+				continue;
+			g = WebFind(w, dstWeb[i]);
+			def[g] = 1;
+			switch(in->op) {
+			case RSX_FP_SLT: case RSX_FP_SGE: case RSX_FP_SLE: case RSX_FP_SGT: case RSX_FP_SNE: case RSX_FP_SEQ:
+				v = 2;
+				break;
+			case RSX_FP_MOV: case RSX_FP_MUL: case RSX_FP_MIN: case RSX_FP_MAX:
+				for(k = 0, v = 2; k < in->nsrc; k++) {
+					x = in->src[k].type == RSX_FP_SRC_CONST ? FpConstExact(in, k) :
+						in->src[k].type == RSX_FP_SRC_TEMP && srcWeb[i * 3 + k] >= 0 ? known[WebFind(w, srcWeb[i * 3 + k])] : 0;
+					if(x == 2 && in->src[k].neg)
+						x = 1;
+					v = x < v ? x : v;
+				}
+				if(in->op == RSX_FP_MUL && v < 2)
+					v = 0;
+				break;
+			default:
+				v = 0;
+			}
+			if(in->scale || in->bx2 || in->halfOut)
+				v = 0;
+			if(v < known[g]) {
+				known[g] = v;
+				changed = 1;
+			}
+		}
+	} while(changed);
+	for(i = 0; i < nw; i++)
+		if((G.reserved >> w[i].reg) & 1)
+			known[WebFind(w, i)] = 0;
+	for(i = 0; i < nw; i++)
+		w[i].exact = WebFind(w, i) == i && def[i] && known[i] > 0;
+	free(known);
+	free(def);
+}
 
 /* 1: a pack instruction, -1: an unpack one, 0: neither. */
 static int FpPackOp(int op)
@@ -16061,7 +16475,8 @@ static int FpHalfReads;				/* ReallocateTemps: H for values only H precision rea
 static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
 static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
 static int FpOrderRegs;				/* and the registers its colouring takes; */
-static int FpOrderCandRegs[9];		/* those of each order (-1: not coloured, or as an earlier one) */
+#define FP_ORDERS 11
+static int FpOrderCandRegs[FP_ORDERS];		/* those of each order (-1: not coloured, or as an earlier one) */
 
 static void ReallocateTemps(void)
 {
@@ -16559,6 +16974,8 @@ static void ReallocateTemps(void)
 		w[g].shared |= w[i].shared;
 	}
 	CopyPrecision(w, dstWeb, srcWeb);		/* the groups now joined */
+	if(G.fp)
+		FpExactGroups(w, nw, dstWeb, srcWeb);
 	/* the order before scheduling, in case the groups then do not fit */
 	saved = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
 	savedLines = (char **) malloc((G.nlines + 1) * sizeof(char *));
@@ -16580,12 +16997,15 @@ static void ReallocateTemps(void)
 		memcpy(oSrc, srcWeb, n * 3 * sizeof(int));
 		memcpy(oKill, killAt, n * sizeof(int));
 		FpOrderKept = -1;
-		for(cand = 0; cand < 9; cand++)
+		for(cand = 0; cand < FP_ORDERS; cand++)
 			FpOrderCandRegs[cand] = -1;
-		for(cand = 0; cand < 9; cand++) {
+		for(cand = 0; cand < FP_ORDERS; cand++) {
 			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3, 5: the passes'
-			   order (FP_SCHED_PASS), 6..8: that as RsxFpPassOrderMode 1..3 has it */
+			   order (FP_SCHED_PASS), 6..8: that as RsxFpPassOrderMode 1..3 has it, 9, 10: from the
+			   end (FP_SCHED_UP), in fragment programs that take many registers */
 			if(FpOrderOnly >= 0 && cand != FpOrderOnly)
+				continue;
+			if(cand >= 9 && FpOrderOnly < 0 && (!G.fp || (bestRegs >= 0 && bestRegs <= TIGHT_REGS)))
 				continue;
 			memcpy(G.fucode, saved, n * sizeof(RsxFpInsn));
 			memcpy(G.lines, savedLines, G.nlines * sizeof(char *));
@@ -16593,8 +17013,8 @@ static void ReallocateTemps(void)
 			memcpy(srcWeb, oSrc, n * 3 * sizeof(int));
 			memcpy(killAt, oKill, n * sizeof(int));
 			if(cand != 1) {
-				FpSchedRule = cand >= 5 ? FP_SCHED_PASS : cand ? cand - 1 : 0;
-				RsxFpPassOrderMode = cand - 5 > 0 ? cand - 5 : 0;
+				FpSchedRule = cand == 9 ? FP_SCHED_UP : cand == 10 ? FP_SCHED_UP | FP_SCHED_UP_LAST : cand >= 5 ? FP_SCHED_PASS : cand ? cand - 1 : 0;
+				RsxFpPassOrderMode = cand > 5 && cand < 9 ? cand - 5 : 0;
 				ScheduleFp(w, nw, dstWeb, srcWeb, killAt);
 				FpSchedRule = 0;
 				RsxFpPassOrderMode = 0;
@@ -22109,6 +22529,16 @@ static void FpFreeState(FpState *st)
 /* Registers cost nothing for now (FpPipelineFp's first search). */
 static int FpRegsFree;
 
+/* How many thousandths longer a long program runs in regs registers than in six, whatever its
+   lookups: measured on the PS3, the same code with more and more registers declared. Little up to
+   15, a twentieth for each one past 18. */
+static int FpRegsPerMille(int regs)
+{
+	static const short more[] = {0, 2, 4, 6, 9, 13, 17, 26, 35, 46, 60, 76, 92, 136, 182, 240, 305, 342, 378};	/* 6 to 24 */
+
+	return regs <= 6 ? 0 : regs <= 24 ? more[regs - 6] : 378 + (regs - 24) * 55;
+}
+
 /* What the pass model gives the code, in sixths of a cycle: the cycles of each straight stretch
    (its passes, and what ending the program or a branch costs), those in a loop counted eight
    times, and one for each flow instruction; and a sixth for each register past six and each lookup
@@ -22149,7 +22579,12 @@ static int FpCodeCost(void)
 	if(regs < 0)
 		regs = FP_LIVE_REGS;
 	free(inLoop);
-	return cost * 6 + (regs > 6 && !FpRegsFree ? (regs - 6) * lookups : 0);
+	cost *= 6;
+	if(regs <= 6 || FpRegsFree)
+		return cost;
+	a = (int) (cost * (long long) FpRegsPerMille(regs) / 1000);
+	lookups *= regs - 6;
+	return cost + (a > lookups ? a : lookups);
 }
 
 /*
@@ -22927,14 +23362,15 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
 #define SHORT_PROGRAM 20
 #define LONG_PROGRAM 200
 static int FpPlainSearch;		/* the first round alone, as it is */
+#define LOOSE_REGS (Cg->options.OptLevel > 2 ? 18 : 12)
 
 static int AllocateAndScheduleFp(void)
 {
 	int level = Cg->options.OptLevel;
 	FpState start, best, bestCR, bestEL, bestPK, bestCL, *bp = &best;
-	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, bestCostPK = -1, bestCostCL = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = 8, ntried = 0, t, round;
-	RsxFpInsn *tried[70];
-	int ntriedCode[70], candRegs[9], nstart = G.nfucode;
+	int order, cost, bestCost = -1, bestCostCR = -1, bestCostEL = -1, bestCostPK = -1, bestCostCL = -1, *bc = &bestCost, regs, minRegs = 0, baseRegs = 0, kept = -1, last = FP_ORDERS - 1, ntried = 0, t, round;
+	RsxFpInsn *tried[6 * (FP_ORDERS + 1)];
+	int ntriedCode[6 * (FP_ORDERS + 1)], candRegs[FP_ORDERS], nstart = G.nfucode;
 
 	FpSaveState(&start);
 	/* rounds: as it is; output registers whole; values only H precision reads in H; that and
@@ -22959,7 +23395,7 @@ static int AllocateAndScheduleFp(void)
 		bc = round == 5 ? &bestCostPK : FpElementLives ? &bestCostEL : &bestCostCR;
 	}
 	if(round)
-		last = 8;
+		last = FP_ORDERS - 1;
 	for(order = -1; order <= (level > 2 || (!round && !FpPlainSearch && nstart <= SHORT_PROGRAM) ? last : -1) &&
 					!G.failed; order++) {
 		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
@@ -24922,6 +25358,41 @@ static int SeldomRewrite(int m, int n)
 	return m == 8 || m == 9 || ((m == 3 || m == 4 || m == 7) && n <= 80) || (m == 10 && n <= 40);
 }
 
+/* The last steps on code the search found, of that cost: what may be computed or read elsewhere, then the
+   walks (WalkFp). Returns what it costs then. */
+static int FinishSearchFp(FpState *best, int cost)
+{
+	int m, level = Cg->options.OptLevel;
+
+	RsxFpLiteralsPlaced = 1;
+	RetargetValuesFp(best, &cost);
+	InputAddsFp(best, &cost);
+	EndInputCopiesFp(best, &cost);
+	if(!RsxFpDotHalf1) {
+		RsxFpDotHalf1 = 1;
+		RsxFpRenameForget();
+		FpLoadState(best);
+		cost = FpCodeCost();
+	}
+	if(level < 2)
+		WalkFp(best, &cost, WALK_RUNS + 1, 1);
+	else if(level < 3)
+		WalkFp(best, &cost, WALK_RUNS, 1 + WALK_ELEMENT_RUNS);
+	else
+		WalkFp(best, &cost, 1, WALK_RUNS + WALK_ELEMENT_RUNS);
+	/* from here on literals count as movable (PlaceLiteralsFp). Not from the start: the search
+	   then takes other turns, and as many programs end dearer as cheaper */
+	RsxFpLiteralsPlaced = 0;
+	FpLoadState(best);
+	cost = FpCodeCost();
+	for(m = 0; m < G.nfucode && !G.fucode[m].poolReg; m++)
+		;
+	if(m < G.nfucode && level >= 3)
+		WalkFp(best, &cost, WALK_RUNS + WALK_ELEMENT_RUNS + 1, WALK_LITERAL_RUNS);
+	InputAddsFp(best, &cost);
+	return cost;
+}
+
 /* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
    of the code (AllocateAndScheduleFp), or -1. */
 static int FpPipelineFp(void)
@@ -24936,8 +25407,8 @@ static int FpPipelineFp(void)
 	CombineScalarsFp();
 	WriteOutputsDirectFp();
 	{
-		FpState pre, best;
-		int cost, bestCost = -1, m, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0, npre = G.nfucode;
+		FpState pre, best, loose;
+		int cost, bestCost = -1, looseCost = -1, loosePool = 0, m, like, bestLike = 0, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0, npre = G.nfucode;
 		int behind = FpLookupsAfterKill(), level = Cg->options.OptLevel;
 
 		/* as it is, searched as if registers were free (a step that takes one more can lead to the
@@ -24947,18 +25418,21 @@ static int FpPipelineFp(void)
 		   (ScaleFactorsFp), with the other of two constants copied (SwapConstCopiesFp), with
 		   the dot products of normalized vectors divided (NormalizedDotsFp), with the readers of
 		   partial copies in two (SplitCopyReadersFp), and with that and values in the registers they
-		   are copied to (JoinCopiesFp). At -O1, -O2 and in -O3's second search (SearchLevelsFp)
+		   are copied to (JoinCopiesFp). Last, where values were packed tight into fewer registers
+		   (FpTight) but up to LOOSE_REGS would do without, the cheapest of these as they lie; at
+		   -O3 the walks take both, and get further with what lies loose. At -O1, -O2 and in -O3's second search (SearchLevelsFp)
 		   with copies of what is read alone too (NarrowCopiesFp): in -O3's first the walks then as
 		   often end dearer. Where the order kept has lookups ahead of a KIL they came after, all again with those kept
 		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		FpSaveState(&pre);
+		FpTightUsed = 0;
 		RsxFpKillFirst = 0;
 		/* the two DP2s of a 2x2 matrix product in one unit from the start only where little else is
 		   tried: with all of it, the walks get further from code found without that */
 		RsxFpDotHalf1 = level < 3;
 		for(m = 1; !G.failed; m++) {
-			if(m > 10) {
+			if(m > 11) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
 				FpLoadState(&best);
@@ -24969,35 +25443,50 @@ static int FpPipelineFp(void)
 				m = 1;
 				FpLoadState(&pre);
 			}
-			if(level > 2 ? m == 10 : m > 1 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
+			if(m == 11) {
+				if(!FpTightUsed || FpTightUsed > LOOSE_REGS)
+					continue;
+			} else if(level > 2 ? m == 10 : m > 1 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
 				continue;
 			if(m == 2) {
 				if(!regsCost)
 					continue;
 				FpLoadState(&pre);
 			}
-			if(m > 2) {
+			like = m < 11 ? m : level > 2 ? bestLike : 0;
+			if(m == 11)
+				FpLoadState(&pre);
+			if(like > 2) {
 				int changed;
 
 				FpLoadState(&pre);
-				changed = m <= 4 ? ShareElementsFp(m) : m == 5 ? ScaleFactorsFp() :
-						  m == 6 ? SwapConstCopiesFp() : m == 7 ? NormalizedDotsFp() :
-						  m == 8 ? SplitCopyReadersFp() : m == 9 ? JoinCopiesFp() :
+				changed = like <= 4 ? ShareElementsFp(like) : like == 5 ? ScaleFactorsFp() :
+						  like == 6 ? SwapConstCopiesFp() : like == 7 ? NormalizedDotsFp() :
+						  like == 8 ? SplitCopyReadersFp() : like == 9 ? JoinCopiesFp() :
 						  NarrowCopiesFp();
-				if(m == 9 && changed)
+				if(like == 9 && changed)
 					SplitCopyReadersFp();
 				if(!changed)
 					continue;
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
 			}
 			FpRegsFree = m == 1;
+			FpNoTight = m == 11;
 			FpPlainSearch = level < 3 && m > 1 && !(m == 10 && FpSecondSearch);
 			cost = AllocateAndScheduleFp();
 			FpPlainSearch = 0;
-			FpRegsFree = 0;
+			FpRegsFree = FpNoTight = 0;
 			if(m == 1 && cost >= 0 && !G.failed) {
 				regsCost = FpCodeCost() - cost;
 				cost += regsCost;
+			}
+			if(m == 11 && level > 2 && !G.failed && cost >= 0) {
+				if(looseCost >= 0)
+					FpFreeState(&loose);
+				FpSaveState(&loose);
+				looseCost = cost;
+				loosePool = G.npool;
+				continue;
 			}
 			if(G.failed || cost < 0 || (bestCost >= 0 && cost >= bestCost + tie))
 				continue;
@@ -25006,6 +25495,7 @@ static int FpPipelineFp(void)
 				FpFreeState(&best);
 			FpSaveState(&best);
 			bestCost = cost;
+			bestLike = like;
 			bestPool = G.npool;
 		}
 		RsxFpKillFirst = 0;
@@ -25030,37 +25520,26 @@ static int FpPipelineFp(void)
 				}
 			}
 			if(!G.failed) {
-				RetargetValuesFp(&best, &bestCost);
-				InputAddsFp(&best, &bestCost);
-				EndInputCopiesFp(&best, &bestCost);
-				if(!RsxFpDotHalf1) {
-					RsxFpDotHalf1 = 1;
-					RsxFpRenameForget();
-					FpLoadState(&best);
-					bestCost = FpCodeCost();
+				bestCost = FinishSearchFp(&best, bestCost);
+				if(looseCost >= 0 && !G.failed) {
+					looseCost = FinishSearchFp(&loose, looseCost);
+					if(!G.failed && looseCost < bestCost) {
+						FpState t = best;
+
+						best = loose;
+						loose = t;
+						bestCost = looseCost;
+						bestPool = loosePool;
+					}
 				}
-				if(level < 2)
-					WalkFp(&best, &bestCost, WALK_RUNS + 1, 1);
-				else if(level < 3)
-					WalkFp(&best, &bestCost, WALK_RUNS, 1 + WALK_ELEMENT_RUNS);
-				else
-					WalkFp(&best, &bestCost, 1, WALK_RUNS + WALK_ELEMENT_RUNS);
-				/* from here on literals count as movable (PlaceLiteralsFp). Not from the start: the search
-				   then takes other turns, and as many programs end dearer as cheaper */
-				RsxFpLiteralsPlaced = 0;
-				FpLoadState(&best);
-				bestCost = FpCodeCost();
-				for(m = 0; m < G.nfucode && !G.fucode[m].poolReg; m++)
-					;
-				if(m < G.nfucode && level >= 3)
-					WalkFp(&best, &bestCost, WALK_RUNS + WALK_ELEMENT_RUNS + 1, WALK_LITERAL_RUNS);
-				InputAddsFp(&best, &bestCost);
 				FpLoadState(&best);
 				G.npool = bestPool;
 			}
 			FpFreeState(&best);
 		} else if(!G.failed)
 			FpLoadState(&pre);
+		if(looseCost >= 0)
+			FpFreeState(&loose);
 		FpFreeState(&pre);
 		RsxFpDotHalf1 = 1;
 		return bestCost;
@@ -25300,17 +25779,22 @@ static void SearchLevelsFp(void)
 /*
  * "uv + float2(0, k * d.y)" and "uv - float2(0, k * d.y)": the constructor both read is computed
  * once, into a variable, as the reference compiler does. (ReallocateTemps finds an instruction
- * computed before, but not where its result lies in one register with another element, here the
- * 0.) Straight-line code only, outside branches and loops. Not where each element is a product:
- * the readers' ADDs take those in as MADs.
+ * computed before, but not where its result lies in other elements, or in one register with
+ * another element, here the 0.) The same for a constructor of quotients ("float2(1 / size.x,
+ * 1 / size.y)" written out in a macro) and for a value computed from a lookup ("dot(tex2D(s,
+ * uv + d).rgb, w)"), the largest expression first: what is read twice only inside it stays there.
+ * Straight-line code only, outside branches and loops. Not a constructor whose elements are all
+ * products: the readers' ADDs take those in as MADs.
  */
-typedef struct CtorUse { expr **pe; int s, done; } CtorUse;
-enum { MAX_CTOR_USES = 256 };
+typedef struct CtorUse { expr **pe; int s, done, last;	/* last: the last use inside this one's expression */ } CtorUse;
+enum { MAX_CTOR_USES = 1024 };
 
 /* Do a and b compute the same value (from the same versions of variables)? */
 static int SameValueExpr(expr *a, expr *b)
 {
 	VarInfo *u, *v;
+	float va[MAX_ELEMS], vb[MAX_ELEMS];
+	int n;
 
 	if(!a || !b)
 		return a == b;
@@ -25320,6 +25804,10 @@ static int SameValueExpr(expr *a, expr *b)
 	v = PlainRef(b);
 	if(u || v)
 		return u && v && Resolve(u) == Resolve(v);
+	/* constants by value: "d[1]" and "d[0] + 2 * d[1]" */
+	if(a->common.type && b->common.type && GetBase(a->common.type) == GetBase(b->common.type) &&
+	   TypeLen(a->common.type) == TypeLen(b->common.type) && (n = ConstEval(a, va)) > 0)
+		return ConstEval(b, vb) == n && !memcmp(va, vb, n * sizeof(float));
 	if(a->common.kind != b->common.kind || GetBase(a->common.type) != GetBase(b->common.type))
 		return 0;
 	switch(a->common.kind) {
@@ -25340,12 +25828,15 @@ static int SameValueExpr(expr *a, expr *b)
 static int SameSubstLater(expr *e, int s)
 {
 	expr *x, *l;
+	float val[MAX_ELEMS];
 
 	if(!e)
 		return 1;
 	x = Unsubst(e);
 	if(x != e)
 		return SameSubstLater(x, s);
+	if(e->common.type && ConstEval(e, val) > 0)
+		return 1;
 	if(PlainRef(e) || e->common.kind == CONST_N)
 		return SameValueLater(e, s);
 	switch(e->common.kind) {
@@ -25356,7 +25847,7 @@ static int SameSubstLater(expr *e, int s)
 			for(l = e->bin.right; l; l = l->bin.right)
 				if(l->common.kind != BINARY_N || !SameSubstLater(l->bin.left, s))
 					return 0;
-			return SameValueLater(e, s);
+			return 1;
 		}
 		if(IsAssignOp(e->bin.op) || e->bin.op == ARRAY_INDEX_OP || e->bin.op == MEMBER_SELECTOR_OP)
 			return 0;
@@ -25393,22 +25884,63 @@ static int CtorToShare(expr *e)
 	return consts < n && (ops || consts) && muls < n;
 }
 
-/* The constructors of *pe that may be shared: terms of a sum, lookups' coordinates and what a
-   variable is assigned (term: *pe is one). Read otherwise, by elements or as a factor, they often join what reads them. */
+/* Is e a constructor with a quotient among its elements ("float2(1 / size.x, 1 / size.y)")?
+   Worth a variable wherever it is read: divided again, the results lie in other elements, and
+   nothing computed from them is found to be the same. */
+static int CtorOfQuotients(expr *e)
+{
+	expr *l, *x;
+
+	if(e->common.kind != UNARY_N || e->un.op != VECTOR_V_OP || TypeLen(e->common.type) < 2 ||
+	   TypeLen(e->common.type) > 4 || !IsFloatLikeBase(GetBase(e->common.type)))
+		return 0;
+	for(l = e->un.arg; l; l = l->bin.right) {
+		x = Unsubst(l->bin.left);
+		if(x->common.kind == BINARY_N && (x->bin.op == DIV_OP || x->bin.op == DIV_SV_OP || x->bin.op == DIV_V_OP))
+			return 1;
+	}
+	return 0;
+}
+
+/* Does e hold a texture lookup? */
+static int HoldsLookup(expr *e)
+{
+	if(!e)
+		return 0;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return HoldsLookup(e->un.arg);
+	case BINARY_N:
+		return IsTexLookup(e) || HoldsLookup(e->bin.left) || HoldsLookup(e->bin.right);
+	case TRINARY_N:
+		return HoldsLookup(e->tri.arg1) || HoldsLookup(e->tri.arg2) || HoldsLookup(e->tri.arg3);
+	default:
+		return 0;
+	}
+}
+
+/* Is e a value computed from a lookup, or one? Computed again it costs the lookup again. */
+static int LookupValue(expr *e)
+{
+	return e->common.kind == BINARY_N && !IsAssignOp(e->bin.op) && e->bin.op != FUN_ARG_OP && e->bin.op != EXPR_LIST_OP &&
+		   e->common.type && IsFloatLikeBase(GetBase(e->common.type)) && TypeLen(e->common.type) <= 4 && HoldsLookup(e);
+}
+
+/* The values of *pe that may be shared, each before those inside it. Constructors: terms of a sum,
+   lookups' coordinates and what a variable is assigned (term: *pe is one). Read otherwise, by
+   elements or as a factor, they often join what reads them. */
 static void FindCtors(expr **pe, int s, int term, CtorUse *use, int *n)
 {
 	expr *e = *pe;
-	int sub;
+	int sub, me = -1;
 
 	if(!e || PlainRef(e))
 		return;
-	if(term && CtorToShare(e)) {
-		if(*n < MAX_CTOR_USES) {
-			use[*n].pe = pe;
-			use[*n].s = s;
-			use[(*n)++].done = 0;
-		}
-		return;
+	if(*n < MAX_CTOR_USES && ((term && CtorToShare(e)) || CtorOfQuotients(e) || LookupValue(e))) {
+		me = (*n)++;
+		use[me].pe = pe;
+		use[me].s = s;
+		use[me].done = 0;
 	}
 	switch(e->common.kind) {
 	case UNARY_N:
@@ -25437,6 +25969,8 @@ static void FindCtors(expr **pe, int s, int term, CtorUse *use, int *n)
 	default:
 		break;
 	}
+	if(me >= 0)
+		use[me].last = *n - 1;
 }
 
 /* Puts st before statement s. */
@@ -25487,14 +26021,15 @@ static void ShareCtorsFp(Scope *scope)
 				sym = DefineVar(G.loc, scope, GetNumberedAtom("$ctor", ++nvars, 4, '\0'), e->common.type);
 			}
 			*use[j].pe = GenSymb(sym);
-			use[j].done = 1;
+			for(k = j; k <= use[j].last; k++)
+				use[k].done = 1;
 		}
 		if(!sym)
 			continue;
 		*use[i].pe = GenSymb(sym);
 		InsertStatement(CopyStmt(&G.stmts[s]->commonst.loc, GenSymb(sym), e), s);
 		for(k = 0; k < n; k++)
-			use[k].s += use[k].s >= s;
+			use[k].s += use[k].s >= s && (k < i || k > use[i].last);
 		CountRefs();
 	}
 	free(use);

@@ -1,7 +1,8 @@
 /*
  * unroll.h
  *
- * Unrolling of for loops with a trip count known at compile time (see unroll.c).
+ * Unrolling of for loops with a trip count known at compile time, and conditions known then (see
+ * unroll.c).
  */
 
 #ifndef UNROLL_H_
@@ -14,5 +15,11 @@
  */
 stmt *UnrollConstantLoops(stmt *list, int maxIterations, int allowBreak, int removeContinue,
 						  SourceLoc *tooLongLoc);
+
+/*
+ * Resolves conditions whose value is known at compile time, through variables assigned once
+ * ("static const bool b = !a;"): an if keeps only the part that runs, "c ? x : y" becomes x or y.
+ */
+stmt *RemoveDeadBranches(stmt *list);
 
 #endif /* UNROLL_H_ */

@@ -3106,6 +3106,7 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
                 if (theHAL->GetCapsBit(CAPS_UNROLL_LOOPS))
                     lStmt = UnrollConstantLoops(lStmt, 256, theHAL->GetCapsBit(CAPS_UNROLL_BREAK_LOOPS),
                                                theHAL->GetCapsBit(CAPS_NO_CONTINUE), NULL);
+                lStmt = RemoveDeadBranches(lStmt);
                 // the members of uniform structs, and of local structs that hold structs or arrays
                 // of them: variables of their own (indices now constant)
                 lUnrolled = 0;

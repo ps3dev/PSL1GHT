@@ -27,6 +27,8 @@
  * where a profile has no continue (CAPS_NO_CONTINUE): what follows one runs only on the paths that
  * do not take it, "if (c) continue; s;" becoming "if (c) { } else { s; }", as the reference
  * compiler has them (a for loop's step runs after the body all the same).
+ *
+ * RemoveDeadBranches, after the loops, resolves conditions known at compile time.
  */
 
 #include <assert.h>
@@ -890,6 +892,255 @@ stmt *UnrollConstantLoops(stmt *list, int maxIterations, int allowBreak, int rem
 	list = UnrollList(list);
 	if(U.tooLong && tooLongLoc)
 		*tooLongLoc = U.tooLongLoc;
+	free(U.syms);
+	U.syms = NULL;
+	return list;
+}
+
+/********************************* Conditions known at compile time *********************************/
+
+/* A scalar the whole program assigns once, whose value is known at the statement looked at. */
+static struct {
+	UnrollSym **known;
+	int nknown, maxknown;
+} K;
+
+/* v as an int, cut towards zero; 0 if it is out of range. */
+static int ToInt(double v, double *val)
+{
+	if(!(v > -2147483649.0 && v < 2147483648.0))
+		return 0;
+	*val = (int) v;
+	return 1;
+}
+
+/* The value of a scalar expression made of literals, variables known here and operators on them.
+   Only float, int and bool: a half or fixed value depends on how the profile rounds it. */
+static int KnownValue(expr *e, double *val)
+{
+	UnrollSym *u;
+	double a, b;
+	int base, ok, isFloat;
+
+	if(!e || !e->common.type || !IsScalar(e->common.type))
+		return 0;
+	base = GetBase(e->common.type);
+	isFloat = IsFloatBase(base);
+	if(!isFloat && base != TYPE_BASE_INT && base != TYPE_BASE_CINT && base != TYPE_BASE_BOOLEAN)
+		return 0;
+	switch(e->common.kind) {
+	case CONST_N:
+		*val = isFloat ? e->co.val[0].f : e->co.val[0].i;
+		return 1;
+	case SYMB_N:
+		if(e->sym.op != VARIABLE_OP || (u = FindSym(e->sym.symbol, 0)) == NULL || !u->isConst)
+			return 0;
+		*val = u->value;
+		return 1;
+	case UNARY_N:
+		if(!KnownValue(e->un.arg, &a))
+			return 0;
+		switch(e->un.op) {
+		case NEG_OP: *val = -a; return 1;
+		case BNOT_OP: *val = a == 0.0; return 1;
+		case CAST_CS_OP:
+			if(!isFloat && base != TYPE_BASE_BOOLEAN)
+				return ToInt(a, val);
+			*val = isFloat ? (float) a : a != 0.0;
+			return 1;
+		default: return 0;
+		}
+	case BINARY_N:
+		if(!KnownValue(e->bin.left, &a) || !KnownValue(e->bin.right, &b))
+			return 0;
+		switch(e->bin.op) {
+		case BAND_OP: *val = a != 0.0 && b != 0.0; return 1;
+		case BOR_OP: *val = a != 0.0 || b != 0.0; return 1;
+		case ADD_OP: a += b; break;
+		case SUB_OP: a -= b; break;
+		case MUL_OP: a *= b; break;
+		case DIV_OP:
+			if(b == 0.0)
+				return 0;
+			a /= b;
+			break;
+		case MOD_OP:
+			if(isFloat || b == 0.0 || !ToInt(a / b, val))
+				return 0;
+			a -= *val * b;
+			break;
+		case EQ_OP: *val = a == b; return 1;
+		case NE_OP: *val = a != b; return 1;
+		default:
+			ok = Compare(e->bin.op, a, b, &base);
+			*val = ok;
+			return base;
+		}
+		if(!isFloat)
+			return ToInt(a, val);
+		*val = (float) a;
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static expr *BoolNode(int v)
+{
+	return (expr *) NewBConstNode(BCONST_OP, v, TYPE_BASE_BOOLEAN);
+}
+
+/* PostApplyToNodes function: scalar conditions with a known value become it, "true && x" and
+   "false || x" x, and "c ? x : y" with c known x or y. */
+static expr *ResolveCondition(expr *e, void *arg1, int arg2)
+{
+	double v;
+
+	if(e->common.kind == TRINARY_N) {
+		if((e->tri.op == COND_OP || e->tri.op == COND_SV_OP || e->tri.op == COND_GEN_OP) && KnownValue(e->tri.arg1, &v))
+			return v != 0.0 ? e->tri.arg2 : e->tri.arg3;
+		return e;
+	}
+	if(e->common.kind == UNARY_N && e->un.op == BNOT_OP)
+		return KnownValue(e, &v) ? BoolNode(v != 0.0) : e;
+	if(e->common.kind == BINARY_N && (e->bin.op == BAND_OP || e->bin.op == BOR_OP)) {
+		if(KnownValue(e->bin.left, &v))
+			return (v != 0.0) == (e->bin.op == BAND_OP) ? e->bin.right : BoolNode(v != 0.0);
+		if(KnownValue(e->bin.right, &v))
+			return (v != 0.0) == (e->bin.op == BAND_OP) ? e->bin.left : BoolNode(v != 0.0);
+	}
+	return e;
+}
+
+static expr *ResolveIn(expr *e)
+{
+	return e ? PostApplyToNodes(ResolveCondition, e, NULL, 0) : e;
+}
+
+static int SameKind(int a, int b)
+{
+	return a == b || (IsFloatBase(a) && IsFloatBase(b)) ||
+		   ((a == TYPE_BASE_INT || a == TYPE_BASE_CINT) && (b == TYPE_BASE_INT || b == TYPE_BASE_CINT));
+}
+
+/* "x = c;", x assigned nowhere else, c known: x is known from here on. */
+static void NoteKnown(expr *e)
+{
+	UnrollSym *u;
+	double v;
+
+	if(!e || e->common.kind != BINARY_N || e->bin.op != ASSIGN_OP || e->bin.left->common.kind != SYMB_N ||
+	   e->bin.left->sym.op != VARIABLE_OP || !IsScalar(e->bin.left->common.type) ||
+	   !SameKind(GetBase(e->bin.left->common.type), GetBase(e->bin.right->common.type)) ||
+	   (u = FindSym(e->bin.left->sym.symbol, 0)) == NULL || u->defs != 1 || !KnownValue(e->bin.right, &v))
+		return;
+	u->isConst = 1;
+	u->value = v;
+	if(K.nknown == K.maxknown) {
+		K.maxknown = K.maxknown ? K.maxknown * 2 : 64;
+		K.known = (UnrollSym **) realloc(K.known, K.maxknown * sizeof(UnrollSym *));
+	}
+	K.known[K.nknown++] = u;
+}
+
+/* What became known since there were n is so no more: behind an if or a loop it was assigned in. */
+static void ForgetKnown(int n)
+{
+	while(K.nknown > n)
+		K.known[--K.nknown]->isConst = 0;
+}
+
+static stmt *ResolveList(stmt *st);
+
+static stmt *ResolvePart(stmt *st)
+{
+	int n = K.nknown;
+
+	st = ResolveList(st);
+	ForgetKnown(n);
+	return st;
+}
+
+static stmt *ResolveList(stmt *st)
+{
+	stmt *head = NULL, *last = NULL, *next, *part;
+	double v;
+
+	for(; st; st = next) {
+		next = st->commonst.next;
+		switch(st->commonst.kind) {
+		case EXPR_STMT:
+			st->exprst.exp = ResolveIn(st->exprst.exp);
+			NoteKnown(st->exprst.exp);
+			break;
+		case RETURN_STMT:
+			st->returnst.exp = ResolveIn(st->returnst.exp);
+			break;
+		case DISCARD_STMT:
+			st->discardst.cond = ResolveIn(st->discardst.cond);
+			break;
+		case IF_STMT:
+			st->ifst.cond = ResolveIn(st->ifst.cond);
+			if(KnownValue(st->ifst.cond, &v)) {
+				part = v != 0.0 ? st->ifst.thenstmt : st->ifst.elsestmt;
+				if(!HasJump(part, BREAK_STMT) && !HasJump(part, CONTINUE_STMT)) {
+					/* the part that runs takes the if's place; it is looked at next */
+					if(part) {
+						stmt *end = part;
+
+						while(end->commonst.next)
+							end = end->commonst.next;
+						end->commonst.next = next;
+						next = part;
+					}
+					continue;
+				}
+				if(v != 0.0)
+					st->ifst.elsestmt = NULL;
+				else
+					st->ifst.thenstmt = NULL;
+			}
+			st->ifst.thenstmt = ResolvePart(st->ifst.thenstmt);
+			st->ifst.elsestmt = ResolvePart(st->ifst.elsestmt);
+			break;
+		case WHILE_STMT:
+		case DO_STMT:
+			st->whilest.cond = ResolveIn(st->whilest.cond);
+			st->whilest.body = ResolvePart(st->whilest.body);
+			break;
+		case FOR_STMT:
+			st->forst.init = ResolveList(st->forst.init);
+			st->forst.cond = ResolveIn(st->forst.cond);
+			st->forst.body = ResolvePart(st->forst.body);
+			st->forst.step = ResolvePart(st->forst.step);
+			break;
+		case BLOCK_STMT:
+			st->blockst.body = ResolveList(st->blockst.body);
+			break;
+		default:
+			break;
+		}
+		if(head)
+			last->commonst.next = st;
+		else
+			head = st;
+		last = st;
+		st->commonst.next = NULL;
+	}
+	return head;
+}
+
+stmt *RemoveDeadBranches(stmt *list)
+{
+	int i;
+
+	memset(&U, 0, sizeof(U));
+	memset(&K, 0, sizeof(K));
+	ScanStatements(list);
+	for(i = 0; i < U.nsyms; i++)
+		U.syms[i].isConst = 0;		/* known from its assignment on only */
+	list = ResolveList(list);
+	free(K.known);
 	free(U.syms);
 	U.syms = NULL;
 	return list;
