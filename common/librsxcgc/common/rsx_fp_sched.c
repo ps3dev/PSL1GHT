@@ -183,14 +183,17 @@ typedef struct Info {
 #define GRAD_PASSES 8
 
 /*
- * A lookup into a full-precision register and a half-precision ALU operation on SCT do not share
- * it either: the hardware's schedules have the lookup wait a pass then.
+ * A lookup into an R register, or a DDX or DDY, waits a pass behind some ALU operations on SCT: one
+ * that writes an H register or w alone (the condition register's too: "MULRC RC.w"), a DP2 or a
+ * scalar function ("RCPR R4.y"), in whatever precision they compute: "MADX R2.w, R5.w, c, R0.w", then
+ * "TEXR R1.w, R5". Not "MADX R2.z" or "MADR R2.zw", nor where SCT interpolates for SCB ("MAXR R0.w,
+ * f[TEX5].z, c"). A lookup into an H register does not wait.
  */
 #define SCT_HALF_ALU 3
 #define SCT_FULL_LOOKUP 4
 
 /*
- * A DIV or DIVSQ and the interpolation of an input share a unit of SCT: the hardware's schedules
+ * A DIV, DIVSQ or RCP and the interpolation of an input share a unit of SCT: the hardware's schedules
  * never put them in the same pass ("MOVR R2.z, f[TEX0]" on half 1, "DIVR R1.xy" waiting a pass;
  * "DIVSQR R3.w" on half 1, a lookup on interpolated coordinates waiting), nor the
  * interpolations of two inputs ("MOVR R2.z, f[TEX0]; MOVR R3.xyz, f[TEX1]" take two). A DIV of an
@@ -396,7 +399,6 @@ static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int
  * one order with all the strict ones; RsxFpStrict has a whole search use some (the cost of what it
  * finds is asked for without).
  *   RSX_FP_STRICT_DIV     a divide in half 0 keeps a z out of half 1, whatever it writes
- *   RSX_FP_STRICT_DOT     a dot product's w on SCT takes the pass's lookup, as another w does
  *   RSX_FP_STRICT_INTERP  a z interpolated for SCB takes half 1 of SCT, also with x and y
  *   RSX_FP_STRICT_TXP     a TXP keeps a z out of half 1 of SCT
  *   RSX_FP_LOOSE_COPY_W   a w copied from an input leaves the pass's lookup to another instruction (not
@@ -516,12 +518,7 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 			ALT(f, SCB, 0, SCB, 2);
 		return;
 	}
-	if(mask == 8 && !in->prec && !in->dstHalf && (!IsDot(op) || STRICT(RSX_FP_STRICT_DOT)))
-		ALT(f, SCT, 0, SCT, h, TEX, 1);	/* a full-precision w alone on SCT takes the pass's lookup, but a dot
-										   product's does not: "DP3R R2.w" on SCT0 leaves SCT1 to "MOVR R0.w, c",
-										   "DP2R R2.w" on SCT1 shares its pass with a lookup */
-	else
-		ALT(f, SCT, 0, SCT, h);
+	ALT(f, SCT, 0, SCT, h);
 	if(op == RSX_FP_DP2 && h == 1 && RsxFpDotHalf1)
 		ALT(f, SCT, 0, SCT, 2);			/* (Info.dot2) */
 	ALT(f, SCB, 0, SCB, h);
@@ -570,20 +567,20 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 	f->sctKind = input == 'c' ? SCT_COLOR : IsLookup(in->op) && in->op != RSX_FP_TXP &&
 				 !(input && (in->src[0].swz[0] == 2 || in->src[0].swz[1] == 2)) ? SCT_LOOKUP : SCT_ALU;
 	f->besideNrm = f->sctKind == SCT_LOOKUP || in->op == RSX_FP_TXP;
-	if(IsLookup(in->op))
+	if(IsLookup(in->op) || in->op == RSX_FP_DDX || in->op == RSX_FP_DDY)
 		f->sctMix = in->dst != RSX_FP_NO_DST && !in->dstHalf ? SCT_FULL_LOOKUP : 0;
-	else if(f->sctKind == SCT_ALU && (in->prec == 1 || in->dstHalf))
+	else if(f->sctKind == SCT_ALU && (in->dstHalf || in->op == RSX_FP_DP2 || IsScalarFn(in->op) || in->mask == 8))
 		f->sctMix = SCT_HALF_ALU;
 	f->dstHalf = in->dstHalf != 0;
 	f->dreg = in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST ? -1 : in->dstHalf ? in->dst >> 1 : in->dst;
 	f->upper = f->dreg >= 0 && (in->dstHalf ? in->dst & 1 : (in->mask & 8) != 0);
 	f->onlyW = in->mask == 8;
 	f->full = !in->dstHalf;
-	if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) {
+	if(in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ || in->op == RSX_FP_RCP) {
 		/* two share SCT only dividing by the same ("DIVSQR R4.xyz, R4, R1.x" and "DIVSQR R4.w,
 		   |R1.x|, R1.x"; "DIVSQR R1.xyz, R1, R1.w" waits for "DIVSQR R0.w, |R4.x|, R4.x") */
-		const RsxFpSrc *d = &in->src[1];
-		int pos = ReadPositions(in->op, 1, mask), e = 0;
+		const RsxFpSrc *d = &in->src[in->op != RSX_FP_RCP];
+		int pos = in->op == RSX_FP_RCP ? 1 : ReadPositions(in->op, 1, mask), e = 0;
 
 		f->sctDiv = SCT_DIV;
 		while(e < 3 && !((pos >> e) & 1))
@@ -959,7 +956,7 @@ static int Find(Sched *s, const Info *f, Place *best)
 				if(ok && alt->unit[i] == SCT && f->sctKind == SCT_LOOKUP)		/* (beside a colour only before it:
 							"TEXR R0.xyz, f[TEX0]" after "MOVR R1, f[COL0]" waits) */
 					ok = !(u->sctKinds & 1 << SCT_COLOR);
-				if(ok && alt->unit[i] == SCT && f->sctMix)
+				if(ok && alt->unit[i] == SCT && f->sctMix && (alt->out == SCT || f->sctMix == SCT_FULL_LOOKUP))
 					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
 				if(ok && alt->unit[i] == SCT && f->sctDiv)
 					ok = !((f->sctDiv & SCT_DIV) && (u->sctDivs & SCT_INTERP)) &&
@@ -1147,7 +1144,8 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		if(pl->unit[i] == SCT) {
 			GetPass(s, p + pl->dp[i])->nSct++;
 			GetPass(s, p + pl->dp[i])->besideNrm |= f->besideNrm;
-			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind | (f->sctMix ? 1 << f->sctMix : 0);
+			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind |
+				(f->sctMix && (pl->out == SCT || f->sctMix == SCT_FULL_LOOKUP) ? 1 << f->sctMix : 0);
 			GetPass(s, p + pl->dp[i])->sctDivs |= f->sctDiv;
 			if(f->divisor)
 				GetPass(s, p + pl->dp[i])->divisor = f->divisor;
@@ -3535,7 +3533,7 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 			continue;			/* the same as without lookupsFirst */
 		lookupsFirst = orders[v][0];
 		order = orders[v][1];
-		strictOrder = orders[v][2] ? RSX_FP_STRICT_DIV | RSX_FP_STRICT_DOT | RSX_FP_STRICT_INTERP | RSX_FP_STRICT_TXP : 0;
+		strictOrder = orders[v][2] ? RSX_FP_STRICT_DIV | RSX_FP_STRICT_INTERP | RSX_FP_STRICT_TXP : 0;
 		ok = ScheduleRenaming(orig, m, nregs, fixed, seg, nseg, segOf, &deps, regs, nRegs, perm2, color);
 		strictOrder = 0;
 		for(i = 0; i < ntried && ok; i++)

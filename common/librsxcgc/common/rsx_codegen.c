@@ -22125,7 +22125,7 @@ static int FpCodeCost(void)
 		const RsxFpInsn *in = &G.fucode[i];
 
 		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP))
-			for(a = i; a < n && a <= in->endTarget; a++)
+			for(a = i; a < n && a < in->endTarget; a++)
 				inLoop[a] = 1;
 	}
 	for(a = 0; a < n; a = i) {
@@ -25017,7 +25017,7 @@ static int FpPipelineFp(void)
 				FpLoadState(&pre);
 				if(FpHasDot() && level >= 3) {
 					RsxFpRenameForget();
-					RsxFpStrict = RSX_FP_STRICT_DOT | RSX_FP_STRICT_TXP | RSX_FP_LOOSE_COPY_W;
+					RsxFpStrict = RSX_FP_STRICT_TXP | RSX_FP_LOOSE_COPY_W;
 					cost = AllocateAndScheduleFp();
 					RsxFpStrict = 0;
 					RsxFpRenameForget();
