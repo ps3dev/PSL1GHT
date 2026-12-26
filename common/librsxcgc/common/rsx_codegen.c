@@ -22322,9 +22322,12 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
  *      take little time, two of these rounds more and all orders in the first. The rewrites get the
  *      first round as it is (FpPlainSearch). A sixth of the time, 2% more cycles.
  * -O1 (the library's default): as -O2, but a round fewer, the variants in the first alone, and one walk,
- *      which moves elements too. Half of -O2's time. The walk is what pays most.
+ *      which moves elements too. Half of -O2's time. The walk is what pays most. Nor does it move
+ *      the values lookups read (VectorLanesFp) in long programs, where that takes a third of the time
+ *      for 1% of the cycles.
  */
 #define SHORT_PROGRAM 20
+#define LONG_PROGRAM 200
 static int FpPlainSearch;		/* the first round alone, as it is */
 
 static int AllocateAndScheduleFp(void)
@@ -22534,7 +22537,7 @@ static int AllocateAndScheduleFp(void)
 			FpFreeState(&bestPK);
 	} else if(bestCostPK >= 0)
 		FpFreeState(&bestPK);
-	if(bestCost >= 0 && !G.failed)
+	if(bestCost >= 0 && !G.failed && (level > 1 || nstart <= LONG_PROGRAM))
 		VectorLanesFp(&best, &bestCost, 1);
 	if(bestCost >= 0 && !G.failed && best.ncode <= FP_VECTOR_LANES_ALL)
 		VectorLanesFp(&best, &bestCost, 0);
