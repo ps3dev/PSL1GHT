@@ -41,7 +41,7 @@ add it to `CGCFLAGS`. `rsx-cgc -help` lists the other options.
 ## Where the sources come from
 
 `common/` is a copy of the compiler's sources from <https://github.com/shagkur/cgcomp-v2>, commit
-`3e8b749`. Develop there and copy the result here; don't change the copies. Not copied: the
+`4f96654`. Develop there and copy the result here; don't change the copies. Not copied: the
 tests, the encoder test tool `rsxvpasm.c`, the sample shaders and the build files.
 
 Two of the files are generated and copied as they are, so that no build here needs bison or a

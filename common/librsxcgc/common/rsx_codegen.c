@@ -25297,6 +25297,209 @@ static void SearchLevelsFp(void)
 	FpFreeState(&start);
 }
 
+/*
+ * "uv + float2(0, k * d.y)" and "uv - float2(0, k * d.y)": the constructor both read is computed
+ * once, into a variable, as the reference compiler does. (ReallocateTemps finds an instruction
+ * computed before, but not where its result lies in one register with another element, here the
+ * 0.) Straight-line code only, outside branches and loops. Not where each element is a product:
+ * the readers' ADDs take those in as MADs.
+ */
+typedef struct CtorUse { expr **pe; int s, done; } CtorUse;
+enum { MAX_CTOR_USES = 256 };
+
+/* Do a and b compute the same value (from the same versions of variables)? */
+static int SameValueExpr(expr *a, expr *b)
+{
+	VarInfo *u, *v;
+
+	if(!a || !b)
+		return a == b;
+	a = Unsubst(a);				/* two calls' parameters may stand for one value */
+	b = Unsubst(b);
+	u = PlainRef(a);
+	v = PlainRef(b);
+	if(u || v)
+		return u && v && Resolve(u) == Resolve(v);
+	if(a->common.kind != b->common.kind || GetBase(a->common.type) != GetBase(b->common.type))
+		return 0;
+	switch(a->common.kind) {
+	case UNARY_N:
+		return a->un.op == b->un.op && a->un.subop == b->un.subop && SameValueExpr(a->un.arg, b->un.arg);
+	case BINARY_N:
+		return a->bin.op == b->bin.op && a->bin.subop == b->bin.subop && SameValueExpr(a->bin.left, b->bin.left) &&
+			   SameValueExpr(a->bin.right, b->bin.right);
+	case TRINARY_N:
+		return a->tri.op == b->tri.op && a->tri.subop == b->tri.subop && SameValueExpr(a->tri.arg1, b->tri.arg1) &&
+			   SameValueExpr(a->tri.arg2, b->tri.arg2) && SameValueExpr(a->tri.arg3, b->tri.arg3);
+	default:
+		return SameExpr(a, b);
+	}
+}
+
+/* SameValueLater, also of the values variables in e stand for. */
+static int SameSubstLater(expr *e, int s)
+{
+	expr *x, *l;
+
+	if(!e)
+		return 1;
+	x = Unsubst(e);
+	if(x != e)
+		return SameSubstLater(x, s);
+	if(PlainRef(e) || e->common.kind == CONST_N)
+		return SameValueLater(e, s);
+	switch(e->common.kind) {
+	case UNARY_N:
+		return SameSubstLater(e->un.arg, s);
+	case BINARY_N:
+		if(e->bin.op == FUN_CALL_OP || e->bin.op == FUN_BUILTIN_OP) {
+			for(l = e->bin.right; l; l = l->bin.right)
+				if(l->common.kind != BINARY_N || !SameSubstLater(l->bin.left, s))
+					return 0;
+			return SameValueLater(e, s);
+		}
+		if(IsAssignOp(e->bin.op) || e->bin.op == ARRAY_INDEX_OP || e->bin.op == MEMBER_SELECTOR_OP)
+			return 0;
+		return SameSubstLater(e->bin.left, s) && SameSubstLater(e->bin.right, s);
+	case TRINARY_N:
+		return !IsCondAssignOp(e->tri.op) && SameSubstLater(e->tri.arg1, s) && SameSubstLater(e->tri.arg2, s) &&
+			   SameSubstLater(e->tri.arg3, s);
+	default:
+		return 0;
+	}
+}
+
+/* Is e a constructor worth a variable where it is read twice: elements to be brought together,
+   with something computed or a constant among them? */
+static int CtorToShare(expr *e)
+{
+	expr *l, *x;
+	float val[MAX_ELEMS];
+	int n = 0, consts = 0, ops = 0, muls = 0;
+
+	if(e->common.kind != UNARY_N || e->un.op != VECTOR_V_OP || TypeLen(e->common.type) < 2 ||
+	   TypeLen(e->common.type) > 4 || !IsFloatLikeBase(GetBase(e->common.type)))
+		return 0;
+	for(l = e->un.arg; l; l = l->bin.right) {
+		x = l->bin.left;
+		n++;
+		if(ConstEval(x, val) > 0) {
+			consts++;
+		} else if(IsOpNode(IsFixedCut(x) ? x->un.arg : x)) {
+			ops++;
+			muls += IsMul(x);
+		}
+	}
+	return consts < n && (ops || consts) && muls < n;
+}
+
+/* The constructors of *pe that may be shared: terms of a sum, lookups' coordinates and what a
+   variable is assigned (term: *pe is one). Read otherwise, by elements or as a factor, they often join what reads them. */
+static void FindCtors(expr **pe, int s, int term, CtorUse *use, int *n)
+{
+	expr *e = *pe;
+	int sub;
+
+	if(!e || PlainRef(e))
+		return;
+	if(term && CtorToShare(e)) {
+		if(*n < MAX_CTOR_USES) {
+			use[*n].pe = pe;
+			use[*n].s = s;
+			use[(*n)++].done = 0;
+		}
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		FindCtors(&e->un.arg, s, 0, use, n);
+		break;
+	case BINARY_N:
+		if(e->bin.op == MEMBER_SELECTOR_OP)
+			break;
+		if(e->bin.op == FUN_BUILTIN_OP || e->bin.op == FUN_CALL_OP) {
+			sub = IsTexLookup(e);
+			for(e = e->bin.right; e; e = e->bin.right)
+				FindCtors(&e->bin.left, s, sub, use, n);
+			break;
+		}
+		if(!IsAssignOp(e->bin.op))
+			FindCtors(&e->bin.left, s, IsAddSub(e, &sub), use, n);
+		FindCtors(&e->bin.right, s, IsAddSub(e, &sub) || (e->bin.op == ASSIGN_V_OP && PlainRef(e->bin.left) &&
+				  Resolve(PlainRef(e->bin.left))->cls == VC_LOCAL), use, n);
+		break;
+	case TRINARY_N:
+		if(!IsCondAssignOp(e->tri.op))
+			FindCtors(&e->tri.arg1, s, 0, use, n);
+		FindCtors(&e->tri.arg2, s, 0, use, n);
+		FindCtors(&e->tri.arg3, s, 0, use, n);
+		break;
+	default:
+		break;
+	}
+}
+
+/* Puts st before statement s. */
+static void InsertStatement(stmt *st, int s)
+{
+	int i, n = G.nstmts;
+
+	G.removed = (char *) realloc(G.removed, n + 2);
+	AddCollected(st, SK_STMT, 0, 0);
+	memmove(G.stmts + s + 1, G.stmts + s, (n - s) * sizeof(stmt *));
+	memmove(G.info + s + 1, G.info + s, (n - s) * sizeof(StmtInfo));
+	memmove(G.removed + s + 1, G.removed + s, n - s);
+	G.stmts[s] = st;
+	memset(&G.info[s], 0, sizeof(StmtInfo));
+	G.info[s].kind = SK_STMT;
+	G.info[s].flow = FL_NONE;
+	G.removed[s] = G.removed[n + 1] = 0;
+	for(i = 0; i < G.nloops; i++) {
+		G.loops[i].top += G.loops[i].top >= s;
+		G.loops[i].bottom += G.loops[i].bottom >= s;
+	}
+}
+
+static void ShareCtorsFp(Scope *scope)
+{
+	CtorUse *use = (CtorUse *) malloc(MAX_CTOR_USES * sizeof(CtorUse));
+	Symbol *sym;
+	expr *e;
+	int n = 0, i, j, k, s, nvars = 0;
+
+	for(s = 0; s < G.nstmts; s++)
+		if(!G.removed[s] && G.info[s].kind == SK_STMT && G.info[s].depth == 0 && G.stmts[s]->commonst.kind == EXPR_STMT)
+			FindCtors(&G.stmts[s]->exprst.exp, s, 0, use, &n);
+	if(n > 1)
+		CountRefs();
+	for(i = 0; i < n; i++) {
+		if(use[i].done)
+			continue;
+		e = *use[i].pe;
+		sym = NULL;
+		s = use[i].s;
+		for(j = i + 1; j < n; j++) {
+			if(use[j].done || *use[j].pe == e || !SameValueExpr(e, *use[j].pe))
+				continue;
+			if(!sym) {
+				if(!SameSubstLater(e, s))
+					break;
+				sym = DefineVar(G.loc, scope, GetNumberedAtom("$ctor", ++nvars, 4, '\0'), e->common.type);
+			}
+			*use[j].pe = GenSymb(sym);
+			use[j].done = 1;
+		}
+		if(!sym)
+			continue;
+		*use[i].pe = GenSymb(sym);
+		InsertStatement(CopyStmt(&G.stmts[s]->commonst.loc, GenSymb(sym), e), s);
+		for(k = 0; k < n; k++)
+			use[k].s += use[k].s >= s;
+		CountRefs();
+	}
+	free(use);
+}
+
 static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg, int fp)
 {
 	FILE *out = Cg->options.outfd;
@@ -25359,6 +25562,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		RcpToDiv();
 	else
 		RecipSqrtVp();
+	if(fp)
+		ShareCtorsFp(fScope);
 	RemoveDeadStores();
 	FindOverwrittenComps();
 	SinkSingleUses();
