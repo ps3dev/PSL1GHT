@@ -185,7 +185,7 @@ static SMeshBuffer* allocMesh(u32 cntVertices,u32 cntIndices)
 	buffer->cnt_vertices = cntVertices;
 	buffer->vertices = (S3DVertex*)rsxMemalign(128,cntVertices*sizeof(S3DVertex));
 	buffer->cnt_indices = cntIndices;
-	buffer->indices = (u16*)rsxMemalign(128,cntIndices*sizeof(u16));
+	buffer->indices = (vu16*)rsxMemalign(128,cntIndices*sizeof(u16));
 
 	return buffer;
 }
@@ -686,7 +686,7 @@ static void drawMesh(const SMeshBuffer *mesh)
 {
 	u32 offset;
 
-	rsxAddressToOffset(&mesh->indices[0],&offset);
+	rsxAddressToOffset((void*)&mesh->indices[0],&offset);
 	rsxDrawIndexArray(context,GCM_TYPE_TRIANGLES,offset,mesh->cnt_indices,GCM_INDEX_TYPE_16B,GCM_LOCATION_RSX);
 }
 

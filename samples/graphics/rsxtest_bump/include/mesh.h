@@ -22,7 +22,9 @@ struct SMeshBuffer
 {
 	SMeshBuffer() : indices(NULL),cnt_indices(0),vertices(NULL),cnt_vertices(0) {};
 
-	u16 *indices;
+	// In the RSX's local memory, which takes no unaligned accesses: volatile, because -O2 would
+	// merge neighbouring index writes into wider, unaligned ones.
+	vu16 *indices;
 	u32 cnt_indices;
 
 	S3DVertex *vertices;

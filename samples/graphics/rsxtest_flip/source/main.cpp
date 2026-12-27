@@ -108,7 +108,7 @@ static SMeshBuffer* createCube(f32 size)
 						  7,0,3,   7,3,6,   9,2,5,   9,5,8,   0,10,11,   0,7,10};
 
 	buffer->cnt_indices = 36;
-	buffer->indices = (u16*)rsxMemalign(128,buffer->cnt_indices*sizeof(u16));
+	buffer->indices = (vu16*)rsxMemalign(128,buffer->cnt_indices*sizeof(u16));
 
 	for(i=0;i<36;i++) buffer->indices[i] = u[i];
 
@@ -158,7 +158,7 @@ static SMeshBuffer* createDonut(f32 outerRadius,f32 innerRadius,u32 polyCntX,u32
 	buffer->vertices = (S3DVertex*)rsxMemalign(128,buffer->cnt_vertices*sizeof(S3DVertex));
 
 	buffer->cnt_indices = polyCntY*polyCntX*6;
-	buffer->indices = (u16*)rsxMemalign(128,buffer->cnt_indices*sizeof(u16));
+	buffer->indices = (vu16*)rsxMemalign(128,buffer->cnt_indices*sizeof(u16));
 
 	i = 0;
 	for(y=0;y<=polyCntY;y++) {
@@ -233,7 +233,7 @@ static SMeshBuffer* createSphere(f32 radius,u32 polyCntX,u32 polyCntY)
 	buffer->vertices = (S3DVertex*)rsxMemalign(128,buffer->cnt_vertices*sizeof(S3DVertex));
 
 	buffer->cnt_indices = (polyCntX*polyCntY)*6;
-	buffer->indices = (u16*)rsxMemalign(128,buffer->cnt_indices*sizeof(u16));
+	buffer->indices = (vu16*)rsxMemalign(128,buffer->cnt_indices*sizeof(u16));
 
 	i = 0;
 	level = 0;
@@ -497,7 +497,7 @@ void drawFrame()
 									   GCM_USER_CLIP_PLANE_DISABLE,
 									   GCM_USER_CLIP_PLANE_DISABLE);
 
-	rsxAddressToOffset(&mesh->indices[0],&offset);
+	rsxAddressToOffset((void*)&mesh->indices[0],&offset);
 	rsxDrawIndexArray(gGcmContext,GCM_TYPE_TRIANGLES,offset,mesh->cnt_indices,GCM_INDEX_TYPE_16B,GCM_LOCATION_RSX);
 
 	mesh = donut;
@@ -543,7 +543,7 @@ void drawFrame()
 									   GCM_USER_CLIP_PLANE_DISABLE,
 									   GCM_USER_CLIP_PLANE_DISABLE);
 
-	rsxAddressToOffset(&mesh->indices[0],&offset);
+	rsxAddressToOffset((void*)&mesh->indices[0],&offset);
 	rsxDrawIndexArray(gGcmContext,GCM_TYPE_TRIANGLES,offset,mesh->cnt_indices,GCM_INDEX_TYPE_16B,GCM_LOCATION_RSX);
 
 	rot += 2.0f;
