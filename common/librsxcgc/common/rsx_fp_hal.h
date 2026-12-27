@@ -26,6 +26,8 @@
 #define RSX_FP_MAX_UNIFORM_REGS		4096
 #define RSX_FP_MAX_TEXUNITS			16
 #define RSX_FP_MAX_TEMPS			48		/* R0..R47 */
+#define RSX_FP_WORK_TEMPS			63		/* R0..R62: what the compiler may number before the registers are
+										   allocated again (63 is RSX_FP_NO_DST) */
 #define RSX_FP_MAX_HALF_TEMPS		48		/* H0..H47 */
 #define RSX_FP_MAX_INSTRUCTIONS		4096
 #define RSX_FP_MAX_LOOP_COUNT		255		/* LOOP iterations: a loop of unknown length stops after this */

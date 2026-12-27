@@ -218,10 +218,11 @@ typedef struct NodeVer { expr *node; VarInfo *v; } NodeVer;
 
 enum { SL_DEST, SL_NATURAL, SL_SCALAR };	/* how a source's swizzle is laid out */
 
-/* A set of temps, bit r for Rr: fragment programs have up to 48, vertex programs 32. */
+/* A set of temps, bit r for Rr: fragment programs have up to 48 (63 before their registers are
+   allocated again: ReallocateTemps), vertex programs 32. */
 typedef unsigned long long TempMask;
 #define TBIT(r)		(1ull << (r))
-#define MAX_TEMPS	(RSX_FP_MAX_TEMPS > RSX_VP_MAX_TEMPS ? RSX_FP_MAX_TEMPS : RSX_VP_MAX_TEMPS)
+#define MAX_TEMPS	(RSX_FP_WORK_TEMPS > RSX_VP_MAX_TEMPS ? RSX_FP_WORK_TEMPS : RSX_VP_MAX_TEMPS)
 
 static struct {
 	SourceLoc *loc;
@@ -262,6 +263,7 @@ static struct {
 	int insnsFull;
 	int firstConst;
 	int failed;
+	SourceLoc *crowdedLoc;			/* fragment programs: where first more temps than the RSX has were taken */
 	int cAtom;
 	/* A0: what each component holds (an index that cannot change while the program runs, or
 	   "" if unknown), when it was last used, and the components the current statement needs */
@@ -315,10 +317,11 @@ static struct {
 	int fixedSrc;					/* and all it is computed from is fixed */
 } G;
 
-/* The temps the current profile has. */
+/* The temps the current profile has. Fragment programs may take more at first: variables get theirs
+   in the order of the source, and ReallocateTemps mostly finds places for all in fewer. */
 static int TempLimit(void)
 {
-	return G.fp ? RSX_FP_MAX_TEMPS : RSX_VP_MAX_TEMPS;
+	return G.fp ? RSX_FP_WORK_TEMPS : RSX_VP_MAX_TEMPS;
 }
 
 static const struct { const char *name; int index; } builtinNames[] = {
@@ -4403,6 +4406,15 @@ static void TooManyTemps(void)
 	G.failed = 1;
 }
 
+/* Temps up to r (not including it) are taken, for something at loc. */
+static void TempsTaken(int r, SourceLoc *loc)
+{
+	if(r > G.maxTemp)
+		G.maxTemp = r;
+	if(G.fp && r > RSX_FP_MAX_TEMPS && !G.crowdedLoc)
+		G.crowdedLoc = loc;
+}
+
 /* Fragment programs: the temps that hold outputs are kept out of allocation. */
 static void ReserveOutputs(void)
 {
@@ -4543,8 +4555,7 @@ static void AllocateVariables(void)
 			v->homeKind = RK_TEMP;
 			v->homeIndex = r;
 			v->homeComp = c;
-			if(r + 1 > G.maxTemp)
-				G.maxTemp = r + 1;
+			TempsTaken(r + 1, &G.stmts[v->first]->commonst.loc);
 			continue;
 		}
 		for(r = 0; r + v->nregs <= limit; r++) {
@@ -4570,8 +4581,7 @@ static void AllocateVariables(void)
 		v->homeKind = RK_TEMP;
 		v->homeIndex = r;
 		v->homeComp = 0;
-		if(r + v->nregs > G.maxTemp)
-			G.maxTemp = r + v->nregs;
+		TempsTaken(r + v->nregs, &G.stmts[v->first]->commonst.loc);
 	}
 	free(order);
 }
@@ -4617,8 +4627,7 @@ static int NewTemp(void)
 	for(r = 0; r < TempLimit(); r++) {
 		if(!((G.busyMask | G.tempMask) & TBIT(r))) {
 			G.tempMask |= TBIT(r);
-			if(r + 1 > G.maxTemp)
-				G.maxTemp = r + 1;
+			TempsTaken(r + 1, CurLoc());
 			return r;
 		}
 	}
@@ -16239,7 +16248,7 @@ static int FpTightPlace(FpWeb *w, const int *order, int ncol, int g, int nreg, c
 						int *half, int *units, int *perm)
 {
 	/* of each register: the units taken while g lives, and those each element of g cannot use */
-	static unsigned char taken[RSX_FP_MAX_TEMPS], blocked[RSX_FP_MAX_TEMPS][4];
+	static unsigned char taken[RSX_FP_WORK_TEMPS], blocked[RSX_FP_WORK_TEMPS][4];
 	const FpWeb *v = &w[g];
 	int cs[4], nc = 0, a, c, e, m, h, j, rr, best = -1, bestFull = -1, u;
 	signed char movable[24];
@@ -16340,11 +16349,13 @@ static int FpTightPlace(FpWeb *w, const int *order, int ncol, int g, int nreg, c
 	return best;
 }
 
+static int ColourLimit = RSX_FP_MAX_TEMPS;	/* the registers ColourGroupsOnce may take */
+
 /* Fragment programs: lifetimes of the groups in the code's current order, then a register (or
    half register) for each. Returns the registers used, or -1 if they do not fit. */
 static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
 {
-	enum { NREG = RSX_FP_MAX_TEMPS };
+	const int nreg = ColourLimit;
 	RsxFpInsn *in;
 	int n = G.nfucode, i, j, k, c, r, a, b, changed, g, ng, maxTemp, x0;
 
@@ -16558,7 +16569,7 @@ static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcW
 		if(FpCoRead && G.fp && w[g].partner >= 0 && !w[w[g].partner].coloured) {
 			int p = w[g].partner, pg[4], pp[4], ug, up, rr;
 
-			for(rr = 0; rr < NREG; rr++) {
+			for(rr = 0; rr < nreg; rr++) {
 				if((G.reserved >> rr) & 1)
 					continue;
 				if(!FpPlaceR(w, order, i, g, rr, dstWeb, -1, pg, &ug))
@@ -16571,7 +16582,7 @@ static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcW
 				for(c = 0; c < 4; c++)
 					w[g].perm[c] = c;
 			}
-			if(rr < NREG) {
+			if(rr < nreg) {
 				for(j = i + 1; order[j] != p; j++)
 					;
 				memmove(order + i + 2, order + i + 1, (j - i - 1) * sizeof(int));
@@ -16640,7 +16651,7 @@ static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcW
 				}
 			}
 		}
-		for(r = -1 - nco; r < NREG; r++) {
+		for(r = -1 - nco; r < nreg; r++) {
 			int rr = r < -1 ? co[-2 - r] : r < 0 ? w[g].pref : r;
 
 			if(r == -1 && w[g].pref < 0)
@@ -16712,7 +16723,7 @@ static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcW
 				}
 			}
 		}
-		if(r == NREG)
+		if(r == nreg)
 			return -1;			/* too many values live at once */
 		w[g].color = r;
 		w[g].hsel = h;
@@ -16940,7 +16951,7 @@ static int FpOrderCandRegs[FP_ORDERS];		/* those of each order (-1: not coloured
 
 static void ReallocateTemps(void)
 {
-	enum { NREG = RSX_FP_MAX_TEMPS };
+	enum { NREG = RSX_FP_WORK_TEMPS };
 	FpWeb *w;
 	RsxFpInsn *in;
 	int cur[NREG][4], *dstWeb, *srcWeb, *depth, *order, *killAt, savedMaxTemp = G.maxTemp;
@@ -16950,6 +16961,8 @@ static void ReallocateTemps(void)
 	int endWeb[12], endWas[12], nends;
 	char buf[512], *l, *q, *same, *dirty;
 
+	/* the hardware's registers, unless the code has more now: then what does not fit is reported in the end */
+	ColourLimit = G.fp && FpTempsUsed() > RSX_FP_MAX_TEMPS ? RSX_FP_WORK_TEMPS : RSX_FP_MAX_TEMPS;
 	for(i = 0; i < n; i++) {
 		in = &G.fucode[i];
 		if(in->flow)
@@ -19486,12 +19499,14 @@ static void FoldZeroComparesFp(void)
  * elseTarget and then on at its endTarget, a loop's body goes back to its start, a BRK leaves the
  * loop around it, a RET the program; the output registers are live where it ends.
  */
-#define FP_LIVE_REGS	RSX_FP_MAX_TEMPS
+#define FP_LIVE_REGS	RSX_FP_WORK_TEMPS
 #define FP_LIVE_CC		(FP_LIVE_REGS * 4)
 #define FP_LIVE_WORDS	((FP_LIVE_CC + 4 + 63) / 64)
 
-/* the scheduler's register count is the hardware's, and fits its 64-bit register masks */
-typedef char FpSchedNregsCheck[RSX_FP_SCHED_NREGS == RSX_FP_MAX_TEMPS && RSX_FP_MAX_TEMPS <= 64 ? 1 : -1];
+/* the scheduler's register count is the compiler's, and fits its 64-bit register masks */
+typedef char FpSchedNregsCheck[RSX_FP_SCHED_NREGS == RSX_FP_WORK_TEMPS && RSX_FP_RENAME_NREGS == RSX_FP_MAX_TEMPS &&
+							   RSX_FP_HALF_NREGS * 2 == RSX_FP_MAX_HALF_TEMPS &&
+							   RSX_FP_WORK_TEMPS <= RSX_FP_NO_DST ? 1 : -1];
 #define FP_LIVE_BIT(set, b)	(((set)[(b) >> 6] >> ((b) & 63)) & 1)
 #define FP_LIVE_ADD(set, b)	((set)[(b) >> 6] |= 1ull << ((b) & 63))
 
@@ -19816,7 +19831,7 @@ static int FpUnusedTemp(void)
 	for(k = 0; k < FP_LIVE_REGS && k < 64; k++)
 		if(((G.reserved >> k) & 1) && k > top)
 			top = k;
-	return top + 1 < FP_LIVE_REGS ? top + 1 : -1;
+	return top + 1 < RSX_FP_MAX_TEMPS ? top + 1 : -1;
 }
 
 /* Moves the value instruction i writes (all of R register r it writes, not in place) to register
@@ -21821,7 +21836,7 @@ static void PackHalvesFp(void)
 		}
 		atTop = r == FpPackTopReg();
 		bestScore = atTop ? -1 : cur;
-		for(hh = 0; (hh >> 1) < top; hh++) {
+		for(hh = 0; (hh >> 1) < top && hh < RSX_FP_MAX_HALF_TEMPS; hh++) {
 			int freeE = 0;
 
 			rr = hh >> 1;
@@ -23004,13 +23019,13 @@ static void SchedulePassesFp(void)
 		if(m < 3 || !contiguous)
 			continue;
 		perm = (int *) malloc(m * sizeof(int));
-		map = (unsigned char *) malloc((size_t) m * RSX_FP_SCHED_NREGS);
+		map = (unsigned char *) malloc((size_t) m * RSX_FP_RENAME_NREGS);
 		how = RsxFpRenamePasses(G.fucode, G.nfucode, a, b,
-								nregs + FpExtraRegs <= RSX_FP_SCHED_NREGS ? nregs + FpExtraRegs : RSX_FP_SCHED_NREGS,
+								nregs + FpExtraRegs <= RSX_FP_MAX_TEMPS ? nregs + FpExtraRegs : RSX_FP_MAX_TEMPS,
 								(unsigned long long) G.reserved, perm, map);
 		if(how == 2) {
 			for(k = 0; k < m; k++)
-				RenameLineRegs(G.fline[a + k], map + (size_t) k * RSX_FP_SCHED_NREGS);
+				RenameLineRegs(G.fline[a + k], map + (size_t) k * RSX_FP_RENAME_NREGS);
 		}
 		if(how) {
 			code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
@@ -23660,7 +23675,7 @@ static int ColorProductsFp(void)
 		if(x->src[k].type != RSX_FP_SRC_INPUT || x->src[o].type != RSX_FP_SRC_TEMP)
 			continue;
 		nr = FpUnusedTemp();
-		if(nr < 0 || nr + 1 >= FP_LIVE_REGS)
+		if(nr < 0 || nr + 1 >= RSX_FP_MAX_TEMPS)
 			break;
 		lv = (unsigned long long *) malloc(((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 		lo = (unsigned long long *) malloc(((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
@@ -24618,7 +24633,7 @@ static int ShareElementsFp(int maxEls)
 
 				nuse = x->dstHalf ? FpHalfReaders(i, x->dst, x->mask, lv, lo, use, useK, &last) :
 									FpVectorReaders(i, x->dst, x->mask, lv, lo, use, useK, &last);
-				if(nuse < 0 || (t = FpUnusedTemp()) < 0)
+				if(nuse < 0 || (t = FpUnusedTemp()) < 0 || (x->dstHalf && t * 2 >= RSX_FP_MAX_HALF_TEMPS))
 					break;
 				for(e = 0; e < nx; e++)
 					first[from[e]] = e;
@@ -25563,7 +25578,7 @@ static void EndInputCopiesFp(FpState *best, int *bestCost)
 		lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 		lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 		FpLiveness(lv, lo);
-		for(r = 0; r < FP_LIVE_REGS; r++) {
+		for(r = 0; r < RSX_FP_MAX_TEMPS; r++) {
 			if((G.reserved >> r) & 1)
 				continue;
 			for(c = 0; c < 4 && !(((mask >> c) & 1) && FP_LIVE_BIT(lv + i * FP_LIVE_WORDS, r * 4 + c)); c++)
@@ -25573,7 +25588,7 @@ static void EndInputCopiesFp(FpState *best, int *bestCost)
 		}
 		free(lv);
 		free(lo);
-		if(r == FP_LIVE_REGS)
+		if(r == RSX_FP_MAX_TEMPS)
 			continue;
 		RsxFpInitInsn(&cp);
 		cp.op = RSX_FP_MOV;
@@ -26746,6 +26761,11 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	}
 	if(!G.failed)
 		fp ? FinishFp() : ResolveBranches();
+	if(!G.failed && fp && FpTempsUsed() > RSX_FP_MAX_TEMPS) {	/* (TempLimit) */
+		if(G.crowdedLoc)
+			G.loc = G.crowdedLoc;
+		TooManyTemps();
+	}
 
 	if(!G.failed && !fp && G.firstConst + G.npool > RSX_VP_MAX_CONSTANTS) {
 		SemanticError(G.poolFull ? &G.poolFullLoc : loc, ERROR_D_RSX_VP_LITERALS_EXHAUSTED, RSX_VP_MAX_CONSTANTS);
@@ -26774,7 +26794,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		return i;
 	}
 	OutputBindings(out, hal, program);
-	if(fp && FpTempsUsed() > G.maxTemp)
+	if(fp && (FpTempsUsed() > G.maxTemp || G.maxTemp > RSX_FP_MAX_TEMPS))
 		G.maxTemp = FpTempsUsed();
 	for(i = 0; i < G.maxTemp || (fp && i < Cg->options.MinRegisterCount); i++)
 		fprintf(out, "TEMP R%d;\n", i);

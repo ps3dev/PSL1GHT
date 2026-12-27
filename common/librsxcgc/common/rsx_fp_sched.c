@@ -43,6 +43,7 @@ static const int Stage[NUNITS] = { 0, 1, 2, 1 };
 /* register parts: 16-bit unit u of R register r is key r * 8 + u (H2n is Rn units 0-3, H2n+1
    units 4-7); element c of the condition register is key CC_KEY + c */
 #define NREGS		RSX_FP_SCHED_NREGS
+#define RENREGS		RSX_FP_RENAME_NREGS
 #define CC_KEY		(NREGS * 8)
 #define NKEYS		(CC_KEY + 4)
 #define KEY_WORDS	((NKEYS + 31) / 32)
@@ -2543,6 +2544,7 @@ typedef struct Segment {
 							   begins / ends */
 	int color;				/* the register it keeps; -1: it may move */
 	int naccess;			/* the instructions naming it */
+	int half;				/* named as H registers: it goes only where those are */
 } Segment;
 
 /* An instruction waits for the earlier ones touching a register part or the condition register it
@@ -2586,8 +2588,8 @@ static void DepsFind(Deps *d, const RsxFpInsn *code, const Info *f, int n, const
 					waits = 1;
 					break;
 				}
-				si = segOf[i * NREGS + r];
-				sj = segOf[j * NREGS + r];
+				si = segOf[i * RENREGS + r];
+				sj = segOf[j * RENREGS + r];
 				waits = si == sj || si < 0 || sj < 0 || (seg[si].color >= 0 && seg[sj].color >= 0);
 			}
 			if(!waits)
@@ -2782,14 +2784,14 @@ static void LiveOut(const RsxFpInsn *prog, int n, int a, int b, unsigned long lo
 			}
 		}
 	}
-	for(i = 0; i < NREGS; i++)
+	for(i = 0; i < RENREGS; i++)
 		if((fixed >> i) & 1)
 			for(k = 0; k < 8; k++)
 				KeyAdd(live, i * 8 + k);
 }
 
 /* The most segments FindSegments finds in a stretch of n. */
-#define MAX_SEGMENTS(n)	((n) + 8 * NREGS)
+#define MAX_SEGMENTS(n)	((n) + 8 * RENREGS)
 
 /* The parts of register r in s. */
 static int PartsOf(const KeySet *s, int r)
@@ -2805,7 +2807,7 @@ static int SegRoot(int *up, int s)
 }
 
 /* The segments of code[0..n-1] (see above), by parts, or (!byParts) each of all of a register
-   from where it is written to where none of it is live any more; segOf[i * NREGS + r]: the
+   from where it is written to where none of it is live any more; segOf[i * RENREGS + r]: the
    segment register r of instruction i belongs to, -1 if it does not name r. Returns the number
    of segments. */
 static int FindSegments(const RsxFpInsn *code, int n, int nregs, unsigned long long fixed, const KeySet *liveOut,
@@ -2829,7 +2831,7 @@ static int FindSegments(const RsxFpInsn *code, int n, int nregs, unsigned long l
 		}
 		named[i] = NamedRegs(&code[i]);
 	}
-	for(i = 0; i < n * NREGS; i++)
+	for(i = 0; i < n * RENREGS; i++)
 		segOf[i] = -1;
 	for(r = 0; r < nregs; r++) {
 		int in = PartsOf(&live[0], r), out = PartsOf(&live[n], r), first = -1;
@@ -2882,7 +2884,7 @@ static int FindSegments(const RsxFpInsn *code, int n, int nregs, unsigned long l
 				root = np++;
 			}
 			pParts[root] |= P;
-			segOf[i * NREGS + r] = root;		/* (provisional: resolved below) */
+			segOf[i * RENREGS + r] = root;		/* (provisional: resolved below) */
 			for(p = 0; p < 8; p++)
 				if((P >> p) & 1)
 					cur[p] = root;
@@ -2909,14 +2911,25 @@ static int FindSegments(const RsxFpInsn *code, int n, int nregs, unsigned long l
 		for(i = first < 0 ? n : first; i < n; i++) {
 			int sg;
 
-			if(segOf[i * NREGS + r] < 0)
+			if(segOf[i * RENREGS + r] < 0)
 				continue;
-			sg = final[SegRoot(up, segOf[i * NREGS + r])];
-			segOf[i * NREGS + r] = sg;
+			sg = final[SegRoot(up, segOf[i * RENREGS + r])];
+			segOf[i * RENREGS + r] = sg;
 			seg[sg].naccess++;
 			if(seg[sg].end <= n)
 				seg[sg].end = i;
 		}
+	}
+	for(k = 0; k < nseg; k++)
+		seg[k].half = 0;
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *in = &code[i];
+
+		if(in->op != RSX_FP_KIL && in->dst != RSX_FP_NO_DST && in->dstHalf && (k = segOf[i * RENREGS + (in->dst >> 1)]) >= 0)
+			seg[k].half = 1;
+		for(p = 0; p < in->nsrc; p++)
+			if(in->src[p].type == RSX_FP_SRC_TEMP && in->src[p].half && (k = segOf[i * RENREGS + (in->src[p].index >> 1)]) >= 0)
+				seg[k].half = 1;
 	}
 	for(k = 0; k < nseg; k++)
 		seg[k].color = (fixed >> seg[k].reg) & 1 || seg[k].start < 0 || seg[k].end > n ? seg[k].reg : -1;
@@ -2937,8 +2950,8 @@ static void SegmentMap(int n, const int *segOf, const int *color, unsigned char 
 	int i, r;
 
 	for(i = 0; i < n; i++)
-		for(r = 0; r < NREGS; r++)
-			map[i * NREGS + r] = (unsigned char) (segOf[i * NREGS + r] >= 0 ? color[segOf[i * NREGS + r]] : r);
+		for(r = 0; r < RENREGS; r++)
+			map[i * RENREGS + r] = (unsigned char) (segOf[i * RENREGS + r] >= 0 ? color[segOf[i * RENREGS + r]] : r);
 }
 
 static void RenameInsn(RsxFpInsn *in, const unsigned char *map)
@@ -2964,7 +2977,7 @@ typedef struct RenCtx {
 	const int *segOf;
 	const unsigned short *succ;	/* succ[i * n + t], t < nSucc[i]: the instructions that wait for i */
 	const int *nSucc;
-	const unsigned char *regs;	/* regs[i * NREGS + t], t < nRegs[i]: the registers instruction i
+	const unsigned char *regs;	/* regs[i * RENREGS + t], t < nRegs[i]: the registers instruction i
 								   has a segment of (segOf), in order */
 	const int *nRegs;
 } RenCtx;
@@ -2977,8 +2990,8 @@ typedef struct RenState {
 	short *preds, *left;
 	signed char *color;
 	char *done, *isOpen;
-	short pendingFixed[NREGS * 8], occ[NREGS * 8], mover[NREGS * 8], lastFree[NREGS * 8], freed[NREGS];
-	unsigned char held[NREGS], pending[NREGS], moved[NREGS];
+	short pendingFixed[RENREGS * 8], occ[RENREGS * 8], mover[RENREGS * 8], lastFree[RENREGS * 8], freed[RENREGS];
+	unsigned char held[RENREGS], pending[RENREGS], moved[RENREGS];
 	int first;				/* no instruction before it is left */
 } RenState;
 
@@ -3021,12 +3034,12 @@ static void RenFree(RenState *st)
 static int RenOpening(const RenCtx *x, const RenState *st, int i, int *reg)
 {
 	const Segment *seg = x->seg;
-	int r, p, opening = -1, c = -1, nfreeing = 0, freeingSeg[NREGS];
+	int r, p, opening = -1, c = -1, nfreeing = 0, freeingSeg[RENREGS];
 	unsigned long long freeing = 0;		/* the registers they are in */
 
 	/* segments this instruction ends free their parts for the one it begins */
 	for(r = 0; r < x->nRegs[i]; r++) {
-		int sg = x->segOf[i * NREGS + x->regs[i * NREGS + r]];
+		int sg = x->segOf[i * RENREGS + x->regs[i * RENREGS + r]];
 
 		if(!st->isOpen[sg])
 			opening = sg;
@@ -3043,13 +3056,13 @@ static int RenOpening(const RenCtx *x, const RenState *st, int i, int *reg)
 			for(p = 0; p < 8 && (st->moved[c] & parts); p++) {
 				int mv = st->mover[c * 8 + p];
 
-				if(((parts >> p) & 1) && mv >= 0 && !(st->left[mv] == 1 && x->segOf[i * NREGS + seg[mv].reg] == mv))
+				if(((parts >> p) & 1) && mv >= 0 && !(st->left[mv] == 1 && x->segOf[i * RENREGS + seg[mv].reg] == mv))
 					return -2;
 			}
 		} else {
-			int cc, bestRank = 0;
+			int cc, bestRank = 0, top = seg[opening].half && x->nregs > RSX_FP_HALF_NREGS ? RSX_FP_HALF_NREGS : x->nregs;
 
-			for(cc = 0; cc < x->nregs; cc++) {
+			for(cc = 0; cc < top; cc++) {
 				int rank, pend = st->pending[cc] & parts, last = -2, f, held = 0, in = st->held[cc] & parts;
 
 				if((in && !((freeing >> cc) & 1)) || (pend && c >= 0 && bestRank < (1 << 20) - 4))
@@ -3109,7 +3122,7 @@ static void RenApply(const RenCtx *x, RenState *st, int i, int opening, int c, i
 		st->isOpen[opening] = 1;
 	}
 	for(k = 0; k < x->nRegs[i]; k++) {
-		int sg = x->segOf[i * NREGS + x->regs[i * NREGS + k]], cs;
+		int sg = x->segOf[i * RENREGS + x->regs[i * RENREGS + k]], cs;
 
 		if(--st->left[sg] > 0 || seg[sg].end > x->n)
 			continue;
@@ -3164,7 +3177,7 @@ static int RenCompletes(const RenCtx *x, RenState *st, int step, int *gone)
 }
 
 /* infoOf[i]: instruction i analysed, renamed as the registers of its segments have it (segment
-   opening taking c); analysed again only where those changed (infoMap[i * NREGS + t]: the register
+   opening taking c); analysed again only where those changed (infoMap[i * RENREGS + t]: the register
    its t-th had; have[i]: analysed at all). map is r -> r for all r before and after. */
 static void RenInfo(const RenCtx *x, const RsxFpInsn *code, int i, int opening, int c, const signed char *color,
 					unsigned char *map, Info *infoOf, unsigned char *infoMap, char *have)
@@ -3172,10 +3185,10 @@ static void RenInfo(const RenCtx *x, const RsxFpInsn *code, int i, int opening, 
 	int t, same = have[i];
 
 	for(t = 0; t < x->nRegs[i]; t++) {
-		int r = x->regs[i * NREGS + t], sg = x->segOf[i * NREGS + r];
+		int r = x->regs[i * RENREGS + t], sg = x->segOf[i * RENREGS + r];
 
 		map[r] = (unsigned char) (sg == opening ? c : color[sg]);
-		same &= infoMap[i * NREGS + t] == map[r];
+		same &= infoMap[i * RENREGS + t] == map[r];
 	}
 	if(!same) {
 		RsxFpInsn ren = code[i];
@@ -3183,11 +3196,11 @@ static void RenInfo(const RenCtx *x, const RsxFpInsn *code, int i, int opening, 
 		RenameInsn(&ren, map);
 		Analyse(&ren, &infoOf[i]);
 		for(t = 0; t < x->nRegs[i]; t++)
-			infoMap[i * NREGS + t] = map[x->regs[i * NREGS + t]];
+			infoMap[i * RENREGS + t] = map[x->regs[i * RENREGS + t]];
 		have[i] = 1;
 	}
 	for(t = 0; t < x->nRegs[i]; t++)
-		map[x->regs[i * NREGS + t]] = (unsigned char) x->regs[i * NREGS + t];
+		map[x->regs[i * RENREGS + t]] = (unsigned char) x->regs[i * RENREGS + t];
 }
 
 /*
@@ -3207,8 +3220,8 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 	const int *height = deps->height;
 	int i, k, step, ok = 1, completes = 0;		/* completes: RenCompletes(st) known */
 	int *gone = (int *) malloc(n * sizeof(int));
-	unsigned char map[NREGS];
-	unsigned char *infoMap = (unsigned char *) malloc((size_t) n * NREGS);
+	unsigned char map[RENREGS];
+	unsigned char *infoMap = (unsigned char *) malloc((size_t) n * RENREGS);
 	Info *infoOf = (Info *) malloc(n * sizeof(Info));
 	char *have = (char *) calloc(n, 1);
 	RenCtx x;
@@ -3216,7 +3229,7 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 	Sched s;
 	Place pl;
 
-	for(k = 0; k < NREGS; k++)
+	for(k = 0; k < RENREGS; k++)
 		map[k] = (unsigned char) k;
 	x.code = code;
 	x.n = n;
@@ -3232,13 +3245,13 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 	RenAlloc(&x, &tmp);
 	for(i = 0; i < n; i++)
 		st.preds[i] = (short) deps->preds[i];
-	for(k = 0; k < NREGS * 8; k++) {
+	for(k = 0; k < RENREGS * 8; k++) {
 		st.occ[k] = (int) ((fixed >> (k >> 3)) & 1);		/* an output is never free */
 		st.mover[k] = -1;
 		st.lastFree[k] = -2;
 		st.pendingFixed[k] = 0;
 	}
-	for(k = 0; k < NREGS; k++)
+	for(k = 0; k < RENREGS; k++)
 		st.freed[k] = -2;
 	st.first = 0;
 	for(i = 0; i < nseg; i++) {
@@ -3257,7 +3270,7 @@ static int ScheduleRenaming(const RsxFpInsn *code, int n, int nregs, unsigned lo
 	memset(st.held, 0, sizeof(st.held));
 	memset(st.pending, 0, sizeof(st.pending));
 	memset(st.moved, 0, sizeof(st.moved));
-	for(k = 0; k < NREGS * 8; k++) {
+	for(k = 0; k < RENREGS * 8; k++) {
 		st.held[k >> 3] |= (st.occ[k] != 0) << (k & 7);
 		st.pending[k >> 3] |= (st.pendingFixed[k] != 0) << (k & 7);
 	}
@@ -3356,7 +3369,7 @@ static int CountRenamed(const RsxFpInsn *code, int n, const unsigned char *map, 
 
 	for(i = 0; i < n; i++) {
 		renamed[i] = code[i];
-		RenameInsn(&renamed[i], map + i * NREGS);
+		RenameInsn(&renamed[i], map + i * RENREGS);
 		Analyse(&renamed[i], &f[i]);
 	}
 	return Cost(f, perm, n, tail, outputs);
@@ -3616,12 +3629,12 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	if(b < n && prog[b].flow && prog[b].cond != RSX_FP_COND_TR &&
 	   (prog[b].op == RSX_FP_BRK || prog[b].op == RSX_FP_IFE || prog[b].op == RSX_FP_RET || prog[b].op == RSX_FP_CAL))
 		tail = TAIL_BRANCH;
-	if(m < 3 || m > MAX_STRETCH || nregs > NREGS)
+	if(m < 3 || m > MAX_STRETCH || nregs > RENREGS)
 		return 0;
 	for(i = 0; i < m; i++) {
 		unsigned long long named = NamedRegs(&code[i]);
 
-		if(code[i].flow || (nregs < NREGS && (named >> nregs)))
+		if(code[i].flow || (named >> nregs))
 			return 0;
 	}
 	afterFlow = a > 0 && prog[a - 1].flow;
@@ -3629,10 +3642,10 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	h = MemoHash(code, m, tail, nregs, fixed, &liveOut);
 	if((e = MemoFind(h, code, m, tail, nregs, fixed, &liveOut)) != NULL) {
 		memcpy(perm, e->perm, m * sizeof(int));
-		memcpy(map, e->map, (size_t) m * NREGS);
+		memcpy(map, e->map, (size_t) m * RENREGS);
 		if(e->result == 2)
 			for(i = 0; i < m; i++)
-				RenameInsn(&code[i], map + (size_t) i * NREGS);
+				RenameInsn(&code[i], map + (size_t) i * RENREGS);
 		afterFlow = 0;
 		return e->result;
 	}
@@ -3642,7 +3655,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 	if(e) {
 		e->code = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 		e->perm = (int *) malloc(m * sizeof(int));
-		e->map = (unsigned char *) malloc((size_t) m * NREGS);
+		e->map = (unsigned char *) malloc((size_t) m * RENREGS);
 		if(!e->code || !e->perm || !e->map) {
 			free(e->code);
 			free(e->perm);
@@ -3663,7 +3676,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 		e->liveOut = liveOut;
 		e->result = result;
 		memcpy(e->perm, perm, m * sizeof(int));
-		memcpy(e->map, map, (size_t) m * NREGS);
+		memcpy(e->map, map, (size_t) m * RENREGS);
 		nRenMemo++;
 	}
 	return result;
@@ -3723,7 +3736,7 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	lookupsFirst = 0;
 	/* segments begin at a write, or are live where the stretch begins (or all along it) */
 	seg = (Segment *) malloc(MAX_SEGMENTS(m) * sizeof(Segment));
-	segOf = (int *) malloc((size_t) m * NREGS * sizeof(int));
+	segOf = (int *) malloc((size_t) m * RENREGS * sizeof(int));
 	color = (int *) malloc(MAX_SEGMENTS(m) * sizeof(int));
 	renamed = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 	/* renaming in each order (from the code as it was: the segments were found on it), with
@@ -3732,8 +3745,8 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	   with parts free sooner that can be a worse choice for what follows) */
 	orig = (RsxFpInsn *) malloc(m * sizeof(RsxFpInsn));
 	memcpy(orig, code, m * sizeof(RsxFpInsn));
-	tryMap = (unsigned char *) malloc((size_t) m * NREGS);
-	regs = (unsigned char *) malloc((size_t) m * NREGS);
+	tryMap = (unsigned char *) malloc((size_t) m * RENREGS);
+	regs = (unsigned char *) malloc((size_t) m * RENREGS);
 	nRegs = (int *) malloc(m * sizeof(int));
 	tried = (int *) malloc(WHOLE_ORDERS * (size_t) (m + MAX_SEGMENTS(m)) * sizeof(int));
 	for(v = 0; v < (int) (sizeof(orders) / sizeof(orders[0])); v++) {
@@ -3742,9 +3755,9 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 			nseg = FindSegments(orig, m, nregs, fixed, &liveOut, v >= WHOLE_ORDERS, seg, segOf);
 			DepsFind(&deps, orig, fOrig, m, seg, segOf);
 			for(i = 0; i < m; i++)
-				for(c = nRegs[i] = 0; c < NREGS; c++)
-					if(segOf[i * NREGS + c] >= 0)
-						regs[i * NREGS + nRegs[i]++] = (unsigned char) c;
+				for(c = nRegs[i] = 0; c < RENREGS; c++)
+					if(segOf[i * RENREGS + c] >= 0)
+						regs[i * RENREGS + nRegs[i]++] = (unsigned char) c;
 		}
 		if(orders[v][0] && !orders[v][2] && !lookups)
 			continue;			/* the same as without lookupsFirst */
@@ -3764,7 +3777,7 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 				base = c;
 				memcpy(code, renamed, m * sizeof(RsxFpInsn));
 				memcpy(perm, perm2, m * sizeof(int));
-				memcpy(map, tryMap, (size_t) m * NREGS);
+				memcpy(map, tryMap, (size_t) m * RENREGS);
 				result = 2;
 			}
 		}

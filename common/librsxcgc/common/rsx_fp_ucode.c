@@ -70,7 +70,7 @@ static int IsLookup(int op)
 
 int RsxFpEncode(const RsxFpInsn *ins, int n, unsigned int *words, int *wordOffset, const char **err)
 {
-	int i, k, pos = 0, readsInput;
+	int i, k, pos = 0, readsInput, badReg;
 	unsigned int w[4];
 	RsxFpSrc unused;
 
@@ -94,10 +94,17 @@ int RsxFpEncode(const RsxFpInsn *ins, int n, unsigned int *words, int *wordOffse
 			return -1;
 		}
 		readsInput = 0;
+		badReg = !in->flow && in->op != RSX_FP_KIL && in->dst != RSX_FP_NO_DST && (in->dst < 0 || in->dst >= RSX_FP_NREGS);
 		for(k = 0; k < 3; k++) {
 			s[k] = k < in->nsrc ? &in->src[k] : &unused;
 			if(k < in->nsrc && in->src[k].type == RSX_FP_SRC_INPUT)
 				readsInput = 1;
+			if(k < in->nsrc && !in->flow && in->src[k].type == RSX_FP_SRC_TEMP && (in->src[k].index < 0 || in->src[k].index >= RSX_FP_NREGS))
+				badReg = 1;
+		}
+		if(badReg) {			/* R48, H48 and up do not exist; from 64 on they would name others */
+			*err = "fragment instruction names a register the RSX does not have";
+			return -1;
 		}
 		w[0] = (in->end & 1) | (in->dst & 0x3f) << 1 | (in->dstHalf & 1) << 7 | (in->ccUpdate & 1) << 8 |
 			   (in->mask & 15) << 9 | (in->input & 15) << 13 | (in->texUnit & 15) << 17 | (in->bx2 & 1) << 21 |

@@ -58,6 +58,7 @@ enum { RSX_FP_IN_WPOS = 0, RSX_FP_IN_COL0 = 1, RSX_FP_IN_COL1 = 2, RSX_FP_IN_FOG
 
 #define RSX_FP_UCODE_WORDS		4
 #define RSX_FP_NO_DST			0x3f
+#define RSX_FP_NREGS			48			/* R0..R47, H0..H47 */
 
 typedef struct RsxFpSrc {
 	int type;					/* RSX_FP_SRC_* */
