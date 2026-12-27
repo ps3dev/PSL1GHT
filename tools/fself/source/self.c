@@ -301,16 +301,16 @@ void self_build_sceversion_header(SCEVERSION_INFO *info,const void *elf_data,uin
 	info->unknown1 = 1;			/* header type: SCE version */
 	info->size = sizeof(SCEVERSION_INFO);
 
-	/* PSL1GHT ELFs have no .sceversion section: mark the version as not
-	   present (unknown2 = 0, as scetool writes it) and leave the section
-	   index, offset and length zero; there is no string to read. */
+	/* The console refuses a fake signed SELF whose version header is marked
+	   "not present" (0x80010017).  PSL1GHT ELFs have no .sceversion section:
+	   mark it present, with no section (index -1) and an empty string. */
+	info->unknown2 = 1;			/* present */
+	info->unknown4 = 1;
+	info->unknown6 = 1;
+	info->section_idx = sce_idx;
 	if (sce_idx < 0)
 		return;
 
-	info->unknown2 = 1;			/* present */
-	info->section_idx = sce_idx;
-	info->unknown4 = 1;
-	info->unknown6 = 1;
 	info->offset = sce_off + elfOffset;
 	info->str_size = strlen((char*)elf_data + sce_off);
 }
