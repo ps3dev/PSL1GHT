@@ -16153,6 +16153,41 @@ static int FpGroupsClash(const FpWeb *o, const FpWeb *g, int gunits, int ghsel, 
 	return 0;
 }
 
+/* The ways to put the elements comps, each one of its own, into those of a register: to[e] where the e-th
+   goes. Each to itself first. */
+typedef struct FpMap { unsigned char used, moved, to[4]; } FpMap;
+
+static const FpMap *FpElementMaps(int comps, int *n)
+{
+	static FpMap map[16][24];
+	static unsigned char count[16];
+	int cs[4], nc = 0, c, e, m;
+
+	for(c = 0; c < 4; c++)
+		if((comps >> c) & 1)
+			cs[nc++] = c;
+	for(m = 0; !count[comps] || m; m++) {
+		FpMap *x = &map[comps][count[comps]];
+
+		if(m >> (2 * nc))
+			break;
+		x->used = x->moved = 0;
+		for(e = 0; e < nc; e++) {
+			int to = (cs[e] + ((m >> (2 * e)) & 3)) & 3;
+
+			if((x->used >> to) & 1)
+				break;
+			x->to[e] = (unsigned char) to;
+			x->used |= 1 << to;
+			x->moved |= to != cs[e];
+		}
+		if(e == nc)
+			count[comps]++;
+	}
+	*n = count[comps];
+	return map[comps];
+}
+
 /* FpCoRead: group g in R register rr, among the first ncol groups of order coloured, and away from
    the units avoid of group other (-1: none): its elements where they are, else (its writes able to
    compute elsewhere, FpGroupMovesTo) in other free ones. Returns whether it fits; *perm, *units:
@@ -16160,27 +16195,15 @@ static int FpGroupsClash(const FpWeb *o, const FpWeb *g, int gunits, int ghsel, 
 static int FpPlaceR(FpWeb *w, const int *order, int ncol, int g, int rr, const int *dstWeb, int other,
 					int *perm, int *units)
 {
-	int cs[4], nc = 0, m, e, c, used, j, moved;
+	int m, e, c, j, nmaps;
+	const FpMap *map = FpElementMaps(w[g].comps, &nmaps);
 
-	for(c = 0; c < 4; c++)
-		if((w[g].comps >> c) & 1)
-			cs[nc++] = c;
-	for(m = 0; m < 256 && !(m >> (2 * nc)); m++) {
-		for(c = 0; c < 4; c++)
-			perm[c] = c;
-		/* m = 0 first: its own elements (each to itself is tried as the first map) */
-		for(e = 0, used = 0, moved = 0; e < nc; e++) {
-			int to = (cs[e] + ((m >> (2 * e)) & 3)) & 3;
+	for(m = 0; m < nmaps; m++) {
+		int moved = map[m].moved;
 
-			perm[cs[e]] = to;
-			if((used >> to) & 1)
-				break;
-			used |= 1 << to;
-			moved |= to != cs[e];
-		}
-		if(e < nc)
-			continue;
-		*units = WebUnits(used, -1);
+		for(c = 0, e = 0; c < 4; c++)
+			perm[c] = (w[g].comps >> c) & 1 ? map[m].to[e++] : c;
+		*units = WebUnits(map[m].used, -1);
 		if(other >= 0 && FpGroupsClash(&w[other], &w[g], *units, -1, perm))
 			continue;
 		for(j = 0; j < ncol; j++) {
@@ -16212,8 +16235,10 @@ static int FpTightPlace(FpWeb *w, const int *order, int ncol, int g, int nreg, c
 	/* of each register: the units taken while g lives, and those each element of g cannot use */
 	static unsigned char taken[RSX_FP_MAX_TEMPS], blocked[RSX_FP_MAX_TEMPS][4];
 	const FpWeb *v = &w[g];
-	int cs[4], nc = 0, c, e, m, h, j, rr, best = -1, bestFull = -1, u;
-	signed char movable[256];
+	int cs[4], nc = 0, a, c, e, m, h, j, rr, best = -1, bestFull = -1, u;
+	signed char movable[24];
+	int nmaps;
+	const FpMap *map = FpElementMaps(w[g].comps, &nmaps);
 
 	for(c = 0; c < 4; c++)
 		if((v->comps >> c) & 1)
@@ -16233,22 +16258,26 @@ static int FpTightPlace(FpWeb *w, const int *order, int ncol, int g, int nreg, c
 		if(o->color >= nreg || !FpGroupsMeet(o, v))
 			continue;
 		taken[o->color] |= o->units;
-		for(u = 0; u < 8; u++) {
-			int a;
+		for(a = 0, u = o->units; a < 5 && u; a++) {
+			/* its elements, each with the units it is in, last those of none of them */
+			int in = u;
 
-			if(!((o->units >> u) & 1))
-				continue;
-			a = FpElementAt(o, o->perm, o->hsel, u);
-			for(e = 0; e < nc; e++) {			/* (as FpGroupsClash has it) */
-				c = cs[e];
-				if(a >= 0) {
-					if(o->es[a] > o->ee[a] || v->es[c] > v->ee[c])
-						continue;
-					if(!(o->ee[a] >= v->es[c] && v->ee[c] >= o->es[a]) || (o->ee[a] == v->es[c] && v->edef[c]) ||
-					   (v->ee[c] == o->es[a] && o->edef[a]))
-						continue;
+			if(a < 4) {
+				if(!((o->comps >> a) & 1))
+					continue;
+				in &= o->hsel < 0 ? 3 << (2 * o->perm[a]) : 0x11 << o->perm[a];
+				if(o->es[a] > o->ee[a]) {		/* (as FpGroupsClash has it) */
+					u &= ~in;
+					continue;
 				}
-				blocked[o->color][e] |= 1 << u;
+			}
+			u &= ~in;
+			for(e = 0; e < nc; e++) {
+				c = cs[e];
+				if(a < 4 && (v->es[c] > v->ee[c] || o->ee[a] < v->es[c] || v->ee[c] < o->es[a] ||
+							 (o->ee[a] == v->es[c] && v->edef[c]) || (v->ee[c] == o->es[a] && o->edef[a])))
+					continue;
+				blocked[o->color][e] |= in;
 			}
 		}
 	}
@@ -16264,31 +16293,29 @@ static int FpTightPlace(FpWeb *w, const int *order, int ncol, int g, int nreg, c
 			if(h >= 0 && 2 * rr + h >= RSX_FP_MAX_HALF_TEMPS)
 				continue;
 			for(e = 0; e < nc; e++) {
-				can[e] = 0;
-				for(c = 0; c < 4; c++)
-					if(!(blocked[rr][e] & (h < 0 ? 3 << (2 * c) : 1 << (4 * h + c))))
-						can[e] |= 1 << c;
+				int no = blocked[rr][e];
+
+				if(h < 0) {				/* (an element is two units) */
+					no = (no | no >> 1) & 0x55;
+					no = (no | no >> 1) & 0x33;
+					no |= no >> 2;
+				} else
+					no >>= 4 * h;
+				can[e] = ~no & 15;
 				if(!can[e])
 					break;
 			}
 			if(e < nc)
 				continue;
-			for(m = 0; m < 256 && !(m >> (2 * nc)); m++) {
-				int pm[4], used = 0, moved = 0;
+			for(m = 0; m < nmaps; m++) {
+				int pm[4], moved = map[m].moved;
 
-				for(c = 0; c < 4; c++)
-					pm[c] = c;
-				for(e = 0; e < nc; e++) {
-					int to = (cs[e] + ((m >> (2 * e)) & 3)) & 3;
-
-					if(((used >> to) & 1) || !((can[e] >> to) & 1))
-						break;
-					pm[cs[e]] = to;
-					used |= 1 << to;
-					moved |= to != cs[e];
-				}
+				for(e = 0; e < nc && ((can[e] >> map[m].to[e]) & 1); e++)
+					;
 				if(e < nc)
 					continue;
+				for(c = 0, e = 0; c < 4; c++)
+					pm[c] = (v->comps >> c) & 1 ? map[m].to[e++] : c;
 				if(moved && movable[m] < 0)
 					movable[m] = FpGroupMovesTo(w, g, dstWeb, pm);
 				if(moved && !movable[m])
@@ -16296,7 +16323,7 @@ static int FpTightPlace(FpWeb *w, const int *order, int ncol, int g, int nreg, c
 				best = rr;
 				bestFull = full;
 				*half = h;
-				*units = WebUnits(used, h);
+				*units = WebUnits(map[m].used, h);
 				memcpy(perm, pm, sizeof(pm));
 				break;
 			}
@@ -16695,7 +16722,7 @@ static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcW
    tight as it goes (FpTight): kept if that takes fewer. */
 static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
 {
-	int regs = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order), best = 0, i, k, t, lives = FpElementLives;
+	int regs = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order), best = 0, i, k, t, lives = FpElementLives, last = 0;
 
 	if(!G.fp || (regs >= 0 && (regs <= TIGHT_REGS || FpNoTight)))
 		return regs;
@@ -16706,6 +16733,7 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 	FpElementLives = 1;
 	for(k = 1; k <= 2 && (regs < 0 || regs > TIGHT_REGS); k++) {
 		FpTight = k;
+		last = k;
 		t = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order);
 		if(t >= 0 && (regs < 0 || t < regs - (k == 2 && regs <= 12))) {
 			regs = t;
@@ -16716,7 +16744,7 @@ static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, 
 		FpTightUsed = i;
 	FpTight = best;
 	FpElementLives = best ? 1 : lives;
-	if(best < 2)
+	if(best != last)				/* (the last one tried is in place) */
 		regs = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order);
 	FpTight = 0;
 	FpElementLives = lives;
@@ -25176,10 +25204,13 @@ static int WalkTied(int i)
 
 /* One of the instructions a .. b - 1 up to ten places up or down, as far as it goes; its line's
    number goes with it. */
+static int WalkFrom, WalkTo;		/* what WalkMove or WalkValue changed */
+
 static int WalkMove(int a, int b)
 {
 	int i = a + WalkRandom(b - a), up = WalkRandom(2), far = 1 + WalkRandom(10), moved = 0;
 
+	WalkFrom = WalkTo = i;
 	for(; far > 0; far--) {
 		int j = up ? i - 1 : i, l;		/* j and j + 1 change places */
 		RsxFpInsn t;
@@ -25195,6 +25226,10 @@ static int WalkMove(int a, int b)
 		i = up ? i - 1 : i + 1;
 		moved = 1;
 	}
+	if(i < WalkFrom)
+		WalkFrom = i;
+	else
+		WalkTo = i;
 	return moved;
 }
 
@@ -25219,6 +25254,10 @@ static int WalkValue(int a, int b, int top, int elements, const unsigned long lo
 		   (nuse = FpScalarReaders(i, r, c, lv, lo, use, useK, &last)) <= 0 || !FpElementFree(i, last, rr, e, lv, lo))
 			return 0;
 		FpMoveScalar(G.fucode, i, c, rr, e, use, useK, nuse, 0);
+	WalkFrom = i;
+	for(WalkTo = i, c = 0; c < nuse; c++)
+		if(use[c] > WalkTo)
+			WalkTo = use[c];
 		return 1;
 	}
 	/* one of its elements to another too, half the time: "MULR R1.xyw" on SCT ends a program a cycle
@@ -25243,6 +25282,10 @@ static int WalkValue(int a, int b, int top, int elements, const unsigned long lo
 		if(((d->mask >> c) & 1) && (rr != r || to[c] != c) && !FpElementFree(i, last, rr, to[c], lv, lo))
 			return 0;
 	FpMoveVector(i, rr, to, use, useK, nuse, 0);
+	WalkFrom = i;
+	for(WalkTo = i, c = 0; c < nuse; c++)
+		if(use[c] > WalkTo)
+			WalkTo = use[c];
 	return 1;
 }
 
@@ -25365,14 +25408,14 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 				}
 				if(!i)
 					continue;
-				i = RsxFpWalkCost(w, G.fucode, now);
+				i = RsxFpWalkCost(w, G.fucode, now, WalkFrom, WalkTo);
 				if(i > now) {
 					RsxFpWalkBack(w, G.fucode);
-					memcpy(&G.fline[a], lastLine, m * sizeof(int));
+					memcpy(&G.fline[WalkFrom], lastLine + WalkFrom - a, (WalkTo + 1 - WalkFrom) * sizeof(int));
 					continue;
 				}
 				RsxFpWalkKeep(w, &from, &to);
-				memcpy(lastLine, &G.fline[a], m * sizeof(int));
+				memcpy(lastLine + WalkFrom - a, &G.fline[WalkFrom], (WalkTo + 1 - WalkFrom) * sizeof(int));
 				now = i;
 				if(now < least) {
 					least = now;

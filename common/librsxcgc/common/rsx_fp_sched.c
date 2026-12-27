@@ -105,6 +105,7 @@ typedef struct Alt {
 	unsigned char beside;	/* a NRM beside a lookup before it, on SCT1 and SRB */
 	signed char first, last;	/* the first and the last stage its units are in */
 	unsigned char coordSct;	/* a lookup's coordinates from a register (or NRM's operand) go through SCT */
+	unsigned avoid;			/* the Pass.flags it does not go with */
 } Alt;
 
 /* The elements of its constant an instruction reads: mask, their values' bits, and the uniform
@@ -363,6 +364,15 @@ static int OpHalves(const RsxFpInsn *in, int mask)
 	return 1;
 }
 
+/* What the instructions of a pass are, as far as others do not go with it (Pass.flags, Alt.avoid). */
+#define PASS_KIND(k)	(1u << (k))				/* on SCT one of this sctKind or sctMix */
+#define PASS_DIV(d)		((unsigned) (d) << 5)	/* the SCT instructions' sctDiv */
+#define PASS_CLASH		(1u << 8)				/* the constants SCB reads clash: no lookup or interpolation (ConstClash) */
+#define PASS_NRM		(1u << 9)				/* SCT has a lookup a NRM goes beside */
+#define PASS_LANE_Z(u)	(1u << (10 + (u)))		/* half 0 of the unit takes lane z */
+#define PASS_Z_HALF1(u)	(1u << (14 + (u)))		/* half 1 of the unit computes a z alone */
+#define PASS_W_HALF1(u)	(1u << (18 + (u)))		/* or a w alone (Info.wAlone) */
+
 static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int *halves)
 {
 	Alt *a = &f->alt[f->nalts++];
@@ -524,6 +534,39 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 	ALT(f, SCB, 0, SCB, h);
 	if(op == RSX_FP_DP2 && h == 1 && RsxFpDotHalf1)
 		ALT(f, SCB, 0, SCB, 2);
+}
+
+/* The Pass.flags alternative alt of f does not go with. */
+static unsigned Avoids(const Info *f, const Alt *alt)
+{
+	unsigned no = 0;
+	int i;
+
+	for(i = 0; i < alt->n; i++) {
+		int u = alt->unit[i], h = alt->halves[i];
+
+		if(u == SCT) {
+			/* (a lookup beside a colour only before it: "TEXR R0.xyz, f[TEX0]" after "MOVR R1, f[COL0]" waits) */
+			no |= PASS_KIND(f->sctKind == SCT_COLOR ? SCT_ALU : SCT_COLOR);
+			if(f->sctMix && (alt->out == SCT || f->sctMix == SCT_FULL_LOOKUP))
+				no |= PASS_KIND(f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU);
+			if(f->sctDiv & (SCT_DIV | SCT_REG_LOOKUP))
+				no |= PASS_DIV(SCT_INTERP);
+			if(f->sctDiv & SCT_INTERP)
+				no |= PASS_DIV(SCT_DIV | SCT_REG_LOOKUP);
+		}
+		if(u == SCT || u == SCB) {
+			if((f->zAlone || f->dot2) && h == 2)
+				no |= PASS_LANE_Z(u);
+			if((f->laneZ || (f->laneZInterp && u == SCT)) && (h & 1))
+				no |= PASS_Z_HALF1(u);
+			if(f->dot2 && (h & 1))
+				no |= PASS_W_HALF1(u);
+		}
+		if(u == TEX || (u == SCT && f->sctDiv))
+			no |= PASS_CLASH;
+	}
+	return no;
 }
 
 static void Analyse(const RsxFpInsn *in, Info *f)
@@ -692,6 +735,8 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		h = OpHalves(in, mask);
 		UnitOptions(in, f, input, mask, h);
 	}
+	for(k = 0; k < f->nalts; k++)
+		f->alt[k].avoid = Avoids(f, &f->alt[k]);
 	for(c = NextKey(&f->reads, 0); c >= 0 && f->nReadKeys < 32; c = NextKey(&f->reads, c + 1))
 		f->readKey[f->nReadKeys++] = (unsigned short) c;
 	for(c = NextKey(&f->writes, 0); c >= 0 && f->nWriteKeys < 16; c = NextKey(&f->writes, c + 1))
@@ -701,9 +746,9 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 /* The model's state as instructions are placed. */
 typedef struct Pass {
 	unsigned char used[NUNITS];
+	unsigned flags;
 	unsigned long long sctRead;		/* registers SCT ops read */
 	unsigned char nSct;				/* instructions on SCT */
-	unsigned char sctKinds;			/* 1 << sctKind of the instructions on SCT */
 	unsigned long long scbFile;		/* registers SCB ops read from the register file */
 	unsigned long long scbExtra;	/* and those they read there through SCT (Place.sctExtra) */
 	struct {
@@ -714,15 +759,9 @@ typedef struct Pass {
 	unsigned long long written;		/* registers written (an H register as its R register): at most two */
 	ConstRead scbConst[2];			/* the SCB instructions' constants */
 	unsigned char nScbConst;
-	unsigned char scbClash;			/* they clash: no lookup or interpolation in the pass (ConstClash) */
 	ConstRead sctConst;				/* the constant an instruction computing on SCT reads */
 	unsigned char nSctConst;
-	unsigned char sctDivs;			/* the SCT instructions' sctDiv */
 	int divisor;					/* their divisor (Info.divisor), 0 for none */
-	unsigned char besideNrm;		/* SCT has a lookup a NRM goes beside */
-	unsigned char laneZ[NUNITS];	/* half 0 of the unit takes lane z */
-	unsigned char zHalf1[NUNITS];	/* half 1 of the unit computes a z alone */
-	unsigned char wHalf1[NUNITS];	/* or a w alone (Info.wAlone) */
 	int interp;						/* the input SCT interpolates, plus one, or 0 */
 } Pass;
 
@@ -948,32 +987,12 @@ static int Find(Sched *s, const Info *f, Place *best)
 					break;
 				continue;
 			}
-			ok = 1;
 			if(alt->beside)
-				ok = u->besideNrm && u->nSct == 1 && !(u->used[SCT] & 2) && !u->used[SRB] && !u->scbClash;
-			for(i = 0; i < alt->n && ok && !alt->beside; i++) {
-				if(alt->unit[i] == SCT && f->sctKind != SCT_LOOKUP)
-					ok = !(u->sctKinds & 1 << (f->sctKind == SCT_COLOR ? SCT_ALU : SCT_COLOR));
-				if(ok && alt->unit[i] == SCT && f->sctKind == SCT_LOOKUP)		/* (beside a colour only before it:
-							"TEXR R0.xyz, f[TEX0]" after "MOVR R1, f[COL0]" waits) */
-					ok = !(u->sctKinds & 1 << SCT_COLOR);
-				if(ok && alt->unit[i] == SCT && f->sctMix && (alt->out == SCT || f->sctMix == SCT_FULL_LOOKUP))
-					ok = !(u->sctKinds & 1 << (f->sctMix == SCT_HALF_ALU ? SCT_FULL_LOOKUP : SCT_HALF_ALU));
-				if(ok && alt->unit[i] == SCT && f->sctDiv)
-					ok = !((f->sctDiv & SCT_DIV) && (u->sctDivs & SCT_INTERP)) &&
-						 !((f->sctDiv & SCT_INTERP) && (u->sctDivs & (SCT_DIV | SCT_REG_LOOKUP))) &&
-						 !((f->sctDiv & SCT_REG_LOOKUP) && (u->sctDivs & SCT_INTERP)) &&
-						 !(f->interp && u->interp && u->interp != f->interp) &&
-						 !(f->divisor && u->divisor && u->divisor != f->divisor);
-				if(ok && (f->zAlone || f->dot2) && alt->halves[i] == 2 && (alt->unit[i] == SCT || alt->unit[i] == SCB))
-					ok = !u->laneZ[alt->unit[i]];
-				if(ok && (f->laneZ || (f->laneZInterp && alt->unit[i] == SCT)) && (alt->halves[i] & 1) && (alt->unit[i] == SCT || alt->unit[i] == SCB))
-					ok = !u->zHalf1[alt->unit[i]];
-				if(ok && f->dot2 && (alt->halves[i] & 1) && (alt->unit[i] == SCT || alt->unit[i] == SCB))
-					ok = !u->wHalf1[alt->unit[i]];
-				if(ok && (alt->unit[i] == TEX || (alt->unit[i] == SCT && f->sctDiv)))
-					ok = !u->scbClash;
-			}
+				ok = (u->flags & (PASS_NRM | PASS_CLASH)) == PASS_NRM && u->nSct == 1 && !(u->used[SCT] & 2) && !u->used[SRB];
+			else
+				ok = !(u->flags & alt->avoid) &&
+					 (!alt->need[SCT] || (!(f->interp && u->interp && u->interp != f->interp) &&
+										  !(f->divisor && u->divisor && u->divisor != f->divisor)));
 			if(ok && alt->out == SCT && f->konst.mask && u->nSctConst)
 				ok = !ConstClash(&u->sctConst, &f->placed);
 			if(ok && alt->out == SCB && f->konst.mask)
@@ -1135,23 +1154,24 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 		u->used[SCT] = u->used[TEX] = u->used[SCB] = u->used[SRB] = 3;
 	}
 	for(i = 0; i < pl->n && !f->grad; i++) {
-		GetPass(s, p + pl->dp[i])->used[pl->unit[i]] |= pl->halves[i];
-		if(f->zAlone && pl->halves[i] == 2)
-			GetPass(s, p + pl->dp[i])->zHalf1[pl->unit[i]] = 1;
-		if(f->wAlone && pl->halves[i] == 2)
-			GetPass(s, p + pl->dp[i])->wHalf1[pl->unit[i]] = 1;
-		if((f->laneZ || (f->laneZInterp && pl->unit[i] == SCT)) && (pl->halves[i] & 1))
-			GetPass(s, p + pl->dp[i])->laneZ[pl->unit[i]] = 1;
-		if(pl->unit[i] == SCT) {
-			GetPass(s, p + pl->dp[i])->nSct++;
-			GetPass(s, p + pl->dp[i])->besideNrm |= f->besideNrm;
-			GetPass(s, p + pl->dp[i])->sctKinds |= 1 << f->sctKind |
-				(f->sctMix && (pl->out == SCT || f->sctMix == SCT_FULL_LOOKUP) ? 1 << f->sctMix : 0);
-			GetPass(s, p + pl->dp[i])->sctDivs |= f->sctDiv;
+		int un = pl->unit[i], h = pl->halves[i];
+
+		u = GetPass(s, p + pl->dp[i]);
+		u->used[un] |= h;
+		if(f->zAlone && h == 2)
+			u->flags |= PASS_Z_HALF1(un);
+		if(f->wAlone && h == 2)
+			u->flags |= PASS_W_HALF1(un);
+		if((f->laneZ || (f->laneZInterp && un == SCT)) && (h & 1))
+			u->flags |= PASS_LANE_Z(un);
+		if(un == SCT) {
+			u->nSct++;
+			u->flags |= PASS_KIND(f->sctKind) | PASS_DIV(f->sctDiv) | (f->besideNrm ? PASS_NRM : 0) |
+				(f->sctMix && (pl->out == SCT || f->sctMix == SCT_FULL_LOOKUP) ? PASS_KIND(f->sctMix) : 0);
 			if(f->divisor)
-				GetPass(s, p + pl->dp[i])->divisor = f->divisor;
+				u->divisor = f->divisor;
 			if(f->interp)
-				GetPass(s, p + pl->dp[i])->interp = f->interp;
+				u->interp = f->interp;
 		}
 	}
 	for(i = 0; i < f->nWriteKeys; i++) {
@@ -1162,7 +1182,8 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	u = GetPass(s, p);
 	if(pl->out == SCB && f->konst.mask) {
 		for(i = 0; i < u->nScbConst; i++)
-			u->scbClash |= ConstClash(&u->scbConst[i], &f->konst);
+			if(ConstClash(&u->scbConst[i], &f->konst))
+				u->flags |= PASS_CLASH;
 		if(u->nScbConst < 2)
 			u->scbConst[u->nScbConst++] = f->konst;
 	}
@@ -1336,7 +1357,10 @@ static void SchedPack(Sched *to, const Sched *from)
 	}
 	if(n)
 		memcpy(to->pass, from->pass + low, n * sizeof(Pass));
-	memcpy(to->ready, from->ready, sizeof(to->ready));
+	memcpy(to->ready, from->ready, from->hi * sizeof(to->ready[0]));
+	if(to->hi > from->hi)
+		memset(to->ready + from->hi, 0, (to->hi - from->hi) * sizeof(to->ready[0]));
+	memcpy(to->ready + CC_KEY, from->ready + CC_KEY, 4 * sizeof(to->ready[0]));
 	to->low = low;
 	to->npass = from->npass;
 	to->curPass = from->curPass;
@@ -1396,7 +1420,7 @@ static int SchedLater(const Sched *s, const Sched *t, const KeySet *live)
 	int k, d = s->curPass - t->curPass, p = t->curPass, old = p * 4 - 1;
 	int np = s->npass - d > t->npass ? s->npass - d : t->npass;
 
-	if(d < 0 || s->curStage != t->curStage || p >= t->npass ||
+	if(d < 0 || s->curStage != t->curStage || p >= t->npass || p + d >= s->npass ||	/* (nothing placed: no pass) */
 	   memcmp(&s->pass[p + d], &t->pass[p - t->low], sizeof(Pass)))
 		return 0;
 	for(k = NextKey(live, 0); k >= 0; k = NextKey(live, k + 1)) {
@@ -2128,7 +2152,7 @@ void RsxFpConstPairs(const RsxFpInsn *prog, int n, int a, int b, unsigned long l
  * last of these before its first change; behind its last change, where the instructions to come are
  * placed as in base (SchedLater), it takes what base does.
  */
-#define WALK_SNAP 4
+#define WALK_SNAP 2
 
 typedef struct WalkSnap {
 	Sched s;
@@ -2151,8 +2175,9 @@ struct RsxFpWalk {
 	WalkSnap *snap, *next;		/* before instructions 0, WALK_SNAP, ...: base's, form's */
 };
 
-/* What base reads from its snapshots on, those up to number k (what is behind them is as it was). */
-static void WalkLive(RsxFpWalk *w, int k)
+/* What base reads from its snapshots on, those up to number k (what is behind them is as it was, and
+   so are the instructions before number first). */
+static void WalkLive(RsxFpWalk *w, int k, int first)
 {
 	KeySet live;
 	int i, end = (k + 1) * WALK_SNAP;
@@ -2164,8 +2189,11 @@ static void WalkLive(RsxFpWalk *w, int k)
 		live = w->snap[k + 1].live;
 	for(i = end - 1; i >= 0; i--) {
 		LiveBefore(&live, &w->info[i]);
-		if(i % WALK_SNAP == 0)
-			w->snap[i / WALK_SNAP].live = live;
+		if(i % WALK_SNAP)
+			continue;
+		if(i <= first && !memcmp(&w->snap[i / WALK_SNAP].live, &live, sizeof(live)))
+			break;
+		w->snap[i / WALK_SNAP].live = live;
 	}
 }
 
@@ -2247,16 +2275,15 @@ RsxFpWalk *RsxFpWalkOpen(const RsxFpInsn *prog, int n, int a, int b, unsigned lo
 }
 
 /* The cycles of the stretch as prog has it now (RsxFpStretchCycles), or any number above limit where
-   they are more than that. */
-int RsxFpWalkCost(RsxFpWalk *w, const RsxFpInsn *prog, int limit)
+   they are more than that. Only instructions from .. to (numbers in prog) may differ from the form kept. */
+int RsxFpWalkCost(RsxFpWalk *w, const RsxFpInsn *prog, int limit, int from, int to)
 {
 	int i, m = w->m;
 
 	prog += w->a;
 	w->first = m;
 	w->last = -1;
-	for(i = 0; i < m; i++) {
-		w->order[i] = i;
+	for(i = from - w->a; i <= to - w->a; i++) {
 		if(!memcmp(&prog[i], &w->base[i], sizeof(RsxFpInsn)))
 			continue;
 		if(w->first == m)
@@ -2348,6 +2375,7 @@ void RsxFpWalkKeep(RsxFpWalk *w, int *first, int *last)
 			w->info[i] = w->info[w->order[i]];
 		if(w->order[i] != i)
 			w->base[i] = w->form[i];
+		w->order[i] = i;
 		up = was;
 	}
 	memcpy(w->at + w->from, w->r.at + w->from, (w->to - w->from) * sizeof(Place));
@@ -2360,12 +2388,23 @@ void RsxFpWalkKeep(RsxFpWalk *w, int *first, int *last)
 	}
 	if(w->to < w->m)
 		WalkReady(w);
-	WalkLive(w, w->last / WALK_SNAP);
+	WalkLive(w, w->last / WALK_SNAP, w->first);
 	w->cost = w->formCost;
 	if(w->to == w->m)
 		w->lastPass = w->r.s.curPass;
 	w->first = w->m;
 	w->last = -1;
+}
+
+/* Does what is placed at at take SCT1 in pass p? */
+static int OnSct1(const Place *at, int p)
+{
+	int j;
+
+	for(j = 0; j < at->n && at->pass >= 0; j++)
+		if(at->unit[j] == SCT && (at->halves[j] & 2) && at->pass + at->dp[j] == p)
+			return 1;
+	return 0;
 }
 
 /* How many of the TXPs kept have another instruction on SCT1 of the pass they look up in. The passes
@@ -2384,22 +2423,27 @@ int RsxFpWalkShadows(const RsxFpWalk *w)
 		if(j == w->at[i].n)
 			continue;
 		p = w->at[i].pass + w->at[i].dp[j];
-		for(k = 0, n = 0; k < w->m && !n; k++)
-			for(j = 0; j < w->at[k].n && k != i && w->at[k].pass >= 0; j++)
-				n |= w->at[k].unit[j] == SCT && (w->at[k].halves[j] & 2) && w->at[k].pass + w->at[k].dp[j] == p;
+		/* (the passes only grow from one to the next, and what takes SCT ends in the pass it takes it in, or
+		   the next) */
+		for(k = i - 1, n = 0; k >= 0 && !n && (w->at[k].pass < 0 || w->at[k].pass >= p); k--)
+			n = OnSct1(&w->at[k], p);
+		for(k = i + 1; k < w->m && !n && w->at[k].pass <= p + 1; k++)
+			n = OnSct1(&w->at[k], p);
 		count += n;
 	}
 	return count;
 }
 
 /* prog back from the form asked for last to the one kept. */
-void RsxFpWalkBack(const RsxFpWalk *w, RsxFpInsn *prog)
+void RsxFpWalkBack(RsxFpWalk *w, RsxFpInsn *prog)
 {
 	int i;
 
 	for(i = w->first; i <= w->last; i++)
-		if(w->order[i] != i)
+		if(w->order[i] != i) {
 			prog[w->a + i] = w->base[i];
+			w->order[i] = i;
+		}
 }
 
 void RsxFpWalkClose(RsxFpWalk *w)
@@ -2958,6 +3002,7 @@ static int RenOpening(const RenCtx *x, const RenState *st, int i, int *reg)
 {
 	const Segment *seg = x->seg;
 	int r, p, opening = -1, c = -1, nfreeing = 0, freeingSeg[NREGS];
+	unsigned long long freeing = 0;		/* the registers they are in */
 
 	/* segments this instruction ends free their parts for the one it begins */
 	for(r = 0; r < x->nRegs[i]; r++) {
@@ -2966,7 +3011,7 @@ static int RenOpening(const RenCtx *x, const RenState *st, int i, int *reg)
 		if(!st->isOpen[sg])
 			opening = sg;
 		else if(st->left[sg] == 1 && seg[sg].end <= x->n)
-			freeingSeg[nfreeing++] = sg;
+			freeing |= 1ull << st->color[sg], freeingSeg[nfreeing++] = sg;
 	}
 	if(opening >= 0) {
 		int parts = seg[opening].parts;
@@ -2987,7 +3032,7 @@ static int RenOpening(const RenCtx *x, const RenState *st, int i, int *reg)
 			for(cc = 0; cc < x->nregs; cc++) {
 				int rank, pend = st->pending[cc] & parts, last = -2, f, held = 0, in = st->held[cc] & parts;
 
-				if(in && !nfreeing)
+				if((in && !((freeing >> cc) & 1)) || (pend && c >= 0 && bestRank < (1 << 20) - 4))
 					continue;
 				for(p = 0; in >> p && !held; p++) {
 					if(!((in >> p) & 1))
@@ -3347,24 +3392,25 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 			live[k] = live[k + 1];
 			LiveBefore(&live[k], &f[perm[k]]);
 		}
+		memcpy(try_, perm, n * sizeof(int));		/* (each move put back, and the places) */
+		memcpy(w.at, baseAt, n * sizeof(Place));
 		for(q = 1; q < n; q++) {
 			for(p = q - 1; p >= 0 && p >= q - MOVE_UP; p--) {
-				int c;
+				int c, placed;
 
 				if(Ordered(code, f, perm[p], perm[q]))
 					break;
-				for(k = 0; k < n; k++)
-					try_[k] = k < p || k > q ? perm[k] : k == p ? perm[q] : perm[k - 1];
+				for(k = p; k <= q; k++)
+					try_[k] = k == p ? perm[q] : perm[k - 1];
 				SchedCopy(&w.s, &snap[p]);
-				memcpy(w.at, baseAt, p * sizeof(Place));
 				w.prevPass = prevAt[p];
 				w.lastI = lastAt[p];
 				for(k = p; k <= q; k++)
 					RunPlace(&w, &f[try_[k]], k);
+				placed = q + 1;
 				if(PassCount(&w.s) >= best)
-					continue;		/* (passes only grow as more are placed) */
+					goto next;		/* (passes only grow as more are placed) */
 				if(SchedSame(&w.s, &snap[q + 1])) {
-					memcpy(w.at + q + 1, baseAt + q + 1, (n - q - 1) * sizeof(Place));
 					if(lastAt[n] > q) {
 						w.prevPass = prevAt[n];
 						w.lastI = lastAt[n];
@@ -3379,15 +3425,21 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 							break;
 						RunPlace(&w, &f[try_[k]], k);
 					}
+					placed = k;
 					if(k < n)
-						continue;
+						goto next;
 				}
+				placed = placed > q + 1 ? placed : q + 1;
 				c = RunCost(&w, f, try_, n, tail, outputs);
 				if(c < best) {
 					best = c;
 					bestQ = q;
 					bestP = p;
 				}
+				w.at[n - 1] = baseAt[n - 1];		/* (RunCost may have placed it again) */
+next:
+				memcpy(try_ + p, perm + p, (q + 1 - p) * sizeof(int));
+				memcpy(w.at + p, baseAt + p, (placed - p) * sizeof(Place));
 			}
 		}
 		if(bestQ < 0)
