@@ -11,7 +11,8 @@
  * "N = 3;"). The body must not assign the counter. The loop becomes its init statements, one copy
  * of the body per iteration with the counter replaced by its value, and a final assignment of the
  * counter's exit value. Other loops are left alone. A loop with
- * break is unrolled only on request (CAPS_UNROLL_BREAK_LOOPS): each copy first sets the counter, so
+ * break is unrolled only on request (CAPS_UNROLL_BREAK_LOOPS) or where its counter picks a vector's
+ * component (IndexesComponent): each copy first sets the counter, so
  * that it holds the value of the iteration that broke out, and a break becomes an if around what
  * follows it, as a continue does (below; WithoutBreak), or where that would copy much, the copies
  * go into "do { ... } while (false)", which the break leaves.
@@ -639,6 +640,31 @@ static stmt *CopyWithCounter(stmt *st, Symbol *s, Type *t, double v)
 	return c;
 }
 
+/* Does a statement of st pick a vector's component by s? No hardware does: the loop that counts s
+   must be unrolled, with break too. */
+static int useFound;
+
+static expr *FindUse(expr *e, void *arg1, int arg2)
+{
+	if(IsVar(e, (Symbol *) arg1))
+		useFound = 1;
+	return e;
+}
+
+static expr *FindComponentIndex(expr *e, void *arg1, int arg2)
+{
+	if(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP && IsVector(e->bin.left->common.type, NULL))
+		PostApplyToNodes(FindUse, e->bin.right, arg1, 0);
+	return e;
+}
+
+static int IndexesComponent(stmt *st, Symbol *s)
+{
+	useFound = 0;
+	PostApplyToExpressions(FindComponentIndex, st, s, 0);
+	return useFound;
+}
+
 /*
  * The rest of a step such as "i++, j--, x += i", next to the one of s: the parts before it, which
  * read the counter's old value, and those after it.
@@ -670,11 +696,11 @@ static stmt *UnrollFor(stmt *st)
 	int op, ok, n, nsteps = 0, found = 0, isFloat, hasBreak, past = 0;
 
 	hasBreak = HasJump(st->forst.body, BREAK_STMT);
-	if(hasBreak && !U.allowBreak)
-		return NULL;
 	if(!(ctr = CounterCondition(st->forst.cond, &op, &bound)))
 		return NULL;
 	s = ctr->sym.symbol;
+	if(hasBreak && !U.allowBreak && !IndexesComponent(st->forst.body, s))
+		return NULL;
 
 	/* The init part must give it a constant start value. */
 	for(init = st->forst.init; init; init = init->commonst.next) {
@@ -799,7 +825,7 @@ static stmt *UnrollWhile(stmt *st, stmt *before)
 		return NULL;
 	post = inc->commonst.next;
 	hasBreak = HasJump(post, BREAK_STMT);
-	if(hasBreak && !U.allowBreak)
+	if(hasBreak && !U.allowBreak && !IndexesComponent(body, s))
 		return NULL;
 	if(prev)
 		prev->commonst.next = NULL;		/* (for a moment: body is then just the statements before inc) */

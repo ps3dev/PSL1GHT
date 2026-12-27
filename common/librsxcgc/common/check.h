@@ -54,6 +54,6 @@ void ReportFunctionErrors(Scope *fScope);
 void FindGlobalCopies(Scope *fScope, Symbol *program);
 void CheckConnectorUsageMain(Symbol *program, stmt *fStmt);
 expr *CheckForHiddenVaryingReferences(expr *fExpr, void *arg1, int arg2);
-stmt *LowerEarlyReturns(stmt *fList, Scope *fScope);
+void LowerEarlyReturns(Symbol *funSymb);
 
 #endif // __CHECK_H

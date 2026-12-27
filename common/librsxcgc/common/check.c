@@ -480,7 +480,8 @@ static expr *CheckForGlobalUniformReferences(expr *fExpr, void *arg1, int arg2)
  * and an inlined function's returns assignments to its result, each path's code running on. So a
  * statement list is cut after its return, and what follows an if, block or nested list holding a
  * return goes into it (into both branches of an if, the copy behind a return dropped there): each
- * path then ends at its one return. A return in a loop body is an error. (A program is lowered
+ * path then ends at its one return. A return in a loop body leaves the loop first
+ * (LowerLoopReturns). (A program is lowered
  * before BuildSemanticStructs appends its output copies, which then follow every path.)
  *
  * Where both branches of such an if have a path running past their end ("if (a) { if (b)
@@ -548,7 +549,83 @@ static stmt *SetFlagStmt(SourceLoc *loc, Symbol *flag, int value)
                                    (expr *) NewBConstNode(BCONST_OP, value, TYPE_BASE_BOOLEAN), 0);
 } // SetFlagStmt
 
-stmt *LowerEarlyReturns(stmt *fList, Scope *fScope)
+/*
+ * LowerLoopReturns() - The returns inside loops: "return e;" keeps its value, sets a flag and
+ *         breaks out ("r = e; done = true; break;"), a loop around that one breaks too where the
+ *         flag is set, and behind the outermost loop the function returns ("if (done) return r;"),
+ *         which LowerEarlyReturns then takes as any other. Each outermost loop has a flag and a
+ *         value of its own. fType: the function's result; done, result: of the loop fList is in.
+ */
+static stmt *LowerLoopReturns(stmt *fList, Scope *fScope, Type *fType, Symbol *done, Symbol *result)
+{
+    stmt *lStmt, *rest, *prev = NULL, *first, **body;
+    Symbol *lDone, *lResult;
+    SourceLoc *loc;
+
+    for (lStmt = fList; lStmt; prev = lStmt, lStmt = rest) {
+        rest = lStmt->commonst.next;
+        loc = &lStmt->commonst.loc;
+        switch (lStmt->commonst.kind) {
+        case RETURN_STMT:
+            if (!done)
+                break;
+            first = SetFlagStmt(loc, done, 1);
+            first->commonst.next = NewJumpStmt(loc, BREAK_STMT);        // (what follows never runs)
+            if (result && lStmt->returnst.exp) {
+                lStmt = NewSimpleAssignmentStmt(loc, (expr *) NewSymbNode(VARIABLE_OP, result),
+                                                lStmt->returnst.exp, 1);
+                lStmt->commonst.next = first;
+                first = lStmt;
+            }
+            if (prev)
+                prev->commonst.next = first;
+            else
+                fList = first;
+            return fList;
+        case IF_STMT:
+            lStmt->ifst.thenstmt = LowerLoopReturns(lStmt->ifst.thenstmt, fScope, fType, done, result);
+            lStmt->ifst.elsestmt = LowerLoopReturns(lStmt->ifst.elsestmt, fScope, fType, done, result);
+            break;
+        case BLOCK_STMT:
+            lStmt->blockst.body = LowerLoopReturns(lStmt->blockst.body, fScope, fType, done, result);
+            break;
+        case WHILE_STMT:
+        case DO_STMT:
+        case FOR_STMT:
+            body = lStmt->commonst.kind == FOR_STMT ? &lStmt->forst.body : &lStmt->whilest.body;
+            if (!ContainsReturn(*body))
+                break;
+            lDone = done;
+            lResult = result;
+            if (!done) {
+                lDone = UniqueSymbol(fScope, BooleanType, VARIABLE_S);
+                if (!IsVoid(fType))
+                    lResult = UniqueSymbol(fScope, fType, VARIABLE_S);
+                first = SetFlagStmt(loc, lDone, 0);
+                first->commonst.next = lStmt;
+                if (prev)
+                    prev->commonst.next = first;
+                else
+                    fList = first;
+            }
+            *body = LowerLoopReturns(*body, fScope, fType, lDone, lResult);
+            if (done)
+                first = NewJumpStmt(loc, BREAK_STMT);
+            else
+                first = (stmt *) NewReturnStmt(loc, NULL, lResult ? (expr *) NewSymbNode(VARIABLE_OP, lResult) : NULL);
+            first = (stmt *) NewIfStmt(loc, (expr *) NewSymbNode(VARIABLE_OP, lDone), first, NULL);
+            first->commonst.next = rest;
+            lStmt->commonst.next = first;
+            lStmt = first;
+            break;
+        default:
+            break;
+        }
+    }
+    return fList;
+} // LowerLoopReturns
+
+static stmt *LowerReturns(stmt *fList, Scope *fScope)
 {
     stmt *lStmt, *rest, *prev = NULL, *guard;
     Symbol *flag;
@@ -566,7 +643,7 @@ stmt *LowerEarlyReturns(stmt *fList, Scope *fScope)
             return fList;
         case BLOCK_STMT:
             if (ContainsReturn(lStmt->blockst.body)) {
-                lStmt->blockst.body = LowerEarlyReturns(ConcatStmts(lStmt->blockst.body, lStmt->commonst.next), fScope);
+                lStmt->blockst.body = LowerReturns(ConcatStmts(lStmt->blockst.body, lStmt->commonst.next), fScope);
                 lStmt->commonst.next = NULL;
                 return fList;
             }
@@ -579,10 +656,10 @@ stmt *LowerEarlyReturns(stmt *fList, Scope *fScope)
                     flag = UniqueSymbol(fScope, BooleanType, VARIABLE_S);
                     lStmt->ifst.thenstmt = ConcatStmts(lStmt->ifst.thenstmt, SetFlagStmt(&lStmt->commonst.loc, flag, 1));
                     lStmt->ifst.elsestmt = ConcatStmts(lStmt->ifst.elsestmt, SetFlagStmt(&lStmt->commonst.loc, flag, 1));
-                    lStmt->ifst.thenstmt = LowerEarlyReturns(lStmt->ifst.thenstmt, fScope);
-                    lStmt->ifst.elsestmt = LowerEarlyReturns(lStmt->ifst.elsestmt, fScope);
+                    lStmt->ifst.thenstmt = LowerReturns(lStmt->ifst.thenstmt, fScope);
+                    lStmt->ifst.elsestmt = LowerReturns(lStmt->ifst.elsestmt, fScope);
                     guard = (stmt *) NewIfStmt(&lStmt->commonst.loc, (expr *) NewSymbNode(VARIABLE_OP, flag),
-                                               LowerEarlyReturns(rest, fScope), NULL);
+                                               LowerReturns(rest, fScope), NULL);
                     lStmt->commonst.next = guard;
                     rest = SetFlagStmt(&lStmt->commonst.loc, flag, 0);
                     rest->commonst.next = lStmt;
@@ -596,25 +673,33 @@ stmt *LowerEarlyReturns(stmt *fList, Scope *fScope)
                     lStmt->ifst.thenstmt = ConcatStmts(lStmt->ifst.thenstmt, DuplicateStatementTree(rest));
                     lStmt->ifst.elsestmt = ConcatStmts(lStmt->ifst.elsestmt, rest);
                 }
-                lStmt->ifst.thenstmt = LowerEarlyReturns(lStmt->ifst.thenstmt, fScope);
-                lStmt->ifst.elsestmt = LowerEarlyReturns(lStmt->ifst.elsestmt, fScope);
+                lStmt->ifst.thenstmt = LowerReturns(lStmt->ifst.thenstmt, fScope);
+                lStmt->ifst.elsestmt = LowerReturns(lStmt->ifst.elsestmt, fScope);
                 return fList;
             }
-            break;
-        case WHILE_STMT:
-        case DO_STMT:
-            if (ContainsReturn(lStmt->whilest.body))
-                SemanticError(&lStmt->commonst.loc, ERROR___RETURN_NOT_LAST);
-            break;
-        case FOR_STMT:
-            if (ContainsReturn(lStmt->forst.body))
-                SemanticError(&lStmt->commonst.loc, ERROR___RETURN_NOT_LAST);
             break;
         default:
             break;
         }
     }
     return fList;
+} // LowerReturns
+
+/*
+ * LowerEarlyReturns() - Give the function's statements their returns at the ends of paths only.
+ */
+
+void LowerEarlyReturns(Symbol *funSymb)
+{
+    Scope *lScope = funSymb->details.fun.locals;
+    Type *lType = funSymb->type->fun.rettype;
+
+    if (!IsVoid(lType) && GetQualifiers(lType)) {
+        lType = DupType(lType);
+        ClearTypeMisc(lType, TYPE_QUALIFIER_MASK);
+    }
+    funSymb->details.fun.statements = LowerReturns(LowerLoopReturns(funSymb->details.fun.statements, lScope, lType,
+                                                                    NULL, NULL), lScope);
 } // LowerEarlyReturns
 
 /*
@@ -682,8 +767,7 @@ static int CheckFunctionDefinition(Scope *fScope, Symbol *funSymb, int IsProgram
     if (funSymb->flags == NOT_CHECKED) {
         funSymb->flags = BEING_CHECKED;
         if (!IsProgram)     // (a program's are lowered before its output copies: BuildSemanticStructs)
-            funSymb->details.fun.statements = LowerEarlyReturns(funSymb->details.fun.statements,
-                                                                funSymb->details.fun.locals);
+            LowerEarlyReturns(funSymb);
         lStmt = funSymb->details.fun.statements;
         CheckParamsAndLocals(funSymb, IsProgram);
         if (IsProgram) {
