@@ -114,6 +114,9 @@ int RsxFpEncode(const RsxFpInsn *ins, int n, unsigned int *words, int *wordOffse
 			for(k = 0; k < in->nsrc; k++)
 				if(!in->src[k].cut)
 					w[2] |= 5u << (19 + k * 3);
+		for(k = 0; k < in->nsrc; k++)			/* 4: clamped to 0..1 */
+			if(in->src[k].sat)
+				w[2] = (w[2] & ~(7u << (19 + k * 3))) | 4u << (19 + k * 3);
 		w[3] = SrcBits(s[2]) | (s[2]->abs & 1) << 18 | (readsInput ? 0x7fcu << 19 : 0) |
 			   (unsigned int) (readsInput && in->noPersp) << 31;
 		if(in->flow) {

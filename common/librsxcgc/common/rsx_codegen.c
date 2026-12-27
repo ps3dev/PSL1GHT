@@ -22733,6 +22733,108 @@ static void RenameLineRegs(int line, const unsigned char *map)
 }
 
 /*
+ * Fragment programs: "MOVR_sat R1, R0; PKBR R2, R1", which only the pack reads, as one: a pack can
+ * clamp what it reads. PKB, PK16 and PKG clamp by themselves, but a NaN to 1, where a saturate gives 0
+ * (seen on the PS3). The clamp comes before a minus sign or |x| of the operand, so not with those; nor
+ * for an input, which the reference compiler copies. After all else: no pass has to know of it.
+ */
+static void ClampedPacksFp(void)
+{
+	unsigned long long *lv, *lo;
+	char *gone, *text;
+	int i, j, k, c, t, n = G.nfucode, any = 0;
+
+	for(i = 0; i < n && FpPackOp(G.fucode[i].op) <= 0; i++)
+		;
+	if(i == n)
+		return;
+	gone = (char *) calloc(n + 1, 1);
+	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	FpLiveness(lv, lo);
+	for(; i < n; i++) {
+		RsxFpInsn *q = &G.fucode[i];
+		RsxFpSrc *s = &q->src[0], from;
+		const RsxFpInsn *m;
+		int pos, r, reads = 0, elems = 0, ok = 1;
+
+		if((q->op != RSX_FP_PKB && q->op != RSX_FP_PK16 && q->op != RSX_FP_PKG) || G.fline[i] < 0 ||
+		   s->type != RSX_FP_SRC_TEMP || s->neg || s->abs || (r = FpRegOf(s->index, s->half)) >= FP_LIVE_REGS)
+			continue;
+		pos = RsxFpReadPositions(q->op, 0, q->mask);
+		for(k = 0; k < 4; k++)
+			if((pos >> k) & 1) {
+				reads |= 1 << s->swz[k];
+				elems |= 1 << (s->half ? (s->index & 1) * 2 + (s->swz[k] >> 1) : s->swz[k]);
+			}
+		/* the instruction before that writes what it reads, in the same stretch */
+		for(j = i - 1; j >= 0 && !G.fucode[j].flow; j--) {
+			for(c = 0; c < 4 && !(((elems >> c) & 1) && FpWritesReg(j, r, c)); c++)
+				;
+			if(c < 4)
+				break;
+		}
+		if(j < 0 || G.fucode[j].flow || gone[j] || G.fline[j] < 0)
+			continue;
+		m = &G.fucode[j];
+		from = m->src[0];
+		if(m->op != RSX_FP_MOV || !m->sat || m->nsrc != 1 || m->prec > 1 || m->cond != RSX_FP_COND_TR || m->ccUpdate ||
+		   m->scale || m->bx2 || m->dst != s->index || m->dstHalf != s->half || (reads & ~m->mask) || from.neg ||
+		   from.abs || from.cut || from.sat || (from.type == RSX_FP_SRC_TEMP ? (m->prec || m->dstHalf) && !from.half :
+												from.type != RSX_FP_SRC_CONST || m->poolReg || m->prec || m->dstHalf))
+			continue;
+		for(t = 0; t < n && ok; t++)
+			if(G.fucode[t].flow && ((G.fucode[t].elseTarget > j && G.fucode[t].elseTarget <= i) ||
+									(G.fucode[t].endTarget > j && G.fucode[t].endTarget <= i)))
+				ok = 0;
+		/* nobody else reads the copy; its source is still there */
+		for(c = 0; c < 4 && ok; c++) {
+			int e = m->dstHalf ? (m->dst & 1) * 2 + (c >> 1) : c;
+
+			if(!((m->mask >> c) & 1))
+				continue;
+			for(t = j + 1; t < i && ok; t++)
+				if(FpReadsReg(t, r, e))
+					ok = 0;
+			if(FP_LIVE_BIT(lo + i * FP_LIVE_WORDS, r * 4 + e) &&
+			   !(q->dst == r && !q->dstHalf && q->cond == RSX_FP_COND_TR && ((q->mask >> e) & 1)))
+				ok = 0;
+			if(from.type == RSX_FP_SRC_TEMP)
+				for(t = j + 1; t < i && ok; t++)
+					if(FpWritesReg(t, FpRegOf(from.index, from.half),
+								   from.half ? (from.index & 1) * 2 + (from.swz[c] >> 1) : from.swz[c]))
+						ok = 0;
+		}
+		if(!ok)
+			continue;
+		for(k = 0, c = -1; k < 4; k++)			/* (positions not read: as one that is) */
+			if(((pos >> k) & 1) && c < 0)
+				c = s->swz[k];
+		for(k = 0; k < 4; k++)
+			from.swz[k] = m->src[0].swz[(pos >> k) & 1 ? s->swz[k] : c];
+		from.sat = 1;
+		if(from.type == RSX_FP_SRC_CONST) {
+			memcpy(q->constVal, m->constVal, sizeof(q->constVal));
+			q->constParam = m->constParam;
+			q->poolReg = m->poolReg;
+		}
+		*s = from;
+		FpSetLineAnySrc(i, 0);
+		text = (char *) malloc(strlen(G.lines[G.fline[i]]) + 32);
+		sprintf(text, "%s\t# source clamped to 0..1", G.lines[G.fline[i]]);
+		free(G.lines[G.fline[i]]);
+		G.lines[G.fline[i]] = text;
+		gone[j] = 1;
+		any = 1;
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(gone);
+}
+
+/*
  * Fragment programs: orders each straight-line stretch of the finished code for fewer passes
  * (rsx_fp_sched.c), moving values to other registers where that helps, within the registers
  * reallocation gave the program. A stretch ends at flow instructions and their targets, as for
@@ -26585,6 +26687,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		AndNotFp();
 		ScaledProductsFp();
 		SearchLevelsFp();
+		ClampedPacksFp();
 		FenceOutputFp();
 		RsxFpLiteralsPlaced = 0;
 		PlaceLiteralsFp();
