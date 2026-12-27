@@ -68,6 +68,7 @@ typedef packed fixed3 fixed1x3[1];
 typedef packed fixed2 fixed1x2[1];
 typedef packed fixed1 fixed1x1[1];
 typedef float4x4 matrix;
+typedef float4 vector;
 
 // matrix constructors, float3x3(a, b, c, ...) and (half2x2) s: the rows (NewVectorConstructor)
 #define _MR1(V, M) M __mrows(V a) { M m; m[0] = a; return m; }
@@ -105,6 +106,11 @@ half noise(half x) { return 0; }
 half noise(half2 x) { return 0; }
 half noise(half3 x) { return 0; }
 half noise(half4 x) { return 0; }
+#endif
+
+#if defined(PROFILE_RSX_VP) || defined(PROFILE_RSX_FP)
+// debug(x): the program's output with the reference compiler's -debug; nothing without
+void debug(float4 x) { x = x; }
 #endif
 
 // various useful library functions can be defined here, to make up
@@ -371,6 +377,12 @@ float4 sin(float4 x) {
 
 #endif /* PROFILE_SPECIAL */
 
+#if defined(PROFILE_RSX_VP) || defined(PROFILE_RSX_FP)
+// of a scalar: its sign, 0 for 0, as the reference compiler has it
+float normalize(float v) { return (float)(v > 0) - (float)(v < 0); }
+half normalize(half v) { return (half)(v > 0) - (half)(v < 0); }
+fixed normalize(fixed v) { return (fixed)(v > 0) - (fixed)(v < 0); }
+#endif
 float1 normalize(float1 v) { return rsqrt(dot(v, v)) * v; }
 float2 normalize(float2 v) { return rsqrt(dot(v, v)) * v; }
 float3 normalize(float3 v) { return rsqrt(dot(v, v)) * v; }
@@ -383,6 +395,7 @@ fixed2 normalize(fixed2 v) { return rsqrt(dot(v, v)) * v; }
 fixed4 normalize(fixed4 v) { return rsqrt(dot(v, v)) * v; }
 #if defined(PROFILE_RSX_FP)
 __internal half3 normalize(half3 v);		// NRMH
+fixed3 normalize(fixed3 v) { return (fixed3)normalize((half3)v); }
 #elif defined(PROFILE_RSX_VP)
 half3 normalize(half3 v) { return rsqrt(dot(v, v)) * v; }
 fixed3 normalize(fixed3 v) { return rsqrt(dot(v, v)) * v; }
@@ -650,6 +663,29 @@ float3 refract(float3 i, float3 n, float eta)
     float cosi = dot(-i, n);
     float cost2 = 1.0 - eta * eta * (1.0 - cosi * cosi);
     float3 t = eta * i + (eta * cosi - sqrt(abs(cost2))) * n;
+    return t * (float)(cost2 > 0);
+}
+float refract(float i, float n, float eta)
+{
+    float cosi = -i * n;
+    float cost2 = 1.0 - eta * eta * (1.0 - cosi * cosi);
+    float t = eta * i + (eta * cosi - sqrt(abs(cost2))) * n;
+    return t * (float)(cost2 > 0);
+}
+
+float2 refract(float2 i, float2 n, float eta)
+{
+    float cosi = dot(-i, n);
+    float cost2 = 1.0 - eta * eta * (1.0 - cosi * cosi);
+    float2 t = eta * i + (eta * cosi - sqrt(abs(cost2))) * n;
+    return t * (float)(cost2 > 0);
+}
+
+float4 refract(float4 i, float4 n, float eta)
+{
+    float cosi = dot(-i, n);
+    float cost2 = 1.0 - eta * eta * (1.0 - cosi * cosi);
+    float4 t = eta * i + (eta * cosi - sqrt(abs(cost2))) * n;
     return t * (float)(cost2 > 0);
 }
 // standard functions the instruction sets lack, from the usual approximations
@@ -1120,6 +1156,9 @@ bool1 isfinite(float1 x) { return abs(x) <= 3.402823466e+38; }
 bool2 isfinite(float2 x) { return abs(x) <= 3.402823466e+38; }
 bool3 isfinite(float3 x) { return abs(x) <= 3.402823466e+38; }
 bool4 isfinite(float4 x) { return abs(x) <= 3.402823466e+38; }
+float faceforward(float n, float i, float ng) { return ng * i < 0 ? n : -n; }
+half faceforward(half n, half i, half ng) { return ng * i < 0 ? n : -n; }
+fixed faceforward(fixed n, fixed i, fixed ng) { return ng * i < 0 ? n : -n; }
 float2 faceforward(float2 n, float2 i, float2 ng) { return dot(ng, i) < 0 ? n : -n; }
 float3 faceforward(float3 n, float3 i, float3 ng) { return dot(ng, i) < 0 ? n : -n; }
 float4 faceforward(float4 n, float4 i, float4 ng) { return dot(ng, i) < 0 ? n : -n; }
@@ -1257,6 +1296,9 @@ __internal half2 unpack_2half(float a);
 __internal float2 unpack_2ushort(float a);
 __internal half4 unpack_4byte(float a);
 __internal half4 unpack_4ubyte(float a);
+// the gamma forms: x, y and z gamma encoded
+__internal float pack_4ubytegamma(float4 a);
+__internal half4 unpack_4ubytegamma(float a);
 
 // derivatives in screen x and y
 __internal float  ddx(float  v);

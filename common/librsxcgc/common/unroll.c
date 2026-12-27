@@ -59,24 +59,41 @@ static struct {
 	int maxIterations;
 	int allowBreak;			/* unroll loops with break too */
 	int removeContinue;		/* from every loop, not only from those unrolled */
+	int *hash, hashSize;	/* number + 1 of a symbol in syms, 0 for none (FindSym) */
 	int tooLong;			/* a countable loop exceeded maxIterations */
 	SourceLoc tooLongLoc;
 } U;
 
+static int SymHash(Symbol *s)
+{
+	return (int) (((size_t) s >> 4 ^ (size_t) s >> 13) & (U.hashSize - 1));
+}
+
 static UnrollSym *FindSym(Symbol *s, int add)
 {
-	int i;
+	int i, k;
 
-	for(i = 0; i < U.nsyms; i++) {
-		if(U.syms[i].sym == s)
-			return &U.syms[i];
+	if(add && U.nsyms == U.maxsyms) {
+		U.maxsyms = U.maxsyms ? U.maxsyms * 2 : 64;
+		U.syms = (UnrollSym *) realloc(U.syms, U.maxsyms * sizeof(UnrollSym));
+		U.hashSize = U.maxsyms * 2;
+		U.hash = (int *) realloc(U.hash, U.hashSize * sizeof(int));
+		memset(U.hash, 0, U.hashSize * sizeof(int));
+		for(i = 0; i < U.nsyms; i++) {
+			for(k = SymHash(U.syms[i].sym); U.hash[k]; k = (k + 1) & (U.hashSize - 1))
+				;
+			U.hash[k] = i + 1;
+		}
+	}
+	if(!U.nsyms && !add)
+		return NULL;
+	for(k = SymHash(s); U.hash[k]; k = (k + 1) & (U.hashSize - 1)) {
+		if(U.syms[U.hash[k] - 1].sym == s)
+			return &U.syms[U.hash[k] - 1];
 	}
 	if(!add)
 		return NULL;
-	if(U.nsyms == U.maxsyms) {
-		U.maxsyms = U.maxsyms ? U.maxsyms * 2 : 64;
-		U.syms = (UnrollSym *) realloc(U.syms, U.maxsyms * sizeof(UnrollSym));
-	}
+	U.hash[k] = U.nsyms + 1;
 	memset(&U.syms[U.nsyms], 0, sizeof(UnrollSym));
 	U.syms[U.nsyms].sym = s;
 	return &U.syms[U.nsyms++];
@@ -921,6 +938,8 @@ stmt *UnrollConstantLoops(stmt *list, int maxIterations, int allowBreak, int rem
 		*tooLongLoc = U.tooLongLoc;
 	free(U.syms);
 	U.syms = NULL;
+	free(U.hash);
+	U.hash = NULL;
 	return list;
 }
 
@@ -1267,5 +1286,7 @@ stmt *RemoveDeadBranches(stmt *list)
 	K.known = NULL;
 	free(U.syms);
 	U.syms = NULL;
+	free(U.hash);
+	U.hash = NULL;
 	return list;
 }

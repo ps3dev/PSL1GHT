@@ -178,6 +178,35 @@ static stmt *ConvertReturnStatement(stmt *fStmt, void *arg1, int arg2)
 #define IN_SUPER_GLOBAL_SCOPE   4
 
 /*
+ * Symbol.flags while functions are expanded: where the symbol is (NOT_DUPLICATED for a function's
+ * local), and above that what it is for the call being expanded, with the number of the call: what
+ * an earlier call set no longer counts, and the symbols are marked only once (lMarkScopes).
+ */
+
+static int lCallNumber;     // 0: not marked yet
+
+static int lGetMark(const Symbol *fSymb)
+{
+    return fSymb->flags >> 6 == lCallNumber ? (fSymb->flags >> 3) & 7 : fSymb->flags & 7;
+} // lGetMark
+
+static void lSetMark(Symbol *fSymb, int fMark)
+{
+    fSymb->flags = lCallNumber << 6 | fMark << 3 | (fSymb->flags & 7);
+} // lSetMark
+
+static void lMarkScopes(InlineFunData *fFunData)
+{
+    if (!lCallNumber) {
+        SetSymbolFlagsList(ScopeList/*GlobalScope*/, NOT_DUPLICATED);
+        SetSymbolFlags(fFunData->masterScope->symbols, IN_MASTER_SCOPE);
+        SetSymbolFlags(fFunData->globalScope->symbols, IN_GLOBAL_SCOPE);
+        SetSymbolFlags(fFunData->superGlobalScope->symbols, IN_SUPER_GLOBAL_SCOPE);
+    }
+    lCallNumber++;
+} // lMarkScopes
+
+/*
  * ConvertLocalReferences() - Convert return statements into assignments.  Assume that this
  *         can be done in place since we're working with a copy of the original symb structs.
  *
@@ -198,7 +227,7 @@ static expr *ConvertLocalReferences(expr *fExpr, void *arg1, int arg2)
         case SYMB_N:
             lSymb = lExpr->sym.symbol;
             if (fExpr->sym.op == VARIABLE_OP && lSymb->kind == VARIABLE_S) {
-                switch (lSymb->flags) {
+                switch (lGetMark(lSymb)) {
                 case NOT_DUPLICATED:
                     name = GetNumberedAtom(GetAtomString(atable, lSymb->name), lFunData->funInlineIndex, 4, '-');
                     // the function's blocks may each have a variable of this name: a number more
@@ -220,7 +249,7 @@ static expr *ConvertLocalReferences(expr *fExpr, void *arg1, int arg2)
                     // a const table has its values here, not in assignments:
                     nSymb->details.var.consttable = lSymb->details.var.consttable;
                     lSymb->tempptr = (void *) nSymb;
-                    lSymb->flags = ALREADY_DUPLICATED;
+                    lSetMark(lSymb, ALREADY_DUPLICATED);
                     break;
                 case IN_MASTER_SCOPE:
                 case IN_GLOBAL_SCOPE:
@@ -393,12 +422,12 @@ static expr *lKeepVariable(expr *fExpr, void *arg1, int arg2)
     while (lExpr->common.kind == BINARY_N) {        // (a path: lIsPath)
         if (lExpr->bin.op == ARRAY_INDEX_OP && lExpr->bin.right->common.kind == SYMB_N &&
             lExpr->bin.right->sym.symbol == fExpr->sym.symbol)
-            fExpr->sym.symbol->flags = IN_MASTER_SCOPE;
+            lSetMark(fExpr->sym.symbol, IN_MASTER_SCOPE);
         lExpr = lExpr->bin.left;
     }
     if (lExpr->common.kind == SYMB_N && lExpr->sym.symbol == fExpr->sym.symbol &&
-        fExpr->sym.symbol->flags == NOT_DUPLICATED)
-        fExpr->sym.symbol->flags = IN_MASTER_SCOPE;
+        lGetMark(fExpr->sym.symbol) == NOT_DUPLICATED)
+        lSetMark(fExpr->sym.symbol, IN_MASTER_SCOPE);
     return fExpr;
 } // lKeepVariable
 
@@ -514,10 +543,7 @@ static void ExpandInlineFunction(InlineFunData *fFunData, Symbol *funSymb, Symbo
     // Add numbered copies of expanded function's local variables to current scope,
     // and convert any references in copied body of function to new symbols:
 
-    SetSymbolFlagsList(ScopeList/*GlobalScope*/, NOT_DUPLICATED);
-    SetSymbolFlags(fFunData->masterScope->symbols, IN_MASTER_SCOPE);
-    SetSymbolFlags(fFunData->globalScope->symbols, IN_GLOBAL_SCOPE);
-    SetSymbolFlags(fFunData->superGlobalScope->symbols, IN_SUPER_GLOBAL_SCOPE);
+    lMarkScopes(fFunData);
 
     // The variables of the arguments used in place are the caller's, also those of its blocks
     // ("for (int i..." and "t[i].f(x)"):
@@ -539,7 +565,7 @@ static void ExpandInlineFunction(InlineFunData *fFunData, Symbol *funSymb, Symbo
         if (GetBase(lFormal->type) == TYPE_BASE_TEXOBJ_FP30) {
             assert(lActual->bin.left->common.kind == SYMB_N);
             lFormal->tempptr = (void *) lActual->bin.left->sym.symbol;
-            lFormal->flags = ALREADY_DUPLICATED;
+            lSetMark(lFormal, ALREADY_DUPLICATED);
         }
         lFormal = lFormal->next;
         lActual = lActual->bin.right;
@@ -650,6 +676,7 @@ static expr *ExpandInlineFunctionCallsNode(expr *fExpr, void *arg1, int arg2)
                     if (!IsVoid(retType)) {
                         vname = GetNumberedAtom(TEMP_ROOT, (*lFunData->nextTempIndex)++, 4, '\0');
                         retSymb = DefineVar(&lSymb->loc, lFunData->masterScope, vname, retType);
+                        retSymb->flags = IN_MASTER_SCOPE;
                     } else {
                         retSymb = NULL;
                     }
@@ -1547,6 +1574,7 @@ stmt *ExpandInlineFunctionCalls(Scope *fscope, stmt *body, InlineFunData *fFunDa
         lFunData.nextFunInlineIndex = &funcount;
         lFunData.nextTempIndex = &tempcount;
         lFunData.funInlineIndex = 999;
+        lCallNumber = 0;
     }
     lFunData.funIndex = 0;
     lFunData.statements.first = NULL;

@@ -1957,7 +1957,7 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 	Sched s;
 	Place pl, bestPl;
 	WaitLists wait;
-	int *preds, *ready, nready = 0, i, j, k, best, bestPass, pass, sink, bestSink = 0;
+	int *preds, *ready, *rank, *numOf, nready = 0, i, j, k, best, bestPass, pass, bestFound = 0, fd;
 	char *waited;
 
 	for(i = 0; i < n; i++) {
@@ -2001,41 +2001,61 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 		goto done;
 	}
 greedy:
+	/* what goes first of those in one pass: an instruction something waits for, then the longest
+	   chain, then the first. An instruction nothing waits for goes only when nothing else is ready:
+	   early, it fills a place at no gain and holds its result longer (an output's write takes the
+	   output register from there) */
 	SchedInit(&s);
+	rank = (int *) malloc((n + 1) * sizeof(int));
+	numOf = (int *) malloc((n + 1) * sizeof(int));
+	for(i = 0; i < n; i++) {
+		for(j = i; j > 0 && (waited[i] != waited[rank[j - 1]] ? waited[i] > waited[rank[j - 1]] :
+							 height[i] > height[rank[j - 1]]); j--)
+			rank[j] = rank[j - 1];
+		rank[j] = i;
+	}
+	/* ready: those ready now, by number in rank */
 	for(i = 0; i < n; i++)
-		if(!preds[i])
+		numOf[rank[i]] = i;
+	for(i = 0; i < n; i++)
+		if(!preds[rank[i]])
 			ready[nready++] = i;
 	for(k = 0; k < n; k++) {
 		best = -1;
 		bestPass = 0;
 		for(j = 0; j < nready; j++) {
-			i = ready[j];
-			if(best >= 0 && (!waited[i] > bestSink || (!waited[i] == bestSink && bestPass == s.curPass &&
-			   height[i] <= height[best])))
-				continue;		/* no better, even in the pass reached */
-			if(f[i].skip || !Find(&s, &f[i], &pl))
-				pass = s.curPass;
-			else
-				pass = pl.pass;
-			/* an instruction nothing waits for only when nothing else is ready: early, it fills a
-			   place at no gain and holds its result longer (an output's write takes the output
-			   register from there) */
-			sink = !waited[i];
-			if(best < 0 || sink < bestSink || (sink == bestSink && (pass < bestPass ||
-			   (pass == bestPass && height[i] > height[best])))) {
+			i = rank[ready[j]];
+			if(best >= 0 && (waited[i] != waited[best] || bestPass == s.curPass))
+				break;			/* none better, even in the pass reached */
+			fd = !f[i].skip && Find(&s, &f[i], &pl);
+			pass = fd ? pl.pass : s.curPass;
+			if(best < 0 || pass < bestPass) {
 				best = i;
 				bestPass = pass;
 				bestPl = pl;
-				bestSink = sink;
+				bestFound = fd;
 			}
 		}
 		if(best < 0)
 			break;
-		if(!f[best].skip && Find(&s, &f[best], &bestPl))
+		if(bestFound)
 			Commit(&s, &f[best], &bestPl);
 		perm[k] = best;
-		nready = ReadyNext(&wait, best, preds, ready, nready);
+		/* off the list, and on it what waited for nothing else */
+		for(j = 0; ready[j] != numOf[best]; j++)
+			;
+		for(nready--; j < nready; j++)
+			ready[j] = ready[j + 1];
+		for(i = wait.off[best]; i < wait.off[best + 1]; i++) {
+			if(--preds[wait.list[i]])
+				continue;
+			for(j = nready++; j > 0 && ready[j - 1] > numOf[wait.list[i]]; j--)
+				ready[j] = ready[j - 1];
+			ready[j] = numOf[wait.list[i]];
+		}
 	}
+	free(rank);
+	free(numOf);
 	SchedFree(&s);
 done:
 	beamLoose = 0;

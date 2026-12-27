@@ -241,7 +241,7 @@ static struct {
 	int renameInLoop;				/* RenameVersions: the statement walked is inside a loop */
 	int cur;						/* statement being generated */
 	VarInfo *vars;
-	VarInfo *varHash[256];			/* the variables themselves, without the versions of them */
+	VarInfo *varHash[1024];			/* the variables themselves, without the versions of them */
 	NodeVer *nodeVer;				/* open-addressing hash table, nodeVerCap entries */
 	int nodeVerCap, nodeVerCount;
 	int renameConflict;
@@ -574,7 +574,7 @@ static VarInfo *GetVar(Symbol *sym, Symbol *member)
 {
 	VarInfo *v, **list;
 
-	list = &G.varHash[(((size_t) sym >> 4) ^ ((size_t) sym >> 12) ^ ((size_t) member >> 5)) & 255];
+	list = &G.varHash[(((size_t) sym >> 4) ^ ((size_t) sym >> 12) ^ ((size_t) member >> 5)) & 1023];
 	for(v = *list; v; v = v->hnext) {
 		if(v->sym == sym && v->member == member)
 			return v;
@@ -1214,7 +1214,7 @@ static void CoalesceMatrixCopies(void)
 {
 	VarInfo *x, *m, *c;
 	expr *e, *f, *lhs, *rhs, *cond, *mref;
-	int t, u, first, row, neg, len, len2, mlen, mlen2, ok, again = 1;
+	int t, u, first, row, neg, len, len2, mlen, mlen2, ok, plain, again = 1;
 
 	while(again)
 	for(again = 0, t = 0; t < G.nstmts; t++) {
@@ -1228,19 +1228,20 @@ static void CoalesceMatrixCopies(void)
 			rhs = e->bin.right;
 			cond = NULL;
 			c = NULL;
-			if(!(m = PlainRefBase(lhs)) || !LaterCondWrite(t, m))
-				continue;
+			plain = 1;
 		} else if(e->common.kind != TRINARY_N || e->tri.op != ASSIGN_COND_GEN_OP || !CondVar(e->tri.arg2, &c, &neg)) {
 			continue;
 		} else {
 			lhs = e->tri.arg1;
 			rhs = e->tri.arg3;
 			cond = e->tri.arg2;
+			plain = 0;
 		}
 		m = PlainRefBase(lhs);
 		x = PlainRefBase(rhs);
 		if(!m || !x || m == x || c == x || c == m || m->cls != VC_LOCAL || x->cls != VC_LOCAL ||
-		   !IsMatrix(m->type, &mlen, &mlen2) || !IsMatrix(x->type, &len, &len2) || len != mlen || len2 != mlen2)
+		   !IsMatrix(m->type, &mlen, &mlen2) || !IsMatrix(x->type, &len, &len2) || len != mlen || len2 != mlen2 ||
+		   (plain && !LaterCondWrite(t, m)))
 			continue;
 		/* x: no mention after the copy, written only by whole or row writes before it, read nowhere */
 		ok = 1;
@@ -1307,7 +1308,7 @@ static void CoalesceRowCopies(void)
 {
 	VarInfo *x, *m, *c;
 	expr *e, *f, *lhs, **rhsp;
-	int s, t, u, k, neg, len, len2, ok, again = 1;
+	int s, t, u, k, neg, len, len2, ok, plain, again = 1;
 
 	while(again)
 	for(again = 0, u = 0; u < G.nstmts; u++) {
@@ -1319,20 +1320,19 @@ static void CoalesceRowCopies(void)
 			lhs = e->bin.left;
 			rhsp = &e->bin.right;
 			c = NULL;
-			if(lhs->common.kind != BINARY_N || lhs->bin.op != ARRAY_INDEX_OP || !(m = PlainRefBase(lhs->bin.left)) ||
-			   !LaterCondWrite(u, m))
-				continue;
+			plain = 1;
 		} else if(e->common.kind != TRINARY_N || (e->tri.op != ASSIGN_COND_OP && e->tri.op != ASSIGN_COND_SV_OP) ||
 		   !CondVar(e->tri.arg2, &c, &neg)) {
 			continue;
 		} else {
 			lhs = e->tri.arg1;
 			rhsp = &e->tri.arg3;
+			plain = 0;
 		}
 		if(lhs->common.kind != BINARY_N || lhs->bin.op != ARRAY_INDEX_OP || !ConstIndex(lhs->bin.right, &k) ||
 		   !(m = PlainRefBase(lhs->bin.left)) || m->cls != VC_LOCAL || !IsMatrix(m->type, &len, &len2) ||
 		   !(x = PlainRefBase(*rhsp)) || x == m || x == c || x->cls != VC_LOCAL || x->nregs != 1 ||
-		   !SameValueType(x->type, (*rhsp)->common.type) || TypeLen(x->type) != len)
+		   !SameValueType(x->type, (*rhsp)->common.type) || TypeLen(x->type) != len || (plain && !LaterCondWrite(u, m)))
 			continue;
 		ok = 1;
 		s = -1;
@@ -15506,7 +15506,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	unsigned *anc = NULL;
 	char **lines;
 	struct Ev { int i, g, write, prev; } *ev;
-	int nev, *grp, *evHead, *evComp, words = (m + 31) / 32, *gu, *uOff, *uList, *dstG, *potOf;
+	int nev, *grp, *evHead, *evComp, words = (m + 31) / 32, *gu, *uOff, *uList, *dstG, *potOf, *last;
 	unsigned *doneBits;
 
 	if(m < 3)
@@ -15534,6 +15534,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	uList = (int *) malloc((size_t) m * 4 * sizeof(int));
 	dstG = (int *) malloc(m * sizeof(int));
 	potOf = (int *) calloc(m, sizeof(int));
+	last = (int *) malloc(m * sizeof(int));
 	doneBits = (unsigned *) calloc(words, sizeof(unsigned));
 	for(g = 0; g < nw; g++)
 		gu[g] = GroupUnits(w, g);
@@ -15918,18 +15919,23 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 		if(bestScore < 0) {
 			/* everything adds a value: the one that lets an instruction free the most next, or
 			   else the one that comes first */
-			int bestGain = 0;
+			int bestGain = 0, nlast = 0;
 
+			/* (last: those that wait for one more) */
+			for(i = 0; i < m; i++)
+				if(!done[i] && preds[i] == 1)
+					last[nlast++] = i;
 			best = first;
 			for(i = 0; i < m; i++) {
-				int t, gain;
+				int t, x, gain;
 
 				if(done[i] || preds[i])
 					continue;
-				for(t = 0; t < m; t++) {
+				for(x = 0; x < nlast; x++) {
 					int ngt, gt[4], q;
 
-					if(done[t] || !edge[i * m + t] || preds[t] != 1)
+					t = last[x];
+					if(!edge[i * m + t])
 						continue;
 					ngt = SegGroups(grp, t, gt);
 					gain = 0;
@@ -16013,7 +16019,7 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 	free(evHead);
 	free(evComp);
 	free(grp);
-	free(gu); free(uOff); free(uList); free(dstG); free(potOf); free(doneBits);
+	free(gu); free(uOff); free(uList); free(dstG); free(potOf); free(last); free(doneBits);
 }
 
 static void ScheduleFp(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt)
@@ -16073,7 +16079,7 @@ static int FpGroupMovesTo(FpWeb *w, int g, const int *dstWeb, const int *perm)
 	for(i = 0; i < G.nfucode; i++) {
 		const RsxFpInsn *in = &G.fucode[i];
 
-		if(in->flow || dstWeb[i] < 0 || WebFind(w, dstWeb[i]) != g)
+		if(dstWeb[i] < 0 || WebFind(w, dstWeb[i]) != g || in->flow)
 			continue;
 		if(in->ccUpdate || in->cond != RSX_FP_COND_TR || in->halfOut || G.fline[i] < 0)
 			return 0;
