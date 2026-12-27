@@ -49,6 +49,8 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 expr *FoldConstants(expr *fexpr);
 expr *ConstantFoldNode(expr *fexpr, void *, int);
+float round_half(double v);
+float round_fixed(double v);
 
 // struct operations defines the set of possible basic operations we might
 // want to do on some data type

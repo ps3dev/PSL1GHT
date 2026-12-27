@@ -2857,10 +2857,12 @@ static void PlaceTables(void)
 static expr *WholeOfElements(expr *e);
 static expr *ConstNodeOf(expr *e, float *val, int n);
 
+static expr *ConstGiven(Type *t, expr *e);
+
 static void PropagateCopies(void)
 {
 	VarInfo *x, *y;
-	expr *e;
+	expr *e, *given;
 	int s;
 
 	for(s = 0; s < G.nstmts; s++) {
@@ -2882,6 +2884,11 @@ static void PropagateCopies(void)
 			if(whole)
 				e->bin.right = whole;		/* "t = float2(u.x, u.y)": a copy of u */
 		}
+		/* "half h = 48.0 * w" of floats: rounded once more; "k = k + k" of fixed: cut */
+		if((IsTypeBase(x->type, TYPE_BASE_HALF) || IsTypeBase(x->type, TYPE_BASE_FIXED)) &&
+		   (GetBase(e->bin.right->common.type) != GetBase(x->type) || IsOpNode(e->bin.right)) &&
+		   (given = ConstGiven(x->type, e->bin.right)) != NULL)
+			e->bin.right = given;
 		y = Resolve(PlainRef(SkipAddZero(e->bin.right)));
 		if(!y && CompareOp(e->bin.right) && IsPureLeaf(e->bin.right->bin.left, s) &&
 		   IsPureLeaf(e->bin.right->bin.right, s) && OnlyTested(x)) {
@@ -2953,6 +2960,8 @@ static int LastReadWrites(int s, int u, VarInfo *y)
  */
 #define MAX_FWD_ROWS 16
 
+static void RoundConst(int base, float *val, int n, int cut);
+
 static int fwdBad;
 static expr *SwizzleOf(expr *x, int mask, int n);
 
@@ -2969,9 +2978,7 @@ static expr *ForwardRowsIn(expr *e, VarInfo *x, expr **rows, const int *rowStmt,
 	if((v = PlainRef(e)) != NULL) {
 		if(Resolve(v) == x)
 			fwdBad = 1;
-		else if(Resolve(v)->subst && ReadsVar(Resolve(v)->subst, x))
-			fwdBad = 1;
-		return e;
+		return e;			/* (one that stands for a row of x is replaced itself) */
 	}
 	switch(e->common.kind) {
 	case UNARY_N:
@@ -3033,6 +3040,40 @@ static expr *ForwardRowsIn(expr *e, VarInfo *x, expr **rows, const int *rowStmt,
 	}
 }
 
+/* The statement, removed, whose right side v stands for (PropagateCopies), or -1. */
+static int SubstStmt(VarInfo *v)
+{
+	expr *e;
+	int s;
+
+	for(s = 0; s < G.nstmts; s++) {
+		e = G.stmts[s]->commonst.kind == EXPR_STMT ? G.stmts[s]->exprst.exp : NULL;
+		if(G.removed[s] && e && e->common.kind == BINARY_N && IsAssignOp(e->bin.op) && e->bin.right == v->subst &&
+		   Resolve(PlainRef(e->bin.left)) == v)
+			return s;
+	}
+	return -1;
+}
+
+/* The constant e a variable (or a matrix's row) of type t is given: its node, rounded where t is half
+   or fixed and e not, cut where t is fixed; NULL if e is not constant. */
+static expr *ConstGiven(Type *t, expr *e)
+{
+	float val[4];
+	int n = TypeLen(e->common.type), base = GetBase(t);
+
+	if(n < 1 || n > 4 || TypeLen(t) != n || !IsFloatLikeBase(base) || !IsFloatLikeBase(GetBase(e->common.type)) ||
+	   ConstEval(e, val) != n)
+		return NULL;
+	if((base == GetBase(e->common.type) && !(base == TYPE_BASE_FIXED && IsOpNode(e))) ||
+	   (base != TYPE_BASE_HALF && base != TYPE_BASE_FIXED))
+		return e->common.kind == CONST_N ? e : ConstNodeOf(e, val, n);
+	RoundConst(base, val, n, 1);
+	if(n == 1 && IsScalar(t))
+		return (expr *) NewFConstNode(FCONST_OP, val[0], base);
+	return (expr *) NewFConstNodeV(FCONST_V_OP, val, n, base);
+}
+
 static int ForwardMatrixRows(void)
 {
 	VarInfo *x, *y;
@@ -3058,7 +3099,7 @@ static int ForwardMatrixRows(void)
 			rowStmt[k] = G.nstmts;
 		}
 		for(t = s, k = 0; t < G.nstmts && k < x->defs; t++) {
-			expr *f = StmtExpr(t), *fl;
+			expr *f = StmtExpr(t), *fl, *given;
 			int idx;
 
 			if(!f || f->common.kind != BINARY_N || !IsAssignOp(f->bin.op) || Resolve(LValueBase(f->bin.left)) != x)
@@ -3067,8 +3108,11 @@ static int ForwardMatrixRows(void)
 			if(G.info[t].kind != SK_STMT || G.info[t].depth > 0 || f->bin.op == ASSIGN_MASKED_KV_OP ||
 			   fl->common.kind != BINARY_N || fl->bin.op != ARRAY_INDEX_OP || PlainRef(fl->bin.left) == NULL ||
 			   !ConstIndex(fl->bin.right, &idx) || idx < 0 || idx >= n || rows[idx] ||
-			   !IsPureLeaf(f->bin.right, t) || !SameValueType(x->type->arr.eltype, f->bin.right->common.type))
+			   !((given = ConstGiven(x->type->arr.eltype, f->bin.right)) != NULL || IsPureLeaf(f->bin.right, t)) ||
+			   !SameValueType(x->type->arr.eltype, f->bin.right->common.type))
 				break;
+			if(given)
+				f->bin.right = given;		/* "n[0] = 48 * m[0]" of constants, m's row forwarded before */
 			rows[idx] = f->bin.right;
 			rowStmt[idx] = t;
 			k++;
@@ -3095,11 +3139,23 @@ static int ForwardMatrixRows(void)
 			}
 			ForwardRowsIn(e, x, rows, rowStmt, t, 0);
 		}
+		/* a variable that stands for a row ("p = m[0]", a function's parameter): replaced in what it
+		   stands for, the right side of its one assignment (removed) */
 		for(y = G.vars; y && !fwdBad; y = y->next)
-			if(y->subst && ReadsVar(y->subst, x))
-				fwdBad = 1;
+			if(y->subst && ReadsVar(y->subst, x)) {
+				if((t = SubstStmt(y)) < 0)
+					fwdBad = 1;
+				else
+					ForwardRowsIn(y->subst, x, rows, rowStmt, t, 0);
+			}
 		if(fwdBad)
 			continue;
+		for(y = G.vars; y; y = y->next)
+			if(y->subst && ReadsVar(y->subst, x)) {
+				t = SubstStmt(y);
+				y->subst = ForwardRowsIn(y->subst, x, rows, rowStmt, t, 1);
+				G.stmts[t]->exprst.exp->bin.right = y->subst;
+			}
 		for(t = 0; t < G.nstmts; t++) {
 			if(!(e = StmtExpr(t)))
 				continue;
@@ -5687,6 +5743,7 @@ static int GenCCNode(expr *e)
 	}
 	if(op && n >= 1 && n <= 4) {
 		if(G.ccCmpValid && G.ccCmp == e && G.ccCmpN == n) {	/* tested again: CC still holds it */
+			G.ccBase = 0;
 			G.ccCond = CC_NE;
 			return n;
 		}
@@ -5699,6 +5756,7 @@ static int GenCCNode(expr *e)
 			d.comp[i] = i < n ? i : -1;
 		snprintf(name, sizeof(name), "%sC", op);
 		Emit2(name, &d, a, b, SL_DEST);
+		G.ccBase = 0;		/* (a or b may hold a "?:", which tested its condition elsewhere) */
 		if(!a.owned && !b.owned && a.kind != RK_ADDR && b.kind != RK_ADDR && !a.rel && !b.rel) {
 			G.ccCmp = e;
 			G.ccCmpN = n;
@@ -6369,6 +6427,20 @@ static Operand GenSwizMat(expr *e)
 	return OpTemp(t, n);
 }
 
+/* The n values of a constant expression of type base as the reference compiler keeps them: every step
+   of half or fixed type rounded to that (not one too large for a half). Only what a variable is given
+   or a conversion makes (cut) is also cut to fixed's range: "lerp(-1, 1, x)" multiplies by 2. */
+static void RoundConst(int base, float *val, int n, int cut)
+{
+	int i;
+
+	for(i = 0; i < n; i++)
+		if(base == TYPE_BASE_HALF && fabsf(val[i]) < 65520.0f)
+			val[i] = round_half(val[i]);
+		else if(base == TYPE_BASE_FIXED && (cut || (val[i] >= -2.0f && val[i] < 2.0f)))
+			val[i] = round_fixed(val[i]);
+}
+
 static int IsBuiltinCall(expr *e, int index, expr **a0, expr **a1);
 
 /*
@@ -6438,6 +6510,7 @@ static int ConstEvalBuiltin(expr *e, int n, float *val)
 	for(i = 0; i < n; i++)
 		if(val[i] != val[i] || val[i] - val[i] != 0.0f)
 			return 0;			/* NaN or infinite: left to the hardware */
+	RoundConst(GetBase(e->common.type), val, n, 0);
 	return n;
 }
 
@@ -6630,8 +6703,7 @@ static int ConstEval(expr *e, float *val)
 					return 0;
 				val[i] = truncf(val[i]) + 0.0f;		/* (no -0) */
 			}
-			for(i = 0; i < n && IsFixedCut(e); i++)
-				val[i] = val[i] < -2.0f ? -2.0f : val[i] > 2.0f - 1.0f / 1024 ? 2.0f - 1.0f / 1024 : val[i];
+			RoundConst(GetBase(e->common.type), val, n, 1);
 			return n;
 		default:
 			return 0;
@@ -6701,6 +6773,7 @@ static int ConstEval(expr *e, float *val)
 			if(isInt && (x != floorf(x) || y != floorf(y) || !(fabsf(val[i]) <= 16777216.0f)))
 				return 0;
 		}
+		RoundConst(GetBase(e->common.type), val, n, 0);
 		return n;
 	case TRINARY_N:
 		if(e->tri.op != COND_OP && e->tri.op != COND_V_OP && e->tri.op != COND_SV_OP)
