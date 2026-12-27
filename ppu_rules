@@ -18,10 +18,12 @@ export CXXFLAGS_INIT	:=  -D_GLIBCXX11_USE_C99_STDIO
 
 PREFIX			:=	ppu-
 
-MACHDEP			=	-mhard-float -fmodulo-sched -ffunction-sections -fdata-sections
-
 include $(PSL1GHT)/base_rules
 include $(PSL1GHT)/data_rules
+
+# After the includes, because data_rules sets MACHDEP too. -mstrict-align: the RSX's local
+# memory takes no unaligned accesses, which -O2 creates by merging small stores.
+MACHDEP			=	-mhard-float -mstrict-align -fmodulo-sched -ffunction-sections -fdata-sections
 
 PKG			:=	pkg
 SFO			:=	sfo
