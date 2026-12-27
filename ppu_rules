@@ -23,6 +23,7 @@ include $(PSL1GHT)/data_rules
 
 # After the includes, because data_rules sets MACHDEP too. -mstrict-align: the RSX's local
 # memory takes no unaligned accesses, which -O2 creates by merging small stores.
+# Code that never touches RSX memory can turn it off with -mno-strict-align after $(MACHDEP).
 MACHDEP			=	-mhard-float -mstrict-align -fmodulo-sched -ffunction-sections -fdata-sections
 
 PKG			:=	pkg
