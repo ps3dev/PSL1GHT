@@ -206,6 +206,7 @@ typedef struct VarInfo {
 	int homPoint;			/* "x = float4(a, b, c, 1)" read only by dot: DPH x.xyz, w not written
 							   (2: "float4(a, b, c, 0)", DP3 x.xyz) */
 	int wgen;				/* code generation: statements so far that assigned it (IndexKey) */
+	int samplerKind;		/* a sampler: the base type its lookups so far take, 0 if none */
 	int oneElem;			/* a vector fog, point size or clip distance: 1 + the element written
 							   (into homeComp; the others are dropped), 0 otherwise */
 } VarInfo;
@@ -1756,6 +1757,12 @@ static int IsPureLeaf(expr *e, int s)
 	}
 }
 
+/* The kind of sampler the lookup e takes: its own parameter's, the one passed may be a "sampler". */
+static int LookupKind(expr *e)
+{
+	return GetBase(e->bin.left->sym.symbol->type->fun.paramtypes->type);
+}
+
 /* Is e a call of the dot builtin? */
 static int IsDotCall(expr *e)
 {
@@ -1992,6 +1999,8 @@ static int SameValueType(Type *a, Type *b)
 
 	if(IsSameUnqualifiedType(a, b))
 		return 1;
+	if(IsScalar(a) && IsScalar(b) && (GetBase(a) == TYPE_BASE_SAMPLER || GetBase(b) == TYPE_BASE_SAMPLER))
+		return RsxIsValidScalarCast(GetBase(a), GetBase(b), 0);		/* a "sampler" and one of a kind */
 	return n > 0 && n == TypeLen(b) && IsScalar(a) == IsScalar(b) && RsxIsFloatBase(a) && RsxIsFloatBase(b);
 }
 
@@ -3789,7 +3798,7 @@ static void FoldConstExprs(expr **pe)
 
 		if(IsBuiltinCall(e, RSX_BI_TEX, &a, &b) && a && b && e->bin.right->bin.right &&
 		   !e->bin.right->bin.right->bin.right && (sv = PlainRef(a)) != NULL &&
-		   GetBase(Resolve(sv)->type) == TYPE_BASE_SAMPLERCUBE) {
+		   LookupKind(e) == TYPE_BASE_SAMPLERCUBE) {
 			pc = &e->bin.right->bin.right->bin.left;
 			c = SubstOnce(*pc);
 			if((nv = NormalizedOf(c)) != NULL && Unsubst(c) == c &&
@@ -8627,7 +8636,7 @@ static void GenGradLookup(VarInfo *v, expr *coord, expr *ex, expr *ey, Dest *d, 
  * way. TXL only writes temps (on the RSX an output it writes keeps its default value): a lookup
  * for an output goes through one, as in the reference compiler's programs.
  */
-static void GenVpLookup(int op, VarInfo *v, expr *coord, Dest *d)
+static void GenVpLookup(int op, VarInfo *v, int kind, expr *coord, Dest *d)
 {
 	Operand a, s;
 	Dest td;
@@ -8640,20 +8649,20 @@ static void GenVpLookup(int op, VarInfo *v, expr *coord, Dest *d)
 		td.kind = RK_TEMP;
 		td.index = s.index;
 		td.ccTest = 0;
-		GenVpLookup(op, v, coord, &td);
+		GenVpLookup(op, v, kind, coord, &td);
 		for(i = 0; i < d->len; i++)
 			s.swz[i] = d->comp[i] >= 0 ? d->comp[i] : 0;
 		Emit1("MOV", d, s, SL_DEST);
 		Release(&s);
 		return;
 	}
-	switch(GetBase(v->type)) {
+	switch(kind) {
 	case TYPE_BASE_SAMPLER1D: dim = 1; break;
 	case TYPE_BASE_SAMPLER3D: case TYPE_BASE_SAMPLERCUBE: dim = 3; break;
 	default: dim = 2; break;
 	}
 	if(v->homeIndex >= 0 && v->homeIndex < RSX_FP_MAX_TEXUNITS)
-		G.texTarget[v->homeIndex] = GetBase(v->type);	/* for the listing */
+		G.texTarget[v->homeIndex] = kind;	/* for the listing */
 	if(op == RSX_BI_TEXLOD || op == RSX_BI_TEXBIAS) {
 		/* 1D does not read y and z, 2D not z */
 		int skip = dim == 1 ? 6 : dim == 2 ? 4 : 0;
@@ -8720,6 +8729,7 @@ static void GenBuiltin(expr *e, Dest *d)
 	Operand a, b, t1;
 	Dest td;
 	VarInfo *v;
+	int kind;
 	float fval;
 	int i, n, t, op, fixedName, prec;
 
@@ -9118,12 +9128,21 @@ static void GenBuiltin(expr *e, Dest *d)
 			NotYet("texture lookup with a sampler that is not a uniform parameter");
 			return;
 		}
+		kind = LookupKind(e);
+		if(!v->samplerKind)
+			v->samplerKind = GetBase(v->type) == TYPE_BASE_SAMPLER ? kind : GetBase(v->type);
+		if(v->samplerKind != kind) {
+			SemanticError(CurLoc(), ERROR_SSS_SAMPLER_TWO_KINDS, GetAtomString(atable, (v->member ? v->member : v->sym)->name),
+						  GetBaseTypeNameString(v->samplerKind), GetBaseTypeNameString(kind));
+			G.failed = 1;
+			return;
+		}
 		if(!G.fp) {
-			GenVpLookup(op, v, args[1], d);
+			GenVpLookup(op, v, kind, args[1], d);
 			return;
 		}
 		if(v->homeIndex >= 0 && v->homeIndex < RSX_FP_MAX_TEXUNITS)
-			G.texTarget[v->homeIndex] = GetBase(v->type);
+			G.texTarget[v->homeIndex] = kind;
 		n = TypeLen(e->common.type);
 		if(n < 4) {
 			/* f1tex2D .. f3tex2D (TypedLookup): n elements, the lookup's first n components,
@@ -12704,7 +12723,7 @@ static int CgTypeOf(const Type *t)
 	if(IsScalar(t)) {
 		switch(GetBase(t)) {
 		case TYPE_BASE_SAMPLER1D: return RSX_CG_SAMPLER1D;
-		case TYPE_BASE_SAMPLER2D: return RSX_CG_SAMPLER2D;
+		case TYPE_BASE_SAMPLER2D: case TYPE_BASE_SAMPLER: return RSX_CG_SAMPLER2D;
 		case TYPE_BASE_SAMPLER3D: return RSX_CG_SAMPLER3D;
 		case TYPE_BASE_SAMPLERCUBE: return RSX_CG_SAMPLERCUBE;
 		case TYPE_BASE_SAMPLERRECT: return RSX_CG_SAMPLERRECT;
@@ -13038,12 +13057,19 @@ static void AddVarying(RsxCgBinary *bin, const char *name, Symbol *s, int paramn
 	b = s->details.var.bind;
 	if(!b || b->none.kind != BK_CONNECTOR || (b->none.properties & BIND_HIDDEN))
 		return;
-	if(IsVaryingArray(s->type) && s->details.var.semantics) {
-		/* one record per element, with the array's semantic and the element's register */
+	if(IsVaryingRows(s->type) && s->details.var.semantics) {
+		/* one record per element, with the array's semantic and the element's register; a matrix also
+		   has its own before, as the reference compiler writes it, and all are referenced if a row is */
 		Symbol *conn = (b->none.properties & BIND_INPUT) ? Cg->theHAL->varyingIn : Cg->theHAL->varyingOut;
 		Symbol elem;
-		int k;
+		RsxCgParam *p;
+		int k, len, whole = -1, referenced = 0;
 
+		if(IsMatrix(s->type, &len, NULL)) {
+			whole = bin->nparams;
+			RsxCgAddParam(bin, name, VaryingSemanticName(s), CgTypeOf(VaryingType(s->type)), 0, RSX_CG_VARYING, -1,
+						  (b->none.properties & BIND_INPUT) ? RSX_CG_IN : RSX_CG_OUT, paramno, 0);
+		}
 		for(k = 0; k < s->type->arr.numels; k++) {
 			m = LookUpLocalSymbol(conn->type->str.members, ArrayElementSemantic(s->details.var.semantics, k));
 			if(!m)
@@ -13053,6 +13079,13 @@ static void AddVarying(RsxCgBinary *bin, const char *name, Symbol *s, int paramn
 			elem.properties |= s->properties & SYMB_DEFAULT_SEMANTIC;
 			snprintf(sub, sizeof(sub), "%s[%d]", name, k);
 			AddVarying(bin, sub, &elem, paramno);
+		}
+		if(whole >= 0 && whole + 1 < bin->nparams) {
+			for(p = bin->params + whole, k = whole; k < bin->nparams; k++)
+				referenced |= bin->params[k].isReferenced;
+			p->res = p[1].res;
+			for(k = whole; k < bin->nparams; k++)
+				bin->params[k].isReferenced = referenced;
 		}
 		return;
 	}

@@ -1035,6 +1035,314 @@ static stmt *ExpandInlineFunctionCallsStmt(stmt *fStmt, void *arg1, int arg2)
 } // ExpandInlineFunctionCallsStmt
 
 /*
+ * OrderSideEffectsStmt() - An expression's operands are evaluated left to right, all of them, those
+ * of "?:", "&&" and "||" too, as the reference compiler does. Calls are inlined before their
+ * statement, so what changes a variable gets a statement of its own first, in order, and a value
+ * read before it a temporary:
+ *
+ *   r = x++ > 1 ? x * h(x) : y      (h's parameter inout)
+ *     t1 = x, ++x, t2 = x, t3 = h(x), r = t1 > 1 ? t2 * t3 : y
+ */
+
+static int lIsAssignment(expr *fExpr)
+{
+    if (fExpr->common.kind != BINARY_N)
+        return 0;
+    switch (fExpr->bin.op) {
+    case ASSIGN_OP: case ASSIGN_V_OP: case ASSIGN_GEN_OP: case ASSIGNMINUS_OP: case ASSIGNMOD_OP:
+    case ASSIGNPLUS_OP: case ASSIGNSLASH_OP: case ASSIGNSTAR_OP:
+        return 1;
+    }
+    return 0;
+} // lIsAssignment
+
+static int lIsIncDec(expr *fExpr)
+{
+    return fExpr->common.kind == UNARY_N && (fExpr->un.op == PREINC_OP || fExpr->un.op == PREDEC_OP ||
+                                             fExpr->un.op == POSTINC_OP || fExpr->un.op == POSTDEC_OP);
+} // lIsIncDec
+
+static int lIsCall(expr *fExpr)
+{
+    return fExpr->common.kind == BINARY_N && fExpr->bin.op == FUN_CALL_OP;
+} // lIsCall
+
+// Does the call write the argument of this type, its nth ("this" is written like an out one)?
+static int lWritesArgument(expr *fCall, TypeList *fFormal, int n)
+{
+    return (fFormal && (GetQualifiers(fFormal->type) & TYPE_QUALIFIER_OUT)) ||
+           (n == 0 && fCall->bin.left->common.kind == SYMB_N &&
+            (fCall->bin.left->sym.symbol->properties & SYMB_IS_METHOD));
+} // lWritesArgument
+
+static Symbol *lBaseVariable(expr *fExpr)
+{
+    while (fExpr) {
+        if (fExpr->common.kind == SYMB_N)
+            return fExpr->sym.op == VARIABLE_OP ? fExpr->sym.symbol : NULL;
+        if (fExpr->common.kind == UNARY_N)
+            fExpr = fExpr->un.arg;
+        else if (fExpr->common.kind == BINARY_N)
+            fExpr = fExpr->bin.left;
+        else
+            break;
+    }
+    return NULL;
+} // lBaseVariable
+
+/*
+ * lWrites() - Does evaluating fExpr write the variable (any, if NULL)?
+ */
+
+static int lWrites(expr *fExpr, Symbol *var)
+{
+    TypeList *lFormal;
+    expr *lArg;
+    int n;
+
+    if (!fExpr)
+        return 0;
+    switch (fExpr->common.kind) {
+    case UNARY_N:
+        if (lIsIncDec(fExpr) && (!var || lBaseVariable(fExpr->un.arg) == var))
+            return 1;
+        return lWrites(fExpr->un.arg, var);
+    case BINARY_N:
+        if (lIsAssignment(fExpr) && (!var || lBaseVariable(fExpr->bin.left) == var))
+            return 1;
+        if (lIsCall(fExpr)) {
+            lFormal = fExpr->bin.left->common.type->fun.paramtypes;
+            for (n = 0, lArg = fExpr->bin.right; lArg; lArg = lArg->bin.right, n++) {
+                if (lWritesArgument(fExpr, lFormal, n) && (!var || lBaseVariable(lArg->bin.left) == var))
+                    return 1;
+                lFormal = lFormal ? lFormal->next : NULL;
+            }
+        }
+        return lWrites(fExpr->bin.left, var) || lWrites(fExpr->bin.right, var);
+    case TRINARY_N:
+        return lWrites(fExpr->tri.arg1, var) || lWrites(fExpr->tri.arg2, var) ||
+               lWrites(fExpr->tri.arg3, var);
+    default:
+        return 0;
+    }
+} // lWrites
+
+// Does fExpr read a variable that evaluating later writes?
+static int lReadsWritten(expr *fExpr, expr *later)
+{
+    if (!fExpr || !later)
+        return 0;
+    switch (fExpr->common.kind) {
+    case SYMB_N:
+        return fExpr->sym.op == VARIABLE_OP && lWrites(later, fExpr->sym.symbol);
+    case UNARY_N:
+        return lReadsWritten(fExpr->un.arg, later);
+    case BINARY_N:
+        return lReadsWritten(fExpr->bin.left, later) || lReadsWritten(fExpr->bin.right, later);
+    case TRINARY_N:
+        return lReadsWritten(fExpr->tri.arg1, later) || lReadsWritten(fExpr->tri.arg2, later) ||
+               lReadsWritten(fExpr->tri.arg3, later);
+    default:
+        return 0;
+    }
+} // lReadsWritten
+
+static void lAppendExpr(StmtList *fList, expr *fExpr)
+{
+    AppendStatements(fList, (stmt *) NewExprStmt(Cg->pLastSourceLoc, fExpr));
+} // lAppendExpr
+
+static expr *lInTemp(expr *fExpr, StmtList *fList)
+{
+    expr *tmp = (expr *) NewTmp(fExpr);
+
+    lAppendExpr(fList, NewSimpleAssignment(Cg->pLastSourceLoc, tmp, fExpr, 1));
+    return DupNode(tmp);
+} // lInTemp
+
+static expr *lOrder(expr *fExpr, StmtList *fList, int IsValue);
+
+// An operand's value, still the same after the operands later (two at most)
+static expr *lOrderOperand(expr *fExpr, expr *later, expr *later2, StmtList *fList)
+{
+    if (!fExpr)
+        return fExpr;
+    fExpr = lOrder(fExpr, fList, 1);
+    if (lReadsWritten(fExpr, later) || lReadsWritten(fExpr, later2))
+        fExpr = lInTemp(fExpr, fList);
+    return fExpr;
+} // lOrderOperand
+
+// Something assigned: its indices are values, it is not
+static expr *lOrderLvalue(expr *fExpr, expr *later, StmtList *fList)
+{
+    if (fExpr->common.kind == UNARY_N) {
+        fExpr->un.arg = lOrderLvalue(fExpr->un.arg, later, fList);
+    } else if (fExpr->common.kind == BINARY_N) {
+        fExpr->bin.left = lOrderLvalue(fExpr->bin.left, later, fList);
+        if (fExpr->bin.op == ARRAY_INDEX_OP)
+            fExpr->bin.right = lOrderOperand(fExpr->bin.right, later, NULL, fList);
+    }
+    return fExpr;
+} // lOrderLvalue
+
+static void lOrderArguments(expr *fCall, StmtList *fList)
+{
+    TypeList *lFormal = fCall->bin.left->common.type->fun.paramtypes;
+    expr *lArg;
+    int n;
+
+    for (n = 0, lArg = fCall->bin.right; lArg; lArg = lArg->bin.right, n++) {
+        if (lWritesArgument(fCall, lFormal, n) && lArg->bin.left->common.IsLValue)
+            lArg->bin.left = lOrderLvalue(lArg->bin.left, lArg->bin.right, fList);
+        else
+            lArg->bin.left = lOrderOperand(lArg->bin.left, lArg->bin.right, NULL, fList);
+        lFormal = lFormal ? lFormal->next : NULL;
+    }
+} // lOrderArguments
+
+static int lWritesOwnArguments(expr *fCall)
+{
+    TypeList *lFormal = fCall->bin.left->common.type->fun.paramtypes;
+    expr *lArg;
+    int n;
+
+    for (n = 0, lArg = fCall->bin.right; lArg; lArg = lArg->bin.right, n++) {
+        if (lWritesArgument(fCall, lFormal, n))
+            return 1;
+        lFormal = lFormal ? lFormal->next : NULL;
+    }
+    return 0;
+} // lWritesOwnArguments
+
+static int lHasWritingCall(expr *fExpr)
+{
+    if (!fExpr)
+        return 0;
+    switch (fExpr->common.kind) {
+    case UNARY_N:
+        return lHasWritingCall(fExpr->un.arg);
+    case BINARY_N:
+        return (lIsCall(fExpr) && lWritesOwnArguments(fExpr)) || lHasWritingCall(fExpr->bin.left) ||
+               lHasWritingCall(fExpr->bin.right);
+    case TRINARY_N:
+        return lHasWritingCall(fExpr->tri.arg1) || lHasWritingCall(fExpr->tri.arg2) ||
+               lHasWritingCall(fExpr->tri.arg3);
+    default:
+        return 0;
+    }
+} // lHasWritingCall
+
+static expr *lOrder(expr *fExpr, StmtList *fList, int IsValue)
+{
+    expr *lExpr;
+
+    if (!fExpr || (!lWrites(fExpr, NULL) && IsValue))
+        return fExpr;
+    switch (fExpr->common.kind) {
+    case UNARY_N:
+        if (!lIsIncDec(fExpr)) {
+            fExpr->un.arg = lOrder(fExpr->un.arg, fList, IsValue);
+            return fExpr->un.arg ? fExpr : NULL;
+        }
+        fExpr->un.arg = lOrderLvalue(fExpr->un.arg, NULL, fList);
+        lExpr = DupExpr(fExpr->un.arg);
+        if (IsValue && (fExpr->un.op == POSTINC_OP || fExpr->un.op == POSTDEC_OP))
+            lExpr = lInTemp(lExpr, fList);
+        if (fExpr->un.op == POSTINC_OP)
+            fExpr->un.op = PREINC_OP;
+        else if (fExpr->un.op == POSTDEC_OP)
+            fExpr->un.op = PREDEC_OP;
+        lAppendExpr(fList, fExpr);
+        return IsValue ? lExpr : NULL;
+    case BINARY_N:
+        if (fExpr->bin.op == COMMA_OP) {
+            if ((lExpr = lOrder(fExpr->bin.left, fList, 0)) != NULL)
+                lAppendExpr(fList, lExpr);
+            return lOrder(fExpr->bin.right, fList, IsValue);
+        }
+        if (lIsAssignment(fExpr)) {
+            fExpr->bin.left = lOrderLvalue(fExpr->bin.left, fExpr->bin.right, fList);
+            fExpr->bin.right = lOrder(fExpr->bin.right, fList, 1);
+            lAppendExpr(fList, fExpr);
+            return IsValue ? DupExpr(fExpr->bin.left) : NULL;
+        }
+        if (lIsCall(fExpr)) {
+            lOrderArguments(fExpr, fList);
+            if (!lWritesOwnArguments(fExpr))
+                return fExpr;
+            if (IsValue && !IsVoid(fExpr->common.type))
+                return lInTemp(fExpr, fList);
+            lAppendExpr(fList, fExpr);
+            return NULL;
+        }
+        fExpr->bin.left = lOrderOperand(fExpr->bin.left, fExpr->bin.right, NULL, fList);
+        fExpr->bin.right = lOrder(fExpr->bin.right, fList, 1);
+        return fExpr;
+    case TRINARY_N:
+        fExpr->tri.arg1 = lOrderOperand(fExpr->tri.arg1, fExpr->tri.arg2, fExpr->tri.arg3, fList);
+        // "c ? f(x) : x": x as it was before the call, as the reference compiler (and C) has it
+        if (lHasWritingCall(fExpr->tri.arg2) && !lWrites(fExpr->tri.arg3, NULL) &&
+            lReadsWritten(fExpr->tri.arg3, fExpr->tri.arg2))
+            fExpr->tri.arg3 = lInTemp(fExpr->tri.arg3, fList);
+        fExpr->tri.arg2 = lOrderOperand(fExpr->tri.arg2, fExpr->tri.arg3, NULL, fList);
+        fExpr->tri.arg3 = lOrder(fExpr->tri.arg3, fList, 1);
+        return fExpr;
+    default:
+        return fExpr;
+    }
+} // lOrder
+
+static stmt *OrderSideEffectsStmt(stmt *fStmt, void *arg1, int arg2)
+{
+    StmtList lList;
+    expr **pExpr = NULL, *lExpr;
+
+    switch (fStmt->commonst.kind) {
+    case EXPR_STMT:
+        pExpr = &fStmt->exprst.exp;
+        break;
+    case IF_STMT:
+        pExpr = &fStmt->ifst.cond;
+        break;
+    case RETURN_STMT:
+        pExpr = &fStmt->returnst.exp;
+        break;
+    case DISCARD_STMT:
+        pExpr = &fStmt->discardst.cond;
+        break;
+    default:            // (loops: conditions that change something are an if in the body, NewLoopStmt)
+        return fStmt;
+    }
+    if (!(lExpr = *pExpr))
+        return fStmt;
+    lList.first = lList.last = NULL;
+    if (fStmt->commonst.kind == EXPR_STMT) {
+        // the statement's own assignment and call stay
+        if (lIsAssignment(lExpr)) {
+            if (!lWrites(lExpr->bin.left, NULL) && !lWrites(lExpr->bin.right, NULL))
+                return fStmt;
+            pExpr = &lExpr->bin.right;
+            if (!lIsCall(*pExpr) || lReadsWritten(lExpr->bin.left, *pExpr))
+                lExpr->bin.left = lOrderLvalue(lExpr->bin.left, *pExpr, &lList);
+        }
+        lExpr = *pExpr;
+    }
+    if (lIsIncDec(lExpr) && pExpr == &fStmt->exprst.exp) {
+        lExpr->un.arg = lOrderLvalue(lExpr->un.arg, NULL, &lList);
+    } else if (lIsCall(lExpr) && fStmt->commonst.kind == EXPR_STMT) {
+        if (lWrites(lExpr->bin.right, NULL))
+            lOrderArguments(lExpr, &lList);
+    } else if (lWrites(lExpr, NULL)) {
+        *pExpr = lOrder(lExpr, &lList, fStmt->commonst.kind != EXPR_STMT || pExpr != &fStmt->exprst.exp);
+    }
+    if (!lList.first)
+        return fStmt;
+    AppendStatements(&lList, fStmt);
+    return lList.first;
+} // OrderSideEffectsStmt
+
+/*
  * ExpandInlineFunctionCalls() - Recursively walk a program'm call graph from main
  *         expanding function calls that have the attribute "inline".
  *
@@ -1069,6 +1377,7 @@ stmt *ExpandInlineFunctionCalls(Scope *fscope, stmt *body, InlineFunData *fFunDa
     lFunData.statements.first = NULL;
     lFunData.statements.last = NULL;
     lFunData.scratch = NULL;
+    body = PostApplyToStatements(OrderSideEffectsStmt, body, NULL, 0);
 
     {
         TransposedVars tv;

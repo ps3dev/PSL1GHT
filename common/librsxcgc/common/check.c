@@ -141,7 +141,7 @@ static stmt *BuildProgramReturnAssignments(stmt *fStmt, void *arg1, int arg2)
                         if (IsScalar(lSymb->type) || IsVector(lSymb->type, &len)) {
                             lStmt = NewSimpleAssignmentStmt(&program->loc, lExpr, rexpr, 0);
                             stmtlist = ConcatStmts(stmtlist, lStmt);
-                        } else if (IsVaryingArray(lSymb->type) && lSymb->details.var.semantics) {
+                        } else if (IsVaryingRows(lSymb->type) && lSymb->details.var.semantics) {
                             // One $vout member per element (see BuildSemanticStructs):
                             int k;
 
@@ -170,7 +170,23 @@ static stmt *BuildProgramReturnAssignments(stmt *fStmt, void *arg1, int arg2)
                 voutVar = Cg->theHAL->varyingOut;
                 voutScope = voutVar->type->str.members;
                 outSymb = LookUpLocalSymbol(voutScope, program->details.fun.semantics);
-                if (outSymb) {
+                if (outSymb && IsVaryingRows(rettype)) {
+                    // a matrix: one $vout member per row
+                    int k;
+
+                    stmtlist = NULL;
+                    for (k = 0; k < rettype->arr.numels; k++) {
+                        outSymb = LookUpLocalSymbol(voutScope, ArrayElementSemantic(program->details.fun.semantics, k));
+                        if (!outSymb)
+                            continue;
+                        lExpr = GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, voutVar), outSymb);
+                        rexpr = NewIndexOperator(&program->loc, DupExpr(fStmt->returnst.exp),
+                                                 (expr *) NewIConstNode(ICONST_OP, k, TYPE_BASE_INT));
+                        lStmt = NewSimpleAssignmentStmt(&program->loc, lExpr, rexpr, 0);
+                        stmtlist = ConcatStmts(stmtlist, lStmt);
+                    }
+                    fStmt = stmtlist;
+                } else if (outSymb) {
                     lExpr = GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, voutVar), outSymb);
                     rexpr = DupExpr(fStmt->returnst.exp);
                     if (IsVector(outSymb->type, &len) && IsVector(rettype, &lname) && len != lname)

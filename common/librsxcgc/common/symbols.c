@@ -1087,11 +1087,6 @@ Symbol *RareTypedef(int fAtom)
         return NULL;
     if (!strcmp(name, "short"))
         lType = IntType;
-    if (!strcmp(name, "sampler")) {     // any kind's: a 2D texture's, as good as all are
-        Symbol *lSymb = LookUpSymbol(NULL, LookUpAddString(atable, "sampler2D"));
-
-        lType = lSymb ? lSymb->type : NULL;
-    }
     for (ii = 0; !lType && ii < 3; ii++) {
         if (strncmp(name, bases[ii].name, strlen(bases[ii].name)))
             continue;

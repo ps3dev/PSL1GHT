@@ -210,130 +210,131 @@ enum yysymbol_kind_t
   YYSYMBOL_TYPEDEF_SY = 59,                /* TYPEDEF_SY  */
   YYSYMBOL_TYPEIDENT_SY = 60,              /* TYPEIDENT_SY  */
   YYSYMBOL_UNIFORM_SY = 61,                /* UNIFORM_SY  */
-  YYSYMBOL_VARYING_SY = 62,                /* VARYING_SY  */
-  YYSYMBOL_VOID_SY = 63,                   /* VOID_SY  */
-  YYSYMBOL_WHILE_SY = 64,                  /* WHILE_SY  */
-  YYSYMBOL_FIRST_USER_TOKEN_SY = 65,       /* FIRST_USER_TOKEN_SY  */
-  YYSYMBOL_66_ = 66,                       /* ';'  */
-  YYSYMBOL_67_ = 67,                       /* ','  */
-  YYSYMBOL_68_ = 68,                       /* '='  */
-  YYSYMBOL_69_ = 69,                       /* '}'  */
-  YYSYMBOL_70_ = 70,                       /* ':'  */
-  YYSYMBOL_71_ = 71,                       /* '<'  */
-  YYSYMBOL_72_ = 72,                       /* '>'  */
-  YYSYMBOL_73_ = 73,                       /* '('  */
-  YYSYMBOL_74_ = 74,                       /* ')'  */
-  YYSYMBOL_75_ = 75,                       /* '['  */
-  YYSYMBOL_76_ = 76,                       /* ']'  */
-  YYSYMBOL_77_ = 77,                       /* '{'  */
-  YYSYMBOL_78_ = 78,                       /* '.'  */
-  YYSYMBOL_79_ = 79,                       /* '+'  */
-  YYSYMBOL_80_ = 80,                       /* '-'  */
-  YYSYMBOL_81_ = 81,                       /* '!'  */
-  YYSYMBOL_82_ = 82,                       /* '~'  */
-  YYSYMBOL_83_ = 83,                       /* '*'  */
-  YYSYMBOL_84_ = 84,                       /* '/'  */
-  YYSYMBOL_85_ = 85,                       /* '%'  */
-  YYSYMBOL_86_ = 86,                       /* '&'  */
-  YYSYMBOL_87_ = 87,                       /* '^'  */
-  YYSYMBOL_88_ = 88,                       /* '|'  */
-  YYSYMBOL_89_ = 89,                       /* '?'  */
-  YYSYMBOL_YYACCEPT = 90,                  /* $accept  */
-  YYSYMBOL_compilation_unit = 91,          /* compilation_unit  */
-  YYSYMBOL_external_declaration = 92,      /* external_declaration  */
-  YYSYMBOL_declaration = 93,               /* declaration  */
-  YYSYMBOL_abstract_declaration = 94,      /* abstract_declaration  */
-  YYSYMBOL_declaration_specifiers = 95,    /* declaration_specifiers  */
-  YYSYMBOL_abstract_declaration_specifiers = 96, /* abstract_declaration_specifiers  */
-  YYSYMBOL_abstract_declaration_specifiers2 = 97, /* abstract_declaration_specifiers2  */
-  YYSYMBOL_init_declarator_list = 98,      /* init_declarator_list  */
-  YYSYMBOL_init_declarator = 99,           /* init_declarator  */
-  YYSYMBOL_type_specifier = 100,           /* type_specifier  */
-  YYSYMBOL_type_qualifier = 101,           /* type_qualifier  */
-  YYSYMBOL_type_domain = 102,              /* type_domain  */
-  YYSYMBOL_storage_class = 103,            /* storage_class  */
-  YYSYMBOL_function_specifier = 104,       /* function_specifier  */
-  YYSYMBOL_in_out = 105,                   /* in_out  */
-  YYSYMBOL_struct_or_connector_specifier = 106, /* struct_or_connector_specifier  */
-  YYSYMBOL_struct_compound_header = 107,   /* struct_compound_header  */
-  YYSYMBOL_struct_or_connector_header = 108, /* struct_or_connector_header  */
-  YYSYMBOL_struct_identifier = 109,        /* struct_identifier  */
-  YYSYMBOL_untagged_struct_header = 110,   /* untagged_struct_header  */
-  YYSYMBOL_struct_declaration_list = 111,  /* struct_declaration_list  */
-  YYSYMBOL_struct_declaration = 112,       /* struct_declaration  */
-  YYSYMBOL_annotation = 113,               /* annotation  */
-  YYSYMBOL_114_1 = 114,                    /* $@1  */
-  YYSYMBOL_annotation_decl_list = 115,     /* annotation_decl_list  */
-  YYSYMBOL_annotation_string = 116,        /* annotation_string  */
-  YYSYMBOL_declarator = 117,               /* declarator  */
-  YYSYMBOL_semantic_declarator = 118,      /* semantic_declarator  */
-  YYSYMBOL_basic_declarator = 119,         /* basic_declarator  */
-  YYSYMBOL_array_size = 120,               /* array_size  */
-  YYSYMBOL_function_decl_header = 121,     /* function_decl_header  */
-  YYSYMBOL_abstract_declarator = 122,      /* abstract_declarator  */
-  YYSYMBOL_parameter_list = 123,           /* parameter_list  */
-  YYSYMBOL_parameter_declaration = 124,    /* parameter_declaration  */
-  YYSYMBOL_abstract_parameter_list = 125,  /* abstract_parameter_list  */
-  YYSYMBOL_non_empty_abstract_parameter_list = 126, /* non_empty_abstract_parameter_list  */
-  YYSYMBOL_initializer = 127,              /* initializer  */
-  YYSYMBOL_initializer_list = 128,         /* initializer_list  */
-  YYSYMBOL_variable = 129,                 /* variable  */
-  YYSYMBOL_basic_variable = 130,           /* basic_variable  */
-  YYSYMBOL_primary_expression = 131,       /* primary_expression  */
-  YYSYMBOL_postfix_expression = 132,       /* postfix_expression  */
-  YYSYMBOL_actual_argument_list = 133,     /* actual_argument_list  */
-  YYSYMBOL_non_empty_argument_list = 134,  /* non_empty_argument_list  */
-  YYSYMBOL_comma_expression = 135,         /* comma_expression  */
-  YYSYMBOL_expression_list = 136,          /* expression_list  */
-  YYSYMBOL_unary_expression = 137,         /* unary_expression  */
-  YYSYMBOL_cast_expression = 138,          /* cast_expression  */
-  YYSYMBOL_multiplicative_expression = 139, /* multiplicative_expression  */
-  YYSYMBOL_additive_expression = 140,      /* additive_expression  */
-  YYSYMBOL_shift_expression = 141,         /* shift_expression  */
-  YYSYMBOL_relational_expression = 142,    /* relational_expression  */
-  YYSYMBOL_equality_expression = 143,      /* equality_expression  */
-  YYSYMBOL_AND_expression = 144,           /* AND_expression  */
-  YYSYMBOL_exclusive_OR_expression = 145,  /* exclusive_OR_expression  */
-  YYSYMBOL_inclusive_OR_expression = 146,  /* inclusive_OR_expression  */
-  YYSYMBOL_logical_AND_expression = 147,   /* logical_AND_expression  */
-  YYSYMBOL_logical_OR_expression = 148,    /* logical_OR_expression  */
-  YYSYMBOL_conditional_expression = 149,   /* conditional_expression  */
-  YYSYMBOL_conditional_test = 150,         /* conditional_test  */
-  YYSYMBOL_expression = 151,               /* expression  */
-  YYSYMBOL_function_definition = 152,      /* function_definition  */
-  YYSYMBOL_function_definition_header = 153, /* function_definition_header  */
-  YYSYMBOL_statement = 154,                /* statement  */
-  YYSYMBOL_balanced_statement = 155,       /* balanced_statement  */
-  YYSYMBOL_dangling_statement = 156,       /* dangling_statement  */
-  YYSYMBOL_statement_attribute = 157,      /* statement_attribute  */
-  YYSYMBOL_discard_statement = 158,        /* discard_statement  */
-  YYSYMBOL_jump_statement = 159,           /* jump_statement  */
-  YYSYMBOL_if_statement = 160,             /* if_statement  */
-  YYSYMBOL_dangling_if = 161,              /* dangling_if  */
-  YYSYMBOL_if_header = 162,                /* if_header  */
-  YYSYMBOL_compound_statement = 163,       /* compound_statement  */
-  YYSYMBOL_compound_header = 164,          /* compound_header  */
-  YYSYMBOL_compound_tail = 165,            /* compound_tail  */
-  YYSYMBOL_block_item_list = 166,          /* block_item_list  */
-  YYSYMBOL_block_item = 167,               /* block_item  */
-  YYSYMBOL_expression_statement = 168,     /* expression_statement  */
-  YYSYMBOL_expression_statement2 = 169,    /* expression_statement2  */
-  YYSYMBOL_iteration_statement = 170,      /* iteration_statement  */
-  YYSYMBOL_dangling_iteration = 171,       /* dangling_iteration  */
-  YYSYMBOL_for_header = 172,               /* for_header  */
-  YYSYMBOL_for_init_opt = 173,             /* for_init_opt  */
-  YYSYMBOL_boolean_scalar_expression = 174, /* boolean_scalar_expression  */
-  YYSYMBOL_for_expression_opt = 175,       /* for_expression_opt  */
-  YYSYMBOL_for_expression = 176,           /* for_expression  */
-  YYSYMBOL_boolean_expression_opt = 177,   /* boolean_expression_opt  */
-  YYSYMBOL_return_statement = 178,         /* return_statement  */
-  YYSYMBOL_member_identifier = 179,        /* member_identifier  */
-  YYSYMBOL_scope_identifier = 180,         /* scope_identifier  */
-  YYSYMBOL_semantics_identifier = 181,     /* semantics_identifier  */
-  YYSYMBOL_type_identifier = 182,          /* type_identifier  */
-  YYSYMBOL_variable_identifier = 183,      /* variable_identifier  */
-  YYSYMBOL_identifier = 184,               /* identifier  */
-  YYSYMBOL_constant = 185                  /* constant  */
+  YYSYMBOL_UNSIGNED_SY = 62,               /* UNSIGNED_SY  */
+  YYSYMBOL_VARYING_SY = 63,                /* VARYING_SY  */
+  YYSYMBOL_VOID_SY = 64,                   /* VOID_SY  */
+  YYSYMBOL_WHILE_SY = 65,                  /* WHILE_SY  */
+  YYSYMBOL_FIRST_USER_TOKEN_SY = 66,       /* FIRST_USER_TOKEN_SY  */
+  YYSYMBOL_67_ = 67,                       /* ';'  */
+  YYSYMBOL_68_ = 68,                       /* ','  */
+  YYSYMBOL_69_ = 69,                       /* '='  */
+  YYSYMBOL_70_ = 70,                       /* '}'  */
+  YYSYMBOL_71_ = 71,                       /* ':'  */
+  YYSYMBOL_72_ = 72,                       /* '<'  */
+  YYSYMBOL_73_ = 73,                       /* '>'  */
+  YYSYMBOL_74_ = 74,                       /* '('  */
+  YYSYMBOL_75_ = 75,                       /* ')'  */
+  YYSYMBOL_76_ = 76,                       /* '['  */
+  YYSYMBOL_77_ = 77,                       /* ']'  */
+  YYSYMBOL_78_ = 78,                       /* '{'  */
+  YYSYMBOL_79_ = 79,                       /* '.'  */
+  YYSYMBOL_80_ = 80,                       /* '+'  */
+  YYSYMBOL_81_ = 81,                       /* '-'  */
+  YYSYMBOL_82_ = 82,                       /* '!'  */
+  YYSYMBOL_83_ = 83,                       /* '~'  */
+  YYSYMBOL_84_ = 84,                       /* '*'  */
+  YYSYMBOL_85_ = 85,                       /* '/'  */
+  YYSYMBOL_86_ = 86,                       /* '%'  */
+  YYSYMBOL_87_ = 87,                       /* '&'  */
+  YYSYMBOL_88_ = 88,                       /* '^'  */
+  YYSYMBOL_89_ = 89,                       /* '|'  */
+  YYSYMBOL_90_ = 90,                       /* '?'  */
+  YYSYMBOL_YYACCEPT = 91,                  /* $accept  */
+  YYSYMBOL_compilation_unit = 92,          /* compilation_unit  */
+  YYSYMBOL_external_declaration = 93,      /* external_declaration  */
+  YYSYMBOL_declaration = 94,               /* declaration  */
+  YYSYMBOL_abstract_declaration = 95,      /* abstract_declaration  */
+  YYSYMBOL_declaration_specifiers = 96,    /* declaration_specifiers  */
+  YYSYMBOL_abstract_declaration_specifiers = 97, /* abstract_declaration_specifiers  */
+  YYSYMBOL_abstract_declaration_specifiers2 = 98, /* abstract_declaration_specifiers2  */
+  YYSYMBOL_init_declarator_list = 99,      /* init_declarator_list  */
+  YYSYMBOL_init_declarator = 100,          /* init_declarator  */
+  YYSYMBOL_type_specifier = 101,           /* type_specifier  */
+  YYSYMBOL_type_qualifier = 102,           /* type_qualifier  */
+  YYSYMBOL_type_domain = 103,              /* type_domain  */
+  YYSYMBOL_storage_class = 104,            /* storage_class  */
+  YYSYMBOL_function_specifier = 105,       /* function_specifier  */
+  YYSYMBOL_in_out = 106,                   /* in_out  */
+  YYSYMBOL_struct_or_connector_specifier = 107, /* struct_or_connector_specifier  */
+  YYSYMBOL_struct_compound_header = 108,   /* struct_compound_header  */
+  YYSYMBOL_struct_or_connector_header = 109, /* struct_or_connector_header  */
+  YYSYMBOL_struct_identifier = 110,        /* struct_identifier  */
+  YYSYMBOL_untagged_struct_header = 111,   /* untagged_struct_header  */
+  YYSYMBOL_struct_declaration_list = 112,  /* struct_declaration_list  */
+  YYSYMBOL_struct_declaration = 113,       /* struct_declaration  */
+  YYSYMBOL_annotation = 114,               /* annotation  */
+  YYSYMBOL_115_1 = 115,                    /* $@1  */
+  YYSYMBOL_annotation_decl_list = 116,     /* annotation_decl_list  */
+  YYSYMBOL_annotation_string = 117,        /* annotation_string  */
+  YYSYMBOL_declarator = 118,               /* declarator  */
+  YYSYMBOL_semantic_declarator = 119,      /* semantic_declarator  */
+  YYSYMBOL_basic_declarator = 120,         /* basic_declarator  */
+  YYSYMBOL_array_size = 121,               /* array_size  */
+  YYSYMBOL_function_decl_header = 122,     /* function_decl_header  */
+  YYSYMBOL_abstract_declarator = 123,      /* abstract_declarator  */
+  YYSYMBOL_parameter_list = 124,           /* parameter_list  */
+  YYSYMBOL_parameter_declaration = 125,    /* parameter_declaration  */
+  YYSYMBOL_abstract_parameter_list = 126,  /* abstract_parameter_list  */
+  YYSYMBOL_non_empty_abstract_parameter_list = 127, /* non_empty_abstract_parameter_list  */
+  YYSYMBOL_initializer = 128,              /* initializer  */
+  YYSYMBOL_initializer_list = 129,         /* initializer_list  */
+  YYSYMBOL_variable = 130,                 /* variable  */
+  YYSYMBOL_basic_variable = 131,           /* basic_variable  */
+  YYSYMBOL_primary_expression = 132,       /* primary_expression  */
+  YYSYMBOL_postfix_expression = 133,       /* postfix_expression  */
+  YYSYMBOL_actual_argument_list = 134,     /* actual_argument_list  */
+  YYSYMBOL_non_empty_argument_list = 135,  /* non_empty_argument_list  */
+  YYSYMBOL_comma_expression = 136,         /* comma_expression  */
+  YYSYMBOL_expression_list = 137,          /* expression_list  */
+  YYSYMBOL_unary_expression = 138,         /* unary_expression  */
+  YYSYMBOL_cast_expression = 139,          /* cast_expression  */
+  YYSYMBOL_multiplicative_expression = 140, /* multiplicative_expression  */
+  YYSYMBOL_additive_expression = 141,      /* additive_expression  */
+  YYSYMBOL_shift_expression = 142,         /* shift_expression  */
+  YYSYMBOL_relational_expression = 143,    /* relational_expression  */
+  YYSYMBOL_equality_expression = 144,      /* equality_expression  */
+  YYSYMBOL_AND_expression = 145,           /* AND_expression  */
+  YYSYMBOL_exclusive_OR_expression = 146,  /* exclusive_OR_expression  */
+  YYSYMBOL_inclusive_OR_expression = 147,  /* inclusive_OR_expression  */
+  YYSYMBOL_logical_AND_expression = 148,   /* logical_AND_expression  */
+  YYSYMBOL_logical_OR_expression = 149,    /* logical_OR_expression  */
+  YYSYMBOL_conditional_expression = 150,   /* conditional_expression  */
+  YYSYMBOL_conditional_test = 151,         /* conditional_test  */
+  YYSYMBOL_expression = 152,               /* expression  */
+  YYSYMBOL_function_definition = 153,      /* function_definition  */
+  YYSYMBOL_function_definition_header = 154, /* function_definition_header  */
+  YYSYMBOL_statement = 155,                /* statement  */
+  YYSYMBOL_balanced_statement = 156,       /* balanced_statement  */
+  YYSYMBOL_dangling_statement = 157,       /* dangling_statement  */
+  YYSYMBOL_statement_attribute = 158,      /* statement_attribute  */
+  YYSYMBOL_discard_statement = 159,        /* discard_statement  */
+  YYSYMBOL_jump_statement = 160,           /* jump_statement  */
+  YYSYMBOL_if_statement = 161,             /* if_statement  */
+  YYSYMBOL_dangling_if = 162,              /* dangling_if  */
+  YYSYMBOL_if_header = 163,                /* if_header  */
+  YYSYMBOL_compound_statement = 164,       /* compound_statement  */
+  YYSYMBOL_compound_header = 165,          /* compound_header  */
+  YYSYMBOL_compound_tail = 166,            /* compound_tail  */
+  YYSYMBOL_block_item_list = 167,          /* block_item_list  */
+  YYSYMBOL_block_item = 168,               /* block_item  */
+  YYSYMBOL_expression_statement = 169,     /* expression_statement  */
+  YYSYMBOL_expression_statement2 = 170,    /* expression_statement2  */
+  YYSYMBOL_iteration_statement = 171,      /* iteration_statement  */
+  YYSYMBOL_dangling_iteration = 172,       /* dangling_iteration  */
+  YYSYMBOL_for_header = 173,               /* for_header  */
+  YYSYMBOL_for_init_opt = 174,             /* for_init_opt  */
+  YYSYMBOL_boolean_scalar_expression = 175, /* boolean_scalar_expression  */
+  YYSYMBOL_for_expression_opt = 176,       /* for_expression_opt  */
+  YYSYMBOL_for_expression = 177,           /* for_expression  */
+  YYSYMBOL_boolean_expression_opt = 178,   /* boolean_expression_opt  */
+  YYSYMBOL_return_statement = 179,         /* return_statement  */
+  YYSYMBOL_member_identifier = 180,        /* member_identifier  */
+  YYSYMBOL_scope_identifier = 181,         /* scope_identifier  */
+  YYSYMBOL_semantics_identifier = 182,     /* semantics_identifier  */
+  YYSYMBOL_type_identifier = 183,          /* type_identifier  */
+  YYSYMBOL_variable_identifier = 184,      /* variable_identifier  */
+  YYSYMBOL_identifier = 185,               /* identifier  */
+  YYSYMBOL_constant = 186                  /* constant  */
 };
 typedef enum yysymbol_kind_t yysymbol_kind_t;
 
@@ -659,21 +660,21 @@ union yyalloc
 #endif /* !YYCOPY_NEEDED */
 
 /* YYFINAL -- State number of the termination state.  */
-#define YYFINAL  51
+#define YYFINAL  54
 /* YYLAST -- Last index in YYTABLE.  */
-#define YYLAST   1811
+#define YYLAST   1867
 
 /* YYNTOKENS -- Number of terminals.  */
-#define YYNTOKENS  90
+#define YYNTOKENS  91
 /* YYNNTS -- Number of nonterminals.  */
 #define YYNNTS  96
 /* YYNRULES -- Number of rules.  */
-#define YYNRULES  238
+#define YYNRULES  240
 /* YYNSTATES -- Number of states.  */
-#define YYNSTATES  390
+#define YYNSTATES  392
 
 /* YYMAXUTOK -- Last valid token kind.  */
-#define YYMAXUTOK   320
+#define YYMAXUTOK   321
 
 
 /* YYTRANSLATE(TOKEN-NUM) -- Symbol number corresponding to TOKEN-NUM
@@ -690,16 +691,16 @@ static const yytype_int8 yytranslate[] =
        0,     2,     2,     2,     2,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
-       2,     2,     2,    81,     2,     2,     2,    85,    86,     2,
-      73,    74,    83,    79,    67,    80,    78,    84,     2,     2,
-       2,     2,     2,     2,     2,     2,     2,     2,    70,    66,
-      71,    68,    72,    89,     2,     2,     2,     2,     2,     2,
+       2,     2,     2,    82,     2,     2,     2,    86,    87,     2,
+      74,    75,    84,    80,    68,    81,    79,    85,     2,     2,
+       2,     2,     2,     2,     2,     2,     2,     2,    71,    67,
+      72,    69,    73,    90,     2,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
-       2,    75,     2,    76,    87,     2,     2,     2,     2,     2,
+       2,    76,     2,    77,    88,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
-       2,     2,     2,    77,    88,    69,    82,     2,     2,     2,
+       2,     2,     2,    78,    89,    70,    83,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
@@ -719,37 +720,38 @@ static const yytype_int8 yytranslate[] =
       35,    36,    37,    38,    39,    40,    41,    42,    43,    44,
       45,    46,    47,    48,    49,    50,    51,    52,    53,    54,
       55,    56,    57,    58,    59,    60,    61,    62,    63,    64,
-      65
+      65,    66
 };
 
 #if YYDEBUG
 /* YYRLINE[YYN] -- Source line where rule number YYN was defined.  */
 static const yytype_int16 yyrline[] =
 {
-       0,   254,   254,   255,   262,   264,   265,   269,   271,   273,
-     277,   284,   286,   291,   293,   295,   297,   299,   301,   303,
-     308,   310,   312,   314,   316,   318,   320,   324,   326,   330,
-     332,   340,   342,   344,   346,   348,   350,   352,   354,   366,
-     368,   370,   378,   386,   388,   396,   398,   406,   408,   410,
-     419,   421,   423,   427,   437,   439,   441,   443,   447,   448,
-     451,   455,   456,   459,   461,   480,   480,   485,   486,   487,
-     491,   492,   499,   501,   505,   507,   509,   513,   515,   517,
-     519,   521,   523,   525,   529,   533,   538,   539,   541,   558,
-     560,   564,   566,   571,   572,   575,   581,   594,   596,   598,
-     600,   602,   606,   608,   620,   622,   626,   634,   635,   636,
-     638,   640,   648,   649,   651,   653,   655,   657,   662,   663,
-     666,   668,   673,   675,   679,   681,   689,   690,   692,   694,
-     696,   698,   700,   708,   712,   720,   721,   723,   725,   733,
-     734,   736,   744,   745,   747,   755,   756,   758,   760,   762,
-     770,   771,   773,   781,   782,   790,   791,   799,   800,   808,
-     809,   817,   818,   826,   827,   831,   839,   840,   842,   844,
-     846,   848,   850,   858,   860,   864,   872,   873,   876,   877,
-     878,   879,   880,   881,   882,   883,   887,   888,   889,   894,
-     895,   902,   904,   912,   914,   922,   926,   928,   932,   940,
-     942,   946,   950,   958,   959,   963,   964,   972,   974,   978,
-     986,   988,   990,   994,   996,  1001,  1005,  1006,  1011,  1015,
-    1017,  1020,  1021,  1035,  1037,  1044,  1046,  1054,  1055,  1058,
-    1061,  1064,  1067,  1070,  1073,  1075,  1079,  1083,  1087
+       0,   255,   255,   256,   263,   265,   266,   270,   272,   274,
+     278,   285,   287,   292,   294,   296,   298,   300,   302,   304,
+     309,   311,   313,   315,   317,   319,   321,   325,   327,   331,
+     333,   341,   343,   345,   351,   353,   355,   357,   359,   361,
+     363,   375,   377,   379,   387,   395,   397,   405,   407,   415,
+     417,   419,   428,   430,   432,   436,   446,   448,   450,   452,
+     456,   457,   460,   464,   465,   468,   470,   489,   489,   494,
+     495,   496,   500,   501,   508,   510,   514,   516,   518,   522,
+     524,   526,   528,   530,   532,   534,   538,   542,   547,   548,
+     550,   567,   569,   573,   575,   580,   581,   584,   590,   603,
+     605,   607,   611,   613,   625,   627,   631,   639,   640,   641,
+     643,   645,   647,   649,   657,   658,   660,   662,   664,   666,
+     671,   672,   675,   677,   682,   684,   688,   690,   698,   699,
+     701,   703,   705,   707,   709,   717,   721,   729,   730,   732,
+     734,   742,   743,   745,   753,   754,   756,   764,   765,   767,
+     769,   771,   779,   780,   782,   790,   791,   799,   800,   808,
+     809,   817,   818,   826,   827,   835,   836,   840,   848,   849,
+     851,   853,   855,   857,   859,   867,   869,   873,   881,   882,
+     885,   886,   887,   888,   889,   890,   891,   892,   896,   897,
+     898,   903,   904,   911,   913,   921,   923,   931,   935,   937,
+     941,   949,   951,   955,   959,   967,   968,   972,   973,   981,
+     983,   987,   995,   997,   999,  1003,  1005,  1010,  1014,  1015,
+    1020,  1024,  1026,  1029,  1030,  1044,  1046,  1053,  1055,  1063,
+    1064,  1067,  1070,  1073,  1076,  1079,  1082,  1084,  1088,  1092,
+    1096
 };
 #endif
 
@@ -777,11 +779,12 @@ static const char *const yytname[] =
   "REGISTER_SY", "RETURN_SY", "ROW_MAJOR_SY", "COLUMN_MAJOR_SY",
   "STATIC_SY", "STRCONST_SY", "STRUCT_SY", "SWITCH_SY", "TEXOBJ_SY",
   "INTERFACE_SY", "THIS_SY", "TYPEDEF_SY", "TYPEIDENT_SY", "UNIFORM_SY",
-  "VARYING_SY", "VOID_SY", "WHILE_SY", "FIRST_USER_TOKEN_SY", "';'", "','",
-  "'='", "'}'", "':'", "'<'", "'>'", "'('", "')'", "'['", "']'", "'{'",
-  "'.'", "'+'", "'-'", "'!'", "'~'", "'*'", "'/'", "'%'", "'&'", "'^'",
-  "'|'", "'?'", "$accept", "compilation_unit", "external_declaration",
-  "declaration", "abstract_declaration", "declaration_specifiers",
+  "UNSIGNED_SY", "VARYING_SY", "VOID_SY", "WHILE_SY",
+  "FIRST_USER_TOKEN_SY", "';'", "','", "'='", "'}'", "':'", "'<'", "'>'",
+  "'('", "')'", "'['", "']'", "'{'", "'.'", "'+'", "'-'", "'!'", "'~'",
+  "'*'", "'/'", "'%'", "'&'", "'^'", "'|'", "'?'", "$accept",
+  "compilation_unit", "external_declaration", "declaration",
+  "abstract_declaration", "declaration_specifiers",
   "abstract_declaration_specifiers", "abstract_declaration_specifiers2",
   "init_declarator_list", "init_declarator", "type_specifier",
   "type_qualifier", "type_domain", "storage_class", "function_specifier",
@@ -821,12 +824,12 @@ yysymbol_name (yysymbol_kind_t yysymbol)
 }
 #endif
 
-#define YYPACT_NINF (-259)
+#define YYPACT_NINF (-274)
 
 #define yypact_value_is_default(Yyn) \
   ((Yyn) == YYPACT_NINF)
 
-#define YYTABLE_NINF (-232)
+#define YYTABLE_NINF (-234)
 
 #define yytable_value_is_error(Yyn) \
   0
@@ -835,45 +838,46 @@ yysymbol_name (yysymbol_kind_t yysymbol)
    STATE-NUM.  */
 static const yytype_int16 yypact[] =
 {
-    1610,  -259,  -259,  -259,   -48,  -259,  -259,  -259,  -259,  -259,
-    -259,  -259,  -259,  1748,  -259,  -259,  -259,     5,  -259,     5,
-    1748,  -259,  -259,  -259,  -259,  1558,  -259,  -259,     6,  -259,
-     779,  -259,  1748,  1748,  1748,  1748,  1748,  -259,   -55,   -55,
-    -259,   383,  -259,  -259,  -259,  -259,    18,  -259,  -259,  -259,
-    -259,  -259,  -259,    59,  -259,    42,  -259,    25,    57,    86,
-    1386,   117,  -259,  -259,  -259,  -259,  -259,  -259,  -259,  -259,
-    -259,  -259,  -259,  -259,  -259,  1662,  -259,  1662,    89,  -259,
-      92,   846,   724,  -259,  -259,  -259,   104,   106,  -259,  1284,
-    1284,   897,   113,  -259,  -259,   651,   161,  1284,  1284,  1284,
-    1284,  -259,     6,   137,  -259,  -259,  -259,    44,  -259,  -259,
-      88,   110,    29,    28,    20,   131,   133,   130,   219,   -27,
-    -259,   135,  -259,  -259,  -259,  -259,   724,  -259,  -259,  -259,
-    -259,   724,  -259,   456,   529,  -259,  -259,  -259,  -259,  -259,
-     590,    78,  -259,   211,  -259,   212,  -259,     5,  -259,     7,
-     948,  -259,  -259,  -259,    37,  -259,  1009,  -259,     7,    22,
-      46,  -259,   153,   163,   201,  -259,  1472,  -259,  -259,  1515,
-    -259,  -259,  -259,   137,   169,   172,  -259,  1335,  1335,    32,
-    -259,  -259,  -259,   173,  1335,   164,  -259,    47,    62,   -15,
-    -259,  -259,  -259,  -259,   174,  1335,  1335,  1335,  1335,  1335,
-    1335,  -259,  -259,  1335,  1070,  1335,    23,  1335,  1335,  1335,
-    1335,  1335,  1335,  1335,  1335,  1335,  1335,  1335,  1335,  1335,
-    1335,  1335,  1335,  1335,  1335,  1335,  -259,  -259,  -259,   222,
-    -259,  -259,   456,  -259,  -259,     7,   178,  -259,   180,  -259,
-    1335,   201,  -259,  -259,  -259,  -259,   948,    14,  -259,  -259,
-    -259,   167,  -259,  -259,   176,  -259,   182,   179,  1705,  -259,
-    -259,  1748,  -259,  -259,  -259,  -259,  -259,   183,  -259,   177,
-    -259,   181,  1335,  1335,  -259,  1335,  -259,   210,  -259,    65,
-    -259,  -259,  -259,  -259,  -259,  -259,  -259,   185,   186,  -259,
-     184,  -259,  -259,  -259,  -259,  -259,  -259,    88,    88,   110,
-     110,    29,    29,    29,    29,    28,    28,    20,   131,   133,
-     130,   219,   187,   724,  -259,   195,  1121,  -259,  -259,  -259,
-    -259,   109,     4,  1429,   201,  -259,   948,  1172,  -259,  -259,
-    1335,  -259,   724,  -259,  -259,  -259,   189,  1335,  -259,  -259,
-    1335,  -259,  1335,  -259,  -259,  -259,   200,   785,  -259,   191,
-     196,  -259,  -259,   201,   194,  -259,  -259,   197,   203,  -259,
-    -259,   198,  -259,  -259,  -259,  1233,  -259,  -259,   202,   948,
-     213,  -259,  -259,   204,  -259,   205,   948,    74,   218,   214,
-    -259,   724,    80,   948,  -259,  -259,  -259,  -259,  -259,  -259
+    1669,  -274,  -274,  -274,   -30,  -274,  -274,  -274,  -274,  -274,
+    -274,  -274,  -274,  1803,  -274,  -274,  -274,    -8,  -274,    -8,
+    1803,  -274,  -274,    33,  -274,  -274,  1621,  -274,  -274,    29,
+    -274,   774,  -274,  1803,  1803,  1803,  1803,  1803,  -274,    -5,
+      -5,  -274,   362,  -274,  -274,  -274,  -274,     9,  -274,  -274,
+    -274,  -274,  -274,  -274,  -274,  -274,    88,  -274,   -14,  -274,
+       0,    65,   120,  1444,   129,  -274,  -274,  -274,  -274,  -274,
+    -274,  -274,  -274,  -274,  -274,  -274,  -274,  -274,  1717,  -274,
+    1717,    79,  -274,   100,   842,   720,  -274,  -274,  -274,   123,
+     124,  -274,  1322,  1322,   902,   126,  -274,  -274,   646,   155,
+    1322,  1322,  1322,  1322,  -274,    29,    50,  -274,  -274,  -274,
+      92,  -274,  -274,   -65,    10,    34,    -6,    75,   119,   130,
+     118,   205,   -28,  -274,   121,  -274,  -274,  -274,  -274,   720,
+    -274,  -274,  -274,  -274,   720,  -274,   448,   522,  -274,  -274,
+    -274,  -274,  -274,   584,    95,  -274,   198,  -274,   206,  -274,
+      -8,  -274,    12,   962,  -274,  -274,  -274,   -15,  -274,  1022,
+    -274,    12,    14,    40,  -274,   144,   153,   193,  -274,  1535,
+    -274,  -274,  1578,  -274,  -274,  -274,    50,   159,   172,  -274,
+    1382,  1382,     8,  -274,  -274,  -274,   171,  1382,   164,  -274,
+      41,    89,    48,  -274,  -274,  -274,  -274,   173,  1382,   -12,
+    1382,  1382,  1382,  1382,  1382,  -274,  -274,  1382,  1082,  1382,
+      16,  1382,  1382,  1382,  1382,  1382,  1382,  1382,  1382,  1382,
+    1382,  1382,  1382,  1382,  1382,  1382,  1382,  1382,  1382,  1382,
+    -274,  -274,  -274,   219,  -274,  -274,   448,  -274,  -274,    12,
+     176,  -274,   177,  -274,  1382,   193,  -274,  -274,  -274,  -274,
+     962,  -274,  -274,  -274,   174,  -274,  -274,   170,  -274,   180,
+     175,  1760,  -274,  -274,  1803,  -274,  -274,  -274,  -274,  -274,
+     178,  -274,   179,  -274,   181,  1382,  1382,  -274,  1382,  -274,
+     212,  -274,    97,  -274,   182,   183,  -274,  -274,  -274,  -274,
+    -274,  -274,   185,   190,  -274,   186,  -274,  -274,  -274,  -274,
+    -274,  -274,   -65,   -65,    10,    10,    34,    34,    34,    34,
+      -6,    -6,    75,   119,   130,   118,   205,   191,   720,  -274,
+     197,  1142,  -274,  -274,  -274,  -274,    77,  1492,   193,  -274,
+     962,  1202,  -274,  -274,  1382,  -274,   720,  -274,  -274,  -274,
+     192,  1382,  -274,   194,   962,  -274,  1382,  -274,  1382,  -274,
+    -274,  -274,   203,   780,  -274,  -274,  -274,   193,   196,  -274,
+    -274,   199,   200,  -274,  -274,   201,  -274,   962,   107,  -274,
+    -274,  1262,  -274,  -274,   184,  -274,  -274,   207,  -274,   113,
+     962,  -274,   202,   220,   213,  -274,  -274,   720,  -274,  -274,
+    -274,  -274
 };
 
 /* YYDEFACT[STATE-NUM] -- Default reduction number in state STATE-NUM.
@@ -881,75 +885,76 @@ static const yytype_int16 yypact[] =
    means the default is an error.  */
 static const yytype_uint8 yydefact[] =
 {
-       0,    38,    34,    39,     0,    44,    32,    47,    45,    49,
-      31,    46,    48,     0,    40,    41,    43,    60,    35,     0,
-       0,   231,    42,    33,     6,     0,     2,     4,     0,    11,
-      13,    20,     0,     0,     0,     0,     0,    36,    52,     0,
-       5,     0,    37,     9,    19,   233,    54,    59,    58,    57,
-      12,     1,     3,    78,     7,     0,    27,    29,    72,    74,
-       0,     0,    77,    26,    21,    23,    22,    25,    24,    14,
-      16,    15,    18,    17,   201,     0,    53,     0,     0,   235,
-       0,     0,     0,   236,   237,   238,     0,     0,   234,     0,
-       0,     0,     0,   208,   174,     0,     0,     0,     0,     0,
-       0,   205,     0,    20,   107,   104,   112,   126,   133,   135,
-     139,   142,   145,   150,   153,   155,   157,   159,   161,   163,
-     166,     0,   209,   206,   176,   177,     0,   179,   180,   183,
-     186,     0,   178,     0,     0,   203,   181,   221,   182,   187,
-       0,     0,   184,     0,   106,   232,   108,     0,     8,     0,
-       0,   175,    65,    73,     0,    85,     0,    95,     0,    86,
-       0,    89,     0,    94,     0,    63,     0,    61,    64,     0,
-     193,   194,   191,     0,     0,     0,   215,     0,     0,   126,
-     128,   127,   226,     0,     0,     0,    86,     0,     0,     0,
-     129,   130,   131,   132,    29,     0,     0,     0,     0,     0,
-       0,   114,   113,     0,     0,     0,     0,     0,     0,     0,
+       0,    40,    36,    41,     0,    46,    34,    49,    47,    51,
+      31,    48,    50,     0,    42,    43,    45,    62,    37,     0,
+       0,   233,    44,     0,    35,     6,     0,     2,     4,     0,
+      11,    13,    20,     0,     0,     0,     0,     0,    38,    54,
+       0,     5,     0,    39,     9,    19,   235,    56,    61,    60,
+      59,    12,    32,    33,     1,     3,    80,     7,     0,    27,
+      29,    74,    76,     0,     0,    79,    26,    21,    23,    22,
+      25,    24,    14,    16,    15,    18,    17,   203,     0,    55,
+       0,     0,   237,     0,     0,     0,   238,   239,   240,     0,
+       0,   236,     0,     0,     0,     0,   210,   176,     0,     0,
+       0,     0,     0,     0,   207,     0,    20,   107,   104,   114,
+     128,   135,   137,   141,   144,   147,   152,   155,   157,   159,
+     161,   163,   165,   168,     0,   211,   208,   178,   179,     0,
+     181,   182,   185,   188,     0,   180,     0,     0,   205,   183,
+     223,   184,   189,     0,     0,   186,     0,   106,   234,   108,
+       0,     8,     0,     0,   177,    67,    75,     0,    87,     0,
+      97,     0,    88,     0,    91,     0,    96,     0,    65,     0,
+      63,    66,     0,   195,   196,   193,     0,     0,     0,   217,
+       0,     0,   128,   130,   129,   228,     0,     0,     0,    88,
+       0,     0,     0,   131,   132,   133,   134,    29,     0,     0,
+       0,     0,     0,     0,     0,   116,   115,     0,     0,     0,
        0,     0,     0,     0,     0,     0,     0,     0,     0,     0,
-       0,     0,     0,     0,     0,     0,   185,   188,   196,   176,
-     202,   200,     0,   173,   204,     0,     0,   216,   219,   207,
-       0,     0,    55,    56,   230,    28,     0,     0,    30,    97,
-      67,     0,    75,    81,     0,    84,    91,    10,     0,    82,
-      83,     0,    79,    50,    62,    51,   192,     0,   218,     0,
-     225,     0,     0,     0,   110,     0,   109,     0,   189,     0,
-     124,   168,   169,   170,   171,   172,   167,     0,   119,   120,
-       0,   228,   115,   227,   136,   137,   138,   140,   141,   144,
-     143,   149,   148,   146,   147,   151,   152,   154,   156,   158,
-     160,   162,     0,     0,   199,   217,     0,   222,   105,   232,
-     102,     0,     0,     0,     0,    80,     0,     0,    90,    96,
-       0,   198,     0,   134,   123,   122,     0,     0,   111,   117,
-       0,   116,     0,   195,   197,   223,     0,     0,    98,     0,
-       0,    66,    68,     0,     0,    92,    88,     0,     0,   210,
-     213,     0,   125,   121,   164,     0,    99,   103,     0,     0,
-      70,    76,    87,     0,   190,     0,     0,     0,     0,     0,
-     211,     0,     0,     0,   100,    71,    69,   212,   214,   101
+       0,     0,     0,     0,     0,     0,     0,     0,     0,     0,
+     187,   190,   198,   178,   204,   202,     0,   175,   206,     0,
+       0,   218,   221,   209,     0,     0,    57,    58,   232,    28,
+       0,    30,    99,    69,     0,    77,    83,     0,    86,    93,
+      10,     0,    84,    85,     0,    81,    52,    64,    53,   194,
+       0,   220,     0,   227,     0,     0,     0,   110,     0,   109,
+       0,   191,     0,   126,     0,     0,   170,   171,   172,   173,
+     174,   169,     0,   121,   122,     0,   230,   117,   229,   138,
+     139,   140,   142,   143,   146,   145,   151,   150,   148,   149,
+     153,   154,   156,   158,   160,   162,   164,     0,     0,   201,
+     219,     0,   224,   105,   234,   102,     0,     0,     0,    82,
+       0,     0,    92,    98,     0,   200,     0,   136,   125,   124,
+       0,     0,   111,     0,     0,   119,     0,   118,     0,   197,
+     199,   225,     0,     0,   100,    68,    70,     0,     0,    94,
+      90,     0,     0,   212,   215,     0,   127,     0,     0,   123,
+     166,     0,   101,   103,    72,    78,    89,     0,   192,     0,
+       0,   112,     0,     0,     0,   213,   113,     0,    73,    71,
+     214,   216
 };
 
 /* YYPGOTO[NTERM-NUM].  */
 static const yytype_int16 yypgoto[] =
 {
-    -259,  -259,   257,     1,   -93,   -37,    11,  -259,    48,   136,
-       0,   254,   258,   259,   260,   261,  -259,   248,  -259,   291,
-    -259,   236,   -39,  -259,  -259,  -259,  -259,   -20,  -259,  -259,
-     -13,  -259,  -259,  -259,    58,  -259,  -259,  -138,  -258,  -259,
-      76,  -259,    85,  -259,  -259,  -259,  -259,    26,  -180,   -19,
-      -8,   -52,    -7,    95,    97,    98,    99,   101,  -259,  -108,
-    -259,     3,    56,  -259,   -67,  -117,  -116,  -259,  -259,  -259,
-    -259,  -259,  -259,  -259,   175,    96,   188,  -131,  -259,    87,
-    -259,  -259,  -259,  -259,  -173,   -35,  -134,  -259,  -259,  -259,
-    -259,   190,     2,  -259,   -12,  -259
+    -274,  -274,   253,     1,   -88,   -31,    23,  -274,    43,   132,
+       5,   252,   255,   257,   258,   260,  -274,   254,  -274,   274,
+    -274,   218,   -62,  -274,  -274,  -274,  -274,   -25,  -274,  -274,
+     -32,  -274,  -274,  -274,    39,  -274,  -274,  -144,  -273,  -274,
+      56,  -274,   131,  -274,  -274,  -274,  -274,    27,  -183,   -36,
+     -33,    -4,   -19,    78,    80,    81,    76,    84,  -274,  -146,
+    -274,   -49,    51,  -274,   -71,  -126,  -123,  -274,  -274,  -274,
+    -274,  -274,  -274,  -274,   150,    70,   187,  -122,  -274,    64,
+    -274,  -274,  -274,  -274,  -165,   -58,  -136,  -274,  -274,  -274,
+    -274,   152,    94,  -274,   -17,  -274
 };
 
 /* YYDEFGOTO[NTERM-NUM].  */
 static const yytype_int16 yydefgoto[] =
 {
-       0,    25,    26,   101,   157,    28,    29,    30,    55,    56,
-     173,    32,    33,    34,    35,    36,    37,    75,    38,    46,
-      39,   166,   167,   153,   250,   323,   379,   194,    58,    59,
-     254,    60,   257,   160,   161,   162,   163,   320,   321,   104,
-     105,   106,   107,   287,   288,   187,   279,   108,   109,   110,
-     111,   112,   113,   114,   115,   116,   117,   118,   119,   120,
-     121,   122,   168,    41,   123,   124,   125,   126,   127,   128,
-     129,   130,   131,   132,   133,   231,   134,   135,   136,   137,
-     138,   139,   140,   236,   269,   237,   141,   346,   142,   292,
-     143,   242,    42,   144,   145,   146
+       0,    26,    27,   104,   160,    29,    30,    31,    58,    59,
+     176,    33,    34,    35,    36,    37,    38,    78,    39,    47,
+      40,   169,   170,   156,   253,   327,   384,   197,    61,    62,
+     257,    63,   260,   163,   164,   165,   166,   325,   326,   107,
+     108,   109,   110,   292,   293,   190,   282,   111,   112,   113,
+     114,   115,   116,   117,   118,   119,   120,   121,   122,   123,
+     124,   125,   171,    42,   126,   127,   128,   129,   130,   131,
+     132,   133,   134,   135,   136,   235,   137,   138,   139,   140,
+     141,   142,   143,   240,   272,   241,   144,   352,   145,   297,
+     146,   246,    43,   147,   148,   149
 };
 
 /* YYTABLE[YYPACT[STATE-NUM]] -- What to do in state STATE-NUM.  If
@@ -957,374 +962,384 @@ static const yytype_int16 yydefgoto[] =
    number is the opposite.  If YYTABLE_NINF, syntax error.  */
 static const yytype_int16 yytable[] =
 {
-      31,    27,   185,   234,   102,    48,   238,    48,    57,   226,
-     227,   271,   248,    31,   229,   175,    62,   224,    43,    47,
-      31,    47,    74,   158,    44,    31,    27,   294,   295,   296,
-      61,    50,    31,    31,    31,    31,    31,    45,    45,    45,
-     218,   103,   349,    69,    70,    71,    72,    73,   255,   196,
-     197,   198,   199,   200,   -11,    45,    40,   214,   277,   212,
-      31,   278,  -165,   219,   228,    21,    53,    53,   215,    45,
-     213,   159,    54,  -231,   201,    31,   165,    31,   165,   202,
-     350,    40,   -11,   291,   174,   251,   201,   195,   147,   322,
-      62,   202,   333,   150,   183,   103,   102,   102,   188,   216,
-     217,   234,   151,   235,    61,   204,   186,   205,   148,   149,
-     206,   377,   203,   258,   273,   180,   181,   204,   382,   205,
-     259,   274,   206,   190,   191,   192,   193,   264,   152,   275,
-     264,   164,   337,   103,   103,   244,   276,    62,   256,   338,
-     103,   383,   244,   345,   239,   240,    62,   383,   384,   243,
-     247,    61,   262,   249,   389,   170,   154,   358,   171,   155,
-      61,   156,   301,   302,   303,   304,    31,   165,   329,    31,
-     165,   207,   208,   209,   179,   179,   347,   176,   348,   177,
-     268,   188,   179,   179,   179,   179,   184,   268,   355,   210,
-     211,   297,   298,   189,   293,   102,   343,   344,   280,   281,
-     282,   283,   284,   285,   299,   300,   286,   289,   290,   367,
-     195,   305,   306,    76,    76,   359,   360,   220,   222,   255,
-     221,   158,   223,    62,   225,   241,  -229,   260,   312,   319,
-     261,   238,   103,    45,   364,   266,   267,    61,   272,   270,
-     324,   179,   150,   313,   316,   367,   247,   240,   336,   249,
-     326,   331,   325,   340,   327,   332,   330,   342,    31,   339,
-     341,    31,   149,   361,   387,   388,   365,   368,   371,   369,
-     380,   385,   186,   372,   374,   376,   334,   373,   335,   381,
-     386,   378,    52,   315,    64,   245,   102,    77,    65,    66,
-      67,    68,   179,   179,   179,   179,   179,   179,   179,   179,
-     179,   179,   179,   179,   179,   179,   179,   179,   179,   179,
-      49,   353,   354,   169,   357,   307,   328,   318,   308,   268,
-     309,   232,   310,    31,   352,   311,   247,   317,   314,   249,
-     375,     0,     0,   268,     0,     0,     0,     0,     0,     0,
-     362,   370,     0,   363,   252,     0,     0,   247,     0,     0,
-     249,     0,     0,     0,     0,     0,     0,   179,     0,     0,
-       0,     0,     0,     0,     0,     0,     0,     0,     0,   247,
-       0,     0,   249,     0,     0,     0,   247,     0,     0,   249,
-       0,     0,     0,   247,     1,     0,   249,     0,     0,     0,
-       0,     0,     0,     2,    78,     0,    79,     0,     3,    80,
-       0,    81,    82,     0,     0,     4,     5,     6,    83,    84,
-      85,    86,   179,     0,     0,    45,    87,     7,     8,     9,
-      10,    88,    11,     0,     0,    89,     0,   179,    12,    13,
-      90,     0,    91,    14,    15,    16,     0,    17,     0,    18,
-      19,     0,    20,    21,    22,     0,    23,    92,     0,    93,
-       0,     0,    94,     0,     0,     0,    95,     1,    96,     0,
-      74,     0,    97,    98,    99,   100,     2,    78,     0,    79,
-       0,     3,    80,     0,    81,    82,     0,     0,     4,     5,
-       6,    83,    84,    85,    86,     0,     0,     0,    45,    87,
-       7,     8,     9,    10,    88,    11,     0,     0,    89,     0,
-       0,    12,    13,    90,     0,    91,    14,    15,    16,     0,
-      17,     0,    18,    19,     0,    20,    21,    22,     0,    23,
-      92,     0,    93,     0,     0,   230,     0,     0,     0,    95,
-       1,    96,     0,    74,     0,    97,    98,    99,   100,     2,
-      78,     0,    79,     0,     3,    80,     0,    81,    82,     0,
-       0,     4,     5,     6,    83,    84,    85,    86,     0,     0,
-       0,    45,    87,     7,     8,     9,    10,    88,    11,     0,
-       0,    89,     0,     0,    12,    13,    90,     0,    91,    14,
-      15,    16,     0,    17,     0,    18,    19,     0,    20,    21,
-      22,     1,    23,    92,     0,    93,     0,     0,   233,     0,
-       2,     0,    95,    79,    96,     3,    74,     0,    97,    98,
-      99,   100,     0,     5,     6,    83,    84,    85,     0,     0,
-       0,     0,    45,     0,     7,     8,     9,    10,    88,    11,
-       0,     0,    89,     0,     0,    12,    13,    90,     0,     0,
-      14,    15,    16,     0,    17,     0,    18,    19,     0,    20,
-      21,    22,     1,    23,     0,     0,  -220,     0,     0,     0,
-       0,     2,     0,    95,    79,     0,     3,     0,     0,    97,
-      98,    99,   100,     0,     5,     6,    83,    84,    85,     0,
-       0,     0,     0,    45,     0,     7,     8,     9,    10,    88,
-      11,     0,     0,    89,     0,     0,    12,    13,    90,     0,
-       0,    14,    15,    16,     0,    17,     0,    18,    19,     0,
-       0,    21,    22,     0,    23,     0,     0,     0,     0,     0,
-       0,     0,     0,     0,    95,     1,     0,     0,     0,     0,
-      97,    98,    99,   100,     2,    78,     0,    79,     0,     0,
-      80,     0,    81,    82,     0,     0,     0,     0,     6,    83,
-      84,    85,    86,     0,     0,     0,    45,    87,     0,     0,
-       0,    10,    88,     0,     0,     0,    89,     0,     0,     0,
-       0,    90,     0,    91,     0,     0,     0,     0,    17,     0,
-      18,    19,     0,     0,    21,     0,     1,    23,    92,     0,
-      93,     0,     0,     0,     3,     2,     0,    95,    79,    96,
-       0,    74,     5,    97,    98,    99,   100,     0,     0,     6,
-      83,    84,    85,     7,     8,     9,     0,    45,    11,     0,
-       0,     0,    10,    88,    12,    63,     0,    89,     0,    14,
-      15,    16,    90,     0,     0,     0,     0,     0,     0,    17,
-      22,    18,    19,     0,     0,    21,     0,     1,    23,     0,
-       0,     0,     0,     0,   366,     0,     2,     0,    95,    79,
-       0,     0,   246,     0,    97,    98,    99,   100,     0,     0,
-       6,    83,    84,    85,     0,     0,     0,     0,    45,     0,
-       0,     0,     0,    10,    88,     0,     0,     0,    89,     0,
-       0,     0,     0,    90,     0,     0,     0,     0,     1,     0,
-      17,     0,    18,    19,     0,     0,    21,     2,     0,    23,
-      79,     0,   172,     0,     0,     0,     0,     0,     0,    95,
-       0,     6,    83,    84,    85,    97,    98,    99,   100,    45,
-       0,     0,     0,     0,    10,    88,     0,     0,     0,    89,
-       0,     0,     0,     0,    90,     0,     0,     0,     0,     1,
-       0,    17,     0,    18,    19,     0,     0,    21,     2,     0,
-      23,    79,     0,   182,     0,     0,     0,     0,     0,     0,
-      95,     0,     6,    83,    84,    85,    97,    98,    99,   100,
-      45,     0,     0,     0,     0,    10,    88,     0,     0,     0,
-      89,     0,     0,     0,     0,    90,     0,     0,     0,     0,
-       0,     0,    17,     0,    18,    19,     0,     0,    21,     0,
-       1,    23,     0,     0,     0,     0,     0,     0,     0,     2,
-       0,    95,    79,     0,     0,   246,     0,    97,    98,    99,
-     100,     0,     0,     6,    83,    84,    85,     0,     0,     0,
-       0,    45,     0,     0,     0,     0,    10,    88,     0,     0,
-       0,    89,     0,     0,     0,     0,    90,     0,     0,     0,
-       0,     0,     0,    17,     0,    18,    19,     0,     0,    21,
-       0,     1,    23,     0,     0,     0,     0,     0,     0,     0,
-       2,     0,    95,    79,     0,   253,     0,     0,    97,    98,
-      99,   100,     0,     0,     6,    83,    84,    85,     0,     0,
-       0,     0,    45,     0,     0,     0,     0,    10,    88,     0,
-       0,     0,    89,     0,     0,     0,     0,    90,     0,     0,
-       0,     0,     1,     0,    17,     0,    18,    19,     0,     0,
-      21,     2,     0,    23,    79,     0,     0,     0,     0,     0,
-       0,     0,     0,    95,  -118,     6,    83,    84,    85,    97,
-      98,    99,   100,    45,     0,     0,     0,     0,    10,    88,
-       0,     0,     0,    89,     0,     0,     0,     0,    90,     0,
-       0,     0,     0,     1,     0,    17,     0,    18,    19,     0,
-       0,    21,     2,     0,    23,    79,     0,  -224,     0,     0,
-       0,     0,     0,     0,    95,     0,     6,    83,    84,    85,
-      97,    98,    99,   100,    45,     0,     0,     0,     0,    10,
-      88,     0,     0,     0,    89,     0,     0,     0,     0,    90,
+      49,    28,    49,   230,    60,    32,   231,   242,   233,   251,
+     188,   105,    65,   258,   178,   238,   228,    46,    32,   211,
+     212,   213,   274,   218,    46,    32,   284,    28,   299,   300,
+     301,    32,   161,   254,   219,   177,    45,    44,    32,    32,
+      32,    32,    32,    51,    46,   186,   -11,   106,    46,   191,
+     205,    41,    21,   151,   152,   206,    72,    73,    74,    75,
+      76,    46,  -167,   232,   216,   285,   220,   221,    32,   153,
+      52,   368,    56,    77,   -11,   217,   296,    41,   154,   168,
+     150,   168,   208,    32,   209,    32,   162,   210,    65,    56,
+     214,   215,   337,    21,   379,   222,    57,   200,   201,   202,
+     203,   204,  -233,   106,   252,   105,   105,   267,   261,   276,
+     267,    48,   239,    48,   238,   262,   277,    53,   223,   183,
+     184,   189,   280,    64,   198,   281,   199,   193,   194,   195,
+     196,   271,   191,   248,   205,    65,   259,   155,   271,   206,
+     248,   106,   106,   167,    65,   353,   173,   354,   106,   283,
+     265,   286,   287,   288,   289,   290,   351,   278,   291,   294,
+     295,   207,   243,   244,   279,   341,   208,   174,   209,   362,
+     168,   210,   342,   168,    32,   380,   333,    32,   302,   303,
+     317,   380,   381,   304,   305,   258,   359,   192,   386,    79,
+      79,   157,   349,   298,   158,   350,   159,   179,   180,    64,
+     187,   252,   370,   310,   311,   105,   224,   226,   227,   373,
+     363,   229,   245,   364,   306,   307,   308,   309,   225,   263,
+    -231,   264,    65,   182,   182,    46,   269,   338,   324,   339,
+     161,   182,   182,   182,   182,   242,   373,   270,   273,   275,
+     318,   106,   153,   321,   247,   244,    64,   329,   328,   330,
+     340,   331,   334,   383,   335,    64,   336,   344,   346,   343,
+     345,   390,   348,   347,   391,   152,    32,   365,   367,    32,
+     371,   375,   271,   388,   385,   377,   376,   387,   378,    55,
+     389,   252,   320,    67,   249,   271,    68,   189,    69,    70,
+     182,    71,   366,    50,    80,   252,   105,   369,   172,   361,
+     332,   323,   312,   315,   252,   313,   319,   314,   322,   255,
+     357,   358,   316,   382,     0,     0,     0,     0,   252,     0,
+       0,     0,     0,   236,     0,     0,     0,     0,   356,     0,
+       0,   252,    32,    64,     0,     0,     0,     0,     0,     0,
+     374,     0,   182,   182,   182,   182,   182,   182,   182,   182,
+     182,   182,   182,   182,   182,   182,   182,   182,   182,   182,
+       0,     0,     0,     1,     0,     0,     0,     0,     0,     0,
+       0,     0,     2,    81,     0,    82,     0,     3,    83,     0,
+      84,    85,     0,     0,     4,     5,     6,    86,    87,    88,
+      89,     0,     0,     0,    46,    90,     7,     8,     9,    10,
+      91,    11,     0,     0,    92,     0,   182,    12,    13,    93,
+       0,    94,    14,    15,    16,     0,    17,     0,    18,    19,
+       0,    20,    21,    22,    23,     0,    24,    95,     0,    96,
+       0,     0,    97,     0,     0,     0,    98,     0,    99,     0,
+      77,     0,   100,   101,   102,   103,     0,     0,     0,     1,
+       0,     0,     0,     0,     0,     0,     0,     0,     2,    81,
+       0,    82,   182,     3,    83,     0,    84,    85,     0,     0,
+       4,     5,     6,    86,    87,    88,    89,     0,     0,   182,
+      46,    90,     7,     8,     9,    10,    91,    11,     0,     0,
+      92,     0,     0,    12,    13,    93,     0,    94,    14,    15,
+      16,     0,    17,     0,    18,    19,     0,    20,    21,    22,
+      23,     0,    24,    95,     0,    96,     0,     0,   234,     0,
+       0,     0,    98,     1,    99,     0,    77,     0,   100,   101,
+     102,   103,     2,    81,     0,    82,     0,     3,    83,     0,
+      84,    85,     0,     0,     4,     5,     6,    86,    87,    88,
+      89,     0,     0,     0,    46,    90,     7,     8,     9,    10,
+      91,    11,     0,     0,    92,     0,     0,    12,    13,    93,
+       0,    94,    14,    15,    16,     0,    17,     0,    18,    19,
+       0,    20,    21,    22,    23,     1,    24,    95,     0,    96,
+       0,     0,   237,     0,     2,     0,    98,    82,    99,     3,
+      77,     0,   100,   101,   102,   103,     0,     5,     6,    86,
+      87,    88,     0,     0,     0,     0,    46,     0,     7,     8,
+       9,    10,    91,    11,     0,     0,    92,     0,     0,    12,
+      13,    93,     0,     0,    14,    15,    16,     0,    17,     0,
+      18,    19,     0,    20,    21,    22,    23,     1,    24,     0,
+       0,  -222,     0,     0,     0,     0,     2,     0,    98,    82,
+       0,     3,     0,     0,   100,   101,   102,   103,     0,     5,
+       6,    86,    87,    88,     0,     0,     0,     0,    46,     0,
+       7,     8,     9,    10,    91,    11,     0,     0,    92,     0,
+       0,    12,    13,    93,     0,     0,    14,    15,    16,     0,
+      17,     0,    18,    19,     0,     0,    21,    22,    23,     0,
+      24,     0,     0,     0,     0,     0,     0,     0,     0,     0,
+      98,     1,     0,     0,     0,     0,   100,   101,   102,   103,
+       2,    81,     0,    82,     0,     0,    83,     0,    84,    85,
+       0,     0,     0,     0,     6,    86,    87,    88,    89,     0,
+       0,     0,    46,    90,     0,     0,     0,    10,    91,     0,
+       0,     0,    92,     0,     0,     0,     0,    93,     0,    94,
+       0,     0,     0,     0,    17,     0,    18,    19,     0,     0,
+      21,     1,    23,     0,    24,    95,     0,    96,     0,     3,
+       2,     0,     0,    82,    98,     0,    99,     5,    77,     0,
+     100,   101,   102,   103,     6,    86,    87,    88,     7,     8,
+       9,     0,    46,    11,     0,     0,     0,    10,    91,    12,
+      66,     0,    92,     0,    14,    15,    16,    93,     0,     0,
+       0,     0,     0,     0,    17,    22,    18,    19,     0,     0,
+      21,     0,    23,     1,    24,     0,     0,     0,     0,     0,
+     372,     0,     2,     0,    98,    82,     0,     0,   250,     0,
+     100,   101,   102,   103,     0,     0,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
        0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
-       0,     0,    21,     0,     1,    23,     0,     0,     0,     0,
-       0,     0,     0,     2,     0,    95,    79,     0,   356,     0,
-       0,    97,    98,    99,   100,     0,     0,     6,    83,    84,
-      85,     0,     0,     0,     0,    45,     0,     0,     0,     0,
-      10,    88,     0,     0,     0,    89,     0,     0,     0,     0,
-      90,     0,     0,     0,     0,     1,     0,    17,     0,    18,
-      19,     0,     0,    21,     2,     0,    23,    79,     0,     0,
-       0,     0,     0,     0,     0,     0,    95,  -220,     6,    83,
-      84,    85,    97,    98,    99,   100,    45,     0,     0,     0,
-       0,    10,    88,     0,     0,     0,    89,     0,     0,     0,
-       0,    90,     0,     0,     0,     0,     1,     0,    17,     0,
-      18,    19,     0,     0,    21,     2,     0,    23,    79,     0,
-       0,     0,     0,     0,     0,     0,     0,   178,     0,     6,
-      83,    84,    85,    97,    98,    99,   100,    45,     0,     0,
-       0,     0,    10,    88,     0,     0,     0,    89,     0,     0,
-       0,     0,    90,     0,     0,     0,     0,     1,     0,    17,
-       0,    18,    19,     0,     0,    21,     2,     0,    23,     0,
-       0,     3,     0,     0,     0,     0,     0,     0,    95,     5,
-       6,     0,     0,     0,    97,    98,    99,   100,     0,     0,
-       7,     8,     9,    10,     0,    11,     0,     0,     0,     0,
-       1,    12,    13,     0,     0,     0,    14,    15,    16,     2,
-      17,     0,    18,    19,     3,    20,    21,    22,     0,    23,
-       0,     4,     5,     6,     0,     0,     0,     0,     0,     0,
-     -93,    45,     0,     7,     8,     9,    10,     0,    11,     0,
-       0,     0,     0,     1,    12,    13,     0,     0,     0,    14,
-      15,    16,     2,    17,     0,    18,    19,     3,    20,    21,
-      22,     0,    23,     0,     4,     5,     6,     0,     0,     0,
-       0,   351,     0,     0,     0,     0,     7,     8,     9,    10,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,   175,
+       0,     0,     2,     0,     0,    82,    98,     0,     0,     0,
+       0,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,   185,
+       0,     0,     2,     0,     0,    82,    98,     0,     0,     0,
+       0,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,     0,
+       0,     0,     2,     0,     0,    82,    98,     0,     0,     0,
+     250,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,     0,
+       0,     0,     2,     0,     0,    82,    98,     0,     0,   256,
+       0,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,     0,
+       0,     0,     2,     0,     0,    82,    98,  -120,     0,     0,
+       0,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,  -226,
+       0,     0,     2,     0,     0,    82,    98,     0,     0,     0,
+       0,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,     0,
+       0,     0,     2,     0,     0,    82,    98,     0,     0,   360,
+       0,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,     0,
+       0,     0,     2,     0,     0,    82,    98,  -222,     0,     0,
+       0,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     1,    23,     0,    24,     0,     0,     0,
+       0,     0,     2,     0,     0,    82,   181,     0,     0,     0,
+       0,     0,   100,   101,   102,   103,     6,    86,    87,    88,
+       0,     0,     0,     0,    46,     0,     0,     0,     0,    10,
+      91,     0,     0,     0,    92,     0,     0,     0,     0,    93,
+       0,     0,     0,     0,     0,     0,    17,     0,    18,    19,
+       0,     0,    21,     0,    23,     1,    24,     0,     0,     0,
+       0,     0,     0,     0,     2,     0,    98,     0,     0,     3,
+       0,     0,   100,   101,   102,   103,     0,     5,     6,     0,
+       0,     0,     0,     0,     0,     0,     0,     0,     7,     8,
+       9,    10,     0,    11,     0,     0,     0,     0,     0,    12,
+      13,     0,     0,     1,    14,    15,    16,     0,    17,     0,
+      18,    19,     2,    20,    21,    22,    23,     3,    24,     0,
+       0,     0,     0,     0,     4,     5,     6,     0,     0,   -95,
+       0,     0,     0,     0,    46,     0,     7,     8,     9,    10,
        0,    11,     0,     0,     0,     0,     1,    12,    13,     0,
        0,     0,    14,    15,    16,     2,    17,     0,    18,    19,
-       3,    20,    21,    22,     0,    23,     0,     4,     5,     6,
-       0,   263,     0,     0,     0,     0,     0,     0,     0,     7,
-       8,     9,    10,     0,    11,     0,     0,     0,    51,     1,
-      12,    13,     0,     0,     0,    14,    15,    16,     2,    17,
-       0,    18,    19,     3,    20,    21,    22,     0,    23,     0,
-       4,     5,     6,     0,   265,     0,     0,     0,     0,     0,
-       0,     0,     7,     8,     9,    10,     0,    11,     0,     0,
-       0,     0,     0,    12,    13,     0,     0,     0,    14,    15,
-      16,     1,    17,     0,    18,    19,     0,    20,    21,    22,
-       2,    23,     0,     0,    24,     3,     0,     0,     0,     0,
-       0,     0,     4,     5,     6,     0,     0,     0,     0,     0,
-       0,     0,     0,     0,     7,     8,     9,    10,     0,    11,
-       0,     0,     0,     0,     0,    12,    13,     0,     0,     0,
-      14,    15,    16,     1,    17,     0,    18,    19,     0,    20,
-      21,    22,     2,    23,     0,     0,    24,     3,     0,     0,
-       0,     0,     0,     0,     4,     5,     6,     0,     0,     0,
-       0,     0,     0,     0,     0,     0,     7,     8,     9,    10,
-       0,    11,     0,     0,     0,     0,     1,    12,    13,     0,
-       0,     0,    14,    15,    16,     2,    17,     0,    18,    19,
-       3,    20,    21,    22,     0,    23,     0,     0,     5,     6,
-       0,     0,     0,     0,     0,     0,     0,     0,     0,     7,
+       3,    20,    21,    22,    23,     0,    24,     4,     5,     6,
+       0,     0,     0,     0,     0,   355,     0,     0,     0,     7,
        8,     9,    10,     0,    11,     0,     0,     0,     0,     1,
       12,    13,     0,     0,     0,    14,    15,    16,     2,    17,
-       0,    18,    19,     3,    20,    21,    22,     0,    23,     0,
-       0,     5,     6,     0,     0,     0,     0,     0,     0,     0,
+       0,    18,    19,     3,    20,    21,    22,    23,     0,    24,
+       4,     5,     6,     0,     0,   266,     0,     0,     0,     0,
        0,     0,     7,     8,     9,    10,     0,    11,     0,     0,
-       0,     0,     0,    12,    13,     0,     0,     0,    14,    15,
-      16,     0,    17,     0,    18,    19,     0,     0,    21,    22,
-       0,    23
+       0,    54,     1,    12,    13,     0,     0,     0,    14,    15,
+      16,     2,    17,     0,    18,    19,     3,    20,    21,    22,
+      23,     0,    24,     4,     5,     6,     0,     0,   268,     0,
+       0,     0,     0,     0,     0,     7,     8,     9,    10,     0,
+      11,     0,     0,     0,     0,     0,    12,    13,     0,     0,
+       1,    14,    15,    16,     0,    17,     0,    18,    19,     2,
+      20,    21,    22,    23,     3,    24,     0,     0,    25,     0,
+       0,     4,     5,     6,     0,     0,     0,     0,     0,     0,
+       0,     0,     0,     7,     8,     9,    10,     0,    11,     0,
+       0,     0,     0,     0,    12,    13,     0,     0,     1,    14,
+      15,    16,     0,    17,     0,    18,    19,     2,    20,    21,
+      22,    23,     3,    24,     0,     0,    25,     0,     0,     4,
+       5,     6,     0,     0,     0,     0,     0,     0,     0,     0,
+       0,     7,     8,     9,    10,     0,    11,     0,     0,     0,
+       0,     1,    12,    13,     0,     0,     0,    14,    15,    16,
+       2,    17,     0,    18,    19,     3,    20,    21,    22,    23,
+       0,    24,     0,     5,     6,     0,     0,     0,     0,     0,
+       0,     0,     0,     0,     7,     8,     9,    10,     0,    11,
+       0,     0,     0,     0,     1,    12,    13,     0,     0,     0,
+      14,    15,    16,     2,    17,     0,    18,    19,     3,    20,
+      21,    22,    23,     0,    24,     0,     5,     6,     0,     0,
+       0,     0,     0,     0,     0,     0,     0,     7,     8,     9,
+      10,     0,    11,     0,     0,     0,     0,     0,    12,    13,
+       0,     0,     0,    14,    15,    16,     0,    17,     0,    18,
+      19,     0,     0,    21,    22,    23,     0,    24
 };
 
 static const yytype_int16 yycheck[] =
 {
-       0,     0,    95,   134,    41,    17,   140,    19,    28,   126,
-     126,   184,   150,    13,   131,    82,    28,    44,    66,    17,
-      20,    19,    77,    60,    13,    25,    25,   207,   208,   209,
-      28,    20,    32,    33,    34,    35,    36,    32,    32,    32,
-      20,    41,    38,    32,    33,    34,    35,    36,   156,     5,
-       6,     7,     8,     9,    32,    32,     0,    29,    73,    30,
-      60,    76,    89,    43,   131,    60,    60,    60,    40,    32,
-      41,    60,    66,    14,    42,    75,    75,    77,    77,    47,
-      76,    25,    60,    60,    81,    48,    42,    73,    70,    75,
-     102,    47,   272,    68,    91,    95,   133,   134,    95,    71,
-      72,   232,    77,   140,   102,    73,    95,    75,    66,    67,
-      78,   369,    68,    67,    67,    89,    90,    73,   376,    75,
-      74,    74,    78,    97,    98,    99,   100,   166,    71,    67,
-     169,    14,    67,   133,   134,   147,    74,   149,   158,    74,
-     140,    67,   154,   316,    66,    67,   158,    67,    74,   147,
-     150,   149,   164,   150,    74,    66,    70,   330,    66,    73,
-     158,    75,   214,   215,   216,   217,   166,   166,   261,   169,
-     169,    83,    84,    85,    89,    90,    67,    73,    69,    73,
-     177,   178,    97,    98,    99,   100,    73,   184,   326,    79,
-      80,   210,   211,    32,   206,   232,   313,   313,   195,   196,
-     197,   198,   199,   200,   212,   213,   203,   204,   205,   347,
-      73,   218,   219,    38,    39,   332,   332,    86,    88,   327,
-      87,   258,     3,   235,    89,    14,    14,    74,   225,   241,
-      67,   365,   232,    32,   342,    66,    64,   235,    74,    66,
-      73,   156,    68,    21,    66,   383,   246,    67,    38,   246,
-      68,    74,    76,    67,    75,    74,    73,    70,   258,    74,
-      76,   261,    67,    74,   381,   381,    66,    76,    74,    73,
-      66,    53,   261,    76,    76,    73,   273,    74,   275,    74,
-      66,    68,    25,   235,    30,   149,   323,    39,    30,    30,
-      30,    30,   207,   208,   209,   210,   211,   212,   213,   214,
-     215,   216,   217,   218,   219,   220,   221,   222,   223,   224,
-      19,   323,   324,    77,   327,   220,   258,   241,   221,   316,
-     222,   133,   223,   323,   323,   224,   326,   240,   232,   326,
-     365,    -1,    -1,   330,    -1,    -1,    -1,    -1,    -1,    -1,
-     337,   353,    -1,   340,   154,    -1,    -1,   347,    -1,    -1,
-     347,    -1,    -1,    -1,    -1,    -1,    -1,   272,    -1,    -1,
-      -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,   369,
-      -1,    -1,   369,    -1,    -1,    -1,   376,    -1,    -1,   376,
-      -1,    -1,    -1,   383,     1,    -1,   383,    -1,    -1,    -1,
-      -1,    -1,    -1,    10,    11,    -1,    13,    -1,    15,    16,
-      -1,    18,    19,    -1,    -1,    22,    23,    24,    25,    26,
-      27,    28,   327,    -1,    -1,    32,    33,    34,    35,    36,
-      37,    38,    39,    -1,    -1,    42,    -1,   342,    45,    46,
-      47,    -1,    49,    50,    51,    52,    -1,    54,    -1,    56,
-      57,    -1,    59,    60,    61,    -1,    63,    64,    -1,    66,
-      -1,    -1,    69,    -1,    -1,    -1,    73,     1,    75,    -1,
-      77,    -1,    79,    80,    81,    82,    10,    11,    -1,    13,
-      -1,    15,    16,    -1,    18,    19,    -1,    -1,    22,    23,
-      24,    25,    26,    27,    28,    -1,    -1,    -1,    32,    33,
-      34,    35,    36,    37,    38,    39,    -1,    -1,    42,    -1,
-      -1,    45,    46,    47,    -1,    49,    50,    51,    52,    -1,
-      54,    -1,    56,    57,    -1,    59,    60,    61,    -1,    63,
-      64,    -1,    66,    -1,    -1,    69,    -1,    -1,    -1,    73,
-       1,    75,    -1,    77,    -1,    79,    80,    81,    82,    10,
-      11,    -1,    13,    -1,    15,    16,    -1,    18,    19,    -1,
-      -1,    22,    23,    24,    25,    26,    27,    28,    -1,    -1,
-      -1,    32,    33,    34,    35,    36,    37,    38,    39,    -1,
-      -1,    42,    -1,    -1,    45,    46,    47,    -1,    49,    50,
-      51,    52,    -1,    54,    -1,    56,    57,    -1,    59,    60,
-      61,     1,    63,    64,    -1,    66,    -1,    -1,    69,    -1,
-      10,    -1,    73,    13,    75,    15,    77,    -1,    79,    80,
-      81,    82,    -1,    23,    24,    25,    26,    27,    -1,    -1,
-      -1,    -1,    32,    -1,    34,    35,    36,    37,    38,    39,
-      -1,    -1,    42,    -1,    -1,    45,    46,    47,    -1,    -1,
-      50,    51,    52,    -1,    54,    -1,    56,    57,    -1,    59,
-      60,    61,     1,    63,    -1,    -1,    66,    -1,    -1,    -1,
-      -1,    10,    -1,    73,    13,    -1,    15,    -1,    -1,    79,
-      80,    81,    82,    -1,    23,    24,    25,    26,    27,    -1,
-      -1,    -1,    -1,    32,    -1,    34,    35,    36,    37,    38,
-      39,    -1,    -1,    42,    -1,    -1,    45,    46,    47,    -1,
-      -1,    50,    51,    52,    -1,    54,    -1,    56,    57,    -1,
-      -1,    60,    61,    -1,    63,    -1,    -1,    -1,    -1,    -1,
-      -1,    -1,    -1,    -1,    73,     1,    -1,    -1,    -1,    -1,
-      79,    80,    81,    82,    10,    11,    -1,    13,    -1,    -1,
-      16,    -1,    18,    19,    -1,    -1,    -1,    -1,    24,    25,
-      26,    27,    28,    -1,    -1,    -1,    32,    33,    -1,    -1,
-      -1,    37,    38,    -1,    -1,    -1,    42,    -1,    -1,    -1,
-      -1,    47,    -1,    49,    -1,    -1,    -1,    -1,    54,    -1,
-      56,    57,    -1,    -1,    60,    -1,     1,    63,    64,    -1,
-      66,    -1,    -1,    -1,    15,    10,    -1,    73,    13,    75,
-      -1,    77,    23,    79,    80,    81,    82,    -1,    -1,    24,
-      25,    26,    27,    34,    35,    36,    -1,    32,    39,    -1,
-      -1,    -1,    37,    38,    45,    46,    -1,    42,    -1,    50,
-      51,    52,    47,    -1,    -1,    -1,    -1,    -1,    -1,    54,
-      61,    56,    57,    -1,    -1,    60,    -1,     1,    63,    -1,
-      -1,    -1,    -1,    -1,    69,    -1,    10,    -1,    73,    13,
-      -1,    -1,    77,    -1,    79,    80,    81,    82,    -1,    -1,
+      17,     0,    19,   129,    29,     0,   129,   143,   134,   153,
+      98,    42,    29,   159,    85,   137,    44,    32,    13,    84,
+      85,    86,   187,    29,    32,    20,    38,    26,   211,   212,
+     213,    26,    63,    48,    40,    84,    13,    67,    33,    34,
+      35,    36,    37,    20,    32,    94,    32,    42,    32,    98,
+      42,     0,    60,    67,    68,    47,    33,    34,    35,    36,
+      37,    32,    90,   134,    30,    77,    72,    73,    63,    69,
+      37,   344,    60,    78,    60,    41,    60,    26,    78,    78,
+      71,    80,    74,    78,    76,    80,    63,    79,   105,    60,
+      80,    81,   275,    60,   367,    20,    67,     5,     6,     7,
+       8,     9,    14,    98,   153,   136,   137,   169,    68,    68,
+     172,    17,   143,    19,   236,    75,    75,    23,    43,    92,
+      93,    98,    74,    29,    74,    77,    76,   100,   101,   102,
+     103,   180,   181,   150,    42,   152,   161,    72,   187,    47,
+     157,   136,   137,    14,   161,    68,    67,    70,   143,   198,
+     167,   200,   201,   202,   203,   204,   321,    68,   207,   208,
+     209,    69,    67,    68,    75,    68,    74,    67,    76,   334,
+     169,    79,    75,   172,   169,    68,   264,   172,   214,   215,
+     229,    68,    75,   216,   217,   331,   330,    32,    75,    39,
+      40,    71,   318,   210,    74,   318,    76,    74,    74,   105,
+      74,   250,   348,   222,   223,   236,    87,    89,     3,   353,
+     336,    90,    14,   336,   218,   219,   220,   221,    88,    75,
+      14,    68,   239,    92,    93,    32,    67,   276,   245,   278,
+     261,   100,   101,   102,   103,   371,   380,    65,    67,    75,
+      21,   236,    69,    67,   150,    68,   152,    77,    74,    69,
+      38,    76,    74,    69,    75,   161,    75,    74,    68,    77,
+      75,   387,    71,    77,   387,    68,   261,    75,    74,   264,
+      67,    75,   321,    53,    67,    75,    77,    75,    77,    26,
+      67,   330,   239,    31,   152,   334,    31,   264,    31,    31,
+     159,    31,   341,    19,    40,   344,   327,   346,    80,   331,
+     261,   245,   224,   227,   353,   225,   236,   226,   244,   157,
+     327,   328,   228,   371,    -1,    -1,    -1,    -1,   367,    -1,
+      -1,    -1,    -1,   136,    -1,    -1,    -1,    -1,   327,    -1,
+      -1,   380,   327,   239,    -1,    -1,    -1,    -1,    -1,    -1,
+     357,    -1,   211,   212,   213,   214,   215,   216,   217,   218,
+     219,   220,   221,   222,   223,   224,   225,   226,   227,   228,
+      -1,    -1,    -1,     1,    -1,    -1,    -1,    -1,    -1,    -1,
+      -1,    -1,    10,    11,    -1,    13,    -1,    15,    16,    -1,
+      18,    19,    -1,    -1,    22,    23,    24,    25,    26,    27,
+      28,    -1,    -1,    -1,    32,    33,    34,    35,    36,    37,
+      38,    39,    -1,    -1,    42,    -1,   275,    45,    46,    47,
+      -1,    49,    50,    51,    52,    -1,    54,    -1,    56,    57,
+      -1,    59,    60,    61,    62,    -1,    64,    65,    -1,    67,
+      -1,    -1,    70,    -1,    -1,    -1,    74,    -1,    76,    -1,
+      78,    -1,    80,    81,    82,    83,    -1,    -1,    -1,     1,
+      -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    10,    11,
+      -1,    13,   331,    15,    16,    -1,    18,    19,    -1,    -1,
+      22,    23,    24,    25,    26,    27,    28,    -1,    -1,   348,
+      32,    33,    34,    35,    36,    37,    38,    39,    -1,    -1,
+      42,    -1,    -1,    45,    46,    47,    -1,    49,    50,    51,
+      52,    -1,    54,    -1,    56,    57,    -1,    59,    60,    61,
+      62,    -1,    64,    65,    -1,    67,    -1,    -1,    70,    -1,
+      -1,    -1,    74,     1,    76,    -1,    78,    -1,    80,    81,
+      82,    83,    10,    11,    -1,    13,    -1,    15,    16,    -1,
+      18,    19,    -1,    -1,    22,    23,    24,    25,    26,    27,
+      28,    -1,    -1,    -1,    32,    33,    34,    35,    36,    37,
+      38,    39,    -1,    -1,    42,    -1,    -1,    45,    46,    47,
+      -1,    49,    50,    51,    52,    -1,    54,    -1,    56,    57,
+      -1,    59,    60,    61,    62,     1,    64,    65,    -1,    67,
+      -1,    -1,    70,    -1,    10,    -1,    74,    13,    76,    15,
+      78,    -1,    80,    81,    82,    83,    -1,    23,    24,    25,
+      26,    27,    -1,    -1,    -1,    -1,    32,    -1,    34,    35,
+      36,    37,    38,    39,    -1,    -1,    42,    -1,    -1,    45,
+      46,    47,    -1,    -1,    50,    51,    52,    -1,    54,    -1,
+      56,    57,    -1,    59,    60,    61,    62,     1,    64,    -1,
+      -1,    67,    -1,    -1,    -1,    -1,    10,    -1,    74,    13,
+      -1,    15,    -1,    -1,    80,    81,    82,    83,    -1,    23,
       24,    25,    26,    27,    -1,    -1,    -1,    -1,    32,    -1,
-      -1,    -1,    -1,    37,    38,    -1,    -1,    -1,    42,    -1,
-      -1,    -1,    -1,    47,    -1,    -1,    -1,    -1,     1,    -1,
-      54,    -1,    56,    57,    -1,    -1,    60,    10,    -1,    63,
-      13,    -1,    66,    -1,    -1,    -1,    -1,    -1,    -1,    73,
-      -1,    24,    25,    26,    27,    79,    80,    81,    82,    32,
-      -1,    -1,    -1,    -1,    37,    38,    -1,    -1,    -1,    42,
-      -1,    -1,    -1,    -1,    47,    -1,    -1,    -1,    -1,     1,
-      -1,    54,    -1,    56,    57,    -1,    -1,    60,    10,    -1,
-      63,    13,    -1,    66,    -1,    -1,    -1,    -1,    -1,    -1,
-      73,    -1,    24,    25,    26,    27,    79,    80,    81,    82,
-      32,    -1,    -1,    -1,    -1,    37,    38,    -1,    -1,    -1,
-      42,    -1,    -1,    -1,    -1,    47,    -1,    -1,    -1,    -1,
-      -1,    -1,    54,    -1,    56,    57,    -1,    -1,    60,    -1,
-       1,    63,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    10,
-      -1,    73,    13,    -1,    -1,    77,    -1,    79,    80,    81,
-      82,    -1,    -1,    24,    25,    26,    27,    -1,    -1,    -1,
-      -1,    32,    -1,    -1,    -1,    -1,    37,    38,    -1,    -1,
-      -1,    42,    -1,    -1,    -1,    -1,    47,    -1,    -1,    -1,
-      -1,    -1,    -1,    54,    -1,    56,    57,    -1,    -1,    60,
-      -1,     1,    63,    -1,    -1,    -1,    -1,    -1,    -1,    -1,
-      10,    -1,    73,    13,    -1,    76,    -1,    -1,    79,    80,
-      81,    82,    -1,    -1,    24,    25,    26,    27,    -1,    -1,
-      -1,    -1,    32,    -1,    -1,    -1,    -1,    37,    38,    -1,
-      -1,    -1,    42,    -1,    -1,    -1,    -1,    47,    -1,    -1,
-      -1,    -1,     1,    -1,    54,    -1,    56,    57,    -1,    -1,
-      60,    10,    -1,    63,    13,    -1,    -1,    -1,    -1,    -1,
-      -1,    -1,    -1,    73,    74,    24,    25,    26,    27,    79,
-      80,    81,    82,    32,    -1,    -1,    -1,    -1,    37,    38,
-      -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,    -1,
-      -1,    -1,    -1,     1,    -1,    54,    -1,    56,    57,    -1,
-      -1,    60,    10,    -1,    63,    13,    -1,    66,    -1,    -1,
-      -1,    -1,    -1,    -1,    73,    -1,    24,    25,    26,    27,
-      79,    80,    81,    82,    32,    -1,    -1,    -1,    -1,    37,
+      34,    35,    36,    37,    38,    39,    -1,    -1,    42,    -1,
+      -1,    45,    46,    47,    -1,    -1,    50,    51,    52,    -1,
+      54,    -1,    56,    57,    -1,    -1,    60,    61,    62,    -1,
+      64,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,
+      74,     1,    -1,    -1,    -1,    -1,    80,    81,    82,    83,
+      10,    11,    -1,    13,    -1,    -1,    16,    -1,    18,    19,
+      -1,    -1,    -1,    -1,    24,    25,    26,    27,    28,    -1,
+      -1,    -1,    32,    33,    -1,    -1,    -1,    37,    38,    -1,
+      -1,    -1,    42,    -1,    -1,    -1,    -1,    47,    -1,    49,
+      -1,    -1,    -1,    -1,    54,    -1,    56,    57,    -1,    -1,
+      60,     1,    62,    -1,    64,    65,    -1,    67,    -1,    15,
+      10,    -1,    -1,    13,    74,    -1,    76,    23,    78,    -1,
+      80,    81,    82,    83,    24,    25,    26,    27,    34,    35,
+      36,    -1,    32,    39,    -1,    -1,    -1,    37,    38,    45,
+      46,    -1,    42,    -1,    50,    51,    52,    47,    -1,    -1,
+      -1,    -1,    -1,    -1,    54,    61,    56,    57,    -1,    -1,
+      60,    -1,    62,     1,    64,    -1,    -1,    -1,    -1,    -1,
+      70,    -1,    10,    -1,    74,    13,    -1,    -1,    78,    -1,
+      80,    81,    82,    83,    -1,    -1,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
       38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
       -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
-      -1,    -1,    60,    -1,     1,    63,    -1,    -1,    -1,    -1,
-      -1,    -1,    -1,    10,    -1,    73,    13,    -1,    76,    -1,
-      -1,    79,    80,    81,    82,    -1,    -1,    24,    25,    26,
-      27,    -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,
-      37,    38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,
-      47,    -1,    -1,    -1,    -1,     1,    -1,    54,    -1,    56,
-      57,    -1,    -1,    60,    10,    -1,    63,    13,    -1,    -1,
-      -1,    -1,    -1,    -1,    -1,    -1,    73,    74,    24,    25,
-      26,    27,    79,    80,    81,    82,    32,    -1,    -1,    -1,
-      -1,    37,    38,    -1,    -1,    -1,    42,    -1,    -1,    -1,
-      -1,    47,    -1,    -1,    -1,    -1,     1,    -1,    54,    -1,
-      56,    57,    -1,    -1,    60,    10,    -1,    63,    13,    -1,
-      -1,    -1,    -1,    -1,    -1,    -1,    -1,    73,    -1,    24,
-      25,    26,    27,    79,    80,    81,    82,    32,    -1,    -1,
-      -1,    -1,    37,    38,    -1,    -1,    -1,    42,    -1,    -1,
-      -1,    -1,    47,    -1,    -1,    -1,    -1,     1,    -1,    54,
-      -1,    56,    57,    -1,    -1,    60,    10,    -1,    63,    -1,
-      -1,    15,    -1,    -1,    -1,    -1,    -1,    -1,    73,    23,
-      24,    -1,    -1,    -1,    79,    80,    81,    82,    -1,    -1,
-      34,    35,    36,    37,    -1,    39,    -1,    -1,    -1,    -1,
-       1,    45,    46,    -1,    -1,    -1,    50,    51,    52,    10,
-      54,    -1,    56,    57,    15,    59,    60,    61,    -1,    63,
-      -1,    22,    23,    24,    -1,    -1,    -1,    -1,    -1,    -1,
-      74,    32,    -1,    34,    35,    36,    37,    -1,    39,    -1,
-      -1,    -1,    -1,     1,    45,    46,    -1,    -1,    -1,    50,
-      51,    52,    10,    54,    -1,    56,    57,    15,    59,    60,
-      61,    -1,    63,    -1,    22,    23,    24,    -1,    -1,    -1,
-      -1,    72,    -1,    -1,    -1,    -1,    34,    35,    36,    37,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    67,
+      -1,    -1,    10,    -1,    -1,    13,    74,    -1,    -1,    -1,
+      -1,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    67,
+      -1,    -1,    10,    -1,    -1,    13,    74,    -1,    -1,    -1,
+      -1,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    -1,
+      -1,    -1,    10,    -1,    -1,    13,    74,    -1,    -1,    -1,
+      78,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    -1,
+      -1,    -1,    10,    -1,    -1,    13,    74,    -1,    -1,    77,
+      -1,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    -1,
+      -1,    -1,    10,    -1,    -1,    13,    74,    75,    -1,    -1,
+      -1,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    67,
+      -1,    -1,    10,    -1,    -1,    13,    74,    -1,    -1,    -1,
+      -1,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    -1,
+      -1,    -1,    10,    -1,    -1,    13,    74,    -1,    -1,    77,
+      -1,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    -1,
+      -1,    -1,    10,    -1,    -1,    13,    74,    75,    -1,    -1,
+      -1,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,     1,    62,    -1,    64,    -1,    -1,    -1,
+      -1,    -1,    10,    -1,    -1,    13,    74,    -1,    -1,    -1,
+      -1,    -1,    80,    81,    82,    83,    24,    25,    26,    27,
+      -1,    -1,    -1,    -1,    32,    -1,    -1,    -1,    -1,    37,
+      38,    -1,    -1,    -1,    42,    -1,    -1,    -1,    -1,    47,
+      -1,    -1,    -1,    -1,    -1,    -1,    54,    -1,    56,    57,
+      -1,    -1,    60,    -1,    62,     1,    64,    -1,    -1,    -1,
+      -1,    -1,    -1,    -1,    10,    -1,    74,    -1,    -1,    15,
+      -1,    -1,    80,    81,    82,    83,    -1,    23,    24,    -1,
+      -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    34,    35,
+      36,    37,    -1,    39,    -1,    -1,    -1,    -1,    -1,    45,
+      46,    -1,    -1,     1,    50,    51,    52,    -1,    54,    -1,
+      56,    57,    10,    59,    60,    61,    62,    15,    64,    -1,
+      -1,    -1,    -1,    -1,    22,    23,    24,    -1,    -1,    75,
+      -1,    -1,    -1,    -1,    32,    -1,    34,    35,    36,    37,
       -1,    39,    -1,    -1,    -1,    -1,     1,    45,    46,    -1,
       -1,    -1,    50,    51,    52,    10,    54,    -1,    56,    57,
-      15,    59,    60,    61,    -1,    63,    -1,    22,    23,    24,
-      -1,    69,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    34,
-      35,    36,    37,    -1,    39,    -1,    -1,    -1,     0,     1,
-      45,    46,    -1,    -1,    -1,    50,    51,    52,    10,    54,
-      -1,    56,    57,    15,    59,    60,    61,    -1,    63,    -1,
-      22,    23,    24,    -1,    69,    -1,    -1,    -1,    -1,    -1,
-      -1,    -1,    34,    35,    36,    37,    -1,    39,    -1,    -1,
-      -1,    -1,    -1,    45,    46,    -1,    -1,    -1,    50,    51,
-      52,     1,    54,    -1,    56,    57,    -1,    59,    60,    61,
-      10,    63,    -1,    -1,    66,    15,    -1,    -1,    -1,    -1,
-      -1,    -1,    22,    23,    24,    -1,    -1,    -1,    -1,    -1,
-      -1,    -1,    -1,    -1,    34,    35,    36,    37,    -1,    39,
-      -1,    -1,    -1,    -1,    -1,    45,    46,    -1,    -1,    -1,
-      50,    51,    52,     1,    54,    -1,    56,    57,    -1,    59,
-      60,    61,    10,    63,    -1,    -1,    66,    15,    -1,    -1,
-      -1,    -1,    -1,    -1,    22,    23,    24,    -1,    -1,    -1,
-      -1,    -1,    -1,    -1,    -1,    -1,    34,    35,    36,    37,
-      -1,    39,    -1,    -1,    -1,    -1,     1,    45,    46,    -1,
-      -1,    -1,    50,    51,    52,    10,    54,    -1,    56,    57,
-      15,    59,    60,    61,    -1,    63,    -1,    -1,    23,    24,
-      -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    34,
+      15,    59,    60,    61,    62,    -1,    64,    22,    23,    24,
+      -1,    -1,    -1,    -1,    -1,    73,    -1,    -1,    -1,    34,
       35,    36,    37,    -1,    39,    -1,    -1,    -1,    -1,     1,
       45,    46,    -1,    -1,    -1,    50,    51,    52,    10,    54,
-      -1,    56,    57,    15,    59,    60,    61,    -1,    63,    -1,
-      -1,    23,    24,    -1,    -1,    -1,    -1,    -1,    -1,    -1,
+      -1,    56,    57,    15,    59,    60,    61,    62,    -1,    64,
+      22,    23,    24,    -1,    -1,    70,    -1,    -1,    -1,    -1,
       -1,    -1,    34,    35,    36,    37,    -1,    39,    -1,    -1,
-      -1,    -1,    -1,    45,    46,    -1,    -1,    -1,    50,    51,
-      52,    -1,    54,    -1,    56,    57,    -1,    -1,    60,    61,
-      -1,    63
+      -1,     0,     1,    45,    46,    -1,    -1,    -1,    50,    51,
+      52,    10,    54,    -1,    56,    57,    15,    59,    60,    61,
+      62,    -1,    64,    22,    23,    24,    -1,    -1,    70,    -1,
+      -1,    -1,    -1,    -1,    -1,    34,    35,    36,    37,    -1,
+      39,    -1,    -1,    -1,    -1,    -1,    45,    46,    -1,    -1,
+       1,    50,    51,    52,    -1,    54,    -1,    56,    57,    10,
+      59,    60,    61,    62,    15,    64,    -1,    -1,    67,    -1,
+      -1,    22,    23,    24,    -1,    -1,    -1,    -1,    -1,    -1,
+      -1,    -1,    -1,    34,    35,    36,    37,    -1,    39,    -1,
+      -1,    -1,    -1,    -1,    45,    46,    -1,    -1,     1,    50,
+      51,    52,    -1,    54,    -1,    56,    57,    10,    59,    60,
+      61,    62,    15,    64,    -1,    -1,    67,    -1,    -1,    22,
+      23,    24,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,
+      -1,    34,    35,    36,    37,    -1,    39,    -1,    -1,    -1,
+      -1,     1,    45,    46,    -1,    -1,    -1,    50,    51,    52,
+      10,    54,    -1,    56,    57,    15,    59,    60,    61,    62,
+      -1,    64,    -1,    23,    24,    -1,    -1,    -1,    -1,    -1,
+      -1,    -1,    -1,    -1,    34,    35,    36,    37,    -1,    39,
+      -1,    -1,    -1,    -1,     1,    45,    46,    -1,    -1,    -1,
+      50,    51,    52,    10,    54,    -1,    56,    57,    15,    59,
+      60,    61,    62,    -1,    64,    -1,    23,    24,    -1,    -1,
+      -1,    -1,    -1,    -1,    -1,    -1,    -1,    34,    35,    36,
+      37,    -1,    39,    -1,    -1,    -1,    -1,    -1,    45,    46,
+      -1,    -1,    -1,    50,    51,    52,    -1,    54,    -1,    56,
+      57,    -1,    -1,    60,    61,    62,    -1,    64
 };
 
 /* YYSTOS[STATE-NUM] -- The symbol kind of the accessing symbol of
@@ -1333,72 +1348,74 @@ static const yytype_uint8 yystos[] =
 {
        0,     1,    10,    15,    22,    23,    24,    34,    35,    36,
       37,    39,    45,    46,    50,    51,    52,    54,    56,    57,
-      59,    60,    61,    63,    66,    91,    92,    93,    95,    96,
-      97,   100,   101,   102,   103,   104,   105,   106,   108,   110,
-     152,   153,   182,    66,    96,    32,   109,   182,   184,   109,
-      96,     0,    92,    60,    66,    98,    99,   117,   118,   119,
-     121,   182,   184,    46,   101,   102,   103,   104,   105,    96,
-      96,    96,    96,    96,    77,   107,   164,   107,    11,    13,
-      16,    18,    19,    25,    26,    27,    28,    33,    38,    42,
-      47,    49,    64,    66,    69,    73,    75,    79,    80,    81,
-      82,    93,    95,   100,   129,   130,   131,   132,   137,   138,
-     139,   140,   141,   142,   143,   144,   145,   146,   147,   148,
-     149,   150,   151,   154,   155,   156,   157,   158,   159,   160,
-     161,   162,   163,   164,   166,   167,   168,   169,   170,   171,
-     172,   176,   178,   180,   183,   184,   185,    70,    66,    67,
-      68,    77,    71,   113,    70,    73,    75,    94,    95,    96,
-     123,   124,   125,   126,    14,    93,   111,   112,   152,   111,
-      66,    66,    66,   100,   151,   154,    73,    73,    73,   132,
-     137,   137,    66,   151,    73,    94,    96,   135,   151,    32,
-     137,   137,   137,   137,   117,    73,     5,     6,     7,     8,
-       9,    42,    47,    68,    73,    75,    78,    83,    84,    85,
-      79,    80,    30,    41,    29,    40,    71,    72,    20,    43,
-      86,    87,    88,     3,    44,    89,   155,   156,   154,   155,
-      69,   165,   166,    69,   167,    95,   173,   175,   176,    66,
-      67,    14,   181,   182,   184,    99,    77,   100,   127,   151,
-     114,    48,   181,    76,   120,   149,   117,   122,    67,    74,
-      74,    67,   184,    69,   112,    69,    66,    64,   151,   174,
-      66,   174,    74,    67,    74,    67,    74,    73,    76,   136,
-     151,   151,   151,   151,   151,   151,   151,   133,   134,   151,
-     151,    60,   179,   184,   138,   138,   138,   139,   139,   140,
-     140,   141,   141,   141,   141,   142,   142,   143,   144,   145,
-     146,   147,   151,    21,   165,    98,    66,   169,   130,   184,
-     127,   128,    75,   115,    73,    76,    68,    75,   124,    94,
-      73,    74,    74,   138,   151,   151,    38,    67,    74,    74,
-      67,    76,    70,   155,   156,   174,   177,    67,    69,    38,
-      76,    72,    93,   184,   184,   127,    76,   120,   174,   155,
-     156,    74,   151,   151,   149,    66,    69,   127,    76,    73,
-     184,    74,    76,    74,    76,   175,    73,   128,    68,   116,
-      66,    74,   128,    67,    74,    53,    66,   155,   156,    74
+      59,    60,    61,    62,    64,    67,    92,    93,    94,    96,
+      97,    98,   101,   102,   103,   104,   105,   106,   107,   109,
+     111,   153,   154,   183,    67,    97,    32,   110,   183,   185,
+     110,    97,    37,   183,     0,    93,    60,    67,    99,   100,
+     118,   119,   120,   122,   183,   185,    46,   102,   103,   104,
+     105,   106,    97,    97,    97,    97,    97,    78,   108,   165,
+     108,    11,    13,    16,    18,    19,    25,    26,    27,    28,
+      33,    38,    42,    47,    49,    65,    67,    70,    74,    76,
+      80,    81,    82,    83,    94,    96,   101,   130,   131,   132,
+     133,   138,   139,   140,   141,   142,   143,   144,   145,   146,
+     147,   148,   149,   150,   151,   152,   155,   156,   157,   158,
+     159,   160,   161,   162,   163,   164,   165,   167,   168,   169,
+     170,   171,   172,   173,   177,   179,   181,   184,   185,   186,
+      71,    67,    68,    69,    78,    72,   114,    71,    74,    76,
+      95,    96,    97,   124,   125,   126,   127,    14,    94,   112,
+     113,   153,   112,    67,    67,    67,   101,   152,   155,    74,
+      74,    74,   133,   138,   138,    67,   152,    74,    95,    97,
+     136,   152,    32,   138,   138,   138,   138,   118,    74,    76,
+       5,     6,     7,     8,     9,    42,    47,    69,    74,    76,
+      79,    84,    85,    86,    80,    81,    30,    41,    29,    40,
+      72,    73,    20,    43,    87,    88,    89,     3,    44,    90,
+     156,   157,   155,   156,    70,   166,   167,    70,   168,    96,
+     174,   176,   177,    67,    68,    14,   182,   183,   185,   100,
+      78,   128,   152,   115,    48,   182,    77,   121,   150,   118,
+     123,    68,    75,    75,    68,   185,    70,   113,    70,    67,
+      65,   152,   175,    67,   175,    75,    68,    75,    68,    75,
+      74,    77,   137,   152,    38,    77,   152,   152,   152,   152,
+     152,   152,   134,   135,   152,   152,    60,   180,   185,   139,
+     139,   139,   140,   140,   141,   141,   142,   142,   142,   142,
+     143,   143,   144,   145,   146,   147,   148,   152,    21,   166,
+      99,    67,   170,   131,   185,   128,   129,   116,    74,    77,
+      69,    76,   125,    95,    74,    75,    75,   139,   152,   152,
+      38,    68,    75,    77,    74,    75,    68,    77,    71,   156,
+     157,   175,   178,    68,    70,    73,    94,   185,   185,   128,
+      77,   121,   175,   156,   157,    75,   152,    74,   129,   152,
+     150,    67,    70,   128,   185,    75,    77,    75,    77,   129,
+      68,    75,   176,    69,   117,    67,    75,    75,    53,    67,
+     156,   157
 };
 
 /* YYR1[RULE-NUM] -- Symbol kind of the left-hand side of rule RULE-NUM.  */
 static const yytype_uint8 yyr1[] =
 {
-       0,    90,    91,    91,    92,    92,    92,    93,    93,    93,
-      94,    95,    95,    96,    96,    96,    96,    96,    96,    96,
-      97,    97,    97,    97,    97,    97,    97,    98,    98,    99,
-      99,   100,   100,   100,   100,   100,   100,   100,   100,   101,
-     101,   101,   102,   103,   103,   104,   104,   105,   105,   105,
-     106,   106,   106,   107,   108,   108,   108,   108,   109,   109,
-     110,   111,   111,   112,   112,   114,   113,   115,   115,   115,
-     116,   116,   117,   117,   118,   118,   118,   119,   119,   119,
-     119,   119,   119,   119,   120,   121,   122,   122,   122,   123,
-     123,   124,   124,   125,   125,   126,   126,   127,   127,   127,
-     127,   127,   128,   128,   129,   129,   130,   131,   131,   131,
-     131,   131,   132,   132,   132,   132,   132,   132,   133,   133,
-     134,   134,   135,   135,   136,   136,   137,   137,   137,   137,
-     137,   137,   137,   138,   138,   139,   139,   139,   139,   140,
-     140,   140,   141,   141,   141,   142,   142,   142,   142,   142,
-     143,   143,   143,   144,   144,   145,   145,   146,   146,   147,
-     147,   148,   148,   149,   149,   150,   151,   151,   151,   151,
-     151,   151,   151,   152,   152,   153,   154,   154,   155,   155,
-     155,   155,   155,   155,   155,   155,   156,   156,   156,   157,
-     157,   158,   158,   159,   159,   160,   161,   161,   162,   163,
-     163,   164,   165,   166,   166,   167,   167,   168,   168,   169,
-     170,   170,   170,   171,   171,   172,   173,   173,   174,   175,
+       0,    91,    92,    92,    93,    93,    93,    94,    94,    94,
+      95,    96,    96,    97,    97,    97,    97,    97,    97,    97,
+      98,    98,    98,    98,    98,    98,    98,    99,    99,   100,
+     100,   101,   101,   101,   101,   101,   101,   101,   101,   101,
+     101,   102,   102,   102,   103,   104,   104,   105,   105,   106,
+     106,   106,   107,   107,   107,   108,   109,   109,   109,   109,
+     110,   110,   111,   112,   112,   113,   113,   115,   114,   116,
+     116,   116,   117,   117,   118,   118,   119,   119,   119,   120,
+     120,   120,   120,   120,   120,   120,   121,   122,   123,   123,
+     123,   124,   124,   125,   125,   126,   126,   127,   127,   128,
+     128,   128,   129,   129,   130,   130,   131,   132,   132,   132,
+     132,   132,   132,   132,   133,   133,   133,   133,   133,   133,
+     134,   134,   135,   135,   136,   136,   137,   137,   138,   138,
+     138,   138,   138,   138,   138,   139,   139,   140,   140,   140,
+     140,   141,   141,   141,   142,   142,   142,   143,   143,   143,
+     143,   143,   144,   144,   144,   145,   145,   146,   146,   147,
+     147,   148,   148,   149,   149,   150,   150,   151,   152,   152,
+     152,   152,   152,   152,   152,   153,   153,   154,   155,   155,
+     156,   156,   156,   156,   156,   156,   156,   156,   157,   157,
+     157,   158,   158,   159,   159,   160,   160,   161,   162,   162,
+     163,   164,   164,   165,   166,   167,   167,   168,   168,   169,
+     169,   170,   171,   171,   171,   172,   172,   173,   174,   174,
      175,   176,   176,   177,   177,   178,   178,   179,   179,   180,
-     181,   182,   183,   184,   185,   185,   185,   185,   185
+     180,   181,   182,   183,   184,   185,   186,   186,   186,   186,
+     186
 };
 
 /* YYR2[RULE-NUM] -- Number of symbols on the right-hand side of rule RULE-NUM.  */
@@ -1407,27 +1424,28 @@ static const yytype_int8 yyr2[] =
        0,     2,     1,     2,     1,     1,     1,     2,     3,     2,
        2,     1,     2,     1,     2,     2,     2,     2,     2,     2,
        1,     2,     2,     2,     2,     2,     2,     1,     3,     1,
-       3,     1,     1,     1,     1,     1,     1,     1,     1,     1,
+       3,     1,     2,     2,     1,     1,     1,     1,     1,     1,
        1,     1,     1,     1,     1,     1,     1,     1,     1,     1,
-       4,     4,     1,     1,     2,     4,     4,     2,     1,     1,
-       1,     1,     2,     1,     1,     0,     4,     0,     2,     5,
-       0,     2,     1,     2,     1,     3,     6,     1,     1,     3,
-       4,     3,     3,     3,     1,     2,     0,     4,     3,     1,
-       3,     2,     4,     0,     1,     1,     3,     1,     3,     4,
-       6,     7,     1,     3,     1,     3,     1,     1,     1,     3,
-       3,     4,     1,     2,     2,     3,     4,     4,     0,     1,
-       1,     3,     3,     3,     1,     3,     1,     2,     2,     2,
-       2,     2,     2,     1,     4,     1,     3,     3,     3,     1,
-       3,     3,     1,     3,     3,     1,     3,     3,     3,     3,
-       1,     3,     3,     1,     3,     1,     3,     1,     3,     1,
-       3,     1,     3,     1,     5,     1,     1,     3,     3,     3,
-       3,     3,     3,     3,     2,     3,     1,     1,     1,     1,
-       1,     1,     1,     1,     1,     2,     1,     1,     2,     3,
-       6,     2,     3,     2,     2,     4,     2,     4,     4,     3,
-       2,     1,     1,     1,     2,     1,     1,     2,     1,     1,
-       5,     7,     8,     5,     8,     2,     1,     2,     1,     1,
-       0,     1,     3,     1,     0,     3,     2,     1,     1,     1,
-       1,     1,     1,     1,     1,     1,     1,     1,     1
+       1,     1,     4,     4,     1,     1,     2,     4,     4,     2,
+       1,     1,     1,     1,     2,     1,     1,     0,     4,     0,
+       2,     5,     0,     2,     1,     2,     1,     3,     6,     1,
+       1,     3,     4,     3,     3,     3,     1,     2,     0,     4,
+       3,     1,     3,     2,     4,     0,     1,     1,     3,     1,
+       3,     4,     1,     3,     1,     3,     1,     1,     1,     3,
+       3,     4,     6,     7,     1,     2,     2,     3,     4,     4,
+       0,     1,     1,     3,     3,     3,     1,     3,     1,     2,
+       2,     2,     2,     2,     2,     1,     4,     1,     3,     3,
+       3,     1,     3,     3,     1,     3,     3,     1,     3,     3,
+       3,     3,     1,     3,     3,     1,     3,     1,     3,     1,
+       3,     1,     3,     1,     3,     1,     5,     1,     1,     3,
+       3,     3,     3,     3,     3,     3,     2,     3,     1,     1,
+       1,     1,     1,     1,     1,     1,     1,     2,     1,     1,
+       2,     3,     6,     2,     3,     2,     2,     4,     2,     4,
+       4,     3,     2,     1,     1,     1,     2,     1,     1,     2,
+       1,     1,     5,     7,     8,     5,     8,     2,     1,     2,
+       1,     1,     0,     1,     3,     1,     0,     3,     2,     1,
+       1,     1,     1,     1,     1,     1,     1,     1,     1,     1,
+       1
 };
 
 
@@ -1891,1067 +1909,1083 @@ yyreduce:
   switch (yyn)
     {
   case 4: /* external_declaration: declaration  */
-#line 263 "parser.y"
+#line 264 "parser.y"
                               { (yyval.dummy) = GlobalInitStatements(CurrentScope, (yyvsp[0].sc_stmt)); }
-#line 1897 "parser.c"
-    break;
-
-  case 6: /* external_declaration: ';'  */
-#line 266 "parser.y"
-                              { (yyval.dummy) = 0; }
-#line 1903 "parser.c"
-    break;
-
-  case 7: /* declaration: declaration_specifiers ';'  */
-#line 270 "parser.y"
-                              { (yyval.sc_stmt) = NULL; }
-#line 1909 "parser.c"
-    break;
-
-  case 8: /* declaration: declaration_specifiers init_declarator_list ';'  */
-#line 272 "parser.y"
-                              { (yyval.sc_stmt) = (yyvsp[-1].sc_stmt); }
 #line 1915 "parser.c"
     break;
 
-  case 9: /* declaration: ERROR_SY ';'  */
-#line 274 "parser.y"
-                              { RecordErrorPos(Cg->tokenLoc); (yyval.sc_stmt) = NULL; }
+  case 6: /* external_declaration: ';'  */
+#line 267 "parser.y"
+                              { (yyval.dummy) = 0; }
 #line 1921 "parser.c"
     break;
 
-  case 10: /* abstract_declaration: abstract_declaration_specifiers abstract_declarator  */
-#line 278 "parser.y"
-                              { (yyval.sc_decl) = (yyvsp[0].sc_decl); }
+  case 7: /* declaration: declaration_specifiers ';'  */
+#line 271 "parser.y"
+                              { (yyval.sc_stmt) = NULL; }
 #line 1927 "parser.c"
     break;
 
-  case 11: /* declaration_specifiers: abstract_declaration_specifiers  */
-#line 285 "parser.y"
-                              { (yyval.sc_type) = (yyvsp[0].sc_type); }
+  case 8: /* declaration: declaration_specifiers init_declarator_list ';'  */
+#line 273 "parser.y"
+                              { (yyval.sc_stmt) = (yyvsp[-1].sc_stmt); }
 #line 1933 "parser.c"
     break;
 
-  case 12: /* declaration_specifiers: TYPEDEF_SY abstract_declaration_specifiers  */
-#line 287 "parser.y"
-                              { SetTypeMisc(Cg->tokenLoc, &CurrentDeclTypeSpecs, TYPE_MISC_TYPEDEF); (yyval.sc_type) = (yyvsp[0].sc_type); }
+  case 9: /* declaration: ERROR_SY ';'  */
+#line 275 "parser.y"
+                              { RecordErrorPos(Cg->tokenLoc); (yyval.sc_stmt) = NULL; }
 #line 1939 "parser.c"
     break;
 
-  case 13: /* abstract_declaration_specifiers: abstract_declaration_specifiers2  */
-#line 292 "parser.y"
-                              { (yyval.sc_type) = (yyvsp[0].sc_type); }
+  case 10: /* abstract_declaration: abstract_declaration_specifiers abstract_declarator  */
+#line 279 "parser.y"
+                              { (yyval.sc_decl) = (yyvsp[0].sc_decl); }
 #line 1945 "parser.c"
     break;
 
-  case 14: /* abstract_declaration_specifiers: type_qualifier abstract_declaration_specifiers  */
-#line 294 "parser.y"
-                              { SetTypeQualifiers(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 11: /* declaration_specifiers: abstract_declaration_specifiers  */
+#line 286 "parser.y"
+                              { (yyval.sc_type) = (yyvsp[0].sc_type); }
 #line 1951 "parser.c"
     break;
 
-  case 15: /* abstract_declaration_specifiers: storage_class abstract_declaration_specifiers  */
-#line 296 "parser.y"
-                              { SetStorageClass(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 12: /* declaration_specifiers: TYPEDEF_SY abstract_declaration_specifiers  */
+#line 288 "parser.y"
+                              { SetTypeMisc(Cg->tokenLoc, &CurrentDeclTypeSpecs, TYPE_MISC_TYPEDEF); (yyval.sc_type) = (yyvsp[0].sc_type); }
 #line 1957 "parser.c"
     break;
 
-  case 16: /* abstract_declaration_specifiers: type_domain abstract_declaration_specifiers  */
-#line 298 "parser.y"
-                              { SetTypeDomain(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 13: /* abstract_declaration_specifiers: abstract_declaration_specifiers2  */
+#line 293 "parser.y"
+                              { (yyval.sc_type) = (yyvsp[0].sc_type); }
 #line 1963 "parser.c"
     break;
 
-  case 17: /* abstract_declaration_specifiers: in_out abstract_declaration_specifiers  */
-#line 300 "parser.y"
+  case 14: /* abstract_declaration_specifiers: type_qualifier abstract_declaration_specifiers  */
+#line 295 "parser.y"
                               { SetTypeQualifiers(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 1969 "parser.c"
     break;
 
-  case 18: /* abstract_declaration_specifiers: function_specifier abstract_declaration_specifiers  */
-#line 302 "parser.y"
-                              { SetTypeMisc(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 15: /* abstract_declaration_specifiers: storage_class abstract_declaration_specifiers  */
+#line 297 "parser.y"
+                              { SetStorageClass(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 1975 "parser.c"
     break;
 
-  case 19: /* abstract_declaration_specifiers: PACKED_SY abstract_declaration_specifiers  */
-#line 304 "parser.y"
-                              { SetTypePacked(Cg->tokenLoc, &CurrentDeclTypeSpecs); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 16: /* abstract_declaration_specifiers: type_domain abstract_declaration_specifiers  */
+#line 299 "parser.y"
+                              { SetTypeDomain(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 1981 "parser.c"
     break;
 
-  case 20: /* abstract_declaration_specifiers2: type_specifier  */
-#line 309 "parser.y"
-                              { (yyval.sc_type) = *SetDType(&CurrentDeclTypeSpecs, (yyvsp[0].sc_ptype)); }
+  case 17: /* abstract_declaration_specifiers: in_out abstract_declaration_specifiers  */
+#line 301 "parser.y"
+                              { SetTypeQualifiers(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 1987 "parser.c"
     break;
 
-  case 21: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 type_qualifier  */
-#line 311 "parser.y"
-                              { SetTypeQualifiers(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 18: /* abstract_declaration_specifiers: function_specifier abstract_declaration_specifiers  */
+#line 303 "parser.y"
+                              { SetTypeMisc(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[-1].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 1993 "parser.c"
     break;
 
-  case 22: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 storage_class  */
-#line 313 "parser.y"
-                              { SetStorageClass(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 19: /* abstract_declaration_specifiers: PACKED_SY abstract_declaration_specifiers  */
+#line 305 "parser.y"
+                              { SetTypePacked(Cg->tokenLoc, &CurrentDeclTypeSpecs); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 1999 "parser.c"
     break;
 
-  case 23: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 type_domain  */
-#line 315 "parser.y"
-                              { SetTypeDomain(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 20: /* abstract_declaration_specifiers2: type_specifier  */
+#line 310 "parser.y"
+                              { (yyval.sc_type) = *SetDType(&CurrentDeclTypeSpecs, (yyvsp[0].sc_ptype)); }
 #line 2005 "parser.c"
     break;
 
-  case 24: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 in_out  */
-#line 317 "parser.y"
+  case 21: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 type_qualifier  */
+#line 312 "parser.y"
                               { SetTypeQualifiers(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 2011 "parser.c"
     break;
 
-  case 25: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 function_specifier  */
-#line 319 "parser.y"
-                              { SetTypeMisc(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 22: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 storage_class  */
+#line 314 "parser.y"
+                              { SetStorageClass(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 2017 "parser.c"
     break;
 
-  case 26: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 PACKED_SY  */
-#line 321 "parser.y"
-                              { SetTypePacked(Cg->tokenLoc, &CurrentDeclTypeSpecs); (yyval.sc_type) = CurrentDeclTypeSpecs; }
+  case 23: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 type_domain  */
+#line 316 "parser.y"
+                              { SetTypeDomain(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 2023 "parser.c"
     break;
 
-  case 27: /* init_declarator_list: init_declarator  */
-#line 325 "parser.y"
-                              { (yyval.sc_stmt) = (yyvsp[0].sc_stmt); }
+  case 24: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 in_out  */
+#line 318 "parser.y"
+                              { SetTypeQualifiers(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 2029 "parser.c"
     break;
 
-  case 28: /* init_declarator_list: init_declarator_list ',' init_declarator  */
-#line 327 "parser.y"
-                              { (yyval.sc_stmt) = AddStmt((yyvsp[-2].sc_stmt), (yyvsp[0].sc_stmt)); }
+  case 25: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 function_specifier  */
+#line 320 "parser.y"
+                              { SetTypeMisc(Cg->tokenLoc, &CurrentDeclTypeSpecs, (yyvsp[0].sc_int)); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 2035 "parser.c"
     break;
 
-  case 29: /* init_declarator: declarator  */
-#line 331 "parser.y"
-                              { (yyval.sc_stmt) = Init_Declarator(Cg->tokenLoc, CurrentScope, (yyvsp[0].sc_decl), NULL); }
+  case 26: /* abstract_declaration_specifiers2: abstract_declaration_specifiers2 PACKED_SY  */
+#line 322 "parser.y"
+                              { SetTypePacked(Cg->tokenLoc, &CurrentDeclTypeSpecs); (yyval.sc_type) = CurrentDeclTypeSpecs; }
 #line 2041 "parser.c"
     break;
 
-  case 30: /* init_declarator: declarator '=' initializer  */
-#line 333 "parser.y"
-                              { (yyval.sc_stmt) = Init_Declarator(Cg->tokenLoc, CurrentScope, (yyvsp[-2].sc_decl), (yyvsp[0].sc_expr)); }
+  case 27: /* init_declarator_list: init_declarator  */
+#line 326 "parser.y"
+                              { (yyval.sc_stmt) = (yyvsp[0].sc_stmt); }
 #line 2047 "parser.c"
     break;
 
-  case 31: /* type_specifier: INT_SY  */
-#line 341 "parser.y"
-                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, INT_SY); }
+  case 28: /* init_declarator_list: init_declarator_list ',' init_declarator  */
+#line 328 "parser.y"
+                              { (yyval.sc_stmt) = AddStmt((yyvsp[-2].sc_stmt), (yyvsp[0].sc_stmt)); }
 #line 2053 "parser.c"
     break;
 
-  case 32: /* type_specifier: FLOAT_SY  */
-#line 343 "parser.y"
-                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, FLOAT_SY); }
+  case 29: /* init_declarator: declarator  */
+#line 332 "parser.y"
+                              { (yyval.sc_stmt) = Init_Declarator(Cg->tokenLoc, CurrentScope, (yyvsp[0].sc_decl), NULL); }
 #line 2059 "parser.c"
     break;
 
-  case 33: /* type_specifier: VOID_SY  */
-#line 345 "parser.y"
-                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, VOID_SY); }
+  case 30: /* init_declarator: declarator '=' initializer  */
+#line 334 "parser.y"
+                              { (yyval.sc_stmt) = Init_Declarator(Cg->tokenLoc, CurrentScope, (yyvsp[-2].sc_decl), (yyvsp[0].sc_expr)); }
 #line 2065 "parser.c"
     break;
 
-  case 34: /* type_specifier: BOOLEAN_SY  */
-#line 347 "parser.y"
-                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, BOOLEAN_SY); }
+  case 31: /* type_specifier: INT_SY  */
+#line 342 "parser.y"
+                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, INT_SY); }
 #line 2071 "parser.c"
     break;
 
-  case 35: /* type_specifier: TEXOBJ_SY  */
-#line 349 "parser.y"
-                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, TEXOBJ_SY); }
+  case 32: /* type_specifier: UNSIGNED_SY INT_SY  */
+#line 344 "parser.y"
+                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, INT_SY); }
 #line 2077 "parser.c"
     break;
 
-  case 36: /* type_specifier: struct_or_connector_specifier  */
-#line 351 "parser.y"
+  case 33: /* type_specifier: UNSIGNED_SY type_identifier  */
+#line 346 "parser.y"
+                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, (yyvsp[0].sc_ident));
+                                if (GetBase((yyval.sc_ptype)) != TYPE_BASE_INT)
+                                    SemanticParseError(Cg->tokenLoc, ERROR_S_TYPE_NAME_EXPECTED,
+                                                       GetAtomString(atable, (yyvsp[0].sc_ident)));
+                              }
+#line 2087 "parser.c"
+    break;
+
+  case 34: /* type_specifier: FLOAT_SY  */
+#line 352 "parser.y"
+                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, FLOAT_SY); }
+#line 2093 "parser.c"
+    break;
+
+  case 35: /* type_specifier: VOID_SY  */
+#line 354 "parser.y"
+                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, VOID_SY); }
+#line 2099 "parser.c"
+    break;
+
+  case 36: /* type_specifier: BOOLEAN_SY  */
+#line 356 "parser.y"
+                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, BOOLEAN_SY); }
+#line 2105 "parser.c"
+    break;
+
+  case 37: /* type_specifier: TEXOBJ_SY  */
+#line 358 "parser.y"
+                              { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, TEXOBJ_SY); }
+#line 2111 "parser.c"
+    break;
+
+  case 38: /* type_specifier: struct_or_connector_specifier  */
+#line 360 "parser.y"
                               { (yyval.sc_ptype) = (yyvsp[0].sc_ptype); }
-#line 2083 "parser.c"
+#line 2117 "parser.c"
     break;
 
-  case 37: /* type_specifier: type_identifier  */
-#line 353 "parser.y"
+  case 39: /* type_specifier: type_identifier  */
+#line 362 "parser.y"
                               { (yyval.sc_ptype) = LookUpTypeSymbol(NULL, (yyvsp[0].sc_ident)); }
-#line 2089 "parser.c"
+#line 2123 "parser.c"
     break;
 
-  case 38: /* type_specifier: error  */
-#line 355 "parser.y"
+  case 40: /* type_specifier: error  */
+#line 364 "parser.y"
                               { 
                                 SemanticParseError(Cg->tokenLoc, ERROR_S_TYPE_NAME_EXPECTED,
                                                    GetAtomString(atable, Cg->mostRecentToken /* yychar */));
                                 (yyval.sc_ptype) = UndefinedType;
                               }
-#line 2099 "parser.c"
+#line 2133 "parser.c"
     break;
 
-  case 39: /* type_qualifier: CONST_SY  */
-#line 367 "parser.y"
+  case 41: /* type_qualifier: CONST_SY  */
+#line 376 "parser.y"
                               { (yyval.sc_int) = TYPE_QUALIFIER_CONST; }
-#line 2105 "parser.c"
+#line 2139 "parser.c"
     break;
 
-  case 40: /* type_qualifier: ROW_MAJOR_SY  */
-#line 369 "parser.y"
+  case 42: /* type_qualifier: ROW_MAJOR_SY  */
+#line 378 "parser.y"
                               { (yyval.sc_int) = 0; }
-#line 2111 "parser.c"
+#line 2145 "parser.c"
     break;
 
-  case 41: /* type_qualifier: COLUMN_MAJOR_SY  */
-#line 371 "parser.y"
+  case 43: /* type_qualifier: COLUMN_MAJOR_SY  */
+#line 380 "parser.y"
                               { SemanticError(Cg->tokenLoc, ERROR___COLUMN_MAJOR); (yyval.sc_int) = 0; }
-#line 2117 "parser.c"
+#line 2151 "parser.c"
     break;
 
-  case 42: /* type_domain: UNIFORM_SY  */
-#line 379 "parser.y"
+  case 44: /* type_domain: UNIFORM_SY  */
+#line 388 "parser.y"
                               { (yyval.sc_int) = TYPE_DOMAIN_UNIFORM; }
-#line 2123 "parser.c"
+#line 2157 "parser.c"
     break;
 
-  case 43: /* storage_class: STATIC_SY  */
-#line 387 "parser.y"
+  case 45: /* storage_class: STATIC_SY  */
+#line 396 "parser.y"
                               { (yyval.sc_int) = (int) SC_STATIC; }
-#line 2129 "parser.c"
+#line 2163 "parser.c"
     break;
 
-  case 44: /* storage_class: EXTERN_SY  */
-#line 389 "parser.y"
+  case 46: /* storage_class: EXTERN_SY  */
+#line 398 "parser.y"
                               { (yyval.sc_int) = (int) SC_EXTERN; }
-#line 2135 "parser.c"
+#line 2169 "parser.c"
     break;
 
-  case 45: /* function_specifier: INLINE_SY  */
-#line 397 "parser.y"
+  case 47: /* function_specifier: INLINE_SY  */
+#line 406 "parser.y"
                               { (yyval.sc_int) = TYPE_MISC_INLINE; }
-#line 2141 "parser.c"
+#line 2175 "parser.c"
     break;
 
-  case 46: /* function_specifier: INTERNAL_SY  */
-#line 399 "parser.y"
+  case 48: /* function_specifier: INTERNAL_SY  */
+#line 408 "parser.y"
                               { (yyval.sc_int) = TYPE_MISC_INTERNAL; }
-#line 2147 "parser.c"
+#line 2181 "parser.c"
     break;
 
-  case 47: /* in_out: IN_SY  */
-#line 407 "parser.y"
+  case 49: /* in_out: IN_SY  */
+#line 416 "parser.y"
                               { (yyval.sc_int) = TYPE_QUALIFIER_IN; }
-#line 2153 "parser.c"
+#line 2187 "parser.c"
     break;
 
-  case 48: /* in_out: OUT_SY  */
-#line 409 "parser.y"
+  case 50: /* in_out: OUT_SY  */
+#line 418 "parser.y"
                               { (yyval.sc_int) = TYPE_QUALIFIER_OUT; }
-#line 2159 "parser.c"
+#line 2193 "parser.c"
     break;
 
-  case 49: /* in_out: INOUT_SY  */
-#line 411 "parser.y"
-                              { (yyval.sc_int) = TYPE_QUALIFIER_INOUT; }
-#line 2165 "parser.c"
-    break;
-
-  case 50: /* struct_or_connector_specifier: struct_or_connector_header struct_compound_header struct_declaration_list '}'  */
+  case 51: /* in_out: INOUT_SY  */
 #line 420 "parser.y"
+                              { (yyval.sc_int) = TYPE_QUALIFIER_INOUT; }
+#line 2199 "parser.c"
+    break;
+
+  case 52: /* struct_or_connector_specifier: struct_or_connector_header struct_compound_header struct_declaration_list '}'  */
+#line 429 "parser.y"
                               { (yyval.sc_ptype) = SetStructMembers(Cg->tokenLoc, (yyvsp[-3].sc_ptype), PopScope()); CheckImplements(Cg->tokenLoc, (yyval.sc_ptype)); }
-#line 2171 "parser.c"
+#line 2205 "parser.c"
     break;
 
-  case 51: /* struct_or_connector_specifier: untagged_struct_header struct_compound_header struct_declaration_list '}'  */
-#line 422 "parser.y"
+  case 53: /* struct_or_connector_specifier: untagged_struct_header struct_compound_header struct_declaration_list '}'  */
+#line 431 "parser.y"
                               { (yyval.sc_ptype) = SetStructMembers(Cg->tokenLoc, (yyvsp[-3].sc_ptype), PopScope()); }
-#line 2177 "parser.c"
+#line 2211 "parser.c"
     break;
 
-  case 52: /* struct_or_connector_specifier: struct_or_connector_header  */
-#line 424 "parser.y"
+  case 54: /* struct_or_connector_specifier: struct_or_connector_header  */
+#line 433 "parser.y"
                               { (yyval.sc_ptype) = (yyvsp[0].sc_ptype); }
-#line 2183 "parser.c"
+#line 2217 "parser.c"
     break;
 
-  case 53: /* struct_compound_header: compound_header  */
-#line 428 "parser.y"
+  case 55: /* struct_compound_header: compound_header  */
+#line 437 "parser.y"
                               { /* $0: the struct's header; its members are known (to its methods) at once */
                                 CurrentScope->IsStructScope = 1;
                                 CurrentScope->structType = (yyvsp[-1].sc_ptype);
                                 if ((yyvsp[-1].sc_ptype) && IsCategory((yyvsp[-1].sc_ptype), TYPE_CATEGORY_STRUCT) && !(yyvsp[-1].sc_ptype)->str.members)
                                     (yyvsp[-1].sc_ptype)->str.members = CurrentScope;
                                 (yyval.dummy) = (yyvsp[0].dummy); }
-#line 2194 "parser.c"
+#line 2228 "parser.c"
     break;
 
-  case 54: /* struct_or_connector_header: STRUCT_SY struct_identifier  */
-#line 438 "parser.y"
+  case 56: /* struct_or_connector_header: STRUCT_SY struct_identifier  */
+#line 447 "parser.y"
                               { (yyval.sc_ptype) = StructHeader(Cg->tokenLoc, CurrentScope, 0, (yyvsp[0].sc_ident)); }
-#line 2200 "parser.c"
+#line 2234 "parser.c"
     break;
 
-  case 55: /* struct_or_connector_header: STRUCT_SY struct_identifier ':' semantics_identifier  */
-#line 440 "parser.y"
+  case 57: /* struct_or_connector_header: STRUCT_SY struct_identifier ':' semantics_identifier  */
+#line 449 "parser.y"
                               { (yyval.sc_ptype) = StructHeader(Cg->tokenLoc, CurrentScope, (yyvsp[0].sc_ident), (yyvsp[-2].sc_ident)); }
-#line 2206 "parser.c"
+#line 2240 "parser.c"
     break;
 
-  case 56: /* struct_or_connector_header: STRUCT_SY struct_identifier ':' type_identifier  */
-#line 442 "parser.y"
+  case 58: /* struct_or_connector_header: STRUCT_SY struct_identifier ':' type_identifier  */
+#line 451 "parser.y"
                               { (yyval.sc_ptype) = ImplementsHeader(Cg->tokenLoc, CurrentScope, (yyvsp[0].sc_ident), (yyvsp[-2].sc_ident)); }
-#line 2212 "parser.c"
+#line 2246 "parser.c"
     break;
 
-  case 57: /* struct_or_connector_header: INTERFACE_SY struct_identifier  */
-#line 444 "parser.y"
+  case 59: /* struct_or_connector_header: INTERFACE_SY struct_identifier  */
+#line 453 "parser.y"
                               { (yyval.sc_ptype) = InterfaceHeader(Cg->tokenLoc, CurrentScope, (yyvsp[0].sc_ident)); }
-#line 2218 "parser.c"
+#line 2252 "parser.c"
     break;
 
-  case 60: /* untagged_struct_header: STRUCT_SY  */
-#line 452 "parser.y"
+  case 62: /* untagged_struct_header: STRUCT_SY  */
+#line 461 "parser.y"
                               { (yyval.sc_ptype) = StructHeader(Cg->tokenLoc, CurrentScope, 0, 0); }
-#line 2224 "parser.c"
+#line 2258 "parser.c"
     break;
 
-  case 63: /* struct_declaration: declaration  */
-#line 460 "parser.y"
+  case 65: /* struct_declaration: declaration  */
+#line 469 "parser.y"
                             { (yyval.sc_stmt) = (yyvsp[0].sc_stmt); }
-#line 2230 "parser.c"
+#line 2264 "parser.c"
     break;
 
-  case 64: /* struct_declaration: function_definition  */
-#line 462 "parser.y"
+  case 66: /* struct_declaration: function_definition  */
+#line 471 "parser.y"
                             { EndMethodDefinition(); (yyval.sc_stmt) = NULL; }
-#line 2236 "parser.c"
+#line 2270 "parser.c"
     break;
 
-  case 65: /* $@1: %empty  */
-#line 480 "parser.y"
+  case 67: /* $@1: %empty  */
+#line 489 "parser.y"
                               { PushScope(NewScope()); }
-#line 2242 "parser.c"
+#line 2276 "parser.c"
     break;
 
-  case 66: /* annotation: '<' $@1 annotation_decl_list '>'  */
-#line 481 "parser.y"
+  case 68: /* annotation: '<' $@1 annotation_decl_list '>'  */
+#line 490 "parser.y"
                               { (yyval.sc_stmt) = (yyvsp[-1].sc_stmt); PopScope(); }
-#line 2248 "parser.c"
+#line 2282 "parser.c"
     break;
 
-  case 67: /* annotation_decl_list: %empty  */
-#line 485 "parser.y"
+  case 69: /* annotation_decl_list: %empty  */
+#line 494 "parser.y"
                               { (yyval.sc_stmt) = 0; }
-#line 2254 "parser.c"
+#line 2288 "parser.c"
     break;
 
-  case 69: /* annotation_decl_list: annotation_decl_list identifier identifier annotation_string ';'  */
-#line 488 "parser.y"
+  case 71: /* annotation_decl_list: annotation_decl_list identifier identifier annotation_string ';'  */
+#line 497 "parser.y"
                               { StringAnnotation(Cg->tokenLoc, (yyvsp[-3].sc_ident)); (yyval.sc_stmt) = (yyvsp[-4].sc_stmt); }
-#line 2260 "parser.c"
+#line 2294 "parser.c"
     break;
 
-  case 72: /* declarator: semantic_declarator  */
-#line 500 "parser.y"
+  case 74: /* declarator: semantic_declarator  */
+#line 509 "parser.y"
                               { (yyval.sc_decl) = (yyvsp[0].sc_decl); }
-#line 2266 "parser.c"
+#line 2300 "parser.c"
     break;
 
-  case 73: /* declarator: semantic_declarator annotation  */
-#line 502 "parser.y"
+  case 75: /* declarator: semantic_declarator annotation  */
+#line 511 "parser.y"
                               { (yyval.sc_decl) = (yyvsp[-1].sc_decl); }
-#line 2272 "parser.c"
+#line 2306 "parser.c"
     break;
 
-  case 74: /* semantic_declarator: basic_declarator  */
-#line 506 "parser.y"
+  case 76: /* semantic_declarator: basic_declarator  */
+#line 515 "parser.y"
                               { (yyval.sc_decl) = Declarator(Cg->tokenLoc, (yyvsp[0].sc_decl), 0); }
-#line 2278 "parser.c"
+#line 2312 "parser.c"
     break;
 
-  case 75: /* semantic_declarator: basic_declarator ':' semantics_identifier  */
-#line 508 "parser.y"
+  case 77: /* semantic_declarator: basic_declarator ':' semantics_identifier  */
+#line 517 "parser.y"
                               { (yyval.sc_decl) = Declarator(Cg->tokenLoc, (yyvsp[-2].sc_decl), (yyvsp[0].sc_ident)); }
-#line 2284 "parser.c"
+#line 2318 "parser.c"
     break;
 
-  case 76: /* semantic_declarator: basic_declarator ':' REGISTER_SY '(' identifier ')'  */
-#line 510 "parser.y"
+  case 78: /* semantic_declarator: basic_declarator ':' REGISTER_SY '(' identifier ')'  */
+#line 519 "parser.y"
                               { (yyval.sc_decl) = Declarator(Cg->tokenLoc, (yyvsp[-5].sc_decl), RegisterSemantic(Cg->tokenLoc, (yyvsp[-1].sc_ident))); }
-#line 2290 "parser.c"
+#line 2324 "parser.c"
     break;
 
-  case 77: /* basic_declarator: identifier  */
-#line 514 "parser.y"
+  case 79: /* basic_declarator: identifier  */
+#line 523 "parser.y"
                               { (yyval.sc_decl) = NewDeclNode(Cg->tokenLoc, (yyvsp[0].sc_ident), &CurrentDeclTypeSpecs); }
-#line 2296 "parser.c"
+#line 2330 "parser.c"
     break;
 
-  case 78: /* basic_declarator: TYPEIDENT_SY  */
-#line 516 "parser.y"
+  case 80: /* basic_declarator: TYPEIDENT_SY  */
+#line 525 "parser.y"
                               { (yyval.sc_decl) = NewDeclNode(Cg->tokenLoc, (yyvsp[0].sc_ident), &CurrentDeclTypeSpecs); }
-#line 2302 "parser.c"
+#line 2336 "parser.c"
     break;
 
-  case 79: /* basic_declarator: type_identifier COLONCOLON_SY identifier  */
-#line 518 "parser.y"
+  case 81: /* basic_declarator: type_identifier COLONCOLON_SY identifier  */
+#line 527 "parser.y"
                               { (yyval.sc_decl) = MethodDeclarator(Cg->tokenLoc, (yyvsp[-2].sc_ident), (yyvsp[0].sc_ident)); }
-#line 2308 "parser.c"
+#line 2342 "parser.c"
     break;
 
-  case 80: /* basic_declarator: basic_declarator '[' array_size ']'  */
-#line 520 "parser.y"
+  case 82: /* basic_declarator: basic_declarator '[' array_size ']'  */
+#line 529 "parser.y"
                               { (yyval.sc_decl) = Array_Declarator(Cg->tokenLoc, (yyvsp[-3].sc_decl), (yyvsp[-1].sc_int), 0); }
-#line 2314 "parser.c"
+#line 2348 "parser.c"
     break;
 
-  case 81: /* basic_declarator: basic_declarator '[' ']'  */
-#line 522 "parser.y"
+  case 83: /* basic_declarator: basic_declarator '[' ']'  */
+#line 531 "parser.y"
                               { (yyval.sc_decl) = Array_Declarator(Cg->tokenLoc, (yyvsp[-2].sc_decl), 0 , 1); }
-#line 2320 "parser.c"
+#line 2354 "parser.c"
     break;
 
-  case 82: /* basic_declarator: function_decl_header parameter_list ')'  */
-#line 524 "parser.y"
+  case 84: /* basic_declarator: function_decl_header parameter_list ')'  */
+#line 533 "parser.y"
                               { (yyval.sc_decl) = SetFunTypeParams(CurrentScope, (yyvsp[-2].sc_decl), (yyvsp[-1].sc_decl), (yyvsp[-1].sc_decl)); }
-#line 2326 "parser.c"
+#line 2360 "parser.c"
     break;
 
-  case 83: /* basic_declarator: function_decl_header abstract_parameter_list ')'  */
-#line 526 "parser.y"
+  case 85: /* basic_declarator: function_decl_header abstract_parameter_list ')'  */
+#line 535 "parser.y"
                               { (yyval.sc_decl) = SetFunTypeParams(CurrentScope, (yyvsp[-2].sc_decl), (yyvsp[-1].sc_decl), NULL); }
-#line 2332 "parser.c"
+#line 2366 "parser.c"
     break;
 
-  case 84: /* array_size: conditional_expression  */
-#line 530 "parser.y"
+  case 86: /* array_size: conditional_expression  */
+#line 539 "parser.y"
                               { (yyval.sc_int) = ArraySize(Cg->tokenLoc, (yyvsp[0].sc_expr)); }
-#line 2338 "parser.c"
+#line 2372 "parser.c"
     break;
 
-  case 85: /* function_decl_header: basic_declarator '('  */
-#line 534 "parser.y"
+  case 87: /* function_decl_header: basic_declarator '('  */
+#line 543 "parser.y"
                               { (yyval.sc_decl) = FunctionDeclHeader(&(yyvsp[-1].sc_decl)->loc, CurrentScope, (yyvsp[-1].sc_decl)); }
-#line 2344 "parser.c"
+#line 2378 "parser.c"
     break;
 
-  case 86: /* abstract_declarator: %empty  */
-#line 538 "parser.y"
+  case 88: /* abstract_declarator: %empty  */
+#line 547 "parser.y"
                               { (yyval.sc_decl) = NewDeclNode(Cg->tokenLoc, 0, &CurrentDeclTypeSpecs); }
-#line 2350 "parser.c"
+#line 2384 "parser.c"
     break;
 
-  case 87: /* abstract_declarator: abstract_declarator '[' array_size ']'  */
-#line 540 "parser.y"
+  case 89: /* abstract_declarator: abstract_declarator '[' array_size ']'  */
+#line 549 "parser.y"
                               { (yyval.sc_decl) = Array_Declarator(Cg->tokenLoc, (yyvsp[-3].sc_decl), (yyvsp[-1].sc_int), 0); }
-#line 2356 "parser.c"
+#line 2390 "parser.c"
     break;
 
-  case 88: /* abstract_declarator: abstract_declarator '[' ']'  */
-#line 542 "parser.y"
+  case 90: /* abstract_declarator: abstract_declarator '[' ']'  */
+#line 551 "parser.y"
                               { (yyval.sc_decl) = Array_Declarator(Cg->tokenLoc, (yyvsp[-2].sc_decl), 0 , 1); }
-#line 2362 "parser.c"
+#line 2396 "parser.c"
     break;
 
-  case 89: /* parameter_list: parameter_declaration  */
-#line 559 "parser.y"
+  case 91: /* parameter_list: parameter_declaration  */
+#line 568 "parser.y"
                               { (yyval.sc_decl) = (yyvsp[0].sc_decl); }
-#line 2368 "parser.c"
+#line 2402 "parser.c"
     break;
 
-  case 90: /* parameter_list: parameter_list ',' parameter_declaration  */
-#line 561 "parser.y"
+  case 92: /* parameter_list: parameter_list ',' parameter_declaration  */
+#line 570 "parser.y"
                               { (yyval.sc_decl) = AddDecl((yyvsp[-2].sc_decl), (yyvsp[0].sc_decl)); }
-#line 2374 "parser.c"
+#line 2408 "parser.c"
     break;
 
-  case 91: /* parameter_declaration: declaration_specifiers declarator  */
-#line 565 "parser.y"
+  case 93: /* parameter_declaration: declaration_specifiers declarator  */
+#line 574 "parser.y"
                               { (yyval.sc_decl) = Param_Init_Declarator(Cg->tokenLoc, CurrentScope, (yyvsp[0].sc_decl), NULL); }
-#line 2380 "parser.c"
+#line 2414 "parser.c"
     break;
 
-  case 92: /* parameter_declaration: declaration_specifiers declarator '=' initializer  */
-#line 567 "parser.y"
-                              { (yyval.sc_decl) = Param_Init_Declarator(Cg->tokenLoc, CurrentScope, (yyvsp[-2].sc_decl), (yyvsp[0].sc_expr)); }
-#line 2386 "parser.c"
-    break;
-
-  case 93: /* abstract_parameter_list: %empty  */
-#line 571 "parser.y"
-                              { (yyval.sc_decl) = NULL; }
-#line 2392 "parser.c"
-    break;
-
-  case 95: /* non_empty_abstract_parameter_list: abstract_declaration  */
+  case 94: /* parameter_declaration: declaration_specifiers declarator '=' initializer  */
 #line 576 "parser.y"
+                              { (yyval.sc_decl) = Param_Init_Declarator(Cg->tokenLoc, CurrentScope, (yyvsp[-2].sc_decl), (yyvsp[0].sc_expr)); }
+#line 2420 "parser.c"
+    break;
+
+  case 95: /* abstract_parameter_list: %empty  */
+#line 580 "parser.y"
+                              { (yyval.sc_decl) = NULL; }
+#line 2426 "parser.c"
+    break;
+
+  case 97: /* non_empty_abstract_parameter_list: abstract_declaration  */
+#line 585 "parser.y"
                               {
                                 if (IsVoid(&(yyvsp[0].sc_decl)->type.type))
                                     CurrentScope->HasVoidParameter = 1;
                                 (yyval.sc_decl) = (yyvsp[0].sc_decl);
                               }
-#line 2402 "parser.c"
+#line 2436 "parser.c"
     break;
 
-  case 96: /* non_empty_abstract_parameter_list: non_empty_abstract_parameter_list ',' abstract_declaration  */
-#line 582 "parser.y"
+  case 98: /* non_empty_abstract_parameter_list: non_empty_abstract_parameter_list ',' abstract_declaration  */
+#line 591 "parser.y"
                               {
                                 if (CurrentScope->HasVoidParameter || IsVoid(&(yyvsp[-2].sc_decl)->type.type)) {
                                     SemanticError(Cg->tokenLoc, ERROR___VOID_NOT_ONLY_PARAM);
                                 }
                                 (yyval.sc_decl) = AddDecl((yyvsp[-2].sc_decl), (yyvsp[0].sc_decl));
                               }
-#line 2413 "parser.c"
+#line 2447 "parser.c"
     break;
 
-  case 97: /* initializer: expression  */
-#line 595 "parser.y"
+  case 99: /* initializer: expression  */
+#line 604 "parser.y"
                               { (yyval.sc_expr) = Initializer(Cg->tokenLoc, (yyvsp[0].sc_expr)); }
-#line 2419 "parser.c"
+#line 2453 "parser.c"
     break;
 
-  case 98: /* initializer: '{' initializer_list '}'  */
-#line 597 "parser.y"
+  case 100: /* initializer: '{' initializer_list '}'  */
+#line 606 "parser.y"
                               { (yyval.sc_expr) = Initializer(Cg->tokenLoc, (yyvsp[-1].sc_expr)); }
-#line 2425 "parser.c"
+#line 2459 "parser.c"
     break;
 
-  case 99: /* initializer: '{' initializer_list ',' '}'  */
-#line 599 "parser.y"
+  case 101: /* initializer: '{' initializer_list ',' '}'  */
+#line 608 "parser.y"
                               { (yyval.sc_expr) = Initializer(Cg->tokenLoc, (yyvsp[-2].sc_expr)); }
-#line 2431 "parser.c"
-    break;
-
-  case 100: /* initializer: type_specifier '[' ']' '(' initializer_list ')'  */
-#line 601 "parser.y"
-                              { (yyval.sc_expr) = Initializer(Cg->tokenLoc, (yyvsp[-1].sc_expr)); }
-#line 2437 "parser.c"
-    break;
-
-  case 101: /* initializer: type_specifier '[' INTCONST_SY ']' '(' initializer_list ')'  */
-#line 603 "parser.y"
-                              { (yyval.sc_expr) = Initializer(Cg->tokenLoc, (yyvsp[-1].sc_expr)); }
-#line 2443 "parser.c"
+#line 2465 "parser.c"
     break;
 
   case 102: /* initializer_list: initializer  */
-#line 607 "parser.y"
+#line 612 "parser.y"
                               { (yyval.sc_expr) = InitializerList(Cg->tokenLoc, (yyvsp[0].sc_expr), NULL); }
-#line 2449 "parser.c"
+#line 2471 "parser.c"
     break;
 
   case 103: /* initializer_list: initializer_list ',' initializer  */
-#line 609 "parser.y"
+#line 614 "parser.y"
                               { (yyval.sc_expr) = InitializerList(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2455 "parser.c"
+#line 2477 "parser.c"
     break;
 
   case 104: /* variable: basic_variable  */
-#line 621 "parser.y"
+#line 626 "parser.y"
                               { (yyval.sc_expr) = (yyvsp[0].sc_expr); }
-#line 2461 "parser.c"
+#line 2483 "parser.c"
     break;
 
   case 105: /* variable: scope_identifier COLONCOLON_SY basic_variable  */
-#line 623 "parser.y"
+#line 628 "parser.y"
                               { (yyval.sc_expr) = (yyvsp[0].sc_expr); }
-#line 2467 "parser.c"
+#line 2489 "parser.c"
     break;
 
   case 106: /* basic_variable: variable_identifier  */
-#line 627 "parser.y"
+#line 632 "parser.y"
                               { (yyval.sc_expr) = BasicVariable(Cg->tokenLoc, (yyvsp[0].sc_ident)); }
-#line 2473 "parser.c"
+#line 2495 "parser.c"
     break;
 
   case 109: /* primary_expression: '(' expression ')'  */
-#line 637 "parser.y"
+#line 642 "parser.y"
                               { (yyval.sc_expr) = (yyvsp[-1].sc_expr); }
-#line 2479 "parser.c"
+#line 2501 "parser.c"
     break;
 
   case 110: /* primary_expression: '(' comma_expression ')'  */
-#line 639 "parser.y"
+#line 644 "parser.y"
                               { (yyval.sc_expr) = (yyvsp[-1].sc_expr); }
-#line 2485 "parser.c"
+#line 2507 "parser.c"
     break;
 
   case 111: /* primary_expression: type_specifier '(' expression_list ')'  */
-#line 641 "parser.y"
+#line 646 "parser.y"
                               { (yyval.sc_expr) = NewVectorConstructor(Cg->tokenLoc, (yyvsp[-3].sc_ptype), (yyvsp[-1].sc_expr)); }
-#line 2491 "parser.c"
+#line 2513 "parser.c"
     break;
 
-  case 113: /* postfix_expression: postfix_expression PLUSPLUS_SY  */
+  case 112: /* primary_expression: type_specifier '[' ']' '(' initializer_list ')'  */
+#line 648 "parser.y"
+                              { (yyval.sc_expr) = NewArrayConstructor(Cg->tokenLoc, (yyvsp[-5].sc_ptype), 0, (yyvsp[-1].sc_expr)); }
+#line 2519 "parser.c"
+    break;
+
+  case 113: /* primary_expression: type_specifier '[' INTCONST_SY ']' '(' initializer_list ')'  */
 #line 650 "parser.y"
+                              { (yyval.sc_expr) = NewArrayConstructor(Cg->tokenLoc, (yyvsp[-6].sc_ptype), (yyvsp[-4].sc_int), (yyvsp[-1].sc_expr)); }
+#line 2525 "parser.c"
+    break;
+
+  case 115: /* postfix_expression: postfix_expression PLUSPLUS_SY  */
+#line 659 "parser.y"
                               { (yyval.sc_expr) = NewIncDecOperator(POSTINC_OP, (yyvsp[-1].sc_expr)); }
-#line 2497 "parser.c"
+#line 2531 "parser.c"
     break;
 
-  case 114: /* postfix_expression: postfix_expression MINUSMINUS_SY  */
-#line 652 "parser.y"
+  case 116: /* postfix_expression: postfix_expression MINUSMINUS_SY  */
+#line 661 "parser.y"
                               { (yyval.sc_expr) = NewIncDecOperator(POSTDEC_OP, (yyvsp[-1].sc_expr)); }
-#line 2503 "parser.c"
+#line 2537 "parser.c"
     break;
 
-  case 115: /* postfix_expression: postfix_expression '.' member_identifier  */
-#line 654 "parser.y"
+  case 117: /* postfix_expression: postfix_expression '.' member_identifier  */
+#line 663 "parser.y"
                               { (yyval.sc_expr) = NewMemberSelectorOrSwizzleOrWriteMaskOperator(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_ident)); }
-#line 2509 "parser.c"
+#line 2543 "parser.c"
     break;
 
-  case 116: /* postfix_expression: postfix_expression '[' expression ']'  */
-#line 656 "parser.y"
+  case 118: /* postfix_expression: postfix_expression '[' expression ']'  */
+#line 665 "parser.y"
                               { (yyval.sc_expr) = NewIndexOperator(Cg->tokenLoc, (yyvsp[-3].sc_expr), (yyvsp[-1].sc_expr)); }
-#line 2515 "parser.c"
+#line 2549 "parser.c"
     break;
 
-  case 117: /* postfix_expression: postfix_expression '(' actual_argument_list ')'  */
-#line 658 "parser.y"
-                              { (yyval.sc_expr) = NewFunctionCallOperator(Cg->tokenLoc, (yyvsp[-3].sc_expr), (yyvsp[-1].sc_expr)); }
-#line 2521 "parser.c"
-    break;
-
-  case 118: /* actual_argument_list: %empty  */
-#line 662 "parser.y"
-                                { (yyval.sc_expr) = NULL; }
-#line 2527 "parser.c"
-    break;
-
-  case 120: /* non_empty_argument_list: expression  */
+  case 119: /* postfix_expression: postfix_expression '(' actual_argument_list ')'  */
 #line 667 "parser.y"
-                              { (yyval.sc_expr) = ArgumentList(Cg->tokenLoc, NULL, (yyvsp[0].sc_expr)); }
-#line 2533 "parser.c"
+                              { (yyval.sc_expr) = NewFunctionCallOperator(Cg->tokenLoc, (yyvsp[-3].sc_expr), (yyvsp[-1].sc_expr)); }
+#line 2555 "parser.c"
     break;
 
-  case 121: /* non_empty_argument_list: non_empty_argument_list ',' expression  */
-#line 669 "parser.y"
-                              { (yyval.sc_expr) = ArgumentList(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2539 "parser.c"
+  case 120: /* actual_argument_list: %empty  */
+#line 671 "parser.y"
+                                { (yyval.sc_expr) = NULL; }
+#line 2561 "parser.c"
     break;
 
-  case 122: /* comma_expression: expression ',' expression  */
-#line 674 "parser.y"
-                              { (yyval.sc_expr) = NewCommaOperator(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2545 "parser.c"
-    break;
-
-  case 123: /* comma_expression: comma_expression ',' expression  */
+  case 122: /* non_empty_argument_list: expression  */
 #line 676 "parser.y"
+                              { (yyval.sc_expr) = ArgumentList(Cg->tokenLoc, NULL, (yyvsp[0].sc_expr)); }
+#line 2567 "parser.c"
+    break;
+
+  case 123: /* non_empty_argument_list: non_empty_argument_list ',' expression  */
+#line 678 "parser.y"
+                              { (yyval.sc_expr) = ArgumentList(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
+#line 2573 "parser.c"
+    break;
+
+  case 124: /* comma_expression: expression ',' expression  */
+#line 683 "parser.y"
                               { (yyval.sc_expr) = NewCommaOperator(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2551 "parser.c"
+#line 2579 "parser.c"
     break;
 
-  case 124: /* expression_list: expression  */
-#line 680 "parser.y"
+  case 125: /* comma_expression: comma_expression ',' expression  */
+#line 685 "parser.y"
+                              { (yyval.sc_expr) = NewCommaOperator(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
+#line 2585 "parser.c"
+    break;
+
+  case 126: /* expression_list: expression  */
+#line 689 "parser.y"
                               { (yyval.sc_expr) = ExpressionList(Cg->tokenLoc, NULL, (yyvsp[0].sc_expr)); }
-#line 2557 "parser.c"
+#line 2591 "parser.c"
     break;
 
-  case 125: /* expression_list: expression_list ',' expression  */
-#line 682 "parser.y"
-                              { (yyval.sc_expr) = ExpressionList(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2563 "parser.c"
-    break;
-
-  case 127: /* unary_expression: PLUSPLUS_SY unary_expression  */
+  case 127: /* expression_list: expression_list ',' expression  */
 #line 691 "parser.y"
+                              { (yyval.sc_expr) = ExpressionList(Cg->tokenLoc, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
+#line 2597 "parser.c"
+    break;
+
+  case 129: /* unary_expression: PLUSPLUS_SY unary_expression  */
+#line 700 "parser.y"
                               { (yyval.sc_expr) = NewIncDecOperator(PREINC_OP, (yyvsp[0].sc_expr)); }
-#line 2569 "parser.c"
+#line 2603 "parser.c"
     break;
 
-  case 128: /* unary_expression: MINUSMINUS_SY unary_expression  */
-#line 693 "parser.y"
+  case 130: /* unary_expression: MINUSMINUS_SY unary_expression  */
+#line 702 "parser.y"
                               { (yyval.sc_expr) = NewIncDecOperator(PREDEC_OP, (yyvsp[0].sc_expr)); }
-#line 2575 "parser.c"
+#line 2609 "parser.c"
     break;
 
-  case 129: /* unary_expression: '+' unary_expression  */
-#line 695 "parser.y"
+  case 131: /* unary_expression: '+' unary_expression  */
+#line 704 "parser.y"
                               { (yyval.sc_expr) = NewUnaryOperator(Cg->tokenLoc, POS_OP, '+', (yyvsp[0].sc_expr), 0); }
-#line 2581 "parser.c"
+#line 2615 "parser.c"
     break;
 
-  case 130: /* unary_expression: '-' unary_expression  */
-#line 697 "parser.y"
+  case 132: /* unary_expression: '-' unary_expression  */
+#line 706 "parser.y"
                               { (yyval.sc_expr) = NewUnaryOperator(Cg->tokenLoc, NEG_OP, '-', (yyvsp[0].sc_expr), 0); }
-#line 2587 "parser.c"
+#line 2621 "parser.c"
     break;
 
-  case 131: /* unary_expression: '!' unary_expression  */
-#line 699 "parser.y"
+  case 133: /* unary_expression: '!' unary_expression  */
+#line 708 "parser.y"
                               { (yyval.sc_expr) = NewUnaryOperator(Cg->tokenLoc, BNOT_OP, '!', (yyvsp[0].sc_expr), 0); }
-#line 2593 "parser.c"
+#line 2627 "parser.c"
     break;
 
-  case 132: /* unary_expression: '~' unary_expression  */
-#line 701 "parser.y"
+  case 134: /* unary_expression: '~' unary_expression  */
+#line 710 "parser.y"
                               { (yyval.sc_expr) = NewUnaryOperator(Cg->tokenLoc, NOT_OP, '~', (yyvsp[0].sc_expr), 1); }
-#line 2599 "parser.c"
+#line 2633 "parser.c"
     break;
 
-  case 134: /* cast_expression: '(' abstract_declaration ')' cast_expression  */
-#line 713 "parser.y"
-                              { (yyval.sc_expr) = NewCastOperator(Cg->tokenLoc, (yyvsp[0].sc_expr), GetTypePointer(&(yyvsp[-2].sc_decl)->loc, &(yyvsp[-2].sc_decl)->type)); }
-#line 2605 "parser.c"
-    break;
-
-  case 136: /* multiplicative_expression: multiplicative_expression '*' cast_expression  */
+  case 136: /* cast_expression: '(' abstract_declaration ')' cast_expression  */
 #line 722 "parser.y"
+                              { (yyval.sc_expr) = NewCastOperator(Cg->tokenLoc, (yyvsp[0].sc_expr), GetTypePointer(&(yyvsp[-2].sc_decl)->loc, &(yyvsp[-2].sc_decl)->type)); }
+#line 2639 "parser.c"
+    break;
+
+  case 138: /* multiplicative_expression: multiplicative_expression '*' cast_expression  */
+#line 731 "parser.y"
                               { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, MUL_OP, '*', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 0); }
-#line 2611 "parser.c"
+#line 2645 "parser.c"
     break;
 
-  case 137: /* multiplicative_expression: multiplicative_expression '/' cast_expression  */
-#line 724 "parser.y"
+  case 139: /* multiplicative_expression: multiplicative_expression '/' cast_expression  */
+#line 733 "parser.y"
                               { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, DIV_OP, '/', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 0); }
-#line 2617 "parser.c"
+#line 2651 "parser.c"
     break;
 
-  case 138: /* multiplicative_expression: multiplicative_expression '%' cast_expression  */
-#line 726 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, MOD_OP, '%', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
-#line 2623 "parser.c"
-    break;
-
-  case 140: /* additive_expression: additive_expression '+' multiplicative_expression  */
+  case 140: /* multiplicative_expression: multiplicative_expression '%' cast_expression  */
 #line 735 "parser.y"
+                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, MOD_OP, '%', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
+#line 2657 "parser.c"
+    break;
+
+  case 142: /* additive_expression: additive_expression '+' multiplicative_expression  */
+#line 744 "parser.y"
                               { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, ADD_OP, '+', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 0); }
-#line 2629 "parser.c"
+#line 2663 "parser.c"
     break;
 
-  case 141: /* additive_expression: additive_expression '-' multiplicative_expression  */
-#line 737 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, SUB_OP, '-', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 0); }
-#line 2635 "parser.c"
-    break;
-
-  case 143: /* shift_expression: shift_expression LL_SY additive_expression  */
+  case 143: /* additive_expression: additive_expression '-' multiplicative_expression  */
 #line 746 "parser.y"
+                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, SUB_OP, '-', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 0); }
+#line 2669 "parser.c"
+    break;
+
+  case 145: /* shift_expression: shift_expression LL_SY additive_expression  */
+#line 755 "parser.y"
                               { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, SHL_OP, LL_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
-#line 2641 "parser.c"
+#line 2675 "parser.c"
     break;
 
-  case 144: /* shift_expression: shift_expression GG_SY additive_expression  */
-#line 748 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, SHR_OP, GG_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
-#line 2647 "parser.c"
-    break;
-
-  case 146: /* relational_expression: relational_expression '<' shift_expression  */
+  case 146: /* shift_expression: shift_expression GG_SY additive_expression  */
 #line 757 "parser.y"
+                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, SHR_OP, GG_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
+#line 2681 "parser.c"
+    break;
+
+  case 148: /* relational_expression: relational_expression '<' shift_expression  */
+#line 766 "parser.y"
                               { (yyval.sc_expr) = NewBinaryComparisonOperator(Cg->tokenLoc, LT_OP, '<', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2653 "parser.c"
+#line 2687 "parser.c"
     break;
 
-  case 147: /* relational_expression: relational_expression '>' shift_expression  */
-#line 759 "parser.y"
+  case 149: /* relational_expression: relational_expression '>' shift_expression  */
+#line 768 "parser.y"
                               { (yyval.sc_expr) = NewBinaryComparisonOperator(Cg->tokenLoc, GT_OP, '>', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2659 "parser.c"
+#line 2693 "parser.c"
     break;
 
-  case 148: /* relational_expression: relational_expression LE_SY shift_expression  */
-#line 761 "parser.y"
+  case 150: /* relational_expression: relational_expression LE_SY shift_expression  */
+#line 770 "parser.y"
                               { (yyval.sc_expr) = NewBinaryComparisonOperator(Cg->tokenLoc, LE_OP, LE_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2665 "parser.c"
+#line 2699 "parser.c"
     break;
 
-  case 149: /* relational_expression: relational_expression GE_SY shift_expression  */
-#line 763 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryComparisonOperator(Cg->tokenLoc, GE_OP, GE_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2671 "parser.c"
-    break;
-
-  case 151: /* equality_expression: equality_expression EQ_SY relational_expression  */
+  case 151: /* relational_expression: relational_expression GE_SY shift_expression  */
 #line 772 "parser.y"
+                              { (yyval.sc_expr) = NewBinaryComparisonOperator(Cg->tokenLoc, GE_OP, GE_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
+#line 2705 "parser.c"
+    break;
+
+  case 153: /* equality_expression: equality_expression EQ_SY relational_expression  */
+#line 781 "parser.y"
                               { (yyval.sc_expr) = NewBinaryComparisonOperator(Cg->tokenLoc, EQ_OP, EQ_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2677 "parser.c"
+#line 2711 "parser.c"
     break;
 
-  case 152: /* equality_expression: equality_expression NE_SY relational_expression  */
-#line 774 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryComparisonOperator(Cg->tokenLoc, NE_OP, NE_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2683 "parser.c"
-    break;
-
-  case 154: /* AND_expression: AND_expression '&' equality_expression  */
+  case 154: /* equality_expression: equality_expression NE_SY relational_expression  */
 #line 783 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, AND_OP, '&', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
-#line 2689 "parser.c"
+                              { (yyval.sc_expr) = NewBinaryComparisonOperator(Cg->tokenLoc, NE_OP, NE_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
+#line 2717 "parser.c"
     break;
 
-  case 156: /* exclusive_OR_expression: exclusive_OR_expression '^' AND_expression  */
+  case 156: /* AND_expression: AND_expression '&' equality_expression  */
 #line 792 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, XOR_OP, '^', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
-#line 2695 "parser.c"
+                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, AND_OP, '&', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
+#line 2723 "parser.c"
     break;
 
-  case 158: /* inclusive_OR_expression: inclusive_OR_expression '|' exclusive_OR_expression  */
+  case 158: /* exclusive_OR_expression: exclusive_OR_expression '^' AND_expression  */
 #line 801 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, OR_OP, '|', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
-#line 2701 "parser.c"
+                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, XOR_OP, '^', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
+#line 2729 "parser.c"
     break;
 
-  case 160: /* logical_AND_expression: logical_AND_expression AND_SY inclusive_OR_expression  */
+  case 160: /* inclusive_OR_expression: inclusive_OR_expression '|' exclusive_OR_expression  */
 #line 810 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryBooleanOperator(Cg->tokenLoc, BAND_OP, AND_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2707 "parser.c"
+                              { (yyval.sc_expr) = NewBinaryOperator(Cg->tokenLoc, OR_OP, '|', (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr), 1); }
+#line 2735 "parser.c"
     break;
 
-  case 162: /* logical_OR_expression: logical_OR_expression OR_SY logical_AND_expression  */
+  case 162: /* logical_AND_expression: logical_AND_expression AND_SY inclusive_OR_expression  */
 #line 819 "parser.y"
-                              { (yyval.sc_expr) = NewBinaryBooleanOperator(Cg->tokenLoc, BOR_OP, OR_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2713 "parser.c"
+                              { (yyval.sc_expr) = NewBinaryBooleanOperator(Cg->tokenLoc, BAND_OP, AND_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
+#line 2741 "parser.c"
     break;
 
-  case 164: /* conditional_expression: conditional_test '?' expression ':' conditional_expression  */
+  case 164: /* logical_OR_expression: logical_OR_expression OR_SY logical_AND_expression  */
 #line 828 "parser.y"
+                              { (yyval.sc_expr) = NewBinaryBooleanOperator(Cg->tokenLoc, BOR_OP, OR_SY, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
+#line 2747 "parser.c"
+    break;
+
+  case 166: /* conditional_expression: conditional_test '?' expression ':' conditional_expression  */
+#line 837 "parser.y"
                               { (yyval.sc_expr) = NewConditionalOperator(Cg->tokenLoc, (yyvsp[-4].sc_expr), (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2719 "parser.c"
+#line 2753 "parser.c"
     break;
 
-  case 165: /* conditional_test: logical_OR_expression  */
-#line 832 "parser.y"
-                              {  (yyval.sc_expr) = CheckBooleanExpr(Cg->tokenLoc, (yyvsp[0].sc_expr), 1); }
-#line 2725 "parser.c"
-    break;
-
-  case 167: /* expression: postfix_expression '=' expression  */
+  case 167: /* conditional_test: logical_OR_expression  */
 #line 841 "parser.y"
+                              {  (yyval.sc_expr) = CheckBooleanExpr(Cg->tokenLoc, (yyvsp[0].sc_expr), 1); }
+#line 2759 "parser.c"
+    break;
+
+  case 169: /* expression: postfix_expression '=' expression  */
+#line 850 "parser.y"
                               { (yyval.sc_expr) = NewAssignmentExpr(Cg->tokenLoc, ASSIGN_OP, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2731 "parser.c"
+#line 2765 "parser.c"
     break;
 
-  case 168: /* expression: postfix_expression ASSIGNMINUS_SY expression  */
-#line 843 "parser.y"
+  case 170: /* expression: postfix_expression ASSIGNMINUS_SY expression  */
+#line 852 "parser.y"
                               { (yyval.sc_expr) = NewAssignmentExpr(Cg->tokenLoc, ASSIGNMINUS_OP, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2737 "parser.c"
+#line 2771 "parser.c"
     break;
 
-  case 169: /* expression: postfix_expression ASSIGNMOD_SY expression  */
-#line 845 "parser.y"
+  case 171: /* expression: postfix_expression ASSIGNMOD_SY expression  */
+#line 854 "parser.y"
                               { (yyval.sc_expr) = NewAssignmentExpr(Cg->tokenLoc, ASSIGNMOD_OP, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2743 "parser.c"
+#line 2777 "parser.c"
     break;
 
-  case 170: /* expression: postfix_expression ASSIGNPLUS_SY expression  */
-#line 847 "parser.y"
+  case 172: /* expression: postfix_expression ASSIGNPLUS_SY expression  */
+#line 856 "parser.y"
                               { (yyval.sc_expr) = NewAssignmentExpr(Cg->tokenLoc, ASSIGNPLUS_OP, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2749 "parser.c"
+#line 2783 "parser.c"
     break;
 
-  case 171: /* expression: postfix_expression ASSIGNSLASH_SY expression  */
-#line 849 "parser.y"
+  case 173: /* expression: postfix_expression ASSIGNSLASH_SY expression  */
+#line 858 "parser.y"
                               { (yyval.sc_expr) = NewAssignmentExpr(Cg->tokenLoc, ASSIGNSLASH_OP, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2755 "parser.c"
+#line 2789 "parser.c"
     break;
 
-  case 172: /* expression: postfix_expression ASSIGNSTAR_SY expression  */
-#line 851 "parser.y"
+  case 174: /* expression: postfix_expression ASSIGNSTAR_SY expression  */
+#line 860 "parser.y"
                               { (yyval.sc_expr) = NewAssignmentExpr(Cg->tokenLoc, ASSIGNSTAR_OP, (yyvsp[-2].sc_expr), (yyvsp[0].sc_expr)); }
-#line 2761 "parser.c"
+#line 2795 "parser.c"
     break;
 
-  case 173: /* function_definition: function_definition_header block_item_list '}'  */
-#line 859 "parser.y"
+  case 175: /* function_definition: function_definition_header block_item_list '}'  */
+#line 868 "parser.y"
                               { DefineFunction(Cg->tokenLoc, CurrentScope, (yyvsp[-2].sc_decl), (yyvsp[-1].sc_stmt)); PopScope(); }
-#line 2767 "parser.c"
+#line 2801 "parser.c"
     break;
 
-  case 174: /* function_definition: function_definition_header '}'  */
-#line 861 "parser.y"
+  case 176: /* function_definition: function_definition_header '}'  */
+#line 870 "parser.y"
                               { DefineFunction(Cg->tokenLoc, CurrentScope, (yyvsp[-1].sc_decl), NULL); PopScope(); }
-#line 2773 "parser.c"
+#line 2807 "parser.c"
     break;
 
-  case 175: /* function_definition_header: declaration_specifiers declarator '{'  */
-#line 865 "parser.y"
+  case 177: /* function_definition_header: declaration_specifiers declarator '{'  */
+#line 874 "parser.y"
                               { (yyval.sc_decl) = Function_Definition_Header(Cg->tokenLoc, (yyvsp[-1].sc_decl)); }
-#line 2779 "parser.c"
+#line 2813 "parser.c"
     break;
 
-  case 185: /* balanced_statement: statement_attribute balanced_statement  */
-#line 884 "parser.y"
+  case 187: /* balanced_statement: statement_attribute balanced_statement  */
+#line 893 "parser.y"
                               { (yyval.sc_stmt) = (yyvsp[0].sc_stmt); }
-#line 2785 "parser.c"
+#line 2819 "parser.c"
     break;
 
-  case 188: /* dangling_statement: statement_attribute dangling_statement  */
-#line 890 "parser.y"
+  case 190: /* dangling_statement: statement_attribute dangling_statement  */
+#line 899 "parser.y"
                               { (yyval.sc_stmt) = (yyvsp[0].sc_stmt); }
-#line 2791 "parser.c"
+#line 2825 "parser.c"
     break;
 
-  case 191: /* discard_statement: DISCARD_SY ';'  */
-#line 903 "parser.y"
+  case 193: /* discard_statement: DISCARD_SY ';'  */
+#line 912 "parser.y"
                               { (yyval.sc_stmt) = (stmt *) NewDiscardStmt(Cg->tokenLoc, NULL); }
-#line 2797 "parser.c"
+#line 2831 "parser.c"
     break;
 
-  case 192: /* discard_statement: DISCARD_SY expression ';'  */
-#line 905 "parser.y"
+  case 194: /* discard_statement: DISCARD_SY expression ';'  */
+#line 914 "parser.y"
                               { (yyval.sc_stmt) = (stmt *) NewDiscardStmt(Cg->tokenLoc, CheckBooleanExpr(Cg->tokenLoc, (yyvsp[-1].sc_expr), 1)); }
-#line 2803 "parser.c"
+#line 2837 "parser.c"
     break;
 
-  case 193: /* jump_statement: BREAK_SY ';'  */
-#line 913 "parser.y"
+  case 195: /* jump_statement: BREAK_SY ';'  */
+#line 922 "parser.y"
                               { (yyval.sc_stmt) = NewJumpStmt(Cg->tokenLoc, BREAK_STMT); }
-#line 2809 "parser.c"
+#line 2843 "parser.c"
     break;
 
-  case 194: /* jump_statement: CONTINUE_SY ';'  */
-#line 915 "parser.y"
+  case 196: /* jump_statement: CONTINUE_SY ';'  */
+#line 924 "parser.y"
                               { (yyval.sc_stmt) = NewJumpStmt(Cg->tokenLoc, CONTINUE_STMT); }
-#line 2815 "parser.c"
+#line 2849 "parser.c"
     break;
 
-  case 195: /* if_statement: if_header balanced_statement ELSE_SY balanced_statement  */
-#line 923 "parser.y"
+  case 197: /* if_statement: if_header balanced_statement ELSE_SY balanced_statement  */
+#line 932 "parser.y"
                               { (yyval.sc_stmt) = (stmt *) SetThenElseStmts(Cg->tokenLoc, (yyvsp[-3].sc_stmt), (yyvsp[-2].sc_stmt), (yyvsp[0].sc_stmt)); }
-#line 2821 "parser.c"
+#line 2855 "parser.c"
     break;
 
-  case 196: /* dangling_if: if_header statement  */
-#line 927 "parser.y"
+  case 198: /* dangling_if: if_header statement  */
+#line 936 "parser.y"
                               { (yyval.sc_stmt) = (stmt *) SetThenElseStmts(Cg->tokenLoc, (yyvsp[-1].sc_stmt), (yyvsp[0].sc_stmt), NULL); }
-#line 2827 "parser.c"
+#line 2861 "parser.c"
     break;
 
-  case 197: /* dangling_if: if_header balanced_statement ELSE_SY dangling_statement  */
-#line 929 "parser.y"
+  case 199: /* dangling_if: if_header balanced_statement ELSE_SY dangling_statement  */
+#line 938 "parser.y"
                               { (yyval.sc_stmt) = (stmt *) SetThenElseStmts(Cg->tokenLoc, (yyvsp[-3].sc_stmt), (yyvsp[-2].sc_stmt), (yyvsp[0].sc_stmt)); }
-#line 2833 "parser.c"
+#line 2867 "parser.c"
     break;
 
-  case 198: /* if_header: IF_SY '(' boolean_scalar_expression ')'  */
-#line 933 "parser.y"
+  case 200: /* if_header: IF_SY '(' boolean_scalar_expression ')'  */
+#line 942 "parser.y"
                               { (yyval.sc_stmt) = (stmt *) NewIfStmt(Cg->tokenLoc, (yyvsp[-1].sc_expr), NULL, NULL); ; }
-#line 2839 "parser.c"
+#line 2873 "parser.c"
     break;
 
-  case 199: /* compound_statement: compound_header block_item_list compound_tail  */
-#line 941 "parser.y"
+  case 201: /* compound_statement: compound_header block_item_list compound_tail  */
+#line 950 "parser.y"
                               { (yyval.sc_stmt) = (stmt *) NewBlockStmt(Cg->tokenLoc, (yyvsp[-1].sc_stmt)); }
-#line 2845 "parser.c"
+#line 2879 "parser.c"
     break;
 
-  case 200: /* compound_statement: compound_header compound_tail  */
-#line 943 "parser.y"
+  case 202: /* compound_statement: compound_header compound_tail  */
+#line 952 "parser.y"
                               { (yyval.sc_stmt) = NULL; }
-#line 2851 "parser.c"
+#line 2885 "parser.c"
     break;
 
-  case 201: /* compound_header: '{'  */
-#line 947 "parser.y"
+  case 203: /* compound_header: '{'  */
+#line 956 "parser.y"
                               { PushScope(NewScope()); CurrentScope->funindex = NextFunctionIndex; }
-#line 2857 "parser.c"
+#line 2891 "parser.c"
     break;
 
-  case 202: /* compound_tail: '}'  */
-#line 951 "parser.y"
+  case 204: /* compound_tail: '}'  */
+#line 960 "parser.y"
                               {
                                 if (Cg->options.DumpParseTree)
                                     PrintScopeDeclarations();
                                 PopScope();
                               }
-#line 2867 "parser.c"
+#line 2901 "parser.c"
     break;
 
-  case 204: /* block_item_list: block_item_list block_item  */
-#line 960 "parser.y"
+  case 206: /* block_item_list: block_item_list block_item  */
+#line 969 "parser.y"
                               { (yyval.sc_stmt) = AddStmt((yyvsp[-1].sc_stmt), (yyvsp[0].sc_stmt)); }
-#line 2873 "parser.c"
+#line 2907 "parser.c"
     break;
 
-  case 206: /* block_item: statement  */
-#line 965 "parser.y"
+  case 208: /* block_item: statement  */
+#line 974 "parser.y"
                               { (yyval.sc_stmt) = CheckStmt((yyvsp[0].sc_stmt)); }
-#line 2879 "parser.c"
+#line 2913 "parser.c"
     break;
 
-  case 207: /* expression_statement: for_expression ';'  */
-#line 973 "parser.y"
+  case 209: /* expression_statement: for_expression ';'  */
+#line 982 "parser.y"
                               { (yyval.sc_stmt) = (yyvsp[-1].sc_stmt) && (yyvsp[-1].sc_stmt)->exprst.next ? (stmt *) NewBlockStmt(Cg->tokenLoc, (yyvsp[-1].sc_stmt)) : (yyvsp[-1].sc_stmt); }
-#line 2885 "parser.c"
+#line 2919 "parser.c"
     break;
 
-  case 208: /* expression_statement: ';'  */
-#line 975 "parser.y"
+  case 210: /* expression_statement: ';'  */
+#line 984 "parser.y"
                               { (yyval.sc_stmt) = NULL; }
-#line 2891 "parser.c"
+#line 2925 "parser.c"
     break;
 
-  case 209: /* expression_statement2: expression  */
-#line 979 "parser.y"
+  case 211: /* expression_statement2: expression  */
+#line 988 "parser.y"
                               { (yyval.sc_stmt) = ExpressionStmt(Cg->tokenLoc, (yyvsp[0].sc_expr)); }
-#line 2897 "parser.c"
+#line 2931 "parser.c"
     break;
 
-  case 210: /* iteration_statement: WHILE_SY '(' boolean_scalar_expression ')' balanced_statement  */
-#line 987 "parser.y"
+  case 212: /* iteration_statement: WHILE_SY '(' boolean_scalar_expression ')' balanced_statement  */
+#line 996 "parser.y"
                               { (yyval.sc_stmt) = NewLoopStmt(Cg->tokenLoc, WHILE_STMT, NULL, (yyvsp[-2].sc_expr), NULL, (yyvsp[0].sc_stmt)); }
-#line 2903 "parser.c"
+#line 2937 "parser.c"
     break;
 
-  case 211: /* iteration_statement: DO_SY statement WHILE_SY '(' boolean_scalar_expression ')' ';'  */
-#line 989 "parser.y"
+  case 213: /* iteration_statement: DO_SY statement WHILE_SY '(' boolean_scalar_expression ')' ';'  */
+#line 998 "parser.y"
                               { (yyval.sc_stmt) = NewLoopStmt(Cg->tokenLoc, DO_STMT, NULL, (yyvsp[-2].sc_expr), NULL, (yyvsp[-5].sc_stmt)); }
-#line 2909 "parser.c"
+#line 2943 "parser.c"
     break;
 
-  case 212: /* iteration_statement: for_header for_init_opt ';' boolean_expression_opt ';' for_expression_opt ')' balanced_statement  */
-#line 991 "parser.y"
+  case 214: /* iteration_statement: for_header for_init_opt ';' boolean_expression_opt ';' for_expression_opt ')' balanced_statement  */
+#line 1000 "parser.y"
                               { (yyval.sc_stmt) = NewLoopStmt(Cg->tokenLoc, FOR_STMT, (yyvsp[-6].sc_stmt), (yyvsp[-4].sc_expr), (yyvsp[-2].sc_stmt), (yyvsp[0].sc_stmt)); PopScope(); }
-#line 2915 "parser.c"
+#line 2949 "parser.c"
     break;
 
-  case 213: /* dangling_iteration: WHILE_SY '(' boolean_scalar_expression ')' dangling_statement  */
-#line 995 "parser.y"
+  case 215: /* dangling_iteration: WHILE_SY '(' boolean_scalar_expression ')' dangling_statement  */
+#line 1004 "parser.y"
                               { (yyval.sc_stmt) = NewLoopStmt(Cg->tokenLoc, WHILE_STMT, NULL, (yyvsp[-2].sc_expr), NULL, (yyvsp[0].sc_stmt)); }
-#line 2921 "parser.c"
+#line 2955 "parser.c"
     break;
 
-  case 214: /* dangling_iteration: for_header for_init_opt ';' boolean_expression_opt ';' for_expression_opt ')' dangling_statement  */
-#line 997 "parser.y"
+  case 216: /* dangling_iteration: for_header for_init_opt ';' boolean_expression_opt ';' for_expression_opt ')' dangling_statement  */
+#line 1006 "parser.y"
                               { (yyval.sc_stmt) = NewLoopStmt(Cg->tokenLoc, FOR_STMT, (yyvsp[-6].sc_stmt), (yyvsp[-4].sc_expr), (yyvsp[-2].sc_stmt), (yyvsp[0].sc_stmt)); PopScope(); }
-#line 2927 "parser.c"
+#line 2961 "parser.c"
     break;
 
-  case 215: /* for_header: FOR_SY '('  */
-#line 1002 "parser.y"
+  case 217: /* for_header: FOR_SY '('  */
+#line 1011 "parser.y"
                               { PushScope(NewScope()); CurrentScope->funindex = NextFunctionIndex; (yyval.dummy) = 0; }
-#line 2933 "parser.c"
+#line 2967 "parser.c"
     break;
 
-  case 217: /* for_init_opt: declaration_specifiers init_declarator_list  */
-#line 1007 "parser.y"
+  case 219: /* for_init_opt: declaration_specifiers init_declarator_list  */
+#line 1016 "parser.y"
                               { (yyval.sc_stmt) = (yyvsp[0].sc_stmt); }
-#line 2939 "parser.c"
+#line 2973 "parser.c"
     break;
 
-  case 218: /* boolean_scalar_expression: expression  */
-#line 1012 "parser.y"
+  case 220: /* boolean_scalar_expression: expression  */
+#line 1021 "parser.y"
                               {  (yyval.sc_expr) = CheckBooleanExpr(Cg->tokenLoc, (yyvsp[0].sc_expr), 0); }
-#line 2945 "parser.c"
+#line 2979 "parser.c"
     break;
 
-  case 220: /* for_expression_opt: %empty  */
-#line 1017 "parser.y"
+  case 222: /* for_expression_opt: %empty  */
+#line 1026 "parser.y"
                               { (yyval.sc_stmt) = NULL; }
-#line 2951 "parser.c"
+#line 2985 "parser.c"
     break;
 
-  case 222: /* for_expression: for_expression ',' expression_statement2  */
-#line 1022 "parser.y"
+  case 224: /* for_expression: for_expression ',' expression_statement2  */
+#line 1031 "parser.y"
                               {
                                 stmt *lstmt = (yyvsp[-2].sc_stmt);
                                 if (lstmt) {
@@ -2963,67 +2997,67 @@ yyreduce:
                                     (yyval.sc_stmt) = (yyvsp[0].sc_stmt);
                                 }
                               }
-#line 2967 "parser.c"
+#line 3001 "parser.c"
     break;
 
-  case 224: /* boolean_expression_opt: %empty  */
-#line 1037 "parser.y"
+  case 226: /* boolean_expression_opt: %empty  */
+#line 1046 "parser.y"
                               { (yyval.sc_expr) = NULL; }
-#line 2973 "parser.c"
-    break;
-
-  case 225: /* return_statement: RETURN_SY expression ';'  */
-#line 1045 "parser.y"
-                              { (yyval.sc_stmt) = (stmt *) NewReturnStmt(Cg->tokenLoc, CurrentScope, (yyvsp[-1].sc_expr)); }
-#line 2979 "parser.c"
-    break;
-
-  case 226: /* return_statement: RETURN_SY ';'  */
-#line 1047 "parser.y"
-                              { (yyval.sc_stmt) = (stmt *) NewReturnStmt(Cg->tokenLoc, CurrentScope, NULL); }
-#line 2985 "parser.c"
-    break;
-
-  case 234: /* constant: INTCONST_SY  */
-#line 1074 "parser.y"
-                              { (yyval.sc_expr) = (expr *) NewIConstNode(ICONST_OP, (yyvsp[0].sc_int), TYPE_BASE_CINT); }
-#line 2991 "parser.c"
-    break;
-
-  case 235: /* constant: CFLOATCONST_SY  */
-#line 1076 "parser.y"
-                              { int base = Cg->theHAL->GetFloatSuffixBase(Cg->tokenLoc, ' ');
-                                (yyval.sc_expr) = (expr *) NewFConstNode(FCONST_OP, (yyvsp[0].sc_fval), base);
-                              }
-#line 2999 "parser.c"
-    break;
-
-  case 236: /* constant: FLOATCONST_SY  */
-#line 1080 "parser.y"
-                              { int base = Cg->theHAL->GetFloatSuffixBase(Cg->tokenLoc, 'f');
-                                (yyval.sc_expr) = (expr *) NewFConstNode(FCONST_OP, (yyvsp[0].sc_fval), base);
-                              }
 #line 3007 "parser.c"
     break;
 
-  case 237: /* constant: FLOATHCONST_SY  */
-#line 1084 "parser.y"
+  case 227: /* return_statement: RETURN_SY expression ';'  */
+#line 1054 "parser.y"
+                              { (yyval.sc_stmt) = (stmt *) NewReturnStmt(Cg->tokenLoc, CurrentScope, (yyvsp[-1].sc_expr)); }
+#line 3013 "parser.c"
+    break;
+
+  case 228: /* return_statement: RETURN_SY ';'  */
+#line 1056 "parser.y"
+                              { (yyval.sc_stmt) = (stmt *) NewReturnStmt(Cg->tokenLoc, CurrentScope, NULL); }
+#line 3019 "parser.c"
+    break;
+
+  case 236: /* constant: INTCONST_SY  */
+#line 1083 "parser.y"
+                              { (yyval.sc_expr) = (expr *) NewIConstNode(ICONST_OP, (yyvsp[0].sc_int), TYPE_BASE_CINT); }
+#line 3025 "parser.c"
+    break;
+
+  case 237: /* constant: CFLOATCONST_SY  */
+#line 1085 "parser.y"
+                              { int base = Cg->theHAL->GetFloatSuffixBase(Cg->tokenLoc, ' ');
+                                (yyval.sc_expr) = (expr *) NewFConstNode(FCONST_OP, (yyvsp[0].sc_fval), base);
+                              }
+#line 3033 "parser.c"
+    break;
+
+  case 238: /* constant: FLOATCONST_SY  */
+#line 1089 "parser.y"
+                              { int base = Cg->theHAL->GetFloatSuffixBase(Cg->tokenLoc, 'f');
+                                (yyval.sc_expr) = (expr *) NewFConstNode(FCONST_OP, (yyvsp[0].sc_fval), base);
+                              }
+#line 3041 "parser.c"
+    break;
+
+  case 239: /* constant: FLOATHCONST_SY  */
+#line 1093 "parser.y"
                               { int base = Cg->theHAL->GetFloatSuffixBase(Cg->tokenLoc, 'h');
                                 (yyval.sc_expr) = (expr *) NewFConstNode(FCONST_OP, (yyvsp[0].sc_fval), base);
                               }
-#line 3015 "parser.c"
+#line 3049 "parser.c"
     break;
 
-  case 238: /* constant: FLOATXCONST_SY  */
-#line 1088 "parser.y"
+  case 240: /* constant: FLOATXCONST_SY  */
+#line 1097 "parser.y"
                               {int base = Cg->theHAL->GetFloatSuffixBase(Cg->tokenLoc, 'x');
                                 (yyval.sc_expr) = (expr *) NewFConstNode(FCONST_OP, (yyvsp[0].sc_fval), base);
                               }
-#line 3023 "parser.c"
+#line 3057 "parser.c"
     break;
 
 
-#line 3027 "parser.c"
+#line 3061 "parser.c"
 
       default: break;
     }
@@ -3216,6 +3250,6 @@ yyreturnlab:
   return yyresult;
 }
 
-#line 1104 "parser.y"
+#line 1113 "parser.y"
 
 

@@ -829,12 +829,10 @@ static const SemanticsDescriptor *lFindSemantic(const char *name, int IsOutVal, 
     return NULL;
 } // lFindSemantic
 
-// Registers a varying takes: the elements of an array of scalars or vectors, one each.
+// Registers a varying takes: the elements of an array of scalars or vectors, the rows of a matrix, one each.
 static int lVaryingRegisters(Symbol *fSymb)
 {
-    int len, len2;
-
-    if (IsArray(fSymb->type) && !IsVector(fSymb->type, &len) && !IsMatrix(fSymb->type, &len, &len2))
+    if (IsVaryingRows(fSymb->type))
         return fSymb->type->arr.numels;
     return 1;
 } // lVaryingRegisters

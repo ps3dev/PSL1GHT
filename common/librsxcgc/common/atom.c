@@ -124,6 +124,7 @@ static const struct {
     TYPEDEF_SY,     "typedef",
     TYPEIDENT_SY,   "<type-ident>",
     UNIFORM_SY,     "uniform",
+    UNSIGNED_SY,    "unsigned",
     VOID_SY,        "void",
     WHILE_SY,       "while",
 };

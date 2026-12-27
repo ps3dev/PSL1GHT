@@ -98,8 +98,10 @@ int RsxIsValidScalarCast(int toBase, int fromBase, int Explicit)
 		if(RsxIsNumericBase(fromBase))
 			return 1;
 		return fromBase == TYPE_BASE_BOOLEAN;	/* 0 or 1 */
+	case TYPE_BASE_SAMPLER:
+		return Cg->theHAL->IsTexobjBase(fromBase);
 	default:
-		return 0;
+		return fromBase == TYPE_BASE_SAMPLER && Cg->theHAL->IsTexobjBase(toBase);
 	}
 }
 
@@ -115,6 +117,8 @@ int RsxGetBinOpBase(int lop, int lbase, int rbase, int llen, int rlen)
 	}
 	if(lbase == rbase)
 		return lbase;
+	if(lbase == TYPE_BASE_SAMPLER || rbase == TYPE_BASE_SAMPLER)	/* overloads: a "sampler" is a 2D one first */
+		return lbase == TYPE_BASE_SAMPLER2D ? lbase : rbase;
 	if(Rank(lbase) || Rank(rbase))		/* float, half or fixed involved: the most precise */
 		return Rank(lbase) >= Rank(rbase) ? lbase : rbase;
 	if(lbase == TYPE_BASE_CFLOAT || rbase == TYPE_BASE_CFLOAT)

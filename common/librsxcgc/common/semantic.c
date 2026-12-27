@@ -585,6 +585,18 @@ int IsVaryingArray(Type *fType)
 } // IsVaryingArray
 
 /*
+ * IsVaryingRows() - Does a varying of this type take one register per element: such an array, or
+ *         a matrix, one per row?
+ */
+
+int IsVaryingRows(Type *fType)
+{
+    int len;
+
+    return IsArray(fType) && !IsVector(fType, &len);
+} // IsVaryingRows
+
+/*
  * VaryingType() - The type a varying has in its register, and for the application: an int or a
  *         bool is a float there, as with the reference compiler (read, a number other than 0 is
  *         true, and an int is what the application gave, a fraction not dropped).
@@ -593,7 +605,7 @@ int IsVaryingArray(Type *fType)
 Type *VaryingType(Type *fType)
 {
     Type *lType;
-    int len = 0, base = GetBase(fType);
+    int len = 0, len2 = 0, base = GetBase(fType);
 
     if (base != TYPE_BASE_INT && base != TYPE_BASE_BOOLEAN)
         return fType;
@@ -603,9 +615,9 @@ Type *VaryingType(Type *fType)
         lType->properties = (lType->properties & ~TYPE_BASE_MASK) | TYPE_BASE_FLOAT;
         return lType;
     }
-    if (!IsScalar(fType) && !IsVector(fType, &len))
+    if (!IsScalar(fType) && !IsVector(fType, &len) && !IsMatrix(fType, &len, &len2))
         return fType;
-    return GetStandardType(TYPE_BASE_FLOAT, len, 0);
+    return GetStandardType(TYPE_BASE_FLOAT, len, len2);
 } // VaryingType
 
 /*
@@ -664,7 +676,7 @@ static Symbol *lAddConnectorMember(SourceLoc *loc, Scope *fScope, int name, Type
 } // lAddConnectorMember
 
 /*
- * lAppendArrayCopies() - Copy a varying array element by element between the variable "var"
+ * lAppendArrayCopies() - Copy a varying array (a matrix: its rows) element by element between the variable "var"
  *         and its connector members, one per element (see lBindVaryingVariable).
  */
 
@@ -958,8 +970,8 @@ static Symbol *lBindVaryingVariable(Symbol *fVar, int gname, int IsOutVal, int I
             lBind->none.lname = lname;
             fVar->details.var.bind = lBind;
             if (!(lBind->none.properties & BIND_HIDDEN)) {
-                if (IsVaryingArray(fSymb->type) && fSymb->details.var.semantics) {
-                    // A varying array: one connector member per element, each with the
+                if (IsVaryingRows(fSymb->type) && fSymb->details.var.semantics) {
+                    // A varying array or matrix: one connector member per element, each with the
                     // semantics of its own register.  Returns the first.
                     Symbol lElem = *fSymb;
                     Binding *eBind;
@@ -1062,7 +1074,7 @@ static void lConnectVarying(Symbol *program, Symbol *fSymb, expr *fExpr, int gna
                 fExpr = GenConvertVectorLength(fExpr, GetBase(lSymb->type), len, rlen);
             AppendStatements(outstmts, NewSimpleAssignmentStmt(&program->loc, cExpr, fExpr, 0));
         }
-    } else if (IsVaryingArray(fSymb->type) && fSymb->details.var.semantics) {
+    } else if (IsVaryingRows(fSymb->type) && fSymb->details.var.semantics) {
         lAppendArrayCopies(&program->loc, fExpr, fSymb, lBind, instmts, outstmts);
     } else {
         FatalError("Parameter of unsupported type");

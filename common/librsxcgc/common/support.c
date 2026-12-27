@@ -922,13 +922,67 @@ int SetStorageClass(SourceLoc *loc, dtype *fType, int storage)
  *
  */
  
+static int lIsArrayConstructor(expr *fExpr);
+static int lIsBraceList(expr *fExpr);
+
 expr *Initializer(SourceLoc *loc, expr *fExpr)
 {
     expr *lExpr;
 
+    if (lIsArrayConstructor(fExpr))     // "float a[2] = float[2](x, y)" is "= { x, y }"
+        fExpr = fExpr->bin.right->sym.symbol->details.var.init;
     lExpr = (expr *) NewBinopNode(EXPR_LIST_OP, fExpr, NULL);
     return lExpr;
 } // Initilaizer
+
+/*
+ * NewArrayConstructor() - "float[3](x, y, z)": a temporary assigned the elements, "(t[0] = x,
+ *         t[1] = y, t[2] = z, t)", its list kept for Initializer(). size is 0 if not given.
+ */
+
+static int lIsArrayConstructor(expr *fExpr)
+{
+    return fExpr && fExpr->common.kind == BINARY_N && fExpr->bin.op == COMMA_OP &&
+           fExpr->bin.right->common.kind == SYMB_N &&
+           (fExpr->bin.right->sym.symbol->properties & SYMB_IS_ARRAY_VALUE);
+} // lIsArrayConstructor
+
+expr *NewArrayConstructor(SourceLoc *loc, Type *fType, int size, expr *list)
+{
+    expr *lExpr, *result = NULL, *lAssign;
+    Symbol *lSymb;
+    Type *lType;
+    int n, k;
+
+    for (n = 0, lExpr = list; lExpr; lExpr = lExpr->bin.right)
+        n++;
+    if (size > 0 && n != size) {
+        if (n < size)
+            SemanticError(loc, ERROR___TOO_LITTLE_DATA);
+        else
+            SemanticError(loc, ERROR___TOO_MUCH_DATA);
+        n = size;
+    }
+    lType = NewType(TYPE_CATEGORY_ARRAY | GetBase(fType), 0);
+    lType->arr.eltype = fType;
+    lType->arr.numels = n;
+    lSymb = UniqueSymbol(CurrentScope, lType, VARIABLE_S);
+    lSymb->properties |= SYMB_IS_ARRAY_VALUE;
+    lSymb->details.var.init = list;
+    for (k = 0, lExpr = list; lExpr && k < n; lExpr = lExpr->bin.right, k++) {
+        if (lIsBraceList(lExpr->bin.left))
+            continue;                   // an initializer's only: "S[2]({ a, b }, { c, d })"
+        lAssign = NewSimpleAssignment(loc, NewIndexOperator(loc, (expr *) NewSymbNode(VARIABLE_OP, lSymb),
+                                          (expr *) NewIConstNode(ICONST_OP, k, TYPE_BASE_INT)),
+                                      lExpr->bin.left, 1);
+        lAssign->common.HasSideEffects = 1;
+        result = result ? (expr *) NewBinopNode(COMMA_OP, result, lAssign) : lAssign;
+    }
+    result = (expr *) NewBinopNode(COMMA_OP, result, (expr *) NewSymbNode(VARIABLE_OP, lSymb));
+    result->common.type = lType;
+    result->common.HasSideEffects = 1;
+    return result;
+} // NewArrayConstructor
 
 /*
  * InitializerList() - Add an expression to a list of expressions.  Either can be NULL.
@@ -1206,6 +1260,7 @@ static int lItemLength(expr *fExpr)
 } // lItemLength
 
 static expr *lFillItem(SourceLoc *loc, Type *fType, expr **cur);
+static int lIsRowOrColumn(Type *toType, Type *fromType);
 static expr *lRowOrColumn(SourceLoc *loc, expr *fExpr, Type *vType);
 
 static expr *lFillContents(SourceLoc *loc, Type *fType, expr **cur)
@@ -1709,6 +1764,11 @@ stmt *Init_Declarator(SourceLoc *loc, Scope *fScope, decl *fDecl, expr *fExpr)
                             // An array of arrays or matrices
                             lStmt = lElementAssignments(loc, (expr *) NewSymbNode(VARIABLE_OP, lSymb),
                                                         fExpr->bin.left->un.arg);
+                        } else if (!DontAssign && fExpr->bin.left &&
+                                   IsSameUnqualifiedType(lType, fExpr->bin.left->common.type)) {
+                            // An array's value: "float a[3] = f(x)"
+                            lStmt = NewSimpleAssignmentStmt(loc, (expr *) NewSymbNode(VARIABLE_OP, lSymb),
+                                                            fExpr->bin.left, 1);
                         } else {
                             SemanticError(loc, ERROR___ARRAY2_INIT_NOT_DONE);
                         }
@@ -2934,7 +2994,9 @@ int ConvertType(expr *fExpr, Type *toType, Type *fromType, expr **result, int Ig
                 fbase = GetBase(fromType);
                 tbase = GetBase(toType);
                 if (lIsBaseCastValid(tbase, fbase, Explicit)) {
-                    if (result) {
+                    if (result && Cg->theHAL->IsTexobjBase(tbase)) {
+                        *result = fExpr;        // "sampler" and a kind of it: the same texture
+                    } else if (result) {
                         unnode = NewUnopSubNode(CAST_CS_OP, SUBOP_CS(tbase, fbase), fExpr);
                         unnode->type = GetStandardType(tbase, 0, 0);
                         unnode->HasSideEffects = fExpr->common.HasSideEffects;
@@ -3464,9 +3526,6 @@ expr *NewBinaryBooleanOperator(SourceLoc *loc, int fop, int name, expr *lExpr, e
             } else {
                 SemanticError(loc, ERROR_S_OPERANDS_NOT_BOOLEAN, GetAtomString(atable, name));
             }
-            if (lExpr->common.HasSideEffects || rexpr->common.HasSideEffects) {
-                SemanticError(loc, ERROR_S_OPERANDS_HAVE_SIDE_EFFECTS, GetAtomString(atable, name));
-            }
         }
     }
     if (!result) {
@@ -3679,9 +3738,6 @@ expr *NewConditionalOperator(SourceLoc *loc, expr *bexpr, expr *lExpr, expr *rex
         }
     }
     if (!HasError) {
-        if (lExpr->common.HasSideEffects || rexpr->common.HasSideEffects) {
-            SemanticError(loc, ERROR_S_OPERANDS_HAVE_SIDE_EFFECTS, "?:");
-        }
         if (LIsSimple) {
             nbase = ConvertNumericOperands(COND_OP, &lExpr, &rexpr, lbase, rbase, llen, rlen, 0, 0);
             if (llen == rlen && (blen == 0 || blen == llen)) {
@@ -3940,23 +3996,34 @@ static expr *lMatrixElements(SourceLoc *loc, expr *fExpr)
 } // lMatrixElements
 
 /*
+ * lIsRowOrColumn() - Is one of them a matrix of one row or column and the other a vector as long?
+ */
+
+static int lIsRowOrColumn(Type *toType, Type *fromType)
+{
+    int len, len2, vlen;
+
+    if ((IsVector(toType, &vlen) && IsMatrix(fromType, &len, &len2)) ||
+        (IsVector(fromType, &vlen) && IsMatrix(toType, &len, &len2)))
+        return (len == 1 || len2 == 1) && len * len2 == vlen;
+    return 0;
+} // lIsRowOrColumn
+
+/*
  * lRowOrColumn() - A value for a variable of type vType: a matrix of one row or one column is a
  *         vector for a vector ("float4 c = mul(m, float4x1(v))"), and a vector one for it.
  */
 
 static expr *lRowOrColumn(SourceLoc *loc, expr *fExpr, Type *vType)
 {
-    int len, len2, vlen;
+    int len, len2;
 
-    if (IsVector(vType, &vlen) && IsMatrix(fExpr->common.type, &len, &len2)) {
-        if ((len == 1 || len2 == 1) && len * len2 == vlen)
-            return lMatrixElements(loc, fExpr);
-    } else if (IsVector(fExpr->common.type, &vlen) && IsMatrix(vType, &len, &len2)) {
-        if ((len == 1 || len2 == 1) && len * len2 == vlen)
-            return NewVectorConstructor(loc, GetStandardType(GetBase(vType), len, len2),
-                                        ExpressionList(loc, NULL, fExpr));
-    }
-    return fExpr;
+    if (!lIsRowOrColumn(vType, fExpr->common.type))
+        return fExpr;
+    if (!IsMatrix(vType, &len, &len2))
+        return lMatrixElements(loc, fExpr);
+    return NewVectorConstructor(loc, GetStandardType(GetBase(vType), len, len2),
+                                ExpressionList(loc, NULL, fExpr));
 } // lRowOrColumn
 
 /* mul(a, b) of matrices the standard library has no product for, a of as many columns as b has
@@ -4415,7 +4482,8 @@ static int lBaseCost(int tbase, int fbase)
  * lArgumentCost() - What passing an actual of type fromType to a formal of type toType costs:
  *         0 the same type, 1 a conversion of the base type (2 to a less precise base), 2 a
  *         scalar made a vector, 16 a vector or matrix truncated (it loses data: worse than any
- *         number of promotions); -1 if it cannot be passed.
+ *         number of promotions), 32 a matrix of one row or column made a vector or back; -1 if
+ *         it cannot be passed.
  */
 
 static int lArgumentCost(Type *toType, Type *fromType)
@@ -4424,6 +4492,8 @@ static int lArgumentCost(Type *toType, Type *fromType)
 
     if (IsSameUnqualifiedType(toType, fromType))
         return 0;
+    if (lIsRowOrColumn(toType, fromType) && !(GetQualifiers(toType) & TYPE_QUALIFIER_OUT))
+        return 32 + lBaseCost(GetBase(toType), GetBase(fromType));
     if (!ConvertType(NULL, toType, fromType, NULL, 0, 0))
         return -1;
     if (!IsShapeConversion(toType, fromType)) {
@@ -4789,6 +4859,10 @@ expr *NewFunctionCallOperator(SourceLoc *loc, expr *funExpr, expr *actuals)
             formalType = lFormals->type;
             actualType = lActuals->common.type;
             inout = 0;
+            if (!(formalType->properties & TYPE_QUALIFIER_OUT) && lIsRowOrColumn(formalType, actualType)) {
+                lActuals->bin.left = lRowOrColumn(loc, lActuals->bin.left, formalType);
+                actualType = lActuals->common.type = lActuals->bin.left->common.type;
+            }
             if ((formalType->properties & TYPE_QUALIFIER_IN) ||
                 !(formalType->properties & TYPE_QUALIFIER_INOUT))
                 inout |= 1;
@@ -5143,15 +5217,10 @@ stmt *NewLoopStmt(SourceLoc *loc, stmtkind kind, stmt *init, expr *cond, stmt *s
 
 expr *NewCommaOperator(SourceLoc *loc, expr *lExpr, expr *rExpr)
 {
-    LoopCond lCond;
     expr *result;
 
     if (!lExpr->common.HasSideEffects)
         return rExpr;
-    memset(&lCond, 0, sizeof(lCond));
-    PostApplyToNodes(lFindCall, rExpr, &lCond, 0);
-    if (lCond.calls)            // it would be inlined before a
-        SemanticError(loc, ERROR_S_OPERANDS_HAVE_SIDE_EFFECTS, ",");
     result = (expr *) NewBinopNode(COMMA_OP, lExpr, rExpr);
     result->common.type = rExpr->common.type;
     return result;

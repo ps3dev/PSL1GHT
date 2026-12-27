@@ -21,6 +21,7 @@
 #define TYPE_BASE_SAMPLER3D			(TYPE_BASE_FIRST_USER + 2)
 #define TYPE_BASE_SAMPLERCUBE		(TYPE_BASE_FIRST_USER + 3)
 #define TYPE_BASE_SAMPLERRECT		(TYPE_BASE_FIRST_USER + 4)
+#define TYPE_BASE_SAMPLER			(TYPE_BASE_FIRST_USER + 7)	/* "sampler": of the kind its lookups are */
 
 /*
  * half and fixed (rsx_types.c): arithmetic types of both profiles.
@@ -32,6 +33,7 @@ extern Type *RsxHalfType, *RsxFixedType;
 void RsxRegisterPrecisionTypes(void);
 void RsxSetPrecisionHooks(slHAL *fHAL);
 int RsxIsFloatBase(const Type *t);		/* float, half or fixed */
+int RsxIsValidScalarCast(int toBase, int fromBase, int Explicit);
 
 /*
  * Functions declared "__internal" in stdlib.cg for the RSX profiles. The profile gives each one

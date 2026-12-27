@@ -113,10 +113,11 @@ extern int yydebug;
     TYPEDEF_SY = 314,              /* TYPEDEF_SY  */
     TYPEIDENT_SY = 315,            /* TYPEIDENT_SY  */
     UNIFORM_SY = 316,              /* UNIFORM_SY  */
-    VARYING_SY = 317,              /* VARYING_SY  */
-    VOID_SY = 318,                 /* VOID_SY  */
-    WHILE_SY = 319,                /* WHILE_SY  */
-    FIRST_USER_TOKEN_SY = 320      /* FIRST_USER_TOKEN_SY  */
+    UNSIGNED_SY = 317,             /* UNSIGNED_SY  */
+    VARYING_SY = 318,              /* VARYING_SY  */
+    VOID_SY = 319,                 /* VOID_SY  */
+    WHILE_SY = 320,                /* WHILE_SY  */
+    FIRST_USER_TOKEN_SY = 321      /* FIRST_USER_TOKEN_SY  */
   };
   typedef enum yytokentype yytoken_kind_t;
 #endif
@@ -141,7 +142,7 @@ union YYSTYPE
     /* Dummy palce holder: */
     int    dummy;
 
-#line 145 "parser.h"
+#line 146 "parser.h"
 
 };
 typedef union YYSTYPE YYSTYPE;

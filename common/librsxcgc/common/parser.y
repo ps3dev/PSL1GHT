@@ -128,6 +128,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 %token <sc_token> TYPEDEF_SY
 %token <sc_ident> TYPEIDENT_SY
 %token <sc_token> UNIFORM_SY
+%token <sc_token> UNSIGNED_SY
 %token <sc_token> VARYING_SY
 %token <sc_token> VOID_SY
 %token <sc_token> WHILE_SY
@@ -339,6 +340,14 @@ init_declarator:          declarator
 
 type_specifier:           INT_SY
                               { $$ = LookUpTypeSymbol(NULL, INT_SY); }
+                        | UNSIGNED_SY INT_SY        /* the hardware has floats only */
+                              { $$ = LookUpTypeSymbol(NULL, INT_SY); }
+                        | UNSIGNED_SY type_identifier       /* "unsigned int2" */
+                              { $$ = LookUpTypeSymbol(NULL, $2);
+                                if (GetBase($$) != TYPE_BASE_INT)
+                                    SemanticParseError(Cg->tokenLoc, ERROR_S_TYPE_NAME_EXPECTED,
+                                                       GetAtomString(atable, $2));
+                              }
                         | FLOAT_SY
                               { $$ = LookUpTypeSymbol(NULL, FLOAT_SY); }
                         | VOID_SY
@@ -597,10 +606,6 @@ initializer:              expression
                               { $$ = Initializer(Cg->tokenLoc, $2); }
                         | '{' initializer_list ',' '}'
                               { $$ = Initializer(Cg->tokenLoc, $2); }
-                        | type_specifier '[' ']' '(' initializer_list ')'
-                              { $$ = Initializer(Cg->tokenLoc, $5); }
-                        | type_specifier '[' INTCONST_SY ']' '(' initializer_list ')'
-                              { $$ = Initializer(Cg->tokenLoc, $6); }
 ;
 
 initializer_list:         initializer
@@ -639,6 +644,10 @@ primary_expression:       variable
                               { $$ = $2; }
                         | type_specifier '(' expression_list ')'
                               { $$ = NewVectorConstructor(Cg->tokenLoc, $1, $3); }
+                        | type_specifier '[' ']' '(' initializer_list ')'
+                              { $$ = NewArrayConstructor(Cg->tokenLoc, $1, 0, $5); }
+                        | type_specifier '[' INTCONST_SY ']' '(' initializer_list ')'
+                              { $$ = NewArrayConstructor(Cg->tokenLoc, $1, $3, $6); }
 ;
 
 /*********************/

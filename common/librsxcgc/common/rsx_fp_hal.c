@@ -95,7 +95,7 @@ static ConnectorDescriptor connectors_rsx_fp[] = {
 static const struct { const char *name; int base; } samplerTypes[] = {
 	{ "sampler1D", TYPE_BASE_SAMPLER1D }, { "sampler2D", TYPE_BASE_SAMPLER2D },
 	{ "sampler3D", TYPE_BASE_SAMPLER3D }, { "samplerCUBE", TYPE_BASE_SAMPLERCUBE },
-	{ "samplerRECT", TYPE_BASE_SAMPLERRECT },
+	{ "samplerRECT", TYPE_BASE_SAMPLERRECT }, { "sampler", TYPE_BASE_SAMPLER },
 };
 
 static int InitHAL_rsx_fp(slHAL *fHAL);
@@ -188,6 +188,8 @@ static int RegisterNames_rsx_fp(slHAL *fHAL)
 		t = NewType(samplerTypes[i].base | TYPE_CATEGORY_SCALAR, 1);
 		AddSymbol(&dummyLoc, NULL, atom, t, TYPEDEF_S);
 		SetScalarTypeName(samplerTypes[i].base, atom, t);
+		if(!samplerTypes[i].name[7])
+			continue;
 		snprintf(alias, sizeof(alias), "texobj%s", samplerTypes[i].name + 7);	/* the older names: texobj2D */
 		AddSymbol(&dummyLoc, NULL, LookUpAddString(atable, alias), t, TYPEDEF_S);
 	}
@@ -391,7 +393,7 @@ static int BindVaryingSemantic_rsx_fp(SourceLoc *loc, Symbol *fSymb, int semanti
 	const char *pname;
 	SemanticsDescriptor *sem;
 	ConnectorRegisters *reg;
-	int i, index, len, len2, count, bindDir;
+	int i, index, len, count, bindDir;
 
 	pname = GetAtomString(atable, semantic);
 	bindDir = IsOutVal ? SEM_OUT : SEM_IN;
@@ -405,8 +407,8 @@ static int BindVaryingSemantic_rsx_fp(SourceLoc *loc, Symbol *fSymb, int semanti
 		}
 		lType = fSymb->type;
 		count = 1;
-		if(IsArray(lType) && !IsVector(lType, &len) && !IsMatrix(lType, &len, &len2)) {
-			/* an array of scalars or vectors takes consecutive registers: TEXCOORD3, 4, ... */
+		if(IsVaryingRows(lType)) {
+			/* an array of scalars or vectors, a matrix (its rows) takes consecutive registers: TEXCOORD3, 4, ... */
 			count = lType->arr.numels;
 			if(index + count > sem->numregs) {
 				SemanticError(loc, ERROR_S_SEMANTICS_INDEX_TOO_BIG, pname);

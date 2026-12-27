@@ -543,6 +543,7 @@ int SetStorageClass(SourceLoc *loc, dtype *fType, int storage);
 /********************************** Parser Semantic Rules: ***********************************/
 
 expr *Initializer(SourceLoc *loc, expr *fExpr);
+expr *NewArrayConstructor(SourceLoc *loc, Type *fType, int size, expr *list);
 expr *InitializerList(SourceLoc *loc, expr *list, expr *fExpr);
 expr *ArgumentList(SourceLoc *loc, expr *flist, expr *fExpr);
 expr *ExpressionList(SourceLoc *loc, expr *flist, expr *fExpr);

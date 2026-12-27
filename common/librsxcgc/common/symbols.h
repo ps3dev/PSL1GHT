@@ -123,6 +123,7 @@ typedef enum StrorageClass {
 #define SYMB_IS_THIS                0x000200    // Symbol is the object a method is called on: its first parameter
 #define SYMB_DEFAULT_SEMANTIC       0x000400    // A varying given no semantic: the profile chose one
 
+#define SYMB_IS_ARRAY_VALUE         0x001000    // The temporary of an array constructor, "float[2](x, y)"
 #define SYMB_SPLIT_VARYING          0x000800    // A program's struct whose members are leaves, not bound by its type
 
 // Typedefs for things defined in "support.h":

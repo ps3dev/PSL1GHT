@@ -2786,7 +2786,7 @@ static void lPrintVaryingVariableDescription(FILE *out, const char *symbolName,
     case TYPE_CATEGORY_ARRAY:
         if (IsScalar(lType) && Cg->theHAL->IsTexobjBase(GetBase(lType)))
             return;                     // a uniform: its struct's leaves
-        if (IsScalar(lType) || IsVector(lType, &len) || IsMatrix(lType, &len, &len2)) {
+        if (IsScalar(lType) || IsVector(lType, &len)) {
             FormatTypeStringRT(str1, sizeof(str1), str2, sizeof(str1), VaryingType(lType), 1);
             if (lBind) {
                 if (lBind->none.properties & BIND_HIDDEN)
@@ -2810,8 +2810,8 @@ static void lPrintVaryingVariableDescription(FILE *out, const char *symbolName,
             fprintf(out, " : %d", paramNo);
             fprintf(out, " : %d", 1);
             fprintf(out, "\n");
-        } else if (lBind && semantics && IsVaryingArray(lType)) {
-            // A varying array: each element is a connector member of its own (see
+        } else if (lBind && semantics && IsVaryingRows(lType)) {
+            // A varying array or matrix: each element or row is a connector member of its own (see
             // BuildSemanticStructs), so each gets a line.
             Symbol *conn = strcmp(scopeName, "$vout") ? Cg->theHAL->varyingIn : Cg->theHAL->varyingOut;
             Binding *eBind;

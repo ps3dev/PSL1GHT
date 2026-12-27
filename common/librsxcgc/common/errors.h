@@ -216,6 +216,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define ERROR_S_ONE_PROGRAM                 5019, "one program per compilation, program \"%s\" also defined"
 #define ERROR_C_UNSUPPORTED_FP_SUFFIX       5020, "profile does not support float constant suffix \"%c\""
 
+#define ERROR_SSS_SAMPLER_TWO_KINDS         5021, "sampler \"%s\" cannot be used as both %s and %s"
 #define ERROR_S_PROGRAM_PARAM_NOT_UNIFORM   5028, "non-connector program parameter \"%s\" must have uniform domain"
 #define ERROR_S_PROGRAM_MUST_RETURN_STRUCT  5029, "program \"%s\" must return a struct"
 

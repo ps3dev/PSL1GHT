@@ -148,6 +148,7 @@ int HasNumericSuffix(const char *fStr, char *root, int size, int *suffix);
 
 int GetNumberedAtom(const char *root, int number, int digits, char ch);
 stmt *ConcatStmts(stmt *first, stmt *last);
+symb *NewTmp(const expr *fExpr);
 void AppendStatements(StmtList *fStatements, stmt *fStmt);
 expr *GenSymb(Symbol *fSymb);
 expr *GenMember(Symbol *fSymb);
