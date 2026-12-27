@@ -56,6 +56,8 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #undef malloc
 #undef realloc
 #undef free
+#define malloc(S)       mem_Check(malloc(S))
+#define realloc(P, S)   mem_Check(realloc(P, S))
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////// String table: //////////////////////////////////////
@@ -336,6 +338,11 @@ struct AtomTable_Rec {
 };
 
 static AtomTable latable = { 0 };
+
+// The tables IncreaseHashTableSize is copying from (a copy can make it grow again); FreeAtomTable
+// frees them after a compilation that ended there:
+static AtomTable loldtables[32];
+static int lnoldtables;
 AtomTable *atable = &latable;
 
 static int AddAtomFixed(AtomTable *atable, const char *s, int atom);
@@ -351,11 +358,11 @@ static int GrowAtomTable(AtomTable *atable, int size)
 
     if (atable->size < size) {
         if (atable->amap) {
-            newmap = realloc(atable->amap, sizeof(int)*size);
-            newrev = realloc(atable->arev, sizeof(int)*size);
+            atable->amap = newmap = realloc(atable->amap, sizeof(int)*size);
+            atable->arev = newrev = realloc(atable->arev, sizeof(int)*size);
         } else {
-            newmap = malloc(sizeof(int)*size);
-            newrev = malloc(sizeof(int)*size);
+            atable->amap = newmap = malloc(sizeof(int)*size);  // (each at once: the next may end the compilation)
+            atable->arev = newrev = malloc(sizeof(int)*size);
             atable->size = 0;
         }
         if (!newmap || !newrev) {
@@ -484,27 +491,29 @@ static int FindHashLoc(AtomTable *atable, const char *s)
 static int IncreaseHashTableSize(AtomTable *atable)
 {
     int ii, strloc, oldhashloc, value, size;
-    AtomTable oldtable;
+    AtomTable *oldtable = &loldtables[lnoldtables++];   // (each twice the size of the one before)
     char *s;
 
     // Save the old atom table and create a new one:
 
-    oldtable = *atable;
-    size = oldtable.htable.size*2 + 1;
+    *oldtable = *atable;
+    memset(atable, 0, sizeof(*atable));
+    size = oldtable->htable.size*2 + 1;
     if (!InitAtomTable(atable, size))
         return 0;
 
     // Add all the existing values to the new atom table preserving their atom values:
 
-    for (ii = atable->nextFree; ii < oldtable.nextFree; ii++) {
-        strloc = oldtable.amap[ii];
-        s = &oldtable.stable.strings[strloc];
-        oldhashloc = FindHashLoc(&oldtable, s);
+    for (ii = atable->nextFree; ii < oldtable->nextFree; ii++) {
+        strloc = oldtable->amap[ii];
+        s = &oldtable->stable.strings[strloc];
+        oldhashloc = FindHashLoc(oldtable, s);
         assert(oldhashloc >= 0);
-        value = oldtable.htable.entry[oldhashloc].value;
+        value = oldtable->htable.entry[oldhashloc].value;
         AddAtomFixed(atable, s, value);
     }
-    FreeAtomTable(&oldtable);
+    FreeAtomTable(oldtable);
+    lnoldtables--;
     return 1;
 } // IncreaseHashTableSize
 
@@ -722,6 +731,9 @@ void PrintAtomTable(AtomTable *atable)
 
 void FreeAtomTable(AtomTable *atable)
 {
+    if (atable == &latable)
+        while (lnoldtables > 0)
+            FreeAtomTable(&loldtables[--lnoldtables]);
     FreeStringTable(&atable->stable);
     FreeHashTable(&atable->htable);
     if (atable->amap)

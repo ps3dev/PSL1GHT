@@ -9,13 +9,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rsx_arena.h"
 #include "rsx_cgbin.h"
 #include "rsx_shader_program.h"
 
-/*
- * memory.h, when included by the compiler's other files, maps malloc to the current scope's pool;
- * this file is not compiled against it, so plain libc is used.
- */
+/* part of code generation: its memory (rsx_codegen.c) */
+#define malloc(n)		RsxArenaAlloc(n)
+#define realloc(p, n)	RsxArenaRealloc(p, n)
+#define free(p)			RsxArenaFree(p)
 
 typedef struct Buf { unsigned char *p; size_t len, cap; } Buf;
 

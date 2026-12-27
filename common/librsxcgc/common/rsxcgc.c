@@ -11,6 +11,8 @@
 #include <string.h>
 
 #include "slglobals.h"
+#include "rsx_codegen.h"
+#include "unroll.h"
 #include "rsxcgc.h"
 
 /* memory.h maps these to the current scope's pool (free to nothing); this file needs libc's. */
@@ -35,9 +37,12 @@ void CgcFreeState(void)
 		mem_FreePool(ScopeList->pool);
 	CurrentScope = NULL;
 	GlobalScope = NULL;
+	ResetCPP();
 	ResetInlineState();
 	ResetSemanticState();
 	ResetSupportState();
+	ResetUnrollState();
+	RsxCodegenReset();
 	FreeAtomTable(atable);
 	if(Cg->theHAL) {
 		if(Cg->theHAL->FreeHAL)
@@ -58,7 +63,7 @@ int rsxCgcCompile(const char *name, const char *source, const char *const *args,
 	char *argv[MAX_ARGS + 2], *out = NULL, *list = NULL;
 	size_t outSize = 0, listSize = 0;
 	FILE *in, *outStream, *listStream;
-	int i, argc = 0;
+	int i, argc = 0, noArg = 0;
 
 	memset(res, 0, sizeof(*res));
 	res->errors = 1;
@@ -72,13 +77,15 @@ int rsxCgcCompile(const char *name, const char *source, const char *const *args,
 	for(i = 0; i < nargs; i++)
 		argv[argc++] = strdup(args[i] ? args[i] : "");
 	argv[argc] = NULL;
+	for(i = 0; i < argc; i++)
+		noArg |= !argv[i];
 
 	if(!*source)
 		source = "\n";		/* fmemopen refuses an empty buffer (newlib) */
 	in = fmemopen((void *) source, strlen(source), "r");
 	outStream = open_memstream(&out, &outSize);
 	listStream = open_memstream(&list, &listSize);
-	if(!in || !outStream || !listStream) {
+	if(!in || !outStream || !listStream || noArg) {
 		if(in)
 			fclose(in);
 		if(outStream)

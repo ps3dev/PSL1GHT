@@ -163,16 +163,14 @@ void AddDependency(const char *path)
         if (!strcmp(lDeps[i], path))
             return;
     if (lNumDeps == lMaxDeps) {
-        char **more = (realloc)(lDeps, (lMaxDeps ? 2 * lMaxDeps : 16) * sizeof(char *));
+        char **more = mem_Check((realloc)(lDeps, (lMaxDeps ? 2 * lMaxDeps : 16) * sizeof(char *)));
 
-        if (!more)
-            return;
         lDeps = more;
         lMaxDeps = lMaxDeps ? 2 * lMaxDeps : 16;
     }
     n = strlen(path) + 1;
-    if ((lDeps[lNumDeps] = (malloc)(n)))
-        memcpy(lDeps[lNumDeps++], path, n);
+    lDeps[lNumDeps] = mem_Check((malloc)(n));
+    memcpy(lDeps[lNumDeps++], path, n);
 } // AddDependency
 
 /* a file name in a make rule: blanks, # and $ escaped */
@@ -186,6 +184,22 @@ static void lPrintMakeName(FILE *f, const char *name)
         fputc(*name, f);
     }
 } // lPrintMakeName
+
+/*
+ * ResetDependencies() - Frees the list of included files.
+ *
+ */
+
+void ResetDependencies(void)
+{
+    int i;
+
+    for (i = 0; i < lNumDeps; i++)
+        (free)(lDeps[i]);
+    (free)(lDeps);
+    lDeps = NULL;
+    lNumDeps = lMaxDeps = 0;
+} // ResetDependencies
 
 /*
  * WriteDependencies() - After a compilation without errors, write the -MD file: a make rule
@@ -228,11 +242,7 @@ int WriteDependencies(void)
         if (!ok)
             fprintf(CgMessageFile(), OPENSL_TAG ": cannot write dependency file \"%s\"\n", name);
     }
-    for (i = 0; i < lNumDeps; i++)
-        (free)(lDeps[i]);
-    (free)(lDeps);
-    lDeps = NULL;
-    lNumDeps = lMaxDeps = 0;
+    ResetDependencies();
     return ok;
 } // WriteDependencies
 
@@ -2248,8 +2258,10 @@ static void FindLoopIfs(stmt *fStmt, int inLoop)
         case IF_STMT:
             if (inLoop) {
                 if (lnLoopIfs == lmaxLoopIfs) {
-                    lmaxLoopIfs = lmaxLoopIfs ? lmaxLoopIfs * 2 : 16;
-                    lLoopIfs = (stmt **) (realloc)(lLoopIfs, lmaxLoopIfs * sizeof(stmt *));
+                    int max = lmaxLoopIfs ? lmaxLoopIfs * 2 : 16;
+
+                    lLoopIfs = (stmt **) mem_Check((realloc)(lLoopIfs, max * sizeof(stmt *)));
+                    lmaxLoopIfs = max;          // (the list stays for the next compilation)
                 }
                 lLoopIfs[lnLoopIfs++] = fStmt;
             }

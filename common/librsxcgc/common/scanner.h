@@ -89,6 +89,7 @@ void InternalError(SourceLoc *loc, int num, const char *mess, ...);
 void SemanticWarning(SourceLoc *loc, int num, const char *mess, ...);
 void InformationalNotice(SourceLoc *loc, int num, const char *mess, ...);
 void FatalError(const char *mess, ...);
+void OutOfMemory(void);
 struct Symbol_Rec;
 void BeginFunctionMessages(struct Symbol_Rec *fun);
 void EndFunctionMessages(void);

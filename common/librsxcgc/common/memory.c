@@ -50,7 +50,9 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "memory.h"
 
 // default alignment and chunksize, if called with 0 arguments
+#ifndef CHUNKSIZE
 #define CHUNKSIZE       (64*1024)
+#endif
 #define ALIGN           8
 
 // we need to call the `real' malloc and free, not our replacements
@@ -84,7 +86,7 @@ MemoryPool *mem_CreatePool(size_t chunksize, unsigned align)
     if (align & (align-1)) return 0;
     if (chunksize < sizeof(MemoryPool)) return 0;
     if (chunksize & (align-1)) return 0;
-    if (!(pool = malloc(chunksize))) return 0;
+    pool = mem_Check(malloc(chunksize));
     pool->next = 0;
     pool->chunksize = chunksize;
     pool->alignmask = align-1;
@@ -122,11 +124,9 @@ void *mem_Alloc(MemoryPool *pool, size_t size)
         if (minreq >= pool->chunksize) {
             // request size is too big for the chunksize, so allocate it as
             // a single chunk of the right size
-            ch = malloc(minreq);
-            if (!ch) return 0;
+            ch = mem_Check(malloc(minreq));
         } else {
-            ch = malloc(pool->chunksize);
-            if (!ch) return 0;
+            ch = mem_Check(malloc(pool->chunksize));
             pool->free = (uintptr_t)ch + minreq;
             pool->end = (uintptr_t)ch + pool->chunksize;
         }

@@ -2,22 +2,33 @@
  * rsx_arena.c
  *
  * See rsx_arena.h. A block has a 16-byte header with its class: class c holds 32 << c bytes with
- * the header. A block larger than the largest class comes from malloc, its header saying so.
+ * the header. A block larger than the largest class comes from malloc, its header saying so; these
+ * are linked, so that RsxArenaReset finds the ones left.
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "rsx_arena.h"
 
 #define NCLASS		12				/* 32 bytes .. 64 KB */
+#ifndef CHUNK
 #define CHUNK		(256 * 1024)
+#endif
 #define BIG			0xff			/* the class of a block from malloc */
 
 typedef union Head {
 	unsigned char cls;
 	char pad[16];					/* (keeps the blocks 16-byte aligned) */
 } Head;
+
+/* before the Head of a block from malloc */
+typedef struct Big {
+	struct Big *prev, *next;
+} Big;
+
+#define BIG_SIZE	((sizeof(Big) + 15) & ~(size_t) 15)		/* (keeps what follows 16-byte aligned) */
 
 typedef union Chunk {
 	union Chunk *next;
@@ -26,6 +37,7 @@ typedef union Chunk {
 
 static void *freeList[NCLASS];		/* freed blocks of each class, linked through their first bytes */
 static Chunk *chunks;
+static Big *bigs;
 static char *bump, *bumpEnd;		/* the rest of the newest chunk */
 
 static int ClassOf(size_t n)
@@ -38,17 +50,52 @@ static int ClassOf(size_t n)
 	return c;
 }
 
+void (*RsxArenaFailed)(void);
+
+static void *Failed(void)
+{
+	if(RsxArenaFailed)
+		RsxArenaFailed();
+	fputs("out of memory\n", stderr);
+	exit(1);
+	return NULL;
+}
+
+static void *LinkBig(Big *b)
+{
+	Head *h = (Head *) ((char *) b + BIG_SIZE);
+
+	b->prev = NULL;
+	b->next = bigs;
+	if(bigs)
+		bigs->prev = b;
+	bigs = b;
+	h->cls = BIG;
+	return h + 1;
+}
+
+static Big *UnlinkBig(Head *h)
+{
+	Big *b = (Big *) ((char *) h - BIG_SIZE);
+
+	if(b->prev)
+		b->prev->next = b->next;
+	else
+		bigs = b->next;
+	if(b->next)
+		b->next->prev = b->prev;
+	return b;
+}
+
 void *RsxArenaAlloc(size_t n)
 {
 	int c = ClassOf(n);
 	Head *h;
 
 	if(c >= NCLASS) {
-		h = (Head *) malloc(n + sizeof(Head));
-		if(!h)
-			return NULL;
-		h->cls = BIG;
-		return h + 1;
+		Big *b = (Big *) malloc(BIG_SIZE + sizeof(Head) + n);
+
+		return b ? LinkBig(b) : Failed();
 	}
 	if(freeList[c]) {
 		h = (Head *) freeList[c];
@@ -60,7 +107,7 @@ void *RsxArenaAlloc(size_t n)
 			Chunk *k = (Chunk *) malloc(CHUNK);
 
 			if(!k)
-				return NULL;
+				return Failed();
 			k->next = chunks;
 			chunks = k;
 			bump = (char *) (k + 1);
@@ -81,7 +128,7 @@ void RsxArenaFree(void *p)
 		return;
 	h = (Head *) p - 1;
 	if(h->cls == BIG) {
-		free(h);
+		free(UnlinkBig(h));
 		return;
 	}
 	*(void **) p = freeList[h->cls];
@@ -92,8 +139,7 @@ void *RsxArenaCalloc(size_t count, size_t n)
 {
 	void *p = RsxArenaAlloc(count * n);
 
-	if(p)
-		memset(p, 0, count * n);
+	memset(p, 0, count * n);
 	return p;
 }
 
@@ -107,17 +153,19 @@ void *RsxArenaRealloc(void *p, size_t n)
 		return RsxArenaAlloc(n);
 	h = (Head *) p - 1;
 	if(h->cls == BIG) {
-		h = (Head *) realloc(h, n + sizeof(Head));
-		return h ? h + 1 : NULL;
+		Big *old = UnlinkBig(h), *b = (Big *) realloc(old, BIG_SIZE + sizeof(Head) + n);
+
+		if(b)
+			return LinkBig(b);
+		LinkBig(old);
+		return Failed();
 	}
 	have = ((size_t) 32 << h->cls) - sizeof(Head);
 	if(n <= have)
 		return p;
 	q = RsxArenaAlloc(n);
-	if(q) {
-		memcpy(q, p, have);
-		RsxArenaFree(p);
-	}
+	memcpy(q, p, have);
+	RsxArenaFree(p);
 	return q;
 }
 
@@ -126,13 +174,14 @@ char *RsxArenaStrdup(const char *s)
 	size_t n = strlen(s) + 1;
 	char *d = (char *) RsxArenaAlloc(n);
 
-	if(d)
-		memcpy(d, s, n);
+	memcpy(d, s, n);
 	return d;
 }
 
 void RsxArenaReset(void)
 {
+	while(bigs)
+		free(UnlinkBig((Head *) ((char *) bigs + BIG_SIZE)));
 	while(chunks) {
 		Chunk *k = chunks;
 

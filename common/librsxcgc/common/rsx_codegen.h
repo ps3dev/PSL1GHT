@@ -84,4 +84,8 @@ int RsxBindFixed(SourceLoc *loc, Symbol *fSymb, int fixed, int count, unsigned c
 int RsxVpGenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg);
 int RsxFpGenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg);
 
+/* Gives back the memory of a code generation that ended in the middle (out of memory), and sets
+   what it left as at the start. */
+void RsxCodegenReset(void);
+
 #endif /* RSX_CODEGEN_H_ */

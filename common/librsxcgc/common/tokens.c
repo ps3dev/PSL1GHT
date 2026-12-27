@@ -509,7 +509,7 @@ static void lNewChunk(int start)
     }
     if (lSplit.num == lSplit.max) {
         lSplit.max = lSplit.max ? lSplit.max * 2 : 256;
-        lSplit.chunk = (realloc)(lSplit.chunk, lSplit.max * sizeof(lChunk));
+        lSplit.chunk = mem_Check((realloc)(lSplit.chunk, lSplit.max * sizeof(lChunk)));
     }
     c = &lSplit.chunk[lSplit.num++];
     memset(c, 0, sizeof(*c));
@@ -525,7 +525,7 @@ static void lAddAtom(int **list, int *num, int *max, int atom)
             return;
     if (*num == *max) {
         *max = *max ? *max * 2 : 16;
-        *list = (realloc)(*list, *max * sizeof(int));
+        *list = mem_Check((realloc)(*list, *max * sizeof(int)));
     }
     (*list)[(*num)++] = atom;
 } // lAddAtom

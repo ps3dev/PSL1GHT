@@ -136,6 +136,7 @@ void PrintOptions(int argc, char **argv);
 int CloseOutputFiles(const char *mess);
 void AddDependency(const char *path);
 int WriteDependencies(void);
+void ResetDependencies(void);
 FILE *CgMessageFile(void);
 
 int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope);

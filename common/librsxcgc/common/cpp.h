@@ -50,6 +50,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "tokens.h"
 
 int InitCPP(void);
+void ResetCPP(void);
 int FinalCPP(void);
 void readCPPline(void);
 int MacroExpand(int atom);

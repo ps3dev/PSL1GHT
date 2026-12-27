@@ -611,6 +611,33 @@ void FatalError(const char *mess, ...)
 } // InternalError
 
 /*
+ * OutOfMemory() - Ends the compilation: the library returns from the compile call with this error,
+ * the program stops.
+ *
+ */
+
+void OutOfMemory(void)
+{
+    if (!Cg) {
+        fputs(OPENSL_TAG ": out of memory\n", stderr);
+        exit(1);
+    }
+    FatalError("out of memory");
+} // OutOfMemory
+
+/*
+ * mem_Check() - p, or the end of the compilation where it is NULL (memory.h).
+ *
+ */
+
+void *mem_Check(void *p)
+{
+    if (!p)
+        OutOfMemory();
+    return p;
+} // mem_Check
+
+/*
  * SemanticWarning() - Compiler generated semantic warning.
  *
  */

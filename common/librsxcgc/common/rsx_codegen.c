@@ -68,12 +68,19 @@
 
 /*
  * memory.h maps these to the current scope's pool, where free() does nothing. This file owns
- * its working memory and releases it at the end of code generation, so it uses libc directly.
+ * its working memory: it comes from the arena, which goes at the end of code generation, also
+ * where that ends early (out of memory).
  */
 #undef malloc
 #undef calloc
 #undef realloc
 #undef free
+#undef strdup
+#define malloc(n)		RsxArenaAlloc(n)
+#define calloc(c, n)	RsxArenaCalloc(c, n)
+#define realloc(p, n)	RsxArenaRealloc(p, n)
+#define free(p)			RsxArenaFree(p)
+#define strdup(s)		RsxArenaStrdup(s)
 
 #define MAX_ELEMS		16		/* elements of a float4x4 */
 
@@ -12598,34 +12605,8 @@ static void ResolveBranches(void)
 
 static void FreeState(void)
 {
-	VarInfo *v, *n;
-	int i;
-
-	for(v = G.vars; v; v = n) {
-		n = v->next;
-		free(v);
-	}
-	for(i = 0; i < G.nlines; i++)
-		free(G.lines[i]);
-	free(G.lines);
-	free(G.rel);
-	free(G.info);
-	free(G.loops);
-	free(G.labelInsn);
-	free(G.fixes);
-	free(G.jumps);
-	free(G.stmts);
-	free(G.removed);
-	free(G.nodeVer);
-	free(G.pool);
-	free(G.ucode);
-	free(G.fucode);
-	free(G.fline);
-	free(G.uline);
-	free(G.open);
-	free(G.paramReg);
 	memset(&G, 0, sizeof(G));
-	RsxFpRenameForget();
+	RsxFpSchedReset();
 	RsxArenaReset();
 }
 
@@ -26333,6 +26314,37 @@ static void ShareCtorsFp(Scope *scope)
 		CountRefs();
 	}
 	free(use);
+}
+
+void RsxCodegenReset(void)
+{
+	pureUntil = pureLastRead = -1;
+	recipReads = fwdBad = foldedZero = foldDef = 0;
+	recipDiv = NULL;
+	foldStmt = -1;
+	copyHalfOk = 0;
+	dynScope = NULL;
+	dynTemps = 0;
+	localArrays = NULL;
+	splitNested = 0;
+	wholeStructs = NULL;
+	usesFixedCuts = fixedCutsMoved = 0;
+	writtenUniforms = NULL;
+	nUsedSamplers = 0;
+	writeCounts = NULL;
+	nwriteCounts = maxwriteCounts = 0;
+	FpOutputsWhole = VpViewBase = FpReallocKept = FpSchedRule = 0;
+	FpCoRead = FpCoWindow = FpCoHalves = FpElementLives = 0;
+	FpNoTight = FpTightUsed = FpTight = 0;
+	FpTightLive = NULL;
+	FpTightLives = FpTightSeen = 0;
+	FpHalfReadsMoved = FpHalfReads = 0;
+	FpOrderOnly = FpOrderKept = -1;
+	fpUseful = NULL;
+	FpNoColorH0 = FpColorH0Done = FpExtraRegs = FpRegsFree = 0;
+	FpNarrowInputCopies = FpVariantRegCap = FpPlainSearch = FpSecondSearch = 0;
+	RsxFpKillFirst = RsxFpPassOrderMode = 0;
+	FreeState();
 }
 
 static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg, int fp)

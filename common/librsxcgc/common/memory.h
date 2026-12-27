@@ -54,9 +54,13 @@ extern void *mem_Calloc(MemoryPool *p, size_t size, int count);
 extern void *mem_Realloc(MemoryPool *p, void *old, size_t oldsize, size_t newsize);
 extern int mem_AddCleanup(MemoryPool *p, void (*fn)(void *), void *arg);
 
-#define malloc(S)       (CurrentScope ? mem_Alloc(CurrentScope->pool, S) : malloc(S))
-#define calloc(S, C)    (CurrentScope ? mem_Calloc(CurrentScope->pool, S, C) : calloc(S, C))
-#define realloc(P, S)   (CurrentScope ? mem_Realloc(CurrentScope->pool, P, ~0, S) : realloc(p, S))
+/* p, just allocated; where it is NULL the compilation ends (OutOfMemory) */
+extern void *mem_Check(void *p);
+
+/* None of these returns NULL. */
+#define malloc(S)       (CurrentScope ? mem_Alloc(CurrentScope->pool, S) : mem_Check(malloc(S)))
+#define calloc(S, C)    (CurrentScope ? mem_Calloc(CurrentScope->pool, S, C) : mem_Check(calloc(S, C)))
+#define realloc(P, S)   (CurrentScope ? mem_Realloc(CurrentScope->pool, P, ~0, S) : mem_Check(realloc(P, S)))
 #define free(P)
 
 #endif /* __MEMORY_H */

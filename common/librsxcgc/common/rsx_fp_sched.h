@@ -92,6 +92,9 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
    end of a compilation: they are in the arena). */
 void RsxFpRenameForget(void);
 
+/* Everything as at the start, whatever a compilation left; before RsxArenaReset. */
+void RsxFpSchedReset(void);
+
 /*
  * Should a FENCB go before the last of n straight-line instructions? Where the last writes an
  * output register (outputs: one bit per R register) and would issue on SCT of the last pass, the

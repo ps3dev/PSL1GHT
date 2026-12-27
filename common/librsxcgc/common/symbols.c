@@ -286,11 +286,11 @@ Scope *NewScopeInPool(MemoryPool *pool)
     lScope->pid = PID_NONE_ID;
     lScope->programs = NULL;
     lScope->initStmts = NULL;
+    mem_AddCleanup(pool, unlinkScope, lScope);  // (first: it may end the compilation)
     if ((lScope->next = ScopeList))
         ScopeList->prev = lScope;
     lScope->prev = 0;
     ScopeList = lScope;
-    mem_AddCleanup(pool, unlinkScope, lScope);
     return lScope;
 } // NewScope
 

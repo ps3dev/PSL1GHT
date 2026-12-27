@@ -54,6 +54,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "slglobals.h"
 #include "rsx_fp_hal.h"
+#include "rsx_arena.h"
 
 // Profile registration functions:
 
@@ -245,9 +246,10 @@ static TokenStream *StdlibStream(FILE *in, const char *fileName, int argc, char 
             lUseText(&u, argv[i] + 2, strlen(argv[i] + 2), NULL, 0);
     if (in) {
         size_t n;
-        char *text = fseek(in, 0, SEEK_CUR) ? NULL : lReadAll(in, &n);
+        int seek = !fseek(in, 0, SEEK_CUR);
+        char *text = seek ? lReadAll(in, &n) : NULL;
 
-        if (!text || fseek(in, 0, SEEK_SET))
+        if ((seek && fseek(in, 0, SEEK_SET)) || !text)      // (rewound without the text too)
             u.all = 1;              // (not rewound: the compilation then reports an empty program)
         else
             lUseText(&u, text, n, Cg->options.sourceFileName, 0);
@@ -376,6 +378,7 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
 
     if (!InitCgStruct()) {
         if (library) {
+            fprintf(listStream, OPENSL_TAG ": out of memory\n");
             fclose(inStream);
             fclose(outStream);
             fclose(listStream);
@@ -383,6 +386,7 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
         return 1;
     }
     Cg->options.OptLevel = 3;
+    RsxArenaFailed = OutOfMemory;
     if (library) {
         Cg->options.inStream = inStream;
         Cg->options.outStream = outStream;
@@ -472,6 +476,11 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
         FreeSymbolTable(Cg);
         FreeAtomTable(atable);
     }
+    if (Cg->options.outfd && (fflush(Cg->options.outfd) || ferror(Cg->options.outfd))) {
+        fprintf(CgMessageFile(), OPENSL_TAG ": cannot write the program\n");
+        numerrors++;
+        Cg->errorCount++;
+    }
     if (!WriteDependencies()) {
         numerrors++;
         Cg->errorCount++;               // (so the program file goes too)
@@ -479,6 +488,7 @@ int CgcCompile(int argc, char **argv, FILE *inStream, const char *sourceName, FI
     CloseOutputFiles("End of program");
 done:
     FreeStdlibStream();
+    ResetDependencies();
     ResetFunctionMessages();
     if (library) {
         Cg->fatalJump = NULL;

@@ -48,6 +48,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "slglobals.h"
 
@@ -63,9 +64,11 @@ int InitCgStruct(void)
     int len;
     char *p;
 
-    Cg = (CgStruct *) malloc(sizeof(CgStruct));
+    Cg = (CgStruct *) (malloc)(sizeof(CgStruct));      // (no compilation to end yet)
     if (Cg == NULL)
         return 0;
+
+    memset(Cg, 0, sizeof(CgStruct));    // (the error count too: a fatal error may come early)
 
     // Initialize public members:
 

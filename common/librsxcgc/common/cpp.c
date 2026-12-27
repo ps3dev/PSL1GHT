@@ -54,9 +54,58 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "slglobals.h"
 
-/* Don't use memory.c's replacements, as we clean up properly here */
+/* Don't use memory.c's replacements, as we clean up properly here: the blocks are in a list, for a
+ * compilation that ends in the middle of an expansion (ResetCPP) */
 #undef malloc
 #undef free
+
+typedef union CppBlock {
+    struct { union CppBlock *next, *prev; } link;
+    long long align[2];
+} CppBlock;
+
+static CppBlock *lBlocks;
+
+static void *lCppAlloc(size_t size)
+{
+    CppBlock *b = mem_Check(malloc(sizeof(CppBlock) + size));
+
+    b->link.prev = NULL;
+    b->link.next = lBlocks;
+    if (lBlocks)
+        lBlocks->link.prev = b;
+    lBlocks = b;
+    return b + 1;
+} // lCppAlloc
+
+static void lCppFree(void *p)
+{
+    CppBlock *b = (CppBlock *) p - 1;
+
+    if (!p)
+        return;
+    if (b->link.next)
+        b->link.next->link.prev = b->link.prev;
+    if (b->link.prev)
+        b->link.prev->link.next = b->link.next;
+    else
+        lBlocks = b->link.next;
+    free(b);
+} // lCppFree
+
+/*
+ * ResetCPP() - Frees what a compilation that did not get to its end left.
+ *
+ */
+
+void ResetCPP(void)
+{
+    while (lBlocks)
+        lCppFree(lBlocks + 1);
+} // ResetCPP
+
+#define malloc(S)       lCppAlloc(S)
+#define free(P)         lCppFree(P)
 
 static int bindAtom = 0;
 static int constAtom = 0;

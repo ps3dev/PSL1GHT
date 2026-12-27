@@ -22,4 +22,7 @@ stmt *UnrollConstantLoops(stmt *list, int maxIterations, int allowBreak, int rem
  */
 stmt *RemoveDeadBranches(stmt *list);
 
+/* Frees what either of them left when the compilation ended in it (out of memory). */
+void ResetUnrollState(void);
+
 #endif /* UNROLL_H_ */

@@ -42,6 +42,7 @@
 /* memory.h maps these to the current scope's pool; the symbol table here is released at the end. */
 #undef realloc
 #undef free
+#define realloc(p, n)	mem_Check(realloc(p, n))
 
 /* A variable and what the program assigns to it. */
 typedef struct UnrollSym {
@@ -905,6 +906,14 @@ static struct {
 	int nknown, maxknown;
 } K;
 
+void ResetUnrollState(void)
+{
+	free(U.syms);
+	free(K.known);
+	memset(&U, 0, sizeof(U));
+	memset(&K, 0, sizeof(K));
+}
+
 /* v as an int, cut towards zero; 0 if it is out of range. */
 static int ToInt(double v, double *val)
 {
@@ -1141,6 +1150,7 @@ stmt *RemoveDeadBranches(stmt *list)
 		U.syms[i].isConst = 0;		/* known from its assignment on only */
 	list = ResolveList(list);
 	free(K.known);
+	K.known = NULL;
 	free(U.syms);
 	U.syms = NULL;
 	return list;

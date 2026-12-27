@@ -729,6 +729,7 @@ typedef struct Pass {
 typedef struct Sched {
 	Pass *pass;
 	int npass, cap;
+	int low;				/* a snapshot (SchedPack): pass[0] is pass low, those before are not there; else 0 */
 	int curPass, curStage;
 	int hi;					/* the register parts from hi on, up to the condition register, not written */
 	unsigned short ready[NKEYS];		/* where each part is there: pass * 4 + stage + 1; 0: not written yet */
@@ -821,7 +822,7 @@ static unsigned long long SctReadOf(Sched *s, int p)
 
 static unsigned long long ScbFileOf(const Sched *s, int p)
 {
-	return p >= 0 && p < s->npass ? s->pass[p].scbFile : 0;
+	return p >= s->low && p < s->npass ? s->pass[p - s->low].scbFile : 0;
 }
 
 /* Did SCT, TEX or SRB of pass u write these parts of register reg where SCB reads them without the
@@ -1308,7 +1309,7 @@ static void SchedCopyFrom(Sched *to, const Sched *from, int low)
 	pass = to->pass;
 	cap = to->cap;
 	if(n > low)
-		memcpy(pass + low, from->pass + low, (n - low) * sizeof(Pass));
+		memcpy(pass + low, from->pass + low - from->low, (n - low) * sizeof(Pass));
 	memcpy(to->ready, from->ready, from->hi * sizeof(to->ready[0]));
 	if(to->hi > from->hi)
 		memset(to->ready + from->hi, 0, (to->hi - from->hi) * sizeof(to->ready[0]));
@@ -1321,6 +1322,28 @@ static void SchedCopyFrom(Sched *to, const Sched *from, int low)
 	to->cap = cap;
 }
 
+/* A snapshot of from, to go on from with SchedCopy: it holds only the passes that copies (one with
+   room for all of them before every instruction took hundreds of MB in a program of thousands).
+   Nothing is placed in it. */
+static void SchedPack(Sched *to, const Sched *from)
+{
+	int low = from->curPass > 0 ? from->curPass - 1 : 0, n = from->npass > low ? from->npass - low : 0;
+
+	if(n > to->cap) {
+		free(to->pass);
+		to->cap = n + 2;
+		to->pass = (Pass *) malloc(to->cap * sizeof(Pass));
+	}
+	if(n)
+		memcpy(to->pass, from->pass + low, n * sizeof(Pass));
+	memcpy(to->ready, from->ready, sizeof(to->ready));
+	to->low = low;
+	to->npass = from->npass;
+	to->curPass = from->curPass;
+	to->curStage = from->curStage;
+	to->hi = from->hi;
+}
+
 /* The passes a copy goes on with: nothing goes before the pass at hand, and of the one before it Find
    reads what SCB took. (The cost reads the last pass; BeamWaste all of them.) */
 static void SchedCopy(Sched *to, const Sched *from)
@@ -1328,7 +1351,7 @@ static void SchedCopy(Sched *to, const Sched *from)
 	SchedCopyFrom(to, from, from->curPass > 0 ? from->curPass - 1 : 0);
 }
 
-/* Do a and b place whatever comes next the same? (Find reads the passes' contents, not how many
+/* Do a and b, b a snapshot, place whatever comes next the same? (Find reads the passes' contents, not how many
    there are; passes past npass are empty; of those before the pass at hand, as SchedLater.) */
 static int SchedSame(const Sched *a, const Sched *b)
 {
@@ -1342,7 +1365,7 @@ static int SchedSame(const Sched *a, const Sched *b)
 	if(ScbFileOf(a, a->curPass - 1) != ScbFileOf(b, b->curPass - 1))
 		return 0;
 	for(p = a->curPass; p < n; p++)
-		if(memcmp(p < a->npass ? &a->pass[p] : &none, p < b->npass ? &b->pass[p] : &none, sizeof(Pass)))
+		if(memcmp(p < a->npass ? &a->pass[p] : &none, p < b->npass ? &b->pass[p - b->low] : &none, sizeof(Pass)))
 			return 0;
 	return 1;
 }
@@ -1363,7 +1386,7 @@ static void LiveBefore(KeySet *live, const Info *f)
 		KeyAdd(live, f->readKey[j]);
 }
 
-/* Does what comes next, which reads the parts live, go where it goes from t, or as many passes
+/* Does what comes next, which reads the parts live, go where it goes from t, a snapshot, or as many passes
    later as s is behind it? Nothing is placed before the pass at hand; of the one before it Find
    reads only what SCB took from the file, and which parts SCB had ready there: any before that
    are just there. */
@@ -1374,7 +1397,7 @@ static int SchedLater(const Sched *s, const Sched *t, const KeySet *live)
 	int np = s->npass - d > t->npass ? s->npass - d : t->npass;
 
 	if(d < 0 || s->curStage != t->curStage || p >= t->npass ||
-	   memcmp(&s->pass[p + d], &t->pass[p], sizeof(Pass)))
+	   memcmp(&s->pass[p + d], &t->pass[p - t->low], sizeof(Pass)))
 		return 0;
 	for(k = NextKey(live, 0); k >= 0; k = NextKey(live, k + 1)) {
 		int was = s->ready[k] - d * 4;
@@ -1385,7 +1408,7 @@ static int SchedLater(const Sched *s, const Sched *t, const KeySet *live)
 	if(ScbFileOf(s, p + d - 1) != ScbFileOf(t, p - 1))
 		return 0;
 	for(p++; p < np; p++)
-		if(memcmp(p + d < s->npass ? &s->pass[p + d] : &none, p < t->npass ? &t->pass[p] : &none, sizeof(Pass)))
+		if(memcmp(p + d < s->npass ? &s->pass[p + d] : &none, p < t->npass ? &t->pass[p - t->low] : &none, sizeof(Pass)))
 			return 0;
 	return 1;
 }
@@ -1719,7 +1742,7 @@ static int BeamWaste(const Sched *s, int upto)
  * where taking a later instruction first leaves room (FXAA: the reference compiler keeps SCT
  * free for its input copies).
  */
-static int BeamOrder(const Info *f, int n, const char *edge, const char *waited, const int *height, int width,
+static int BeamOrder(const Info *f, int n, const WaitLists *wait, const char *waited, const int *height, int width,
 					 int waste, int *perm)
 {
 	int fan = BEAM_FAN, cap = width * fan, nb = 1, nn, i, j, k, t, c, step, *cand, *key, *sc2, ok = 0, np, cp;
@@ -1734,7 +1757,6 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 	int *chRank = (int *) malloc(cap * sizeof(int));
 	char *chFound = (char *) malloc(cap);
 	Place *chPlace = (Place *) malloc(cap * sizeof(Place));
-	WaitLists wait;
 
 	cand = (int *) malloc(fan * sizeof(int));
 	key = (int *) malloc(fan * sizeof(int));
@@ -1749,10 +1771,9 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 		nxt[i].ready = (int *) malloc((n + 1) * sizeof(int));
 	}
 	SchedInit(&cur[0].s);
-	WaitListsInit(&wait, n, edge);
 	memset(cur[0].preds, 0, (n + 1) * sizeof(int));
-	for(i = 0; i < wait.off[n]; i++)
-		cur[0].preds[wait.list[i]]++;
+	for(i = 0; i < wait->off[n]; i++)
+		cur[0].preds[wait->list[i]]++;
 	for(i = cur[0].nready = 0; i < n; i++)
 		if(!cur[0].preds[i])
 			cur[0].ready[cur[0].nready++] = i;
@@ -1814,7 +1835,7 @@ static int BeamOrder(const Info *f, int n, const char *edge, const char *waited,
 			if(chFound[sc2[i]])
 				Commit(&d->s, &f[ii], &chPlace[sc2[i]]);
 			d->perm[step] = ii;
-			d->nready = ReadyNext(&wait, ii, d->preds, d->ready, b->nready);
+			d->nready = ReadyNext(wait, ii, d->preds, d->ready, b->nready);
 			d->rank = chRank[sc2[i]];
 		}
 		swap = cur;
@@ -1834,7 +1855,6 @@ out:
 		free(nxt[i].preds);
 		free(nxt[i].ready);
 	}
-	WaitListsFree(&wait);
 	free(cur);
 	free(nxt);
 	free(cand);
@@ -1857,7 +1877,7 @@ out:
 
 typedef struct BeamMemo {
 	RsxFpInsn *code;
-	char *edge;
+	WaitLists wait;
 	int *height, *perm;
 	int n, afterFlow, mode, ok;
 } BeamMemo;
@@ -1865,7 +1885,7 @@ typedef struct BeamMemo {
 static BeamMemo beamMemo[BEAM_MEMO];
 static int beamMemoNext;
 
-static BeamMemo *BeamMemoFind(const RsxFpInsn *code, int n, const char *edge, const int *height)
+static BeamMemo *BeamMemoFind(const RsxFpInsn *code, int n, const WaitLists *wait, const int *height)
 {
 	int i;
 
@@ -1874,27 +1894,30 @@ static BeamMemo *BeamMemoFind(const RsxFpInsn *code, int n, const char *edge, co
 
 		if(m->code && m->n == n && m->afterFlow == afterFlow && m->mode == RsxFpPassOrderMode &&
 		   !memcmp(m->code, code, n * sizeof(RsxFpInsn)) && !memcmp(m->height, height, n * sizeof(int)) &&
-		   !memcmp(m->edge, edge, (size_t) n * n))
+		   !memcmp(m->wait.off, wait->off, (n + 1) * sizeof(int)) &&
+		   !memcmp(m->wait.list, wait->list, wait->off[n] * sizeof(int)))
 			return m;
 	}
 	return NULL;
 }
 
-static void BeamMemoAdd(const RsxFpInsn *code, int n, const char *edge, const int *height, const int *perm, int ok)
+static void BeamMemoAdd(const RsxFpInsn *code, int n, const WaitLists *wait, const int *height, const int *perm, int ok)
 {
 	BeamMemo *m = &beamMemo[beamMemoNext];
 
 	beamMemoNext = (beamMemoNext + 1) % BEAM_MEMO;
 	free(m->code);
-	free(m->edge);
+	WaitListsFree(&m->wait);
 	free(m->height);
 	free(m->perm);
 	m->code = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
-	m->edge = (char *) malloc((size_t) n * n + 1);
+	m->wait.off = (int *) malloc((n + 1) * sizeof(int));
+	m->wait.list = (int *) malloc((wait->off[n] + 1) * sizeof(int));
 	m->height = (int *) malloc((n + 1) * sizeof(int));
 	m->perm = (int *) malloc((n + 1) * sizeof(int));
 	memcpy(m->code, code, n * sizeof(RsxFpInsn));
-	memcpy(m->edge, edge, (size_t) n * n);
+	memcpy(m->wait.off, wait->off, (n + 1) * sizeof(int));
+	memcpy(m->wait.list, wait->list, wait->off[n] * sizeof(int));
 	memcpy(m->height, height, n * sizeof(int));
 	if(ok)
 		memcpy(m->perm, perm, n * sizeof(int));
@@ -1937,14 +1960,14 @@ int RsxFpPassOrder(const RsxFpInsn *code, int n, const char *edge, const int *he
 	}
 	beamLoose = RsxFpPassOrderMode != 0;
 	if(RsxFpPassOrderMode >= 2) {
-		BeamMemo *m = BeamMemoFind(code, n, edge, height);
+		BeamMemo *m = BeamMemoFind(code, n, &wait, height);
 		int ok;
 
 		if(m)
 			ok = m->ok;
 		else {
-			ok = BeamOrder(f, n, edge, waited, height, BEAM_WIDTH, RsxFpPassOrderMode == 3, perm);
-			BeamMemoAdd(code, n, edge, height, perm, ok);
+			ok = BeamOrder(f, n, &wait, waited, height, BEAM_WIDTH, RsxFpPassOrderMode == 3, perm);
+			BeamMemoAdd(code, n, &wait, height, perm, ok);
 		}
 		if(m && ok)
 			memcpy(perm, m->perm, n * sizeof(int));
@@ -2173,7 +2196,7 @@ static int WalkPlace(RsxFpWalk *w, int from, int limit)
 				if(w->cost + late > limit)
 					return limit + 1;		/* all that comes as in base, but later */
 			}
-			SchedCopy(&x->s, &r->s);
+			SchedPack(&x->s, &r->s);
 			x->prevPass = r->prevPass;
 			x->lastI = r->lastI;
 			x->alone = r->alone;
@@ -2213,7 +2236,7 @@ RsxFpWalk *RsxFpWalkOpen(const RsxFpInsn *prog, int n, int a, int b, unsigned lo
 	afterFlow = w->afterFlow;
 	RunInit(&w->r, m, w->tail, outputs);
 	afterFlow = 0;
-	SchedCopy(&w->snap[0].s, &w->r.s);
+	SchedPack(&w->snap[0].s, &w->r.s);
 	w->snap[0].lastI = -1;
 	/* base's own places: as a form all of which is new */
 	w->first = 0;
@@ -2384,8 +2407,8 @@ void RsxFpWalkClose(RsxFpWalk *w)
 	int i;
 
 	for(i = 0; i < (w->m + WALK_SNAP - 1) / WALK_SNAP; i++) {
-		SchedFree(&w->snap[i].s);
-		SchedFree(&w->next[i].s);
+		free(w->snap[i].s.pass);
+		free(w->next[i].s.pass);
 	}
 	RunFree(&w->r);
 	free(w->snap);
@@ -3307,12 +3330,12 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 		int bestQ = -1, bestP = -1, best = cost;
 
 		RunInit(&base, n, tail, outputs);
-		SchedCopy(&snap[0], &base.s);
+		SchedPack(&snap[0], &base.s);
 		prevAt[0] = base.prevPass;
 		lastAt[0] = base.lastI;
 		for(k = 0; k < n; k++) {
 			RunPlace(&base, &f[perm[k]], k);
-			SchedCopy(&snap[k + 1], &base.s);
+			SchedPack(&snap[k + 1], &base.s);
 			prevAt[k + 1] = base.prevPass;
 			lastAt[k + 1] = base.lastI;
 		}
@@ -3376,7 +3399,7 @@ static int MoveUp(const RsxFpInsn *code, const Info *f, int n, int *perm, int co
 	}
 	RunFree(&w);
 	for(k = 0; k <= n; k++)
-		SchedFree(&snap[k]);
+		free(snap[k].pass);
 	free(snap);
 	free(live);
 	free(baseAt);
@@ -3454,6 +3477,26 @@ static RenMemo *MemoFind(unsigned h, const RsxFpInsn *code, int m, int tail, int
 	return NULL;
 }
 
+/* A compilation that ended in the middle (out of memory) may have left any of these set, and memory
+   noted that goes with the arena. */
+void RsxFpSchedReset(void)
+{
+	nSpare = 0;
+	renMemo = NULL;
+	nRenMemo = 0;
+	memset(stretchBest, 0, sizeof(stretchBest));
+	memset(beamMemo, 0, sizeof(beamMemo));
+	beamMemoNext = 0;
+	memset(stretchMemo, 0, sizeof(stretchMemo));
+	stretchMemoNext = 0;
+	RsxFpLiteralsPlaced = 0;
+	RsxFpStrict = strictOrder = 0;
+	RsxFpDotHalf1 = 1;
+	afterFlow = beamLoose = 0;
+	lookupsFirst = 0;
+	order = ORDER_STAGE;
+}
+
 void RsxFpRenameForget(void)
 {
 	int i;
@@ -3471,7 +3514,7 @@ void RsxFpRenameForget(void)
 	/* and BeamOrder's (in the arena too, which goes after this) */
 	for(i = 0; i < BEAM_MEMO; i++) {
 		free(beamMemo[i].code);
-		free(beamMemo[i].edge);
+		WaitListsFree(&beamMemo[i].wait);
 		free(beamMemo[i].height);
 		free(beamMemo[i].perm);
 	}
