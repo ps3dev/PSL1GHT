@@ -80,10 +80,11 @@ static void *lCppAlloc(size_t size)
 
 static void lCppFree(void *p)
 {
-    CppBlock *b = (CppBlock *) p - 1;
+    CppBlock *b;
 
     if (!p)
         return;
+    b = (CppBlock *) p - 1;
     if (b->link.next)
         b->link.next->link.prev = b->link.prev;
     if (b->link.prev)
@@ -123,6 +124,8 @@ static int lineAtom = 0;
 static int pragmaAtom = 0;
 static int texunitAtom = 0;
 static int undefAtom = 0;
+static int warningAtom = 0;
+static int errorAtom = 0;
 static int __LINE__Atom = 0;
 static int __FILE__Atom = 0;
 
@@ -156,6 +159,8 @@ int InitCPP(void)
     pragmaAtom = LookUpAddString(atable, "pragma");
     texunitAtom = LookUpAddString(atable, "texunit");
     undefAtom = LookUpAddString(atable, "undef");
+    warningAtom = LookUpAddString(atable, "warning");
+    errorAtom = LookUpAddString(atable, "error");
     __LINE__Atom = LookUpAddString(atable, "__LINE__");
     __FILE__Atom = LookUpAddString(atable, "__FILE__");
     macros = NewScopeInPool(mem_CreatePool(0, 0));
@@ -165,6 +170,11 @@ int InitCPP(void)
     while ((isalnum(*f) || *f == '_') && t < buffer + sizeof(buffer) - 1)
         *t++ = toupper(*f++);
     *t = 0;
+    PredefineMacro(buffer);
+    // Cg 2.0, in the macros and with the value the reference compiler gives ("#if __CGC__ >= 20000")
+    strcpy(buffer, "__CGC__=20000");
+    PredefineMacro(buffer);
+    strcpy(buffer, "__SCE_CGC__=20000");
     PredefineMacro(buffer);
     return 1;
 } // InitCPP
@@ -546,6 +556,30 @@ static int CPPline(int token) {
     return token;
 }
 
+/*
+ * CPPmessage() - "#warning text", "#error text": the text as it is written.
+ */
+
+static int CPPmessage(int IsError)
+{
+    InputSrc *in = Cg->currentInput;
+    char text[256];
+    int len = 0, ch;
+
+    if (!in->getch)
+        return Cg->currentInput->scan(Cg->currentInput);
+    while ((ch = in->getch(in)) != '\n' && ch != EOF && Cg->currentInput == in) {
+        if (len < (int) sizeof(text) - 1 && ch != '\r' && (len || (ch != ' ' && ch != '\t')))
+            text[len++] = ch;
+    }
+    text[len] = 0;
+    if (IsError)
+        SemanticError(Cg->tokenLoc, ERROR_S_CPP_ERROR_DIRECTIVE, text);
+    else
+        SemanticWarning(Cg->tokenLoc, WARNING_S_CPP_WARNING_DIRECTIVE, text);
+    return '\n';
+} // CPPmessage
+
 static int CPPpragma(void)
 {
     int identa, identb, identc;
@@ -577,12 +611,15 @@ static int CPPpragma(void)
             NEXTTOKEN;
             if (token == '.') {
                 NEXTTOKEN;
-            } else {
-                err = 1;
             }
-            if (token == IDENT_SY) {
-                identb = yylval.sc_ident;
-                NEXTTOKEN;
+            if (token == IDENT_SY || token == '=') {
+                if (token == '=') {         // "#pragma bind q = C5": a global
+                    identb = identa;
+                    identa = 0;
+                } else {
+                    identb = yylval.sc_ident;
+                    NEXTTOKEN;
+                }
                 if (token == '=') {
                     NEXTTOKEN;
                 } else {
@@ -671,6 +708,11 @@ static int CPPpragma(void)
         if (err == 1) {
             SemanticError(Cg->tokenLoc, ERROR___CPP_BIND_PRAGMA_ERROR);
         }
+    } else if (token == IDENT_SY && !strcmp(GetAtomString(atable, yylval.sc_ident), "disablepc")) {
+        // "#pragma disablepc all": texture coordinates without perspective correction
+        NEXTTOKEN;
+        if (token == IDENT_SY && !strcmp(GetAtomString(atable, yylval.sc_ident), "all"))
+            Cg->noPerspective = 1;
     }
     return token;
 } // CPPpragma
@@ -708,6 +750,10 @@ void readCPPline(void)
             token = CPPpragma();
         } else if (yylval.sc_ident == undefAtom) {
             token = CPPundef();
+        } else if (yylval.sc_ident == warningAtom) {
+            token = CPPmessage(0);
+        } else if (yylval.sc_ident == errorAtom) {
+            token = CPPmessage(1);
         } else {
             SemanticError(Cg->tokenLoc, ERROR___CPP_UNKNOWN_DIRECTIVE,
                           GetAtomString(atable, yylval.sc_ident));
@@ -1014,7 +1060,7 @@ int MacroExpand(int atom)
             yylval.sc_ident = atom;
             return 0;
         }
-        in->args = malloc(in->mac->argc * sizeof(TokenStream *));
+        in->args = malloc((in->mac->argc + 1) * sizeof(TokenStream *));
         for (i=0; i<in->mac->argc; i++)
             in->args[i] = NewTokenStream("macro arg");
         for (i=0; i<in->mac->argc; i++) {
@@ -1035,6 +1081,10 @@ int MacroExpand(int atom)
                 i++;
                 break;
             }
+        }
+        if (in->mac->argc == 0) {       // "A()"
+            depth = 0;
+            token = Cg->currentInput->scan(Cg->currentInput);
         }
         if (i < in->mac->argc) {
             SemanticError(&loc, ERROR___CPP_MACRO_TOOFEW,

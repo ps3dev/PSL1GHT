@@ -214,6 +214,8 @@ static expr *ConvertLocalReferences(expr *fExpr, void *arg1, int arg2)
                     }
                     nSymb = DefineVar(&lSymb->loc, lFunData->masterScope, name, lType);
                     nSymb->properties = lSymb->properties;
+                    if (IsUniformStructType(lType))
+                        nSymb->properties &= ~SYMB_IS_PARAMETER;    // (split: a program's own local)
                     nSymb->flags = IN_MASTER_SCOPE;
                     // a const table has its values here, not in assignments:
                     nSymb->details.var.consttable = lSymb->details.var.consttable;
@@ -272,6 +274,66 @@ static int lIsPath(expr *fExpr)
     }
 } // lIsPath
 
+typedef struct WrittenVars_Rec {
+    Symbol *a, *b;
+    int found;
+} WrittenVars;
+
+/* The variable an expression that can be assigned to belongs to, or NULL. */
+static Symbol *lRootVariable(expr *fExpr)
+{
+    while (fExpr && fExpr->common.kind != SYMB_N) {
+        if (fExpr->common.kind == UNARY_N)
+            fExpr = fExpr->un.arg;
+        else if (fExpr->common.kind == BINARY_N)
+            fExpr = fExpr->bin.left;
+        else
+            return NULL;
+    }
+    return fExpr && fExpr->sym.op == VARIABLE_OP ? fExpr->sym.symbol : NULL;
+} // lRootVariable
+
+/* PostApplyToExpressions function: is a or b of WrittenVars assigned, or given to a function
+   that may assign it? */
+static expr *lFindWrite(expr *fExpr, void *arg1, int arg2)
+{
+    WrittenVars *lVars = (WrittenVars *) arg1;
+    Symbol *lSymb = NULL;
+    TypeList *lFormal;
+    expr *lActual;
+
+    if (fExpr->common.kind == UNARY_N &&
+        (fExpr->un.op == PREINC_OP || fExpr->un.op == PREDEC_OP || fExpr->un.op == POSTINC_OP || fExpr->un.op == POSTDEC_OP)) {
+        lSymb = lRootVariable(fExpr->un.arg);
+    } else if (fExpr->common.kind == BINARY_N) {
+        switch (fExpr->bin.op) {
+        case ASSIGN_OP: case ASSIGN_V_OP: case ASSIGN_GEN_OP: case ASSIGNMINUS_OP: case ASSIGNMOD_OP:
+        case ASSIGNPLUS_OP: case ASSIGNSLASH_OP: case ASSIGNSTAR_OP: case ASSIGN_MASKED_KV_OP:
+            lSymb = lRootVariable(fExpr->bin.left);
+            break;
+        case FUN_CALL_OP:
+            if (fExpr->bin.left->common.kind != SYMB_N || !IsFunction(fExpr->bin.left->sym.symbol))
+                break;
+            lFormal = fExpr->bin.left->sym.symbol->type->fun.paramtypes;
+            for (lActual = fExpr->bin.right; lActual && lFormal; lActual = lActual->bin.right, lFormal = lFormal->next) {
+                if ((GetQualifiers(lFormal->type) & TYPE_QUALIFIER_OUT) ||
+                    (lFormal == fExpr->bin.left->sym.symbol->type->fun.paramtypes &&
+                     (fExpr->bin.left->sym.symbol->properties & SYMB_IS_METHOD))) {
+                    lSymb = lRootVariable(lActual->bin.left);
+                    if (lSymb && (lSymb == lVars->a || lSymb == lVars->b))
+                        lVars->found = 1;
+                }
+            }
+            return fExpr;
+        default:
+            break;
+        }
+    }
+    if (lSymb && (lSymb == lVars->a || lSymb == lVars->b))
+        lVars->found = 1;
+    return fExpr;
+} // lFindWrite
+
 /*
  * lUsedInPlace() - Is the actual parameter used in place of the formal one (not copied)? So is
  *         the object a method is called on ("this"): what the method assigns to its members,
@@ -282,6 +344,9 @@ static int lIsPath(expr *fExpr)
 static int lUsedInPlace(Symbol *fFormal, expr *fActual)
 {
     Type *lType = fFormal->type;
+
+    if (IsUnsizedArray(lType))
+        return fFormal->details.var.inPlace;
 
     if (GetQualifiers(lType) & TYPE_QUALIFIER_OUT)
         return 0;
@@ -308,8 +373,96 @@ static expr *lReplaceFormal(expr *fExpr, void *arg1, int arg2)
     {
         return DupExpr(lInPlace->actual);
     }
+    // an element of an array of structs used for one of interfaces: such a struct
+    if (fExpr->common.kind == BINARY_N && fExpr->bin.op == ARRAY_INDEX_OP && IsStruct(fExpr->common.type) &&
+        IsCategory(fExpr->bin.left->common.type, TYPE_CATEGORY_ARRAY) &&
+        IsStruct(fExpr->bin.left->common.type->arr.eltype) &&
+        !IsSameUnqualifiedType(fExpr->common.type, fExpr->bin.left->common.type->arr.eltype))
+        fExpr->common.type = fExpr->bin.left->common.type->arr.eltype;
     return fExpr;
 } // lReplaceFormal
+
+/* PostApplyToExpressions function: a variable in the expression arg1 keeps its symbol
+   (ConvertLocalReferences). */
+static expr *lKeepVariable(expr *fExpr, void *arg1, int arg2)
+{
+    expr *lExpr = (expr *) arg1;
+
+    if (fExpr->common.kind != SYMB_N || fExpr->sym.op != VARIABLE_OP || fExpr->sym.symbol->kind != VARIABLE_S)
+        return fExpr;
+    while (lExpr->common.kind == BINARY_N) {        // (a path: lIsPath)
+        if (lExpr->bin.op == ARRAY_INDEX_OP && lExpr->bin.right->common.kind == SYMB_N &&
+            lExpr->bin.right->sym.symbol == fExpr->sym.symbol)
+            fExpr->sym.symbol->flags = IN_MASTER_SCOPE;
+        lExpr = lExpr->bin.left;
+    }
+    if (lExpr->common.kind == SYMB_N && lExpr->sym.symbol == fExpr->sym.symbol &&
+        fExpr->sym.symbol->flags == NOT_DUPLICATED)
+        fExpr->sym.symbol->flags = IN_MASTER_SCOPE;
+    return fExpr;
+} // lKeepVariable
+
+/* PostApplyToExpressions function: the type of the variable arg1, wherever it is named. */
+static expr *lSetFormalType(expr *fExpr, void *arg1, int arg2)
+{
+    if (fExpr->common.kind == SYMB_N && fExpr->sym.op == VARIABLE_OP && fExpr->sym.symbol == (Symbol *) arg1)
+        fExpr->common.type = fExpr->sym.symbol->type;
+    return fExpr;
+} // lSetFormalType
+
+static int lIsInterface(Type *fType);
+
+/*
+ * lGiveSize() - A parameter "float x[]" of a call (body is the function's, a copy for the call):
+ *         "x.length" is the argument's, and the argument is used in its place, if nothing in the
+ *         function changes the one or the other; else x is an array of the argument's size.
+ */
+
+static void lGiveSize(Symbol *funSymb, stmt *body, Symbol *fFormal, expr *fActual, Scope *fGlobals)
+{
+    Type *lType = fActual->common.type;
+    WrittenVars lVars;
+    InPlace lInPlace;
+    Symbol *lRoot, *lSymb;
+    int HasThis = 0, IsCopied;
+
+    if (fFormal->details.var.length) {
+        lInPlace.formal = fFormal->details.var.length;
+        lInPlace.actual = GenIntConst(lType->arr.numels);
+        PostApplyToExpressions(lReplaceFormal, body, &lInPlace, 0);
+    }
+    for (lSymb = funSymb->details.fun.params; lSymb; lSymb = lSymb->next) {
+        if (lSymb->properties & SYMB_IS_THIS)
+            HasThis = 1;
+    }
+    lRoot = lIsPath(fActual) ? lRootVariable(fActual) : NULL;
+    lVars.a = fFormal;
+    lVars.b = NULL;
+    lVars.found = 0;
+    PostApplyToExpressions(lFindWrite, body, &lVars, 0);
+    IsCopied = !lRoot || lVars.found;
+    if (!IsCopied && GetDomain(lRoot->type) != TYPE_DOMAIN_UNIFORM && !lRoot->details.var.consttable) {
+        // a variable the function may change by its own name: a global one, or the object of a
+        // method
+        lVars.a = lRoot;
+        PostApplyToExpressions(lFindWrite, body, &lVars, 0);
+        IsCopied = lVars.found || HasThis ||
+                   (LookUpLocalSymbol(fGlobals, lRoot->name) == lRoot && lRoot->storageClass == SC_STATIC);
+    }
+    for (lType = fFormal->type; IsCategory(lType, TYPE_CATEGORY_ARRAY); lType = lType->arr.eltype)
+        ;
+    if (lIsInterface(lType))
+        IsCopied = !lRoot;          // (as lUsedInPlace)
+    lType = fActual->common.type;
+    fFormal->details.var.inPlace = !IsCopied;
+    if (!IsCopied)
+        return;
+    // an array of its own
+    fFormal->type = DupType(fFormal->type);
+    fFormal->type->arr.numels = lType->arr.numels;
+    fFormal->type->arr.size = Cg->theHAL->GetSizeof(fFormal->type);
+    PostApplyToExpressions(lSetFormalType, body, fFormal, 0);
+} // lGiveSize
 
 /*
  * ExpandInlineFunction() - Expand a function inline by duplicating it's statements.
@@ -322,6 +475,8 @@ static void ExpandInlineFunction(InlineFunData *fFunData, Symbol *funSymb, Symbo
     stmt *nStmt;
     expr *lExpr, *lActual;
     Symbol *lFormal;
+    Type *lUnsized;
+    TypeList *lParam;
     StmtList newStmts;
 
     // Bump function counter:
@@ -342,7 +497,10 @@ static void ExpandInlineFunction(InlineFunData *fFunData, Symbol *funSymb, Symbo
     lFormal = funSymb->details.fun.params;
     lActual = fActuals;
     while (lFormal) {
-        if (lUsedInPlace(lFormal, lActual->bin.left)) {
+        lUnsized = IsUnsizedArray(lFormal->type) ? lFormal->type : NULL;
+        if (lUnsized)
+            lGiveSize(funSymb, body, lFormal, lActual->bin.left, fFunData->globalScope);
+        if (lUnsized ? lFormal->details.var.inPlace : lUsedInPlace(lFormal, lActual->bin.left)) {
             InPlace lInPlace;
 
             lInPlace.formal = lFormal;
@@ -360,6 +518,15 @@ static void ExpandInlineFunction(InlineFunData *fFunData, Symbol *funSymb, Symbo
     SetSymbolFlags(fFunData->masterScope->symbols, IN_MASTER_SCOPE);
     SetSymbolFlags(fFunData->globalScope->symbols, IN_GLOBAL_SCOPE);
     SetSymbolFlags(fFunData->superGlobalScope->symbols, IN_SUPER_GLOBAL_SCOPE);
+
+    // The variables of the arguments used in place are the caller's, also those of its blocks
+    // ("for (int i..." and "t[i].f(x)"):
+
+    for (lFormal = funSymb->details.fun.params, lActual = fActuals; lFormal;
+         lFormal = lFormal->next, lActual = lActual->bin.right) {
+        if (lUsedInPlace(lFormal, lActual->bin.left))
+            PostApplyToExpressions(lKeepVariable, body, lActual->bin.left, 0);
+    }
 
     //<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
     //<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
@@ -428,6 +595,14 @@ static void ExpandInlineFunction(InlineFunData *fFunData, Symbol *funSymb, Symbo
         }
         lFormal = lFormal->next;
         lActual = lActual->bin.right;
+    }
+
+    // The next call's arrays may have other sizes (lGiveSize):
+
+    lParam = funSymb->type->fun.paramtypes;
+    for (lFormal = funSymb->details.fun.params; lFormal && lParam; lFormal = lFormal->next, lParam = lParam->next) {
+        if (IsUnsizedArray(lParam->type))
+            lFormal->type = lParam->type;
     }
 
     // Recursively expands calls in newly inlined finction:

@@ -904,6 +904,7 @@ stmt *UnrollConstantLoops(stmt *list, int maxIterations, int allowBreak, int rem
 static struct {
 	UnrollSym **known;
 	int nknown, maxknown;
+	int changing;				/* one assigned more than once is known */
 } K;
 
 void ResetUnrollState(void)
@@ -952,6 +953,11 @@ static int KnownValue(expr *e, double *val)
 		switch(e->un.op) {
 		case NEG_OP: *val = -a; return 1;
 		case BNOT_OP: *val = a == 0.0; return 1;
+		case NOT_OP:
+			if(isFloat || base == TYPE_BASE_BOOLEAN)
+				return 0;
+			*val = ~(int) a;
+			return 1;
 		case CAST_CS_OP:
 			if(!isFloat && base != TYPE_BASE_BOOLEAN)
 				return ToInt(a, val);
@@ -978,6 +984,13 @@ static int KnownValue(expr *e, double *val)
 				return 0;
 			a -= *val * b;
 			break;
+		case AND_OP: case OR_OP: case XOR_OP: case SHL_OP: case SHR_OP:
+			if(isFloat || base == TYPE_BASE_BOOLEAN || ((e->bin.op == SHL_OP || e->bin.op == SHR_OP) && (b < 0.0 || b > 31.0)))
+				return 0;
+			*val = e->bin.op == AND_OP ? (int) a & (int) b : e->bin.op == OR_OP ? (int) a | (int) b :
+				   e->bin.op == XOR_OP ? (int) a ^ (int) b :
+				   e->bin.op == SHL_OP ? (int) ((unsigned int) (int) a << (int) b) : (int) a >> (int) b;
+			return 1;
 		case EQ_OP: *val = a == b; return 1;
 		case NE_OP: *val = a != b; return 1;
 		default:
@@ -999,7 +1012,13 @@ static expr *BoolNode(int v)
 	return (expr *) NewBConstNode(BCONST_OP, v, TYPE_BASE_BOOLEAN);
 }
 
-/* PostApplyToNodes function: scalar conditions with a known value become it, "true && x" and
+static expr *IntNode(int v)
+{
+	return (expr *) NewIConstNode(ICONST_OP, v, TYPE_BASE_INT);
+}
+
+/* PostApplyToNodes function: bit operations of ints with a known value become it (the hardware
+   has none: the program needs them to); scalar conditions with a known value become it, "true && x" and
    "false || x" x, and "c ? x : y" with c known x or y. */
 static expr *ResolveCondition(expr *e, void *arg1, int arg2)
 {
@@ -1010,6 +1029,17 @@ static expr *ResolveCondition(expr *e, void *arg1, int arg2)
 			return v != 0.0 ? e->tri.arg2 : e->tri.arg3;
 		return e;
 	}
+	if(e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP) {
+		/* "int i = 1; u[i]": a fragment program's arrays have no index register */
+		if(e->bin.right->common.kind != CONST_N && GetBase(e->bin.right->common.type) == TYPE_BASE_INT &&
+		   KnownValue(e->bin.right, &v))
+			e->bin.right = IntNode((int) v);
+		return e;
+	}
+	if((e->common.kind == BINARY_N && (e->bin.op == AND_OP || e->bin.op == OR_OP || e->bin.op == XOR_OP ||
+									   e->bin.op == SHL_OP || e->bin.op == SHR_OP)) ||
+	   (e->common.kind == UNARY_N && e->un.op == NOT_OP))
+		return KnownValue(e, &v) ? IntNode((int) v) : e;
 	if(e->common.kind == UNARY_N && e->un.op == BNOT_OP)
 		return KnownValue(e, &v) ? BoolNode(v != 0.0) : e;
 	if(e->common.kind == BINARY_N && (e->bin.op == BAND_OP || e->bin.op == BOR_OP)) {
@@ -1032,7 +1062,48 @@ static int SameKind(int a, int b)
 		   ((a == TYPE_BASE_INT || a == TYPE_BASE_CINT) && (b == TYPE_BASE_INT || b == TYPE_BASE_CINT));
 }
 
-/* "x = c;", x assigned nowhere else, c known: x is known from here on. */
+/* What a variable assigned more than once was before an assignment in e is so no more. */
+static expr *ForgetAssignedNode(expr *e, void *arg1, int arg2)
+{
+	UnrollSym *u;
+	Symbol *s;
+
+	/* (not by HasSideEffects: a rebuilt "c += x" may have lost it) */
+	if(IsAssign(e) && (s = TargetSymbol(AssignTarget(e))) != NULL && (u = FindSym(s, 0)) != NULL && u->defs != 1)
+		u->isConst = 0;
+	return e;
+}
+
+static void ForgetAssigned(expr *e)
+{
+	if(e && K.changing)
+		PostApplyToNodes(ForgetAssignedNode, e, NULL, 0);
+}
+
+/* Before e is resolved: what an assignment inside of it changes may be read on either side of it. */
+static void ForgetInner(expr *e)
+{
+	if(e && IsAssign(e) && e->common.kind == BINARY_N) {
+		ForgetInner(e->bin.left);
+		ForgetInner(e->bin.right);
+	} else {
+		ForgetAssigned(e);
+	}
+}
+
+/* The same for every such variable: around an if or a loop. */
+static void ForgetChanging(void)
+{
+	int i;
+
+	for(i = 0; K.changing && i < U.nsyms; i++) {
+		if(U.syms[i].defs != 1)
+			U.syms[i].isConst = 0;
+	}
+	K.changing = 0;
+}
+
+/* "x = c;", c known: x is known from here on. */
 static void NoteKnown(expr *e)
 {
 	UnrollSym *u;
@@ -1041,8 +1112,17 @@ static void NoteKnown(expr *e)
 	if(!e || e->common.kind != BINARY_N || e->bin.op != ASSIGN_OP || e->bin.left->common.kind != SYMB_N ||
 	   e->bin.left->sym.op != VARIABLE_OP || !IsScalar(e->bin.left->common.type) ||
 	   !SameKind(GetBase(e->bin.left->common.type), GetBase(e->bin.right->common.type)) ||
-	   (u = FindSym(e->bin.left->sym.symbol, 0)) == NULL || u->defs != 1 || !KnownValue(e->bin.right, &v))
+	   (u = FindSym(e->bin.left->sym.symbol, 0)) == NULL || !KnownValue(e->bin.right, &v)) {
+		ForgetAssigned(e);
 		return;
+	}
+	if(u->defs != 1) {
+		/* until the next assignment (ForgetAssigned), or the next if or loop */
+		u->isConst = 1;
+		u->value = v;
+		K.changing = 1;
+		return;
+	}
 	u->isConst = 1;
 	u->value = v;
 	if(K.nknown == K.maxknown) {
@@ -1065,7 +1145,9 @@ static stmt *ResolvePart(stmt *st)
 {
 	int n = K.nknown;
 
+	ForgetChanging();
 	st = ResolveList(st);
+	ForgetChanging();
 	ForgetKnown(n);
 	return st;
 }
@@ -1079,16 +1161,20 @@ static stmt *ResolveList(stmt *st)
 		next = st->commonst.next;
 		switch(st->commonst.kind) {
 		case EXPR_STMT:
+			ForgetInner(st->exprst.exp);
 			st->exprst.exp = ResolveIn(st->exprst.exp);
 			NoteKnown(st->exprst.exp);
 			break;
 		case RETURN_STMT:
+			ForgetInner(st->returnst.exp);
 			st->returnst.exp = ResolveIn(st->returnst.exp);
 			break;
 		case DISCARD_STMT:
+			ForgetInner(st->discardst.cond);
 			st->discardst.cond = ResolveIn(st->discardst.cond);
 			break;
 		case IF_STMT:
+			ForgetInner(st->ifst.cond);
 			st->ifst.cond = ResolveIn(st->ifst.cond);
 			if(KnownValue(st->ifst.cond, &v)) {
 				part = v != 0.0 ? st->ifst.thenstmt : st->ifst.elsestmt;
@@ -1114,11 +1200,13 @@ static stmt *ResolveList(stmt *st)
 			break;
 		case WHILE_STMT:
 		case DO_STMT:
+			ForgetChanging();
 			st->whilest.cond = ResolveIn(st->whilest.cond);
 			st->whilest.body = ResolvePart(st->whilest.body);
 			break;
 		case FOR_STMT:
 			st->forst.init = ResolveList(st->forst.init);
+			ForgetChanging();
 			st->forst.cond = ResolveIn(st->forst.cond);
 			st->forst.body = ResolvePart(st->forst.body);
 			st->forst.step = ResolvePart(st->forst.step);

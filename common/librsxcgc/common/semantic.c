@@ -196,7 +196,7 @@ static int lBindUniformVariable(Symbol *fSymb, int gname, int IsParameter);
 /*
  * Uniform structs. A uniform of a struct type (or an array of structs) is bound as its members,
  * each a uniform of its own, named as the reference compiler names them: "u.c", "u.in.a",
- * "arr[1].c". The struct's symbol keeps their list (details.var.leaves); the program's paths to
+ * "arr[1].c". So is a uniform array of samplers, "t[0]", "t[1]", each with a unit. The struct's symbol keeps their list (details.var.leaves); the program's paths to
  * them become their symbols once loops are unrolled (StructLeafExpr). So do a program's local
  * structs that hold a struct, and its local arrays of structs (lSplitLocal): each member a
  * local variable of its own, made when a path first names it (the code generator keeps one
@@ -208,19 +208,24 @@ static int lBindUniformVariable(Symbol *fSymb, int gname, int IsParameter);
  * as "(float3x3) view[i][offset]", its rows from there on.
  */
 
+// a sampler, or an array of them
+static int lIsSampler(Type *fType)
+{
+    while (IsCategory(fType, TYPE_CATEGORY_ARRAY))
+        fType = fType->arr.eltype;
+    return IsScalar(fType) && Cg->theHAL->IsTexobjBase(GetBase(fType));
+} // lIsSampler
+
 int IsUniformStructType(Type *fType)
 {
+    if (IsCategory(fType, TYPE_CATEGORY_ARRAY) && lIsSampler(fType))
+        return 1;
     while (IsCategory(fType, TYPE_CATEGORY_ARRAY))
         fType = fType->arr.eltype;
     return IsCategory(fType, TYPE_CATEGORY_STRUCT);
 } // IsUniformStructType
 
-static int lIsSampler(Type *fType)
-{
-    return IsScalar(fType) && Cg->theHAL->IsTexobjBase(GetBase(fType));
-} // lIsSampler
-
-// ("semantics": a sampler's texture unit)
+// ("semantics": a sampler's texture unit, an array's first one)
 
 static void lAddUniformLeaves(Symbol *fRoot, const char *prefix, Type *fType, int semantics,
                               int gname, int IsParameter, SymbolList ***fTail)
@@ -229,7 +234,7 @@ static void lAddUniformLeaves(Symbol *fRoot, const char *prefix, Type *fType, in
     Symbol *lSymb;
     Type *lType;
     SymbolList *lList;
-    int ii;
+    int ii, count;
 
     if (IsCategory(fType, TYPE_CATEGORY_STRUCT)) {
         if (!fType->str.members)
@@ -241,9 +246,14 @@ static void lAddUniformLeaves(Symbol *fRoot, const char *prefix, Type *fType, in
                               IsParameter, fTail);
         }
     } else if (IsCategory(fType, TYPE_CATEGORY_ARRAY) && IsUniformStructType(fType)) {
+        count = 1;
+        for (lType = fType->arr.eltype; IsCategory(lType, TYPE_CATEGORY_ARRAY); lType = lType->arr.eltype)
+            count *= lType->arr.numels;
         for (ii = 0; ii < fType->arr.numels; ii++) {
             snprintf(name, sizeof(name), "%s[%d]", prefix, ii);
-            lAddUniformLeaves(fRoot, name, fType->arr.eltype, 0, gname, IsParameter, fTail);
+            lAddUniformLeaves(fRoot, name, fType->arr.eltype,
+                              semantics && lIsSampler(fType) ? ArrayElementSemantic(semantics, ii * count) : 0,
+                              gname, IsParameter, fTail);
         }
     } else {
         lType = DupType(fType);
@@ -499,6 +509,38 @@ expr *StructLeftExpr(expr *fExpr, void *arg1, int arg2)
 } // UniformStructLeftExpr
 
 /*
+ * lPragmaSemantic() - "#pragma bind main.k = C3", "= C 3", "= TEXUNIT3", "= texunit 3": as if the
+ *         uniform had that register for its semantic. Returns 0 for any other binding.
+ */
+
+static int lPragmaSemantic(Symbol *fSymb, const Binding *fBind)
+{
+    char name[160], root[128];
+    const char *str;
+    int index;
+
+    if (fBind->none.kind == BK_TEXUNIT) {
+        sprintf(name, "TEXUNIT%d", fBind->texunit.unitno);
+    } else if (fBind->none.kind == BK_REGARRAY) {
+        snprintf(name, sizeof(name), "%.120s%d", GetAtomString(atable, fBind->reg.rname), fBind->reg.regno);
+    } else if (fBind->none.kind == BK_CONNECTOR) {
+        snprintf(name, sizeof(name), "%.150s", GetAtomString(atable, fBind->conn.rname));
+    } else {
+        return 0;
+    }
+    str = GetAtomString(atable, SemanticName(&fSymb->loc, LookUpAddString(atable, name)));
+    if (!HasNumericSuffix(str, root, sizeof(root), &index))
+        return 0;
+    if (!strcmp(root, "TEX"))       // no unit's name
+        return 1;
+    if (strcmp(root, "C") && strcmp(root, "TEXUNIT"))
+        return 0;
+    if (!fSymb->details.var.semantics)
+        fSymb->details.var.semantics = LookUpAddString(atable, str);
+    return 1;
+} // lPragmaSemantic
+
+/*
  * lBindUniformVariable() - Bind a uniform variable to $uniform connector.  Record semantics
  *         value if present.
  */
@@ -522,10 +564,16 @@ static int lBindUniformVariable(Symbol *fSymb, int gname, int IsParameter)
             // its members instead, each a uniform of its own
             SymbolList **lTail = &fSymb->details.var.leaves;
 
-            lAddUniformLeaves(fSymb, GetAtomString(atable, fSymb->name), fSymb->type, 0, gname,
+            if (lIsSampler(fSymb->type) && (ltree = LookupBinding(gname, fSymb->name)) != NULL)
+                lPragmaSemantic(fSymb, &ltree->binding);
+            lAddUniformLeaves(fSymb, GetAtomString(atable, fSymb->name), fSymb->type,
+                              lIsSampler(fSymb->type) ? fSymb->details.var.semantics : 0, gname,
                               IsParameter, &lTail);
             return 0;
         }
+        ltree = LookupBinding(gname, fSymb->name);
+        if (ltree && lPragmaSemantic(fSymb, &ltree->binding))
+            ltree = NULL;
         lNewUniformSemantic(gname, fSymb, fSymb->details.var.semantics);
         if (IsParameter) {
             lList = &Cg->theHAL->uniformParam;
@@ -534,7 +582,6 @@ static int lBindUniformVariable(Symbol *fSymb, int gname, int IsParameter)
         }
         lBind = /* theHAL-> */ NewBinding(gname, fSymb->name);
         lBind->none.properties = BIND_INPUT | BIND_UNIFORM;
-        ltree = LookupBinding(gname, fSymb->name);
         if (ltree) {
             if (Cg->theHAL->BindUniformPragma(&fSymb->loc, fSymb, lBind, &ltree->binding)) {
                 if (!(lBind->none.properties & BIND_UNIFORM)) {
@@ -619,6 +666,32 @@ Type *VaryingType(Type *fType)
         return fType;
     return GetStandardType(TYPE_BASE_FLOAT, len, len2);
 } // VaryingType
+
+/*
+ * lIsDepth() - Is this a vector the program gives for its depth, "out float4 d : DEPTH"?
+ */
+
+static int lIsDepth(Type *fType, int semantics)
+{
+    const char *str = semantics ? GetAtomString(atable, semantics) : "";
+    int len;
+
+    return (!strcmp(str, "DEPTH") || !strcmp(str, "DEPR")) && IsVector(fType, &len) && len > 1;
+} // lIsDepth
+
+/*
+ * DepthValue() - The value fExpr of a varying for an output of type fType: of a vector for the
+ *         depth, z (NULL: it has none, and nothing is written), else fExpr.
+ */
+
+expr *DepthValue(SourceLoc *loc, expr *fExpr, Type *fType)
+{
+    int len;
+
+    if (!IsScalar(fType) || !IsVector(fExpr->common.type, &len) || len < 2)
+        return fExpr;
+    return len < 3 ? NULL : NewIndexOperator(loc, fExpr, (expr *) NewIConstNode(ICONST_OP, 2, TYPE_BASE_INT));
+} // DepthValue
 
 /*
  * lConvertVarying() - A varying's value as its register's type, or back.
@@ -899,6 +972,8 @@ static Symbol *lBindVaryingVariable(Symbol *fVar, int gname, int IsOutVal, int I
 
     lSymb = NULL;
     lVarying.type = VaryingType(fVar->type);
+    if (IsOutVal && lIsDepth(lVarying.type, fVar->details.var.semantics))
+        lVarying.type = GetStandardType(GetBase(lVarying.type), 0, 0);
     category = GetCategory(fSymb->type);
     domain = GetDomain(fSymb->type);
     qualifiers = GetQualifiers(fSymb->type);
@@ -1069,6 +1144,8 @@ static void lConnectVarying(Symbol *program, Symbol *fSymb, expr *fExpr, int gna
         } else {
             // Assign bound variable to $vout member:
             cExpr = GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, Cg->theHAL->varyingOut), lSymb);
+            if (!(fExpr = DepthValue(&program->loc, fExpr, lSymb->type)))
+                return;
             fExpr = lConvertVarying(fExpr, lSymb->type);
             if (IsVector(lSymb->type, &rlen))
                 fExpr = GenConvertVectorLength(fExpr, GetBase(lSymb->type), len, rlen);
@@ -1083,11 +1160,30 @@ static void lConnectVarying(Symbol *program, Symbol *fSymb, expr *fExpr, int gna
 } // lConnectVarying
 
 /*
+ * lIsVaryingSemantic() - Is this the name of one of the profile's varyings (TEXCOORD1), not of
+ *         a texture unit or something unknown ("struct prev p : TEXUNIT1")?
+ */
+
+static int lIsVaryingSemantic(int semantics)
+{
+    char root[128];
+    int index, ii;
+
+    HasNumericSuffix(GetAtomString(atable, semantics), root, sizeof(root), &index);
+    for (ii = 0; ii < Cg->theHAL->numSemantics; ii++) {
+        if (!strcmp(root, Cg->theHAL->semantics[ii].sname))
+            return 1;
+    }
+    return 0;
+} // lIsVaryingSemantic
+
+/*
  * lSplitVaryings() - "main(I a, I b)" with members of I given no semantic: each parameter's are
  *         varyings of their own, but the members' symbols, which keep a varying's semantic and
  *         register, belong to the type. So the members of the second become variables of the
  *         program, "b.c" (as a uniform struct's: details.var.leaves), and so do those of a
- *         parameter of the type the program returns.
+ *         parameter of the type the program returns. And those of a parameter with a semantic,
+ *         "O a : TEXCOORD2": they take the registers from there on, one after the other.
  */
 
 static void lSplitVaryings(Symbol *program)
@@ -1096,6 +1192,7 @@ static void lSplitVaryings(Symbol *program)
     SymbolList **lTail;
     Type *lType, *rettype = program->type->fun.rettype;
     char name[512];
+    int next;
 
     for (formal = program->details.fun.params; formal; formal = formal->next) {
         if (GetDomain(formal->type) == TYPE_DOMAIN_UNIFORM || !IsStruct(formal->type))
@@ -1105,7 +1202,7 @@ static void lSplitVaryings(Symbol *program)
                 other->type->str.members == formal->type->str.members)
                 break;
         }
-        if (other == formal &&
+        if (other == formal && !formal->details.var.semantics &&
             !(IsStruct(rettype) && rettype->str.members == formal->type->str.members))
             continue;
         for (member = formal->type->str.members->symbols; member; member = member->next) {
@@ -1116,6 +1213,7 @@ static void lSplitVaryings(Symbol *program)
         if (!member)
             continue;
         lTail = &formal->details.var.leaves;
+        next = 0;
         for (member = formal->type->str.members->symbols; member; member = member->next) {
             if (lIsSampler(member->type) || GetDomain(member->type) == TYPE_DOMAIN_UNIFORM)
                 continue;
@@ -1124,6 +1222,11 @@ static void lSplitVaryings(Symbol *program)
             lType = member->type;
             lSymb = DefineVar(&formal->loc, program->details.fun.locals, LookUpAddString(atable, name), lType);
             lSymb->details.var.semantics = member->details.var.semantics;
+            if (!lSymb->details.var.semantics && formal->details.var.semantics &&
+                lIsVaryingSemantic(formal->details.var.semantics)) {
+                lSymb->details.var.semantics = ArrayElementSemantic(formal->details.var.semantics, next);
+                next += IsVaryingRows(lType) ? lType->arr.numels : 1;
+            }
             *lTail = (SymbolList *) malloc(sizeof(SymbolList));
             (*lTail)->next = NULL;
             (*lTail)->symb = lSymb;
@@ -1134,12 +1237,36 @@ static void lSplitVaryings(Symbol *program)
 } // lSplitVaryings
 
 /*
+ * lAddProgramParameter() - Make a global varying (lDefineGlobalVarying) one more parameter of the
+ *         program.
+ */
+
+static void lAddProgramParameter(Symbol *program, Symbol *fSymb)
+{
+    Symbol **lTail;
+
+    for (lTail = &program->details.fun.params; *lTail; lTail = &(*lTail)->next)
+        ;
+    *lTail = fSymb;
+    fSymb->next = NULL;
+} // lAddProgramParameter
+
+/* The copy between a global varying's variable and its parameter of the program. */
+static stmt *lCopyGlobalVarying(Symbol *program, Scope *fScope, Symbol *param, int IsOut)
+{
+    expr *lGlobal = GenSymb(LookUpLocalSymbol(fScope, param->name)), *lParam = GenSymb(param);
+
+    return NewSimpleAssignmentStmt(&program->loc, IsOut ? lParam : lGlobal, IsOut ? lGlobal : lParam, 1);
+} // lCopyGlobalVarying
+
+/*
  * BuildSemanticStructs() - Build the three global semantic type structure,  Check main for
  *         type errors in its arguments.
  */
 
 void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
 {
+    int units;
     int category, domain, qualifiers;
     Scope *vinScope, *voutScope, *lScope;
     Type *vinType, *voutType;
@@ -1149,7 +1276,7 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
     Type *lType, *rettype;
     StmtList instmts, outstmts;
     int IsOutParam;
-    SymbolList **lTail;
+    SymbolList **lTail, *lList;
 
     // Define pseudo type structs for semantics:
 
@@ -1185,8 +1312,14 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
         }
     }
 
+    for (lList = fScope->varyings; lList; lList = lList->next)
+        lAddProgramParameter(program, lList->symb);
     lSplitVaryings(program);
     lAssignDefaultSemantics(program);
+    for (lList = fScope->varyings; lList; lList = lList->next) {
+        if (GetQualifiers(lList->symb->type) & TYPE_QUALIFIER_OUT)
+            AppendStatements(&outstmts, lCopyGlobalVarying(program, fScope, lList->symb, 1));
+    }
 
     // Walk list of formals creating semantic struct members for all parameters:
 
@@ -1233,16 +1366,28 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
                     lConnectVarying(program, (*lTail)->symb, GenSymb((*lTail)->symb), program->name,
                                     IsOutParam, 0, 0, &instmts, &outstmts);
                 }
+                units = 0;
                 while (member) {
                     if ((lIsSampler(member->type) || GetDomain(member->type) == TYPE_DOMAIN_UNIFORM) &&
                         !IsOutParam) {
                         // a sampler or a "uniform" member in a struct of varyings: a uniform of
                         // its own, "i.tex"
                         char name[512];
+                        Type *mType;
+                        int semantics, count;
 
                         snprintf(name, sizeof(name), "%s.%s", GetAtomString(atable, formal->name),
                                  GetAtomString(atable, member->name));
-                        lAddUniformLeaves(formal, name, member->type, member->details.var.semantics,
+                        // (with the unit the struct's semantic names, "i : TEXUNIT1")
+                        semantics = member->details.var.semantics;
+                        if (!semantics && lIsSampler(member->type) && formal->details.var.semantics &&
+                            !lIsVaryingSemantic(formal->details.var.semantics)) {
+                            semantics = ArrayElementSemantic(formal->details.var.semantics, units);
+                            for (count = 1, mType = member->type; IsCategory(mType, TYPE_CATEGORY_ARRAY); mType = mType->arr.eltype)
+                                count *= mType->arr.numels;
+                            units += count;
+                        }
+                        lAddUniformLeaves(formal, name, member->type, semantics,
                                           program->name, 1, &lTail);
                         member = member->next;
                         continue;
@@ -1262,6 +1407,11 @@ void BuildSemanticStructs(SourceLoc *loc, Scope *fScope, Symbol *program)
             }
         }
         formal = formal->next;
+    }
+
+    for (lList = fScope->varyings; lList; lList = lList->next) {
+        if (!(GetQualifiers(lList->symb->type) & TYPE_QUALIFIER_OUT))
+            AppendStatements(&instmts, lCopyGlobalVarying(program, fScope, lList->symb, 0));
     }
 
     // Add return value's semantics to the $vout connector:

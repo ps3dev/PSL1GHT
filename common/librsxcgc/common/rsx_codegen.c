@@ -339,6 +339,7 @@ static const struct { const char *name; int index; } builtinNames[] = {
 	{ "pack_4byte", RSX_BI_PACK_4BYTE }, { "pack_4ubyte", RSX_BI_PACK_4UBYTE },
 	{ "unpack_2half", RSX_BI_UNPACK_2HALF }, { "unpack_2ushort", RSX_BI_UNPACK_2USHORT },
 	{ "unpack_4byte", RSX_BI_UNPACK_4BYTE }, { "unpack_4ubyte", RSX_BI_UNPACK_4UBYTE },
+	{ "pack_4ubytegamma", RSX_BI_PACK_4UBYTEGAMMA }, { "unpack_4ubytegamma", RSX_BI_UNPACK_4UBYTEGAMMA },
 };
 
 /* The register a uniform's semantic names: "C10" (prefix "C"), "TEXUNIT1" ("TEXUNIT"); else -1. */
@@ -5315,10 +5316,11 @@ static const struct { const char *name; int op; } fpOps[] = {
 	{ "SIN", RSX_FP_SIN }, { "POW", RSX_FP_POW }, { "TXL", RSX_FP_TXL }, { "TXB", RSX_FP_TXB },
 	{ "DP2", RSX_FP_DP2 }, { "DIV", RSX_FP_DIV }, { "DIVSQ", RSX_FP_DIVSQ }, { "NRM", RSX_FP_NRM },
 	{ "LIF", RSX_FP_LIF },
-	{ "PK2", RSX_FP_PK2 }, { "PK16", RSX_FP_PK16 }, { "PK4", RSX_FP_PK4 }, { "PKB", RSX_FP_PKB },
-	{ "UP2", RSX_FP_UP2 }, { "UP16", RSX_FP_UP16 }, { "UP4", RSX_FP_UP4 }, { "UPB", RSX_FP_UPB },
+	{ "PK2", RSX_FP_PK2 }, { "PK16", RSX_FP_PK16 }, { "PK4", RSX_FP_PK4 }, { "PKB", RSX_FP_PKB }, { "PKG", RSX_FP_PKG },
+	{ "UP2", RSX_FP_UP2 }, { "UP16", RSX_FP_UP16 }, { "UP4", RSX_FP_UP4 }, { "UPB", RSX_FP_UPB }, { "UPG", RSX_FP_UPG },
 };
 
+static int FpPackOp(int op);
 static int FpOpcode(const char *name)
 {
 	int i;
@@ -5491,10 +5493,17 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 	char text[256], dtext[64], stext[64], precName[16], satName[24], scaleName[32];
 	Operand s[3], copies[6];
 	Dest dc;
-	int i, ncopies, cc, len, prec = G.prec > d->prec ? G.prec : d->prec;
+	int i, ncopies, cc, len, prec = G.prec > d->prec ? G.prec : d->prec, packHalf = 0, outer = G.prec;
 
 	if(!WritesSomething(d))
 		return;
+	/* a packed value's bits are often no number (a NaN, a denormal): packs and unpacks compute at full
+	   precision, or half precision changes them (seen on the PS3). What is unpacked may be stored as half
+	   (as the reference compiler: "UPBR H0, R0") */
+	if(G.fp && prec && FpPackOp(FpOpcode(opname))) {
+		packHalf = FpPackOp(FpOpcode(opname)) < 0;
+		prec = G.prec = 0;		/* (the copies of what it reads, too) */
+	}
 	if(!strcmp(opname, "MOV") && nsrc == 1 && IsSelfCopy(d, &src[0]) && (prec == 0 || (d->prec == 1 && prec < 2)))
 		return;			/* "x = x * 1": the value is in place already (not a MOVX: it clamps) */
 	/* a copy to fixed cuts what it reads from a register, not an input (one of a varying declared
@@ -5603,7 +5612,9 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 	}
 	if(G.fp)
 		AddFpUcode(opname, d, nsrc, s, layout, texUnit);
-	else
+	if(packHalf && G.nfucode)
+		G.fucode[G.nfucode - 1].halfOut = 1;
+	if(!G.fp)
 		AddUcode(opname, d, nsrc, s, layout, texUnit);
 	cc = G.fp ? G.nfucode && G.fucode[G.nfucode - 1].ccUpdate : G.nucode && G.ucode[G.nucode - 1].ccUpdate;
 	G.lastLine = G.nlines - 1;
@@ -5620,6 +5631,7 @@ static void EmitInsn(const char *opname, const Dest *d, int nsrc, Operand *src, 
 	CountInsn();
 	for(i = 0; i < ncopies; i++)
 		Release(&copies[i]);
+	G.prec = outer;
 }
 
 /* Does a fragment instruction copy an input whole into the temp an output color lives in,
@@ -5992,6 +6004,7 @@ static Operand OpVar(VarInfo *v)
 	o.kind = v->homeKind;
 	o.index = v->homeIndex;
 	o.len = len;
+	o.noPersp = G.fp && Cg->noPerspective && o.kind == RK_INPUT && o.index >= RSX_FP_IN_TEX0 && o.index < RSX_FP_IN_FACE;
 	for(i = 0; i < 4; i++)
 		o.swz[i] = v->homeComp + (i < len ? i : len - 1);
 	return o;
@@ -8305,6 +8318,19 @@ static int ConstScalar(expr *e, float *val)
 }
 
 /* x^n for n = 0..4 */
+/* The exponent of a pow, if it is known: a constant, an element of a constant vector. */
+static int ConstExponent(expr *e, float *val)
+{
+	float v[4];
+
+	if(ConstScalar(e, val))
+		return 1;
+	if(TypeLen(e->common.type) != 1 || !SameConstElems(e, v))
+		return 0;
+	*val = v[0];
+	return 1;
+}
+
 static void GenSmallPow(expr *x, int n, Dest *d)
 {
 	float one = 1.0f;
@@ -8737,7 +8763,7 @@ static void GenBuiltin(expr *e, Dest *d)
 		args[i++] = l->bin.left;
 	op = f->details.fun.group == RSX_BUILTIN_GROUP ? f->details.fun.index : 0;
 	if(op == RSX_BI_TEX || op == RSX_BI_TEXLOD || op == RSX_BI_TEXBIAS || op == RSX_BI_TEXPROJ ||
-	   op == RSX_BI_LIT || (op >= RSX_BI_UNPACK_2HALF && op <= RSX_BI_UNPACK_4UBYTE)) {
+	   op == RSX_BI_LIT || (op >= RSX_BI_UNPACK_2HALF && op <= RSX_BI_UNPACK_4UBYTEGAMMA)) {
 		/* these write each result component in its own position: a destination elsewhere
 		   (a packed local) gets the result through a temp */
 		for(i = 0; i < d->len && (d->comp[i] < 0 || d->comp[i] == i); i++)
@@ -8879,12 +8905,24 @@ static void GenBuiltin(expr *e, Dest *d)
 		Release(&t1);
 		return;
 	case RSX_BI_POW:			/* x^y = 2^(y * log2(x)) */
-		if(ConstScalar(args[1], &fval) && fval == (float) (int) fval && fval >= 0.0f && fval <= 4.0f) {
+		if(ConstExponent(args[1], &fval) && fval == (float) (int) fval && fval >= 0.0f && fval <= 4.0f) {
 			/* a small whole exponent: multiplications, which also hold for x < 0 */
 			GenSmallPow(args[0], (int) fval, d);
 			return;
 		}
-		if(G.fp && ConstScalar(args[1], &fval) && ScaleCode(fval)) {
+		if(G.fp && ConstExponent(args[1], &fval) && (fval == 0.5f || fval == -1.0f)) {
+			/* the square root of |x|, 1 / x: as the reference compiler */
+			a = b = Gen(args[0]);
+			a.abs = 1;
+			a.neg = 0;
+			if(fval == 0.5f)
+				Emit2("DIVSQ", d, a, Smear(b), SL_DEST);
+			else
+				Emit1("RCP", d, b, SL_SCALAR);
+			Release(&a);
+			return;
+		}
+		if(G.fp && ConstExponent(args[1], &fval) && ScaleCode(fval)) {
 			a = Gen(args[0]);			/* pow(x, 8): LG2_M8 t, x; EX2 d, t */
 			t = NewTemp();
 			td = DestTemp(t, 1);
@@ -9045,11 +9083,12 @@ static void GenBuiltin(expr *e, Dest *d)
 		Release(&a);
 		return;
 	case RSX_BI_PACK_2HALF: case RSX_BI_PACK_2USHORT: case RSX_BI_PACK_4BYTE: case RSX_BI_PACK_4UBYTE:
+	case RSX_BI_PACK_4UBYTEGAMMA: case RSX_BI_UNPACK_4UBYTEGAMMA:
 	case RSX_BI_UNPACK_2HALF: case RSX_BI_UNPACK_2USHORT: case RSX_BI_UNPACK_4BYTE:
 	case RSX_BI_UNPACK_4UBYTE: {
 		/* a pack reads its vector and writes the packed float to every component; an unpack
 		   reads x and writes each element in its own position (x, y, x, y for two) */
-		static const char *names[] = { "PK2", "PK16", "PK4", "PKB", "UP2", "UP16", "UP4", "UPB" };
+		static const char *names[] = { "PK2", "PK16", "PK4", "PKB", "PKG", "UP2", "UP16", "UP4", "UPB", "UPG" };
 
 		a = Gen(args[0]);
 		Emit1(names[op - RSX_BI_PACK_2HALF], d, a, SL_NATURAL);
@@ -14791,11 +14830,11 @@ static int FpInputComps(const RsxFpInsn *in, int k)
 	case RSX_FP_DP3: n = 3; break;
 	case RSX_FP_DP4: n = 4; break;
 	case RSX_FP_RCP: case RSX_FP_RSQ: case RSX_FP_EX2: case RSX_FP_LG2: case RSX_FP_COS: case RSX_FP_SIN:
-	case RSX_FP_UP2: case RSX_FP_UP16: case RSX_FP_UP4: case RSX_FP_UPB:
+	case RSX_FP_UP2: case RSX_FP_UP16: case RSX_FP_UP4: case RSX_FP_UPB: case RSX_FP_UPG:
 		n = 1;
 		break;
 	case RSX_FP_PK2: case RSX_FP_PK16: n = 2; break;
-	case RSX_FP_PK4: case RSX_FP_PKB: n = 4; break;
+	case RSX_FP_PK4: case RSX_FP_PKB: case RSX_FP_PKG: n = 4; break;
 	case RSX_FP_TEX: case RSX_FP_TXP: case RSX_FP_TXB: case RSX_FP_TXL: case RSX_FP_TXD:
 		if(k > 0 && in->op != RSX_FP_TXD) {
 			n = 1;
@@ -16810,9 +16849,9 @@ static void FpExactGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb
 static int FpPackOp(int op)
 {
 	switch(op) {
-	case RSX_FP_PK4: case RSX_FP_PK2: case RSX_FP_PKB: case RSX_FP_PK16:
+	case RSX_FP_PK4: case RSX_FP_PK2: case RSX_FP_PKB: case RSX_FP_PKG: case RSX_FP_PK16:
 		return 1;
-	case RSX_FP_UP4: case RSX_FP_UP2: case RSX_FP_UPB: case RSX_FP_UP16:
+	case RSX_FP_UP4: case RSX_FP_UP2: case RSX_FP_UPB: case RSX_FP_UPG: case RSX_FP_UP16:
 		return -1;
 	}
 	return 0;
@@ -23009,7 +23048,7 @@ static int NarrowDeadFp(void)
 		if(in->flow || in->op == RSX_FP_KIL || IsFpLookup(in->op) || G.fline[i] < 0 || in->dst == RSX_FP_NO_DST ||
 		   in->dstHalf || in->ccUpdate || in->halfOut ||
 		   in->op == RSX_FP_PK4 || in->op == RSX_FP_UP4 || in->op == RSX_FP_PK2 || in->op == RSX_FP_UP2 ||
-		   in->op == RSX_FP_PKB || in->op == RSX_FP_UPB || in->op == RSX_FP_PK16 || in->op == RSX_FP_UP16 || (r = FpRegOf(in->dst, 0)) >= FP_LIVE_REGS)
+		   FpPackOp(in->op) || in->op == RSX_FP_PK16 || in->op == RSX_FP_UP16 || (r = FpRegOf(in->dst, 0)) >= FP_LIVE_REGS)
 			continue;
 		if(FpNarrowInputCopies && (in->op != RSX_FP_MOV || in->src[0].type != RSX_FP_SRC_INPUT))
 			continue;

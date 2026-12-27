@@ -932,7 +932,8 @@ static int byte_scan(InputSrc *in)
                 } else {
                     SemanticError(Cg->tokenLoc, ERROR___ERROR_IN_HEX_CONSTANT);
                 }
-                Cg->currentInput->ungetch(Cg->currentInput, ch);
+                if (ch != 'U' && ch != 'u')
+                    Cg->currentInput->ungetch(Cg->currentInput, ch);
                 yylval.sc_int = ival;
                 return INTCONST_SY;
             } else if (ch >= '0' && ch <= '7') { // octal integer constants
@@ -949,7 +950,8 @@ static int byte_scan(InputSrc *in)
                     }
                     ch = Cg->currentInput->getch(Cg->currentInput);
                 } while (ch >= '0' && ch <= '7');
-                Cg->currentInput->ungetch(Cg->currentInput, ch);
+                if (ch != 'U' && ch != 'u')
+                    Cg->currentInput->ungetch(Cg->currentInput, ch);
                 yylval.sc_int = ival;
                 return INTCONST_SY;
             } else {
@@ -972,7 +974,8 @@ static int byte_scan(InputSrc *in)
             if (ch == '.' || ch == 'e' || ch == 'f' || ch == 'h' || ch == 'x') {
                 return lFloatConst(symbol_name, len, ch);
             } else {
-                Cg->currentInput->ungetch(Cg->currentInput, ch);
+                if (ch != 'U' && ch != 'u')     // "3U" (the hardware has floats only)
+                    Cg->currentInput->ungetch(Cg->currentInput, ch);
                 ival = 0;
                 AlreadyComplained = 0;
                 for (ii = 0; ii < len; ii++) {
@@ -1052,6 +1055,8 @@ static int byte_scan(InputSrc *in)
             ch = Cg->currentInput->getch(Cg->currentInput);
             if (ch == '|') {
                 return OR_SY;
+            } else if (ch == '=') {
+                return ASSIGNOR_SY;
             } else {
                 Cg->currentInput->ungetch(Cg->currentInput, ch);
                 return '|';
@@ -1060,6 +1065,8 @@ static int byte_scan(InputSrc *in)
             ch = Cg->currentInput->getch(Cg->currentInput);
             if (ch == '&') {
                 return AND_SY;
+            } else if (ch == '=') {
+                return ASSIGNAND_SY;
             } else {
                 Cg->currentInput->ungetch(Cg->currentInput, ch);
                 return '&';
@@ -1067,6 +1074,10 @@ static int byte_scan(InputSrc *in)
         case '<':
             ch = Cg->currentInput->getch(Cg->currentInput);
             if (ch == '<') {
+                ch = Cg->currentInput->getch(Cg->currentInput);
+                if (ch == '=')
+                    return ASSIGNSHL_SY;
+                Cg->currentInput->ungetch(Cg->currentInput, ch);
                 return LL_SY;
             } else {
                 if (ch == '=') {
@@ -1079,6 +1090,10 @@ static int byte_scan(InputSrc *in)
         case '>':
             ch = Cg->currentInput->getch(Cg->currentInput);
             if (ch == '>') {
+                ch = Cg->currentInput->getch(Cg->currentInput);
+                if (ch == '=')
+                    return ASSIGNSHR_SY;
+                Cg->currentInput->ungetch(Cg->currentInput, ch);
                 return GG_SY;
             } else {
                 if (ch == '=') {
@@ -1139,6 +1154,36 @@ static int byte_scan(InputSrc *in)
                 return '/';
             }
             break;
+        case '^':
+            ch = Cg->currentInput->getch(Cg->currentInput);
+            if (ch == '=')
+                return ASSIGNXOR_SY;
+            Cg->currentInput->ungetch(Cg->currentInput, ch);
+            return '^';
+        case '\'':      // 'a': its code, an int
+            ch = Cg->currentInput->getch(Cg->currentInput);
+            if (ch == '\\') {
+                ch = Cg->currentInput->getch(Cg->currentInput);
+                switch (ch) {
+                case 'n':  ival = '\n'; break;
+                case 't':  ival = '\t'; break;
+                case 'r':  ival = '\r'; break;
+                case '0':  ival = 0;    break;
+                default:   ival = ch;   break;
+                }
+            } else {
+                ival = ch;
+            }
+            if (ch != '\n' && ch != EOF)
+                ch = Cg->currentInput->getch(Cg->currentInput);
+            if (ch != '\'' || ival == '\'') {
+                // (an apostrophe in text "#if 0" leaves out)
+                if (ch == '\n' || ch == EOF)
+                    Cg->currentInput->ungetch(Cg->currentInput, ch);
+                return '\'';
+            }
+            yylval.sc_int = ival;
+            return INTCONST_SY;
         case '"':
             len = 0;
             ch = Cg->currentInput->getch(Cg->currentInput);
@@ -1185,23 +1230,202 @@ int scan_include_name()
     return LookUpAddString(atable, buf);
 } // scan_include_name;
 
+static int lastToken = '\n';     // the token before, newlines too: a '#' at the start of a line
+
+/*
+ * lNextToken() - The next token but newlines, with preprocessor lines done and macros expanded; an
+ *         identifier or a keyword is IDENT_SY (to be put back with UngetToken).
+ */
+
+static int lNextToken(void)
+{
+    int token;
+
+    for (;;) {
+        token = Cg->currentInput->scan(Cg->currentInput);
+        if (token == '#' && lastToken == '\n') {
+            readCPPline();
+            continue;
+        }
+        lastToken = token;
+        if (token == '\n' || (token == IDENT_SY && MacroExpand(yylval.sc_ident)))
+            continue;
+        return token;
+    }
+} // lNextToken
+
+/*
+ * lSkip() - Leave out what follows up to the "}" of the first "{", or (ToSemicolon) to a ";"
+ *         before one (2: a variable's, with annotations); name is what it belongs to. Returns whether it had parameters, "(".
+ */
+
+static int lSkip(const char *name, int ToSemicolon)
+{
+    int token, depth = 0, HasParams = 0;
+
+    for (;;) {
+        token = lNextToken();
+        if (token <= 0) {
+            SemanticError(Cg->tokenLoc, ERROR_S_EOF_IN_BLOCK, name);
+            UngetToken(0);
+            return 1;
+        }
+        if (token == '(' && !depth)
+            HasParams = 1;
+        if (ToSemicolon > 1 && token == '<') {      // its annotation
+            while ((token = lNextToken()) != '>' && token > 0)
+                ;
+            continue;
+        }
+        if (token == '{' || token == '(' || token == '[')
+            depth++;
+        else if ((token == '}' || token == ')' || token == ']') && --depth <= 0 && token == '}')
+            return HasParams;
+        else if (token == ';' && ToSemicolon && depth <= 0)
+            return HasParams;
+    }
+} // lSkip
+
+/* Is this a type an effect file declares and no program can use: "texture2D t;", "string s;"? */
+static int lIsEffectType(int fAtom)
+{
+    static const char *const names[] = {
+        "texture", "texture1D", "texture2D", "texture3D", "textureCUBE", "textureRECT", "string"
+    };
+    const char *name = GetAtomString(atable, fAtom);
+    int ii;
+
+    for (ii = 0; ii < (int) (sizeof(names) / sizeof(names[0])); ii++) {
+        if (!strcmp(name, names[ii]))
+            return 1;
+    }
+    return 0;
+} // lIsEffectType
+
+/* Does this token of lNextToken's begin a declaration's type or a specifier before it? */
+static int lBeginsType(int token)
+{
+    Symbol *lSymb;
+
+    if (token != IDENT_SY)
+        return 0;
+    switch (yylval.sc_ident) {
+    case FLOAT_SY: case INT_SY: case VOID_SY: case BOOLEAN_SY: case UNSIGNED_SY: case STRUCT_SY:
+    case CONST_SY: case INLINE_SY: case STATIC_SY: case EXTERN_SY: case PACKED_SY: case ROW_MAJOR_SY:
+    case UNIFORM_SY: case VARYING_SY: case IN_SY: case OUT_SY: case INOUT_SY: case INTERNAL_SY:
+        return 1;
+    default:
+        if (yylval.sc_ident < FIRST_USER_TOKEN_SY)
+            return 0;
+        lSymb = LookUpSymbol(NULL, yylval.sc_ident);
+        if (!lSymb)
+            lSymb = RareTypedef(yylval.sc_ident);
+        return lSymb && IsTypedef(lSymb);
+    }
+} // lBeginsType
+
+/*
+ * lBeginDeclaration() - At the first token of a declaration, an identifier or a keyword. What
+ *         only effect files use is left out: techniques, and the declarations of textures and
+ *         strings. "fp40 float f(...)" is a function for one profile: another profile's is left
+ *         out, one for this profile goes before one for all (DeclareFunc). Returns whether the
+ *         declaration was left out.
+ */
+
+static int lBeginDeclaration(void)
+{
+    YYSTYPE lval = yylval, quals[4];
+    int name = yylval.sc_ident, token, n = 0;
+
+    Cg->functionRank = 0;
+    if (name < FIRST_USER_TOKEN_SY) {
+        // "uniform string s = ...;"
+        if (name != UNIFORM_SY && name != STATIC_SY && name != CONST_SY && name != EXTERN_SY)
+            return 0;
+        for (;;) {
+            token = lNextToken();
+            if (token == IDENT_SY && lIsEffectType(yylval.sc_ident) && !LookUpSymbol(NULL, yylval.sc_ident)) {
+                lSkip(GetAtomString(atable, yylval.sc_ident), 2);
+                return 1;
+            }
+            if (n < 4 && token == IDENT_SY && (yylval.sc_ident == UNIFORM_SY || yylval.sc_ident == STATIC_SY ||
+                                      yylval.sc_ident == CONST_SY || yylval.sc_ident == EXTERN_SY)) {
+                quals[n++] = yylval;
+                continue;
+            }
+            break;
+        }
+        UngetToken(token);
+        while (n > 0) {
+            yylval = quals[--n];
+            UngetToken(IDENT_SY);
+        }
+        yylval = lval;
+        return 0;
+    }
+    if (LookUpSymbol(NULL, name))
+        return 0;
+    if (!CurrentScope->IsStructScope) {
+        if (!strcmp(GetAtomString(atable, name), "technique")) {
+            lSkip("technique", 0);
+            return 1;
+        }
+        if (lIsEffectType(name)) {
+            lSkip(GetAtomString(atable, name), 2);
+            return 1;
+        }
+    }
+    if (RareTypedef(name))
+        return 0;
+    token = lNextToken();
+    if (!lBeginsType(token)) {
+        UngetToken(token);
+        yylval = lval;
+        return 0;
+    }
+    UngetToken(token);
+    yylval = lval;
+    Cg->declProfile = name;
+    Cg->functionRank = Cg->theHAL->ProfileRank(GetAtomString(atable, name));
+    if (Cg->functionRank > 0)
+        return 1;           // (only the profile's name)
+    if (!lSkip(GetAtomString(atable, name), 1))
+        SemanticError(Cg->tokenLoc, ERROR_S_PROFILE_NOT_FUNCTION, GetAtomString(atable, name));
+    return 1;
+} // lBeginDeclaration
+
 int yylex(void)
 {
-    static int last_token = '\n';
-    int token;
+    int token, prev;
 
     for(;;) {
         token = Cg->currentInput->scan(Cg->currentInput);
 
-        if (token == '#' && last_token == '\n') {
+        if (token == '#' && lastToken == '\n') {
             readCPPline();
             continue;
         }
-        last_token = token;
+        lastToken = token;
 
         // expand macros
         if (token == IDENT_SY && MacroExpand(yylval.sc_ident))
             continue;
+
+        prev = Cg->prevToken;
+        if (token != '\n')
+            Cg->prevToken = token;
+
+        if (token == IDENT_SY && CurrentScope) {
+            if ((prev == 0 || prev == ';' || prev == '}' || (prev == '{' && CurrentScope->IsStructScope)) &&
+                (CurrentScope->level == 1 || CurrentScope->IsStructScope) && lBeginDeclaration()) {
+                Cg->prevToken = Cg->functionRank > 0 ? IDENT_SY : ';';
+                continue;
+            }
+            if ((prev == '=' || prev == '{' || prev == ',') && !strcmp(GetAtomString(atable, yylval.sc_ident), "sampler_state")) {
+                lSkip("sampler_state", 0);  // "sampler2D s = sampler_state { ... };": the application's
+                Cg->prevToken = token = SAMPLER_STATE_SY;
+            }
+        }
 
         // convert IDENTs to reserved words or TYPEIDENT as appropriate
         if (token == IDENT_SY) {

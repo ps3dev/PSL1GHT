@@ -38,7 +38,7 @@ enum {
 	RSX_FP_RSQ = 0x1b, RSX_FP_EX2 = 0x1c, RSX_FP_LG2 = 0x1d, RSX_FP_LIT = 0x1e, RSX_FP_LRP = 0x1f,
 	RSX_FP_STR = 0x20, RSX_FP_SFL = 0x21, RSX_FP_COS = 0x22, RSX_FP_SIN = 0x23, RSX_FP_PK2 = 0x24,
 	RSX_FP_UP2 = 0x25, RSX_FP_POW = 0x26, RSX_FP_PKB = 0x27, RSX_FP_UPB = 0x28, RSX_FP_PK16 = 0x29,
-	RSX_FP_UP16 = 0x2a,
+	RSX_FP_UP16 = 0x2a, RSX_FP_PKG = 0x2c, RSX_FP_UPG = 0x2d,
 	RSX_FP_DP2A = 0x2e, RSX_FP_TXL = 0x2f, RSX_FP_TXB = 0x31, RSX_FP_DP2 = 0x38, RSX_FP_NRM = 0x39,
 	RSX_FP_DIV = 0x3a, RSX_FP_DIVSQ = 0x3b, RSX_FP_LIF = 0x3c, RSX_FP_FENCT = 0x3d, RSX_FP_FENCB = 0x3e
 };
@@ -80,7 +80,7 @@ typedef struct RsxFpInsn {
 	int input;					/* input register read by an RSX_FP_SRC_INPUT source */
 	int noPersp;				/* the input read without perspective correction (g[]) */
 	int texUnit;
-	int halfOut;				/* a lookup whose result may be rounded to half: it may write an H
+	int halfOut;				/* a lookup or unpack whose result may be rounded to half: it may write an H
 								   register (its precision stays R) */
 	int nsrc;
 	RsxFpSrc src[3];

@@ -1809,6 +1809,44 @@ stmt *Init_Declarator(SourceLoc *loc, Scope *fScope, decl *fDecl, expr *fExpr)
  */
 
 /*
+ * SemanticName() - The semantic a name stands for: upper case, as the reference compiler has them,
+ *         and without the "_centroid" of a texture coordinate, which the hardware does not tell.
+ */
+
+int SemanticName(SourceLoc *loc, int name)
+{
+    const char *str = GetAtomString(atable, name), *p;
+    char buf[256];
+    int len;
+
+    for (len = 0; str[len] && len < (int) sizeof(buf) - 1; len++)
+        buf[len] = str[len] >= 'a' && str[len] <= 'z' ? str[len] - 'a' + 'A' : str[len];
+    buf[len] = 0;
+    if (!strncmp(buf, "TEXCOORD", 8)) {
+        for (p = buf + 8; *p >= '0' && *p <= '9'; p++)
+            ;
+        if (!strcmp(p, "_CENTROID"))
+            buf[p - buf] = 0;
+    }
+    return LookUpAddString(atable, buf);
+} // SemanticName
+
+/*
+ * JoinSemantic() - "state.light" and "[0]", "state.light[0]" and "position" (member 0: an index).
+ */
+
+int JoinSemantic(int name, int member, int index)
+{
+    char buf[256];
+
+    if (member)
+        snprintf(buf, sizeof(buf), "%s.%s", GetAtomString(atable, name), GetAtomString(atable, member));
+    else
+        snprintf(buf, sizeof(buf), "%s[%d]", GetAtomString(atable, name), index);
+    return LookUpAddString(atable, buf);
+} // JoinSemantic
+
+/*
  * RegisterSemantic() - ": register(c10)", ": register(s1)": the semantics C10 and TEXUNIT1
  * (also "C10", "S1").
  *
@@ -1959,6 +1997,35 @@ void CheckImplements(SourceLoc *loc, Type *fType)
 } // CheckImplements
 
 /*
+ * lDefineGlobalVarying() - "in float4 z : TEXCOORD3;", "varying", "out" outside of functions: a
+ *         variable the program's functions share, and a parameter of the program with this name
+ *         (BuildSemanticStructs), from or to which it is copied.
+ */
+
+static Symbol *lDefineGlobalVarying(SourceLoc *loc, decl *fDecl, Type *fType, int semantics)
+{
+    Symbol *lSymb, *lParam;
+    SymbolList **lTail;
+    Type *lType;
+
+    lType = DupType(fType);
+    lType->properties &= ~(TYPE_DOMAIN_MASK | TYPE_QUALIFIER_INOUT);
+    lSymb = DefineVar(loc, CurrentScope, fDecl->name, lType);
+    lSymb->storageClass = SC_STATIC;
+    lType = DupType(fType);
+    lType->properties &= ~TYPE_DOMAIN_MASK;
+    lParam = NewSymbol(loc, CurrentScope, fDecl->name, lType, VARIABLE_S);
+    lParam->properties |= SYMB_IS_PARAMETER;
+    lParam->details.var.semantics = semantics;
+    for (lTail = &CurrentScope->varyings; *lTail; lTail = &(*lTail)->next)
+        ;
+    *lTail = (SymbolList *) malloc(sizeof(SymbolList));
+    (*lTail)->symb = lParam;
+    (*lTail)->next = NULL;
+    return lSymb;
+} // lDefineGlobalVarying
+
+/*
  * ImplementingMethod() - The method of the struct fType that has the name and the parameters
  *         of the (interface) method fMethod, or NULL.
  */
@@ -2029,6 +2096,26 @@ decl *Declarator(SourceLoc *loc, decl *fDecl, int semantics)
                     SemanticError(&fDecl->loc, ERROR_S_STORAGE_NOT_ALLOWED_TYPEDEF,
                          GetAtomString(atable, fDecl->name));
             } else {
+                if (Cg->functionRank > 0 && CurrentScope->level == 1 &&
+                    GetCategory(&fDecl->type.type) != TYPE_CATEGORY_FUNCTION) {
+                    SemanticError(&fDecl->loc, ERROR_S_PROFILE_NOT_FUNCTION,
+                                  GetAtomString(atable, Cg->declProfile));
+                }
+                if (CurrentScope->level == 1 && !CurrentScope->IsStructScope &&
+                    fDecl->type.storageClass == SC_UNKNOWN &&
+                    GetCategory(&fDecl->type.type) != TYPE_CATEGORY_FUNCTION &&
+                    (GetQualifiers(&fDecl->type.type) & TYPE_QUALIFIER_INOUT) != TYPE_QUALIFIER_INOUT) {
+                    if (GetDomain(&fDecl->type.type) == TYPE_DOMAIN_UNIFORM) {
+                        if (!(GetQualifiers(&fDecl->type.type) & TYPE_QUALIFIER_OUT)) {
+                            fDecl->type.type.properties &= ~TYPE_QUALIFIER_IN;  // "in uniform float4 k;"
+                            lType->properties &= ~TYPE_QUALIFIER_IN;
+                        }
+                    } else if ((GetQualifiers(&fDecl->type.type) & TYPE_QUALIFIER_INOUT) ||
+                               GetDomain(&fDecl->type.type) == TYPE_DOMAIN_VARYING) {
+                        fDecl->symb = lDefineGlobalVarying(loc, fDecl, lType, semantics);
+                        return fDecl;
+                    }
+                }
                 if (GetQualifiers(&fDecl->type.type) & TYPE_QUALIFIER_INOUT) {
                     SemanticError(&fDecl->loc, ERROR_S_IN_OUT_PARAMS_ONLY,
                                   GetAtomString(atable, fDecl->name));
@@ -2576,6 +2663,22 @@ Symbol *DeclareFunc(SourceLoc *loc, Scope *fScope, Symbol *fSymb, int atom, Type
                 }
                 if (newArgType || oldArgType)
                     DiffParamCount = 1;
+                if (!DiffParamCount && !DiffParamTypes && lSymb->details.fun.rank != Cg->functionRank) {
+                    // one of the two is for this profile only
+                    if (Cg->functionRank < lSymb->details.fun.rank) {
+                        lSymb = NewSymbol(loc, fScope, atom, fType, FUNCTION_S);    // never called
+                    } else {
+                        lSymb->properties &= ~(SYMB_IS_DEFINED | SYMB_IS_INLINE_FUNCTION);
+                        lSymb->details.fun.statements = NULL;
+                        lSymb->details.fun.HasOutParams = 0;
+                        lSymb->details.fun.rank = Cg->functionRank;
+                        lSymb->type = fType;
+                    }
+                    lSymb->details.fun.params = params;
+                    lSymb->details.fun.locals = locals;
+                    locals->returnType = GetCategory(fType) == TYPE_CATEGORY_FUNCTION ? fType->fun.rettype : UndefinedType;
+                    return lSymb;
+                }
                 if (!DiffParamCount && !DiffParamTypes) {
                     if (DiffParamQualifiers) {
                         SemanticError(loc, ERROR_S_OVERLOAD_DIFF_ONLY_QUALS,
@@ -2630,6 +2733,8 @@ Symbol *DeclareFunc(SourceLoc *loc, Scope *fScope, Symbol *fSymb, int atom, Type
             locals->returnType = UndefinedType;
         }
     }
+    if (lSymb != fSymb && lSymb->type == fType)
+        lSymb->details.fun.rank = Cg->functionRank;
     if (lSymb->type->properties & TYPE_MISC_INTERNAL) {
         index = Cg->theHAL->CheckInternalFunction(lSymb, &group);
         if (index) {
@@ -2747,7 +2852,8 @@ static Symbol *TypedLookup(SourceLoc *loc, int name)
     Type *lType;
 
     if (!str[0] || !t || str[1] < '1' || str[1] > '4' || strncmp(str + 2, "tex", 3) ||
-        (len > 3 && !strcmp(str + len - 3, "lod")) || (len > 4 && !strcmp(str + len - 4, "bias")))
+        ((str[0] != 'h' || !strncmp(str + 2, "tex1D", 5)) &&       // (as the reference compiler)
+         ((len > 3 && !strcmp(str + len - 3, "lod")) || (len > 4 && !strcmp(str + len - 4, "bias")))))
         return NULL;
     for (lScope = CurrentScope; lScope; lScope = lScope->parent) {
         base = LookUpLocalSymbol(lScope, LookUpAddString(atable, str + 2));
@@ -2768,6 +2874,21 @@ static Symbol *TypedLookup(SourceLoc *loc, int name)
     }
     return LookUpLocalSymbol(lScope, name);
 } // TypedLookup
+
+/*
+ * GlobalVariable() - "::x": the global x, one of the same name nearer or not.
+ */
+
+expr *GlobalVariable(SourceLoc *loc, int name)
+{
+    Symbol *lSymb = LookUpLocalSymbol(GlobalScope, name);
+
+    if (!lSymb) {
+        SemanticError(loc, ERROR_S_UNDEFINED_VAR, GetAtomString(atable, name));
+        lSymb = DefineVar(loc, CurrentScope, name, UndefinedType);
+    }
+    return (expr *) NewSymbNode(VARIABLE_OP, lSymb);
+} // GlobalVariable
 
 expr *BasicVariable(SourceLoc *loc, int name)
 {
@@ -2961,6 +3082,34 @@ static int lConvertShape(expr *fExpr, Type *toType, Type *fromType, expr **resul
 } // lConvertShape
 
 /*
+ * lPassesAsArray() - Can an array of type fromType be the argument for a parameter "T x[]" or
+ *         "I x[2]", I an interface: one of any size, of elements of the same type, or of structs
+ *         that implement the interface? (It is used in the parameter's place: lUsedInPlace.)
+ */
+
+static int lPassesAsArray(Type *toType, Type *fromType)
+{
+    int len, len2, IsOpen;
+
+    if (!IsCategory(toType, TYPE_CATEGORY_ARRAY) || !IsCategory(fromType, TYPE_CATEGORY_ARRAY))
+        return 0;
+    IsOpen = IsUnsizedArray(toType);
+    if (!IsOpen && toType->arr.numels != fromType->arr.numels)
+        return 0;
+    if (IsVector(fromType, &len) || IsMatrix(fromType, &len, &len2) || IsVector(toType, &len) || IsMatrix(toType, &len, &len2))
+        return 0;
+    toType = toType->arr.eltype;
+    fromType = fromType->arr.eltype;
+    if (IsSameUnqualifiedType(toType, fromType))
+        return IsOpen;
+    if (IsCategory(toType, TYPE_CATEGORY_ARRAY))
+        return lPassesAsArray(toType, fromType);
+    return IsStruct(toType) && IsStruct(fromType) && toType->str.unqualifiedtype &&
+           toType->str.unqualifiedtype->str.IsInterface && fromType->str.unqualifiedtype &&
+           fromType->str.unqualifiedtype->str.iface == toType->str.unqualifiedtype;
+} // lPassesAsArray
+
+/*
  * ConvertType() - Type cast fExpr from fromType to toType if needed.  Ignore qualifiers.
  *
  * If "result" is NULL just check validity of cast; don't allocate cast operator node.
@@ -2984,6 +3133,11 @@ int ConvertType(expr *fExpr, Type *toType, Type *fromType, expr **result, int Ig
             *result = fExpr;
         return 1;
     } else {
+        if (lPassesAsArray(toType, fromType)) {
+            if (result)
+                *result = fExpr;
+            return 1;
+        }
         if (IsShapeConversion(toType, fromType))
             return lConvertShape(fExpr, toType, fromType, result, Explicit);
         fcategory = GetCategory(fromType);
@@ -3383,8 +3537,8 @@ expr *NewBinaryOperator(SourceLoc *loc, int fop, int name, expr *lExpr, expr *re
     lbase = GetBase(lExpr->common.type);
     lExpr = lBooleanToNumeric(lExpr, GetBase(rexpr->common.type));
     rexpr = lBooleanToNumeric(rexpr, lbase);
-    if (fop == MOD_OP) {
-        // "v % 2": the scalar in every element
+    if (fop == MOD_OP || fop == AND_OP || fop == OR_OP || fop == XOR_OP || fop == SHL_OP || fop == SHR_OP) {
+        // "v % 2", "v & 3": the scalar in every element
         if (IsVector(lExpr->common.type, &llen) && IsScalar(rexpr->common.type))
             ConvertType(rexpr, GetStandardType(GetBase(rexpr->common.type), llen, 0), rexpr->common.type, &rexpr, 0, 1);
         else if (IsVector(rexpr->common.type, &rlen) && IsScalar(lExpr->common.type))
@@ -3621,6 +3775,48 @@ expr *NewBinaryComparisonOperator(SourceLoc *loc, int fop, int name, expr *lExpr
 } // NewBinaryComparisonOperator
 
 /*
+ * lMatrixElementsChoice() - "c ? m : n" of two matrices of one shape: a function's value, that
+ *         chooses row by row. *rexpr is then NULL; else lExpr is returned as it is.
+ */
+
+static expr *lMakeFunction(SourceLoc *loc, const char *name, Type *fRet, Type **types, int n,
+                           expr **args, Symbol **fFun);
+static void lEndFunction(SourceLoc *loc, Symbol *fFun, stmt *body, expr *result);
+
+static expr *lMatrixElementsChoice(SourceLoc *loc, expr *bexpr, expr *lExpr, expr **rexpr)
+{
+    int len, len2, rlen, rlen2, ii, base = GetBase(lExpr->common.type);
+    char name[40];
+    Type *types[3];
+    expr *args[3], *m;
+    Symbol *lFun;
+    stmt *body = NULL;
+
+    if (!IsMatrix(lExpr->common.type, &len, &len2) || !IsMatrix((*rexpr)->common.type, &rlen, &rlen2) ||
+        len != rlen || len2 != rlen2 || !IsScalar(bexpr->common.type) ||
+        lExpr->common.HasSideEffects || (*rexpr)->common.HasSideEffects)
+        return lExpr;
+    base = GetBase(lExpr->common.type);
+    if (base != GetBase((*rexpr)->common.type))
+        return lExpr;
+    types[0] = BooleanType;
+    types[1] = types[2] = GetStandardType(base, len, len2);
+    sprintf(name, "__choice_%d_%dx%d", base, len2, len);
+    m = lMakeFunction(loc, name, types[1], types, 3, args, &lFun);
+    if (m) {
+        for (ii = 0; ii < len2; ii++)
+            body = ConcatStmts(body, NewSimpleAssignmentStmt(loc, NewIndexOperator(loc, DupExpr(m), GenIntConst(ii)),
+                       NewConditionalOperator(loc, DupExpr(args[0]),
+                                              NewIndexOperator(loc, DupExpr(args[1]), GenIntConst(ii)),
+                                              NewIndexOperator(loc, DupExpr(args[2]), GenIntConst(ii))), 1));
+        lEndFunction(loc, lFun, body, m);
+    }
+    m = ArgumentList(loc, ArgumentList(loc, ArgumentList(loc, NULL, bexpr), lExpr), *rexpr);
+    *rexpr = NULL;
+    return NewFunctionCallOperator(loc, (expr *) NewSymbNode(VARIABLE_OP, lFun), m);
+} // lMatrixElementsChoice
+
+/*
  * NewConditionalOperator() - Check the types of the components of a conditional expression.
  *         Return a new node with the proper operator description.
  *
@@ -3645,6 +3841,9 @@ expr *NewConditionalOperator(SourceLoc *loc, expr *bexpr, expr *lExpr, expr *rex
 
     // Type of conditional expression is checked elsewhere.
 
+    lExpr = lMatrixElementsChoice(loc, bexpr, lExpr, &rexpr);
+    if (!rexpr)
+        return lExpr;
     lop = COND_OP;
     subop = 0;
     // A scalar beside a vector is smeared to the vector's length (Cg 2.0): c ? v : 0
@@ -4150,7 +4349,8 @@ static expr *lMatrixConstructor(SourceLoc *loc, Type *fType, expr *fExpr, int sm
     rowType = GetStandardType(base, len, 0);
     for (lExpr = fExpr; smear ? rows < len2 : lExpr != NULL; lExpr = next) {
         if (smear) {
-            ConvertType(fExpr, rowType, fExpr->common.type, &row, 0, 1);
+            if (!ConvertType(fExpr, rowType, fExpr->common.type, &row, 0, 1) || !row)
+                return fExpr;       // (the value of an error)
             if (rows)
                 row = DupExpr(row);
             next = NULL;
@@ -4362,6 +4562,64 @@ expr *NewVectorConstructor(SourceLoc *loc, Type *fType, expr *fExpr)
 } // NewVectorConstructor
 
 /*
+ * lStructCast() - "(S) x" of a scalar that is no constant: x in every member; "(S) t" of another
+ *         struct with members of the same types: they one by one. A function's value. NULL for
+ *         any other.
+ */
+
+static expr *lStructCast(SourceLoc *loc, expr *fExpr, Type *toType)
+{
+    Type *fType = fExpr->common.type, *types[1];
+    expr *args[1], *m, *lExpr;
+    Symbol *lMember, *fMember = NULL, *lFun = NULL;
+    stmt *body = NULL;
+    char name[512];
+    int ii;
+
+    if (!toType->str.members || !toType->str.tag || IsSameUnqualifiedType(toType, fType))
+        return NULL;
+    if (IsStruct(fType) && fType->str.members && fType->str.tag) {
+        fMember = fType->str.members->symbols;
+        for (lMember = toType->str.members->symbols; lMember && fMember; lMember = lMember->next, fMember = fMember->next) {
+            if (!IsSameUnqualifiedType(lMember->type, fMember->type))
+                return NULL;
+        }
+        if (lMember || fMember)
+            return NULL;
+    } else if (!IsScalar(fType)) {
+        return NULL;
+    }
+    types[0] = fType;
+    for (ii = 0; ; ii++) {              // (structs of one name in different scopes)
+        if (IsStruct(fType))
+            snprintf(name, sizeof(name), "__cast%d_%s_%s", ii, GetAtomString(atable, toType->str.tag),
+                     GetAtomString(atable, fType->str.tag));
+        else
+            snprintf(name, sizeof(name), "__cast%d_%s_%d", ii, GetAtomString(atable, toType->str.tag), GetBase(fType));
+        m = lMakeFunction(loc, name, toType, types, 1, args, &lFun);
+        if (m || (IsSameUnqualifiedType(lFun->type->fun.rettype, toType) &&
+                  IsSameUnqualifiedType(lFun->type->fun.paramtypes->type, fType)))
+            break;
+    }
+    if (m) {
+        if (IsStruct(fType))
+            fMember = fType->str.members->symbols;
+        for (lMember = toType->str.members->symbols; lMember; lMember = lMember->next) {
+            if (IsStruct(fType)) {
+                lExpr = NewMemberSelectorOrSwizzleOrWriteMaskOperator(loc, DupExpr(args[0]), fMember->name);
+                fMember = fMember->next;
+            } else {
+                lExpr = NewCastOperator(loc, DupExpr(args[0]), lMember->type);
+            }
+            body = ConcatStmts(body, NewSimpleAssignmentStmt(loc,
+                       NewMemberSelectorOrSwizzleOrWriteMaskOperator(loc, DupExpr(m), lMember->name), lExpr, 1));
+        }
+        lEndFunction(loc, lFun, body, m);
+    }
+    return NewFunctionCallOperator(loc, (expr *) NewSymbNode(VARIABLE_OP, lFun), ArgumentList(loc, NULL, fExpr));
+} // lStructCast
+
+/*
  * NewCastOperator() - Type cast "fExpr" to "ftype" if possible.
  *
  */
@@ -4369,7 +4627,7 @@ expr *NewVectorConstructor(SourceLoc *loc, Type *fType, expr *fExpr)
 expr *NewCastOperator(SourceLoc *loc, expr *fExpr, Type *toType)
 {
     expr *lExpr;
-    int len, len2;
+    int len, len2, flen, flen2;
 
     if (IsStruct(toType) && IsScalar(fExpr->common.type) && fExpr->common.kind == CONST_N) {
         // "(S) 0": every member gets the value (Cg 2.0). Struct assignments from it are
@@ -4378,8 +4636,19 @@ expr *NewCastOperator(SourceLoc *loc, expr *fExpr, Type *toType)
         lExpr->common.type = toType;
         return lExpr;
     }
+    if (IsStruct(toType) && (lExpr = lStructCast(loc, fExpr, toType)) != NULL)
+        return lExpr;
     if (IsMatrix(toType, &len, &len2) && IsScalar(fExpr->common.type))
         return lMatrixConstructor(loc, toType, fExpr, 1);   // "(half2x2) 0"
+    if (IsMatrix(toType, &len, &len2) && IsVector(fExpr->common.type, &flen) && flen == len * len2)
+        return NewVectorConstructor(loc, toType, ExpressionList(loc, NULL, fExpr));     // "(float2x2) v"
+    if (IsMatrix(fExpr->common.type, &flen, &flen2) &&
+        (IsScalar(toType) || (IsVector(toType, &len) && len == flen * flen2))) {
+        if (IsScalar(toType))   // "(float) m": the first element
+            fExpr = NewIndexOperator(loc, NewIndexOperator(loc, fExpr, GenIntConst(0)), GenIntConst(0));
+        else                    // "(float4) m" of a float2x2
+            fExpr = lMatrixElements(loc, fExpr);
+    }
     if (ConvertType(fExpr, toType, fExpr->common.type, &lExpr, 0, 1)) {
         lExpr->common.type = toType;
         return lExpr;
@@ -4388,6 +4657,29 @@ expr *NewCastOperator(SourceLoc *loc, expr *fExpr, Type *toType)
         return fExpr;
     }
 } // NewCastOperator
+
+/*
+ * lArrayLength() - "x.length": the number of elements, a constant; for a parameter "float x[]"
+ *         a variable, whose value each call gives (ExpandInlineFunction). NULL if not known.
+ */
+
+static expr *lArrayLength(expr *fExpr)
+{
+    Symbol *lSymb, *lLength;
+    char name[256];
+
+    if (!IsUnsizedArray(fExpr->common.type))
+        return (expr *) NewIConstNode(ICONST_OP, fExpr->common.type->arr.numels, TYPE_BASE_INT);
+    if (fExpr->common.kind != SYMB_N || fExpr->sym.op != VARIABLE_OP ||
+        !((lSymb = fExpr->sym.symbol)->properties & SYMB_IS_PARAMETER))
+        return NULL;
+    if (!lSymb->details.var.length) {
+        snprintf(name, sizeof(name), "%s.length", GetAtomString(atable, lSymb->name));
+        lLength = NewSymbol(&lSymb->loc, CurrentScope, LookUpAddString(atable, name), IntType, VARIABLE_S);
+        lSymb->details.var.length = lLength;
+    }
+    return (expr *) NewSymbNode(VARIABLE_OP, lSymb->details.var.length);
+} // lArrayLength
 
 /*
  * NewMemberSelectorOrSwizzleOrWriteMaskOperator() - Construct either a struct member
@@ -4426,6 +4718,9 @@ expr *NewMemberSelectorOrSwizzleOrWriteMaskOperator(SourceLoc *loc, expr *fExpr,
         lExpr = NewSwizzleOperator(loc, fExpr, ident);
     } else if (IsMatrix(lType, &len, &len2)) {
         lExpr = NewMatrixSwizzleOperator(loc, fExpr, ident);
+    } else if (IsCategory(lType, TYPE_CATEGORY_ARRAY) && !strcmp(GetAtomString(atable, ident), "length") &&
+               (lExpr = lArrayLength(fExpr)) != NULL) {
+        return lExpr;
     } else {
         SemanticError(loc, ERROR_S_LEFT_EXPR_NOT_STRUCT_ARRAY, GetAtomString(atable, ident));
         lExpr = fExpr;
@@ -4984,6 +5279,19 @@ stmt *NewCompoundAssignmentStmt(SourceLoc *loc, opcode op, expr *fVar, expr *fEx
 {
     return (stmt *) NewExprStmt(loc, (expr *) NewBinopNode(op, fVar, fExpr));
 } // NewCompoundAssignment
+
+/*
+ * NewBitAssignmentExpr() - "a &= b", "a |= b", "a ^= b", "a <<= b", "a >>= b".
+ */
+
+expr *NewBitAssignmentExpr(SourceLoc *loc, opcode op, int name, expr *fVar, expr *fExpr)
+{
+    if (fVar->common.HasSideEffects) {
+        SemanticError(loc, ERROR_S_INVALID_OPERANDS, GetAtomString(atable, name));      // "a[i++] |= b"
+        return fVar;
+    }
+    return NewAssignmentExpr(loc, ASSIGN_OP, fVar, NewBinaryOperator(loc, op, name, DupExpr(fVar), fExpr, 1));
+} // NewBitAssignmentExpr
 
 /*
  * NewAssignmentExpr() - "a = b", "a += b" as an expression, its value a's after it: an operand

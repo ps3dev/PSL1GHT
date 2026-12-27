@@ -137,6 +137,7 @@ static int CheckInternalFunction_rsx_vp(Symbol *fSymb, int *group);
 static int GenerateCode_rsx_vp(SourceLoc *loc, Scope *fScope, Symbol *program);
 static int BindUniformUnbound_rsx_vp(SourceLoc *loc, Symbol *fSymb, Binding *fBind);
 static int GetConnectorRegister_rsx_vp(int cid, int ByIndex, int ratom, Binding *fBind);
+static int ProfileRank_rsx_vp(const char *name);
 static int BindVaryingSemantic_rsx_vp(SourceLoc *loc, Symbol *fSymb, int semantic, Binding *fBind, int IsOutVal);
 static int DefaultVaryingSemantic_rsx_vp(SourceLoc *loc, Symbol *fSymb, int IsOutVal, Symbol **bound,
 										 const int *boundOut, int nbound);
@@ -165,6 +166,7 @@ static int InitHAL_rsx_vp(slHAL *fHAL)
 	fHAL->BindVaryingSemantic = BindVaryingSemantic_rsx_vp;
 	fHAL->DefaultVaryingSemantic = DefaultVaryingSemantic_rsx_vp;
 	fHAL->GetConnectorRegister = GetConnectorRegister_rsx_vp;
+	fHAL->ProfileRank = ProfileRank_rsx_vp;
 	fHAL->CheckInternalFunction = CheckInternalFunction_rsx_vp;
 	RsxSetPrecisionHooks(fHAL);
 	fHAL->CheckDefinition = CheckDefinition_rsx_vp;
@@ -228,6 +230,12 @@ static int RegisterNames_rsx_vp(slHAL *fHAL)
 	RsxRegisterPrecisionTypes();
 
 	return 1;
+}
+
+/* "vp40 float f(...)": the names the reference compiler takes as this profile's, and our own. */
+static int ProfileRank_rsx_vp(const char *name)
+{
+	return !strcmp(name, "rsx_vp") || !strcmp(name, "sce_vp_rsx") ? 2 : !strcmp(name, "vp40") ? 1 : 0;
 }
 
 static int GetConnectorID_rsx_vp(int name)

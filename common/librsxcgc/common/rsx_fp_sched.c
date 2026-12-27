@@ -306,7 +306,7 @@ static int ScbOnly(int op)
 {
 	switch(op) {
 	case RSX_FP_COS: case RSX_FP_SIN: case RSX_FP_EX2: case RSX_FP_LG2: case RSX_FP_FLR: case RSX_FP_FRC:
-	case RSX_FP_DST: case RSX_FP_PK4: case RSX_FP_PK2: case RSX_FP_PKB: case RSX_FP_PK16: case RSX_FP_KIL:
+	case RSX_FP_DST: case RSX_FP_PK4: case RSX_FP_PK2: case RSX_FP_PKB: case RSX_FP_PKG: case RSX_FP_PK16: case RSX_FP_KIL:
 		return 1;
 	}
 	return 0;
@@ -345,7 +345,7 @@ static int OpHalves(const RsxFpInsn *in, int mask)
 {
 	if(IsScalarFn(in->op))
 		return 2;
-	if(in->op == RSX_FP_DP4 || in->op == RSX_FP_PK4 || in->op == RSX_FP_PKB)
+	if(in->op == RSX_FP_DP4 || in->op == RSX_FP_PK4 || in->op == RSX_FP_PKB || in->op == RSX_FP_PKG)
 		return 3;		/* the whole unit, whatever it writes (the hardware's schedules: "SCB0 DP4R R1.z; SCB1 nop",
 						   "SCB0 PK4R R2.x; SCB1 nop") */
 	if((in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ) && (mask & 8))
@@ -444,7 +444,7 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 		ALT(f, SCB, 0, SCB, 3);		/* all of SCB, whatever it writes */
 		return;
 	}
-	if(op == RSX_FP_DDX || op == RSX_FP_DDY || op == RSX_FP_UP4 || op == RSX_FP_UP2 || op == RSX_FP_UPB ||
+	if(op == RSX_FP_DDX || op == RSX_FP_DDY || op == RSX_FP_UP4 || op == RSX_FP_UP2 || op == RSX_FP_UPB || op == RSX_FP_UPG ||
 	   op == RSX_FP_UP16) {
 		ALT(f, TEX, 0, SCT, 1, TEX, 1);		/* like a lookup */
 		return;

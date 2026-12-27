@@ -83,6 +83,7 @@ static int BindVaryingUnbound_HAL(SourceLoc *loc, Symbol *fSymb, int name, int c
                     Binding *fBind, int IsOutVal);
 static int DefaultVaryingSemantic_HAL(SourceLoc *loc, Symbol *fSymb, int IsOutVal, Symbol **bound,
                     const int *boundOut, int nbound);
+static int ProfileRank_HAL(const char *name);
 static int PrintCodeHeader_HAL(FILE *out);
 static int GenerateCode_HAL(SourceLoc *loc, Scope *fScope, Symbol *program);
 
@@ -193,6 +194,7 @@ static void InitHAL_HAL(slHAL *fHAL)
     fHAL->BindVaryingPragma = BindVaryingPragma_HAL;
     fHAL->BindVaryingUnbound = BindVaryingUnbound_HAL;
     fHAL->DefaultVaryingSemantic = DefaultVaryingSemantic_HAL;
+    fHAL->ProfileRank = ProfileRank_HAL;
     fHAL->PrintCodeHeader = PrintCodeHeader_HAL;
     fHAL->GenerateCode = GenerateCode_HAL;
 
@@ -802,6 +804,16 @@ static int DefaultVaryingSemantic_HAL(SourceLoc *loc, Symbol *fSymb, int IsOutVa
 {
     return 0;
 } // DefaultVaryingSemantic_HAL
+
+/*
+ * ProfileRank_HAL() - No function of another profile is this one's.
+ *
+ */
+
+static int ProfileRank_HAL(const char *name)
+{
+    return 0;
+} // ProfileRank_HAL
 
 /*
  * lFindSemantic() - The profile's semantic for name ("TEXCOORD3": TEXCOORD, index 3) in one

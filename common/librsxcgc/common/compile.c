@@ -1139,6 +1139,25 @@ stmt *ConvertDebugCallsStmt(stmt *fStmt, void *arg1, int arg2)
 } // ConvertDebugCallsStmt
 
 /*
+ * CheckIndexExpr() - An index known at compile time (loops are unrolled) must be one of the
+ *         array's elements.
+ */
+
+static expr *CheckIndexExpr(expr *fExpr, void *arg1, int arg2)
+{
+    Type *lType;
+    int index;
+
+    if (fExpr->common.kind == BINARY_N && fExpr->bin.op == ARRAY_INDEX_OP) {
+        lType = fExpr->bin.left->common.type;
+        if (IsCategory(lType, TYPE_CATEGORY_ARRAY) && !IsUnsizedArray(lType) &&
+            GetConstantInt(fExpr->bin.right, &index) && (index < 0 || index >= lType->arr.numels))
+            SemanticError(Cg->pLastSourceLoc, ERROR___INDEX_OUT_OF_BOUNDS);
+    }
+    return fExpr;
+} // CheckIndexExpr
+
+/*
  * ConvertDebugCalls() - Convert calls to debug to either assignments to global variables, or
  *         delete them, depending on the value of DebugFlag.  Also defines global variables.
  *
@@ -2052,8 +2071,8 @@ stmt *FlattenStructAssignment(stmt *fStmt, void *arg1, int flevel)
             eExpr = fStmt->exprst.exp;
             if (IsAssignSVOp(eExpr)) {
                 lType = eExpr->bin.type;
-                if (IsVaryingArray(lType)) {
-                    // an array: element by element
+                if (IsCategory(lType, TYPE_CATEGORY_ARRAY) && !IsVector(lType, NULL) && !IsMatrix(lType, NULL, NULL)) {
+                    // an array (of scalars, vectors, matrices, structs or arrays): element by element
                     lStatements.first = NULL;
                     lStatements.last = NULL;
                     if (IsAssignCondSVOp(eExpr)) {
@@ -3119,6 +3138,7 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
                     lStmt = UnrollConstantLoops(lStmt, 256, theHAL->GetCapsBit(CAPS_UNROLL_BREAK_LOOPS),
                                                theHAL->GetCapsBit(CAPS_NO_CONTINUE), NULL);
                 lStmt = RemoveDeadBranches(lStmt);
+                PostApplyToExpressions(CheckIndexExpr, lStmt, NULL, 0);
                 // the members of uniform structs, and of local structs that hold structs or arrays
                 // of them: variables of their own (indices now constant)
                 lUnrolled = 0;

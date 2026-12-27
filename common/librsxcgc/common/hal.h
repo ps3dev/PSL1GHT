@@ -175,6 +175,9 @@ struct slHAL_Rec {
     // has none (the varying is then an error), -1 after an error
     int (*DefaultVaryingSemantic)(SourceLoc *loc, Symbol *fSymb, int IsOutVal, Symbol **bound,
                         const int *boundOut, int nbound);
+    // Which functions "fp40 float f(...)" are this profile's: 0 another's, else the higher of two
+    // goes first (DeclareFunc; one without a profile has 0 there)
+    int (*ProfileRank)(const char *name);
     int (*PrintCodeHeader)(FILE *out);
     int (*GenerateCode)(SourceLoc *loc, Scope *fScope, Symbol *program);
 

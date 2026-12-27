@@ -60,6 +60,8 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define ERROR___CPP_MACRO_TOOMANY            107, "Too many arguments to macro %s"
 #define ERROR___CPP_MACRO_TOOFEW             108, "Not enough arguments to macro %s"
 #define ERROR___CPP_INCLUDE_OPEN             109, "Can't open include file \"%s\""
+#define ERROR_S_CPP_ERROR_DIRECTIVE          113, "#error %s"
+#define ERROR_S_EOF_IN_BLOCK                 114, "unexpected end of file in \"%s\""
 #define ERROR___CPP_PASTE                    111, "Paste of \"%s\" and \"%s\" does not generate a valid token"
 
 // Scanner errors
@@ -89,6 +91,8 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define ERROR_S_UNDEFINED_VAR               1008, "undefined variable \"%s\""
 #define ERROR_SS_NOT_A_MEMBER               1009, "\"%s\" is not member of struct/category \"%s\""
 #define ERROR_S_LEFT_EXPR_NOT_STRUCT_ARRAY  1010, "expression left of .\"%s\" is not a struct or array"
+#define ERROR_S_PROFILE_NOT_FUNCTION        1071, "profile specifier \"%s\" not allowed on non-function"
+#define ERROR___INDEX_OUT_OF_BOUNDS         1072, "array index out of bounds"
 #define ERROR___INDEX_OF_NON_ARRAY          1011, "cannot index a non-array value"
 #define ERROR_S_ABSTRACT_NOT_ALLOWED        1012, "abstract parameters not allowed in function definition \"%s\""
 #define ERROR_S_FUN_ALREADY_DEFINED         1013, "function \"%s\" is already defined"
@@ -297,6 +301,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // CPP wornings
 #define WARNING___CPP_MACRO_REDEFINED       7101, "Macro %s redefined"
 #define WARNING___CPP_IF_MISMATCH           7102, "unmatched #%s"
+#define WARNING_S_CPP_WARNING_DIRECTIVE     7103, "#warning %s"
 
 
 // "Helper" messages, trying to explain common errors

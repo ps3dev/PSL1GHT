@@ -162,17 +162,17 @@ int InitSymbolTable(CgStruct *Cg)
     Boolean3Type = NewPackedArrayType(BooleanType, 3, 0);
     Boolean4Type = NewPackedArrayType(BooleanType, 4, 0);
 
-    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat"), CFloatType, TYPEDEF_S);
+    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat"), FloatType, TYPEDEF_S);
     AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cint"), CIntType, TYPEDEF_S);
     AddSymbol(&dummyLoc, CurrentScope, VOID_SY, VoidType, TYPEDEF_S);
     AddSymbol(&dummyLoc, CurrentScope, FLOAT_SY, FloatType, TYPEDEF_S);
     AddSymbol(&dummyLoc, CurrentScope, INT_SY, IntType, TYPEDEF_S);
     AddSymbol(&dummyLoc, CurrentScope, BOOLEAN_SY, BooleanType, TYPEDEF_S);
 
-    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat1"), CFloat1Type, TYPEDEF_S);
-    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat2"), CFloat2Type, TYPEDEF_S);
-    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat3"), CFloat3Type, TYPEDEF_S);
-    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat4"), CFloat4Type, TYPEDEF_S);
+    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat1"), Float1Type, TYPEDEF_S);
+    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat2"), Float2Type, TYPEDEF_S);
+    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat3"), Float3Type, TYPEDEF_S);
+    AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cfloat4"), Float4Type, TYPEDEF_S);
     AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cint1"), CInt1Type, TYPEDEF_S);
     AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cint2"), CInt2Type, TYPEDEF_S);
     AddSymbol(&dummyLoc, CurrentScope, LookUpAddString(atable, "cint3"), CInt3Type, TYPEDEF_S);
@@ -286,6 +286,7 @@ Scope *NewScopeInPool(MemoryPool *pool)
     lScope->pid = PID_NONE_ID;
     lScope->programs = NULL;
     lScope->initStmts = NULL;
+    lScope->varyings = NULL;
     mem_AddCleanup(pool, unlinkScope, lScope);  // (first: it may end the compilation)
     if ((lScope->next = ScopeList))
         ScopeList->prev = lScope;
@@ -1069,7 +1070,7 @@ Type *LookUpTypeSymbol(Scope *fScope, int atom)
 
 /*
  * RareTypedef() - The type names few programs use, defined when one does (a program compiled at
- *         run time pays for every typedef): "short", "double" and its vectors and matrices (no
+ *         run time pays for every typedef): "short", "char", "double" and its vectors and matrices (no
  *         profile has more than int and float), and matrices of int and bool, "bool3x3".
  */
 
@@ -1083,9 +1084,9 @@ Symbol *RareTypedef(int fAtom)
     Type *lType = NULL;
     int ii;
 
-    if (*name != 'b' && *name != 'i' && *name != 'd' && *name != 's')
+    if (*name != 'b' && *name != 'i' && *name != 'd' && *name != 's' && *name != 'c')
         return NULL;
-    if (!strcmp(name, "short"))
+    if (!strcmp(name, "short") || !strcmp(name, "char"))
         lType = IntType;
     for (ii = 0; !lType && ii < 3; ii++) {
         if (strncmp(name, bases[ii].name, strlen(bases[ii].name)))

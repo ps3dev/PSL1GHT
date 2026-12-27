@@ -76,6 +76,11 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 %token <sc_token> ASSIGNPLUS_SY
 %token <sc_token> ASSIGNSLASH_SY
 %token <sc_token> ASSIGNSTAR_SY
+%token <sc_token> ASSIGNAND_SY
+%token <sc_token> ASSIGNOR_SY
+%token <sc_token> ASSIGNXOR_SY
+%token <sc_token> ASSIGNSHL_SY
+%token <sc_token> ASSIGNSHR_SY
 %token <sc_token> BOOLEAN_SY
 %token <sc_token> BREAK_SY
 %token <sc_token> CASE_SY
@@ -117,6 +122,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 %token <sc_token> REGISTER_SY
 %token <sc_token> RETURN_SY
 %token <sc_token> ROW_MAJOR_SY
+%token <sc_token> SAMPLER_STATE_SY
 %token <sc_token> COLUMN_MAJOR_SY
 %token <sc_token> STATIC_SY
 %token <sc_token> STRCONST_SY
@@ -159,6 +165,7 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 %type <sc_ident> member_identifier
 %type <sc_ident> scope_identifier
 %type <sc_ident> semantics_identifier
+%type <sc_ident> semantics_name
 %type <sc_ident> struct_identifier
 %type <sc_ident> type_identifier
 %type <sc_ident> variable_identifier
@@ -332,6 +339,16 @@ init_declarator:          declarator
                               { $$ = Init_Declarator(Cg->tokenLoc, CurrentScope, $1, NULL); }
                         | declarator '=' initializer
                               { $$ = Init_Declarator(Cg->tokenLoc, CurrentScope, $1, $3); }
+                        | declarator '=' SAMPLER_STATE_SY   /* its "{ ... }" is the application's (yylex) */
+                              { $$ = Init_Declarator(Cg->tokenLoc, CurrentScope, $1, NULL); }
+                        | declarator '=' '{' sampler_state_list '}'     /* an array of samplers */
+                              { $$ = Init_Declarator(Cg->tokenLoc, CurrentScope, $1, NULL); }
+                        | declarator '=' '{' sampler_state_list ',' '}'
+                              { $$ = Init_Declarator(Cg->tokenLoc, CurrentScope, $1, NULL); }
+;
+
+sampler_state_list:       SAMPLER_STATE_SY
+                        | sampler_state_list ',' SAMPLER_STATE_SY
 ;
 
 /*******************/
@@ -386,6 +403,8 @@ type_qualifier:           CONST_SY
 
 type_domain:              UNIFORM_SY
                               { $$ = TYPE_DOMAIN_UNIFORM; }
+                        | VARYING_SY
+                              { $$ = TYPE_DOMAIN_VARYING; }
 ;
 
 /*******************/
@@ -513,8 +532,8 @@ declarator:               semantic_declarator
 
 semantic_declarator:      basic_declarator
                               { $$ = Declarator(Cg->tokenLoc, $1, 0); }
-                        | basic_declarator ':' semantics_identifier
-                              { $$ = Declarator(Cg->tokenLoc, $1, $3); }
+                        | basic_declarator ':' semantics_name
+                              { $$ = Declarator(Cg->tokenLoc, $1, SemanticName(Cg->tokenLoc, $3)); }
                         | basic_declarator ':' REGISTER_SY '(' identifier ')'
                               { $$ = Declarator(Cg->tokenLoc, $1, RegisterSemantic(Cg->tokenLoc, $5)); }
 ;
@@ -626,6 +645,8 @@ variable:                 basic_variable
                               { $$ = $1; }
                         | scope_identifier COLONCOLON_SY basic_variable
                               { $$ = $3; }
+                        | COLONCOLON_SY variable_identifier         /* "::x", the global one */
+                              { $$ = GlobalVariable(Cg->tokenLoc, $2); }
 ;
 
 basic_variable:           variable_identifier
@@ -858,6 +879,16 @@ expression:               conditional_expression
                               { $$ = NewAssignmentExpr(Cg->tokenLoc, ASSIGNSLASH_OP, $1, $3); }
                         | postfix_expression ASSIGNSTAR_SY expression
                               { $$ = NewAssignmentExpr(Cg->tokenLoc, ASSIGNSTAR_OP, $1, $3); }
+                        | postfix_expression ASSIGNAND_SY expression
+                              { $$ = NewBitAssignmentExpr(Cg->tokenLoc, AND_OP, '&', $1, $3); }
+                        | postfix_expression ASSIGNOR_SY expression
+                              { $$ = NewBitAssignmentExpr(Cg->tokenLoc, OR_OP, '|', $1, $3); }
+                        | postfix_expression ASSIGNXOR_SY expression
+                              { $$ = NewBitAssignmentExpr(Cg->tokenLoc, XOR_OP, '^', $1, $3); }
+                        | postfix_expression ASSIGNSHL_SY expression
+                              { $$ = NewBitAssignmentExpr(Cg->tokenLoc, SHL_OP, LL_SY, $1, $3); }
+                        | postfix_expression ASSIGNSHR_SY expression
+                              { $$ = NewBitAssignmentExpr(Cg->tokenLoc, SHR_OP, GG_SY, $1, $3); }
 ;
 
 /***********************/
@@ -1068,6 +1099,13 @@ scope_identifier:         identifier
 ;
 
 semantics_identifier:     identifier
+;
+
+semantics_name:           semantics_identifier
+                        | semantics_name '.' member_identifier     /* "state.light[0].position" */
+                              { $$ = JoinSemantic($1, $3, 0); }
+                        | semantics_name '[' INTCONST_SY ']'
+                              { $$ = JoinSemantic($1, 0, $3); }
 ;
 
 type_identifier:          TYPEIDENT_SY

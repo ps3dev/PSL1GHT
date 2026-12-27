@@ -115,7 +115,7 @@ void *mem_Alloc(MemoryPool *pool, size_t size)
     struct chunk *ch;
     void *rv = (void *)pool->free;
     size = (size + pool->alignmask) & ~pool->alignmask;
-    if (size <= 0) size = pool->alignmask;
+    if (size <= 0) size = pool->alignmask + 1;
     pool->free += size;
     if (pool->free > pool->end || pool->free < (uintptr_t)rv) {
         size_t minreq = (size + sizeof(struct chunk) + pool->alignmask)

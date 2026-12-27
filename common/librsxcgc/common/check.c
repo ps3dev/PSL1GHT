@@ -139,6 +139,11 @@ static stmt *BuildProgramReturnAssignments(stmt *fStmt, void *arg1, int arg2)
                         lExpr = GenMemberReference(outputVar, outSymb);
                         rexpr = GenMemberReference(returnVar, retSymb);
                         if (IsScalar(lSymb->type) || IsVector(lSymb->type, &len)) {
+                            rexpr = DepthValue(&program->loc, rexpr, outSymb->type);
+                            if (!rexpr) {
+                                lSymb = lSymb->next;
+                                continue;
+                            }
                             lStmt = NewSimpleAssignmentStmt(&program->loc, lExpr, rexpr, 0);
                             stmtlist = ConcatStmts(stmtlist, lStmt);
                         } else if (IsVaryingRows(lSymb->type) && lSymb->details.var.semantics) {
@@ -186,9 +191,10 @@ static stmt *BuildProgramReturnAssignments(stmt *fStmt, void *arg1, int arg2)
                         stmtlist = ConcatStmts(stmtlist, lStmt);
                     }
                     fStmt = stmtlist;
+                } else if (outSymb && !(rexpr = DepthValue(&program->loc, DupExpr(fStmt->returnst.exp), outSymb->type))) {
+                    fStmt = NULL;
                 } else if (outSymb) {
                     lExpr = GenMemberReference((expr *) NewSymbNode(VARIABLE_OP, voutVar), outSymb);
-                    rexpr = DupExpr(fStmt->returnst.exp);
                     if (IsVector(outSymb->type, &len) && IsVector(rettype, &lname) && len != lname)
                         rexpr = GenConvertVectorLength(rexpr, GetBase(rettype), lname, len);
                     fStmt = NewSimpleAssignmentStmt(&program->loc, lExpr, rexpr, 0);

@@ -71,10 +71,12 @@ enum RsxBuiltin {
 	RSX_BI_PACK_2USHORT,	/* PK16: two 16-bit unsigned fractions (fp) */
 	RSX_BI_PACK_4BYTE,	/* PK4: four signed 8-bit fractions (fp) */
 	RSX_BI_PACK_4UBYTE,	/* PKB: four unsigned 8-bit fractions (fp) */
+	RSX_BI_PACK_4UBYTEGAMMA,	/* PKG: the same, xyz gamma encoded (fp) */
 	RSX_BI_UNPACK_2HALF,	/* UP2 (fp) */
 	RSX_BI_UNPACK_2USHORT,	/* UP16 (fp) */
 	RSX_BI_UNPACK_4BYTE,	/* UP4 (fp) */
 	RSX_BI_UNPACK_4UBYTE,	/* UPB (fp) */
+	RSX_BI_UNPACK_4UBYTEGAMMA,	/* UPG (fp) */
 	RSX_BI_LAST
 };
 

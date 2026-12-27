@@ -119,6 +119,10 @@ struct CgStruct_Rec {
     int warningCount;
     int lineCount;
     int AllowSemanticParseErrors;// Allow exactly one after each parse error.
+    int prevToken;              // The token yylex returned before
+    int functionRank;           // The declaration's profile ("fp40 float f(...)"), 0: none (yylex)
+    int declProfile;            // and its name
+    int noPerspective;          // "#pragma disablepc all": texture coordinates are read as g[]
     int valueAssigns;           // Assignments whose value is used: "a = b = c", "(a = b) * 2"
     Symbol *errorFun;           // Function whose body is being parsed, if not the program
     FILE *funMessages;          // Its messages after the first one that waits (SemanticError)

@@ -150,6 +150,7 @@ typedef struct SymbolList_Rec {
 struct Scope_Rec {
     Scope *next, *prev;     // doubly-linked list of all scopes
     Scope *parent;
+    SymbolList *varyings;   // Global scope: "in float4 z : TEXCOORD3;" (lDefineGlobalVarying)
     Scope *funScope;        // Points to base scope of enclosing function
     MemoryPool *pool;       // pool used for allocation in this scope
     Symbol *symbols;
@@ -237,6 +238,7 @@ struct FunSymbol_Rec {
     short group;        // Built-in function group
     short index;        // Built-in function index
     char HasOutParams;
+    char rank;          // "fp40 float f(...)": goes before one for every profile (0)
     int semantics;      // Semantics of the return value ("float4 main(...) : COLOR")
     Symbol *retVar;     // Program: variable standing for a non-struct return value, bound to it
 };
@@ -247,6 +249,8 @@ typedef struct VarSymbol_Rec {
     Binding *bind;
     union expr_rec *init;   // For initialized non-static globals
     union expr_rec *constinit; // A const scalar initialized with a constant: the folded value
+    int inPlace;        // An unsized array parameter: the call being expanded uses its argument
+    Symbol *length;     // An unsized array parameter: "x.length", an int (ExpandInlineFunction)
     union expr_rec *consttable; // A const array initialized with constants: list of the elements
     struct SymbolList_Rec *leaves; // A uniform struct (or array of them): its members, each a uniform
 } VarSymbol;

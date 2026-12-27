@@ -60,6 +60,7 @@ static SemanticsDescriptor semantics_rsx_fp[] = {
 	// inputs: interpolated values from the vertex program, the fragment's position and facing
 	{ "WPOS", TYPE_BASE_FLOAT, 4, REG_FPIN_WPOS, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "POSITION", TYPE_BASE_FLOAT, 4, REG_FPIN_WPOS, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
+	{ "FOGP", TYPE_BASE_FLOAT, 4, REG_FPIN_WPOS, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "COLOR", TYPE_BASE_FLOAT, 4, REG_FPIN_COL0, 2, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "COL", TYPE_BASE_FLOAT, 4, REG_FPIN_COL0, 2, V2FR_GROUP, SEM_IN | SEM_VARYING },
 	{ "DIFFUSE", TYPE_BASE_FLOAT, 4, REG_FPIN_COL0, 1, V2FR_GROUP, SEM_IN | SEM_VARYING },
@@ -111,6 +112,7 @@ static int CheckInternalFunction_rsx_fp(Symbol *fSymb, int *group);
 static int GenerateCode_rsx_fp(SourceLoc *loc, Scope *fScope, Symbol *program);
 static int BindUniformUnbound_rsx_fp(SourceLoc *loc, Symbol *fSymb, Binding *fBind);
 static int GetConnectorRegister_rsx_fp(int cid, int ByIndex, int ratom, Binding *fBind);
+static int ProfileRank_rsx_fp(const char *name);
 static int BindVaryingSemantic_rsx_fp(SourceLoc *loc, Symbol *fSymb, int semantic, Binding *fBind, int IsOutVal);
 static int DefaultVaryingSemantic_rsx_fp(SourceLoc *loc, Symbol *fSymb, int IsOutVal, Symbol **bound,
 										 const int *boundOut, int nbound);
@@ -137,6 +139,7 @@ static int InitHAL_rsx_fp(slHAL *fHAL)
 	fHAL->BindVaryingSemantic = BindVaryingSemantic_rsx_fp;
 	fHAL->DefaultVaryingSemantic = DefaultVaryingSemantic_rsx_fp;
 	fHAL->GetConnectorRegister = GetConnectorRegister_rsx_fp;
+	fHAL->ProfileRank = ProfileRank_rsx_fp;
 	fHAL->CheckInternalFunction = CheckInternalFunction_rsx_fp;
 	RsxSetPrecisionHooks(fHAL);
 
@@ -195,6 +198,12 @@ static int RegisterNames_rsx_fp(slHAL *fHAL)
 	}
 	RsxRegisterPrecisionTypes();
 	return 1;
+}
+
+/* "fp40 float f(...)": the names the reference compiler takes as this profile's, and our own. */
+static int ProfileRank_rsx_fp(const char *name)
+{
+	return !strcmp(name, "rsx_fp") || !strcmp(name, "sce_fp_rsx") ? 2 : !strcmp(name, "fp40") ? 1 : 0;
 }
 
 static int GetConnectorID_rsx_fp(int name)

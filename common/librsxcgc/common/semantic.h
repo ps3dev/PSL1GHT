@@ -55,6 +55,7 @@ Type *VaryingType(Type *fType);
 int IsUniformStructType(Type *fType);
 expr *StructLeafExpr(expr *fExpr, void *arg1, int arg2);
 expr *StructLeftExpr(expr *fExpr, void *arg1, int arg2);
+expr *DepthValue(SourceLoc *loc, expr *fExpr, Type *fType);
 int ArrayElementSemantic(int semantics, int k);
 void ResetSemanticState(void);
 
