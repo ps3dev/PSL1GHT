@@ -303,14 +303,15 @@ void self_build_sceversion_header(SCEVERSION_INFO *info,const void *elf_data,uin
 
 	/* The console refuses a fake signed SELF whose version header is marked
 	   "not present" (0x80010017).  PSL1GHT ELFs have no .sceversion section:
-	   mark it present, with no section (index -1) and an empty string. */
+	   mark it present, with the empty section 0 and an empty string; not -1,
+	   as ps3debugger looks the section up and crashes. */
 	info->unknown2 = 1;			/* present */
 	info->unknown4 = 1;
 	info->unknown6 = 1;
-	info->section_idx = sce_idx;
 	if (sce_idx < 0)
 		return;
 
+	info->section_idx = sce_idx;
 	info->offset = sce_off + elfOffset;
 	info->str_size = strlen((char*)elf_data + sce_off);
 }
