@@ -123,6 +123,14 @@ jobs:
         "$PS3DEV/bin/prxgen" check templates/vsh-plugin/vsh-plugin.prx
         test -f templates/vsh-plugin/vsh-plugin.sprx
 
+      # Links with the LD that base_rules sets; the samples all set their own.
+    - name: Build trivial template
+      shell: bash
+      run: |
+        set -euo pipefail
+        make -C templates/trivial
+        test -f templates/trivial/trivial.pkg
+
     - name: Push package artifact
       uses: actions/upload-artifact@v4
       with:
