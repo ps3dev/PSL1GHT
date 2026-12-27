@@ -420,6 +420,10 @@ int RsxFpStrict;
    walks (FpPipelineFp). */
 int RsxFpDotHalf1 = 1;
 static int strictOrder;
+/* RsxFpRenamePasses does less for a stretch: one list schedule, renaming in QUICK_ORDERS alone, and single moves
+   only from less than it ended at before (QUICK_MARGIN). For the many tries of ScalarLanesFp in long programs, each
+   a small change to code scheduled already. */
+int RsxFpQuick;
 #define STRICT(rule)	((RsxFpStrict | strictOrder) & (rule))
 
 /* The ways an instruction may issue, for the halves h it takes in an ALU. */
@@ -3503,7 +3507,7 @@ next:
  */
 typedef struct RenMemo {
 	unsigned hash;
-	int m, tail, afterFlow, killFirst, nregs, result;
+	int m, tail, afterFlow, killFirst, quick, nregs, result;
 	unsigned long long fixed;
 	KeySet liveOut;
 	RsxFpInsn *code;		/* the stretch as it came (tag not compared) */
@@ -3520,6 +3524,7 @@ typedef struct RenMemo {
    much (over the corpus the search ends as cheap with them left out). */
 #define MOVE_MARGIN 2
 #define MOVE_STRICT 1
+#define QUICK_MARGIN (-1)
 #define MAX_STRETCHES 64
 static int stretchBest[MAX_STRETCHES];
 
@@ -3551,7 +3556,8 @@ static RenMemo *MemoFind(unsigned h, const RsxFpInsn *code, int m, int tail, int
 	for(i = 0; i < nRenMemo; i++) {
 		RenMemo *e = &renMemo[i];
 
-		if(e->hash != h || e->m != m || e->tail != tail || e->afterFlow != afterFlow || e->killFirst != RsxFpKillFirst || e->nregs != nregs ||
+		if(e->hash != h || e->m != m || e->tail != tail || e->afterFlow != afterFlow || e->killFirst != RsxFpKillFirst ||
+		   e->quick != RsxFpQuick || e->nregs != nregs ||
 		   e->fixed != fixed || memcmp(&e->liveOut, liveOut, sizeof(*liveOut)))
 			continue;
 		for(k = 0; k < m && !memcmp(&e->code[k], &code[k], offsetof(RsxFpInsn, tag)); k++)
@@ -3575,7 +3581,7 @@ void RsxFpSchedReset(void)
 	memset(stretchMemo, 0, sizeof(stretchMemo));
 	stretchMemoNext = 0;
 	RsxFpLiteralsPlaced = 0;
-	RsxFpStrict = strictOrder = 0;
+	RsxFpStrict = strictOrder = RsxFpQuick = 0;
 	RsxFpDotHalf1 = 1;
 	afterFlow = beamLoose = 0;
 	lookupsFirst = 0;
@@ -3671,6 +3677,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 		e->tail = tail;
 		e->afterFlow = a > 0 && prog[a - 1].flow;
 		e->killFirst = RsxFpKillFirst;
+		e->quick = RsxFpQuick;
 		e->nregs = nregs;
 		e->fixed = fixed;
 		e->liveOut = liveOut;
@@ -3683,6 +3690,7 @@ int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned 
 }
 
 #define WHOLE_ORDERS 6
+#define QUICK_ORDERS (1 << 0 | 1 << 3)		/* the first and the code's own (orders) */
 
 static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 						unsigned char *map, const KeySet *liveOutIn, int tail)
@@ -3721,8 +3729,8 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	DepsAlloc(&deps, m);
 	DepsFind(&deps, code, f, m, NULL, NULL);
 	for(lookupsFirst = 0; lookupsFirst < 2; lookupsFirst++) {
-		if(lookupsFirst && !lookups) {
-			memcpy(lsPerm + m, lsPerm, m * sizeof(int));		/* the same */
+		if(lookupsFirst && (!lookups || RsxFpQuick)) {
+			memcpy(lsPerm + m, lsPerm, m * sizeof(int));		/* the same, or not tried */
 			break;
 		}
 		ListSchedule(code, f, m, &deps, perm2);
@@ -3750,6 +3758,8 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 	nRegs = (int *) malloc(m * sizeof(int));
 	tried = (int *) malloc(WHOLE_ORDERS * (size_t) (m + MAX_SEGMENTS(m)) * sizeof(int));
 	for(v = 0; v < (int) (sizeof(orders) / sizeof(orders[0])); v++) {
+		if(RsxFpQuick && !((QUICK_ORDERS >> v) & 1))
+			continue;
 		if(v == 0 || v == WHOLE_ORDERS) {
 			ntried = 0;
 			nseg = FindSegments(orig, m, nregs, fixed, &liveOut, v >= WHOLE_ORDERS, seg, segOf);
@@ -3798,7 +3808,7 @@ static int RenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigne
 		stretch += prog[i].flow != 0;
 	if(stretch < MAX_STRETCHES)
 		best = stretchBest[stretch];
-	if(tail && (!best || base <= best + (RsxFpStrict ? MOVE_STRICT : MOVE_MARGIN))) {
+	if(tail && (!best || base <= best + (RsxFpQuick ? QUICK_MARGIN : RsxFpStrict ? MOVE_STRICT : MOVE_MARGIN))) {
 		for(i = 0; i < m; i++)
 			Analyse(&code[i], &f[i]);
 		for(start = 0; start < (result == 2 ? 1 : 3); start++) {

@@ -64,6 +64,9 @@ extern int RsxFpKillFirst;
 extern int RsxFpStrict;
 extern int RsxFpDotHalf1;
 
+/* Tries that take less time and find a little less (rsx_fp_sched.c); results are kept apart by it. */
+extern int RsxFpQuick;
+
 /* The positions of source k's swizzle an instruction with op and write mask mask reads (a bit
    mask; all four where it is not sure). */
 int RsxFpReadPositions(int op, int k, int mask);
