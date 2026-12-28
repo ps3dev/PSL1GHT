@@ -118,7 +118,7 @@ again), set context->current to context->begin, and make sure the new commands d
 ones the RSX has not read yet, for example by waiting until its get pointer
 (gcmGetControlRegister()) has passed the jump.
 \param context Pointer to the context to set up
-\param addr Start of the command buffer
+\param addr Start of the command buffer, in main memory: not from \ref rsxMemalign
 \param size Size of the command buffer, in bytes
 \param cb The callback, as a plain function pointer (it is converted for the RSX library here),
 or NULL if the buffer never fills up.
@@ -130,7 +130,7 @@ void rsxSetupContextData(gcmContextData *context,const u32 *addr,u32 size,gcmCon
 Commands go into it from its start; set a function for when it fills up with
 \ref rsxSetUserCallback. \ref rsxSetDefaultCommandBuffer returns to the default one.
 \param context Pointer to receive the address of the buffer's context
-\param addr Start of the command buffer
+\param addr Start of the command buffer, in main memory: not from \ref rsxMemalign
 \param size Size of the command buffer, in bytes
 */
 void rsxSetCurrentBuffer(gcmContextData **context,const u32 *addr,u32 size);

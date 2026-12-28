@@ -2,6 +2,11 @@
  \brief RSX commands.
 
 These are functions to enqueue commands into the RSX's command buffer.
+
+The command buffer, and data passed by pointer (shader constants, microcode, inline indices,
+the source of rsxInlineTransfer()), must be in main memory, not in memory from rsxMemalign() or
+rsxMalloc(): these functions may access both unaligned, and the RSX's local memory takes no
+unaligned accesses.
 */
 
 #ifndef __RSX_COMMANDS_H__
