@@ -45,6 +45,9 @@ ifneq (,$(findstring CYGWIN,$(UNAME)))
 	POSTFIX		:=	.exe
 endif
 
+# the libraries to link, ppu_rules has others for DEBUG=1
+LINKLIBS		?=	$(LIBS)
+
 #---------------------------------------------------------------------------------
 %.a:
 #---------------------------------------------------------------------------------
@@ -55,32 +58,32 @@ endif
 #---------------------------------------------------------------------------------
 %.elf: $(OFILES)
 	$(VERB) echo linking ... $(notdir $@)
-	$(VERB) $(LD)  $^ $(LDFLAGS) $(LIBPATHS) $(LIBS) -o $@
+	$(VERB) $(LD)  $^ $(LDFLAGS) $(LIBPATHS) $(LINKLIBS) -o $@
 
 #---------------------------------------------------------------------------------
-%.o: %.cpp
+%.o: %.cpp $(BUILDMODE)
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CXX) $(DEPSOPT) $(CXXFLAGS) -c $< -o $@ $(ERROR_FILTER)
+	$(VERB) $(CXX) $(DEPSOPT) $(CXXFLAGS) $(DEBUG_CFLAGS) -c $< -o $@ $(ERROR_FILTER)
 
 #---------------------------------------------------------------------------------
-%.o: %.c
+%.o: %.c $(BUILDMODE)
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CC) $(DEPSOPT) $(CFLAGS) -c $< -o $@ $(ERROR_FILTER)
+	$(VERB) $(CC) $(DEPSOPT) $(CFLAGS) $(DEBUG_CFLAGS) -c $< -o $@ $(ERROR_FILTER)
 
 #---------------------------------------------------------------------------------
-%.o: %.m
+%.o: %.m $(BUILDMODE)
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CC) $(DEPSOPT) $(OBJCFLAGS) -c $< -o $@ $(ERROR_FILTER)
+	$(VERB) $(CC) $(DEPSOPT) $(OBJCFLAGS) $(DEBUG_CFLAGS) -c $< -o $@ $(ERROR_FILTER)
 
 #---------------------------------------------------------------------------------
-%.o: %.s
+%.o: %.s $(BUILDMODE)
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CC) $(DEPSOPT) -x assembler-with-cpp $(ASFLAGS) -c $< -o $@ $(ERROR_FILTER)
+	$(VERB) $(CC) $(DEPSOPT) -x assembler-with-cpp $(ASFLAGS) $(DEBUG_ASFLAGS) -c $< -o $@ $(ERROR_FILTER)
 
 #---------------------------------------------------------------------------------
-%.o: %.S
+%.o: %.S $(BUILDMODE)
 	$(VERB) echo $(notdir $<)
-	$(VERB) $(CC) $(DEPSOPT) -x assembler-with-cpp $(ASFLAGS) -c $< -o $@ $(ERROR_FILTER)
+	$(VERB) $(CC) $(DEPSOPT) -x assembler-with-cpp $(ASFLAGS) $(DEBUG_ASFLAGS) -c $< -o $@ $(ERROR_FILTER)
 
 #---------------------------------------------------------------------------------
 # canned command sequence for binary data

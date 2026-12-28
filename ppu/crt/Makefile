@@ -8,6 +8,9 @@ ifeq ($(strip $(PSL1GHT)),)
 $(error "Please set PSL1GHT in your environment. export PSL1GHT=<path>")
 endif
 
+# one startup code for all programs, so not a debug build that replaces it
+override DEBUG	:=
+
 include	$(PSL1GHT)/ppu_rules
 
 BUILD		:=	build

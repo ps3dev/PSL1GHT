@@ -52,6 +52,21 @@ To remove generated build files:
 make clean
 ```
 
+### Debug builds
+
+`make DEBUG=1` builds for a debugger, PSL1GHT as well as programs that use its
+`ppu_rules`:
+
+```sh
+make DEBUG=1 install     # in PSL1GHT: adds libraries with _dbg appended, such as librsx_dbg.a
+make DEBUG=1             # in a sample or your own program
+```
+
+Such a program is compiled with `-Og -gdwarf-4` in place of its own `-O` option,
+and links the `_dbg` libraries that are installed. Load the `.fake.self` in the
+debugger; the symbols are in the `.elf`. `DEBUG_OPT=-O0` turns optimization off.
+SPU programs, PRX modules' libraries and the startup code stay release builds.
+
 ## Building Applications
 
 PSL1GHT programs are built using their Makefile. The repository currently provides

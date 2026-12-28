@@ -47,7 +47,7 @@ endif
 #---------------------------------------------------------------------------------
 
 
-LIBRARY		:= $(LIBDIR)/libsysutil_avconf_ext
+LIBRARY		:= $(LIBDIR)/libsysutil_avconf_ext$(DEBUG_SUFFIX)
 
 #---------------------------------------------------------------------------------
 LD			:=	$(PREFIX)ld
