@@ -26423,11 +26423,12 @@ static int FpPipelineFp(void)
  * Fragment programs: values computed again inside ifs and loops, and values a loop computes anew
  * each time round though they stay the same. Outside both, only what ReallocateTemps does not find
  * computed twice: read from a register with other values in it ("float3(17 + m, 20, 3 - m)"), with the
- * factors or terms swapped, or with the other sign ("b - a" after "a - b"). Each element of each register gets the number of the value it holds; the same operation on
- * the same values gives the same number. An instruction in an if or a loop whose value one that ran
- * before it computed becomes a copy of that; one in a loop that reads only what was there before the
- * loop goes in front of it. Such values get a register of their own; ForwardMovesFp has their readers
- * read it.
+ * factors or terms swapped, with the other sign ("b - a" after "a - b"), or written on a condition
+ * ("x < 0 ? -s : s", as in fmod()). Each element of each register gets the number of the value it
+ * holds; the same operation on the same values gives the same number, and so does the same condition
+ * over the same value before. An instruction in an if or a loop whose value one that ran before it
+ * computed becomes a copy of that; one in a loop that reads only what was there before the loop goes
+ * in front of it. Such values get a register of their own; ForwardMovesFp has their readers read it.
  */
 enum { MAX_SHARE_LOOPS = 64 };
 enum { SHARE_REGS = RSX_FP_WORK_TEMPS };		/* those registers end here (ReallocateTemps needs fewer after) */
@@ -26435,6 +26436,7 @@ enum { SHARE_REGS = RSX_FP_WORK_TEMPS };		/* those registers end here (Reallocat
 enum { SHARE_STEPS = 2 };	/* outside ifs and loops a copy has to save so many instructions: a short value is as good
 								   computed again in the vector instruction that needs it */
 enum { SHARE_NEG = 1 << 29 };		/* a number with this: the value with the other sign */
+enum { SHARE_CC = FP_LIVE_REGS };	/* the condition register, among the registers */
 
 typedef struct ShareVal {
 	int insn;			/* the instruction computing it */
@@ -26442,13 +26444,14 @@ typedef struct ShareVal {
 	int before;			/* moved in front of this loop instruction (-1: not) */
 	int keep;			/* has a register of its own, */
 	int start, end;		/* which holds it from start to end: */
-	int reg, mask;		/* that and its elements */
+	int reg, mask;		/* that and its elements (-1: none yet) */
+	int with;			/* another read in one operand with it in front of a loop, so in the same register (itself: none) */
 	int lazy;			/* a copy of a constant or an input: moved only with a reader */
 	int num[4];			/* the numbers of its elements */
 } ShareVal;
 
 typedef struct Share {
-	int (*vn)[4];			/* the number of what each element holds */
+	int (*vn)[4];			/* the number of what each element holds, the condition register's as SHARE_CC */
 	int next;				/* the next number */
 	int *ofNum, *level;		/* by number: the ShareVal (-1: none), the loops around its place */
 	int maxnum;
@@ -26459,6 +26462,8 @@ typedef struct Share {
 	int (*def)[4];			/* the instruction that computed what each element holds (of those ReallocateTemps
 							   finds the same: the first; -1: none, or several) */
 	int (*read)[3][4];		/* by instruction: those its sources read */
+	int (*when)[4];			/* by instruction that writes on a condition: the numbers of what that tests, */
+	int (*old)[4];			/* and of what the elements it writes held before */
 	int *steps;				/* by instruction: how many go with it if it copies an earlier value */
 	int *first;				/* by instruction: itself, or the first ReallocateTemps finds the same */
 	char *mixed;			/* by instruction: ReallocateTemps leaves it (FpMixedValues) */
@@ -26466,6 +26471,7 @@ typedef struct Share {
 	int loops[MAX_SHARE_LOOPS], nloops;	/* the loops around, */
 	int ifs[MAX_SHARE_LOOPS];			/* and how many ifs are inside each */
 	int nif;
+	int straight;			/* outside ifs and loops too */
 } Share;
 
 static int ShareNumber(Share *S, int level)
@@ -26488,11 +26494,14 @@ static void ShareForget(Share *S, int a, int b)
 	for(i = a; i < b; i++) {
 		const RsxFpInsn *in = &G.fucode[i];
 
-		if(in->flow || in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST)
+		if(in->flow || in->op == RSX_FP_KIL)
 			continue;
-		for(c = 0; c < 4; c++)
-			if((in->mask >> c) & 1)
+		for(c = 0; c < 4; c++) {
+			if(((in->mask >> c) & 1) && in->ccUpdate)
+				S->vn[SHARE_CC][c] = ShareNumber(S, S->nloops);
+			if(((in->mask >> c) & 1) && in->dst != RSX_FP_NO_DST)
 				S->vn[in->dst][c] = ShareNumber(S, S->nloops);
+		}
 	}
 }
 
@@ -26555,10 +26564,11 @@ static int ShareSteps(Share *S, int i, int j, int sign)
 	return n < SHARE_STEPS ? n : SHARE_STEPS;		/* (all that matters) */
 }
 
-/* Arithmetic whose result depends on nothing but what it reads. */
+/* Arithmetic whose result depends on nothing but what it reads (and, written on a condition, on what that
+   tests and on what was there). */
 static int SharePure(const RsxFpInsn *in)
 {
-	return !in->flow && in->dst != RSX_FP_NO_DST && in->cond == RSX_FP_COND_TR && !in->ccUpdate && in->mask &&
+	return !in->flow && in->mask &&
 		   in->op != RSX_FP_KIL && !IsFpLookup(in->op) && in->op != RSX_FP_DDX && in->op != RSX_FP_DDY;
 }
 
@@ -26611,6 +26621,18 @@ static int ShareSameSource(const Share *S, const RsxFpInsn *a, const int (*num)[
 	return 1;
 }
 
+/* Can instruction in compute its one element in another (FpMovableDef; also what it writes on a condition,
+   which is copied there, and tests)? */
+static int ShareMovable(const RsxFpInsn *in)
+{
+	RsxFpInsn t = *in;
+
+	t.cond = RSX_FP_COND_TR;
+	if(t.ccUpdate)
+		t.ccUpdate = t.dst = 0;
+	return FpMovableDef(&t);
+}
+
 /*
  * Does b compute what a did (1), or that with the other sign (-1)? The factors of a product and the terms
  * of a sum in either order; "x - y" is -(y - x), and "dot(x - y, x - y)" the same both ways.
@@ -26630,7 +26652,7 @@ static int ShareSame(const Share *S, const RsxFpInsn *a, const int (*num)[4], co
 			ea++;
 		while(!((b->mask >> eb) & 1))
 			eb++;
-		if(!FpMovableDef(a) || !FpMovableDef(b) || !FpMovesElement(a, ea, eb))
+		if(!ShareMovable(a) || !ShareMovable(b) || !FpMovesElement(a, ea, eb))
 			return 0;
 	}
 	flips = !a->prec && !a->fixedSrc && !a->bx2 && !a->src[0].cut && !a->src[1].cut && !a->src[2].cut;
@@ -26669,6 +26691,26 @@ static int ShareSame(const Share *S, const RsxFpInsn *a, const int (*num)[4], co
 		return flip == 1 ? -1 : 1;
 	}
 	return 0;
+}
+
+/* Does b, which ShareSame finds the same as instruction a, also write where the same holds, over the same? */
+static int ShareSameWhen(const Share *S, int a, const RsxFpInsn *b)
+{
+	const RsxFpInsn *x = &G.fucode[a];
+	int c, e = 0;
+
+	if(x->cond != b->cond)
+		return 0;
+	for(c = 0; c < 4 && b->cond != RSX_FP_COND_TR; c++) {
+		if(!((b->mask >> c) & 1))
+			continue;
+		while(!((x->mask >> e) & 1))
+			e++;
+		if(S->when[a][e] != S->vn[SHARE_CC][b->ccSwz[c]] || S->old[a][e] != S->vn[b->dst][c])
+			return 0;
+		e++;
+	}
+	return 1;
 }
 
 /* Is element c of register r written from a to b? */
@@ -26728,14 +26770,14 @@ static int ShareLoop(const Share *S, int i)
    computed on every way to here. num: the numbers each instruction reads. */
 static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int navail)
 {
-	int i, j, k, c, p, v, is = 0;
+	int i, j, k, c, p, v, is = 0, when, to;
 
 	for(i = a; i < b; i++) {
 		RsxFpInsn *in = &G.fucode[i];
 
 		if(in->flow) {
 			if(in->op == RSX_FP_IFE || in->op == RSX_FP_LOOP || in->op == RSX_FP_REP) {
-				int (*was)[4] = (int (*)[4]) malloc(FP_LIVE_REGS * sizeof(*was));
+				int (*was)[4] = (int (*)[4]) malloc((FP_LIVE_REGS + 1) * sizeof(*was));
 				int end = in->endTarget, mid = in->elseTarget >= 0 && in->elseTarget < end ? in->elseTarget : end;
 
 				if(S->nloops == MAX_SHARE_LOOPS) {
@@ -26750,11 +26792,11 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 					if(S->nloops)
 						S->ifs[S->nloops - 1]++;
 					S->nif++;
-					memcpy(was, S->vn, FP_LIVE_REGS * sizeof(*was));
+					memcpy(was, S->vn, (FP_LIVE_REGS + 1) * sizeof(*was));
 					ShareBlock(S, i + 1, mid, num, avail, navail);
-					memcpy(S->vn, was, FP_LIVE_REGS * sizeof(*was));
+					memcpy(S->vn, was, (FP_LIVE_REGS + 1) * sizeof(*was));
 					ShareBlock(S, mid, end, num, avail, navail);
-					memcpy(S->vn, was, FP_LIVE_REGS * sizeof(*was));
+					memcpy(S->vn, was, (FP_LIVE_REGS + 1) * sizeof(*was));
 					S->nif--;
 					if(S->nloops)
 						S->ifs[S->nloops - 1]--;
@@ -26765,30 +26807,36 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 			}
 			continue;
 		}
-		if(in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST)
+		if(in->op == RSX_FP_KIL)
 			continue;
 		ShareReads(S, i);
-		ShareDefs(S, i, i);
-		if(!SharePure(in)) {
+		when = in->cond != RSX_FP_COND_TR;
+		if(in->dst != RSX_FP_NO_DST)
+			ShareDefs(S, i, i);
+		if(!SharePure(in) || (when && in->ccUpdate) || (in->ccUpdate && in->dst != RSX_FP_NO_DST)) {
 			ShareForget(S, i, i + 1);
 			continue;
 		}
+		to = in->ccUpdate ? SHARE_CC : in->dst;
 		/* a plain copy: the value itself */
 		if(in->op == RSX_FP_MOV && in->src[0].type == RSX_FP_SRC_TEMP && !in->prec && !in->sat && !in->scale &&
-		   !in->bx2 && !in->src[0].neg && !in->src[0].abs && !in->src[0].cut) {
+		   !in->bx2 && !in->src[0].neg && !in->src[0].abs && !in->src[0].cut && !when) {
 			int n[4];
 
 			for(c = 0; c < 4; c++)
 				n[c] = S->vn[in->src[0].index][in->src[0].swz[c]];
 			for(c = 0; c < 4; c++)
 				if((in->mask >> c) & 1) {
-					S->vn[in->dst][c] = n[c];
-					S->def[in->dst][c] = S->read[i][0][c];
+					S->vn[to][c] = n[c];
+					if(to != SHARE_CC)
+						S->def[to][c] = S->read[i][0][c];
 				}
 			continue;
 		}
 		for(j = navail - 1; j >= 0; j--)
-			if((is = ShareSame(S, &G.fucode[S->val[avail[j]].insn], (const int (*)[4]) num[S->val[avail[j]].insn], in)))
+			if((in->ccUpdate || !G.fucode[S->val[avail[j]].insn].ccUpdate) &&
+			   (is = ShareSame(S, &G.fucode[S->val[avail[j]].insn], (const int (*)[4]) num[S->val[avail[j]].insn], in)) &&
+			   (is > 0 || !when) && ShareSameWhen(S, S->val[avail[j]].insn, in))
 				break;
 		if(j >= 0) {
 			ShareVal *x = &S->val[v = avail[j]];
@@ -26799,10 +26847,13 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 					continue;
 				while(!((G.fucode[x->insn].mask >> e) & 1))
 					e++;
-				S->vn[in->dst][c] = x->num[e++] ^ (is < 0 ? SHARE_NEG : 0);
+				S->vn[to][c] = x->num[e++] ^ (is < 0 ? SHARE_NEG : 0);
 			}
-			S->steps[i] = ShareSteps(S, i, x->insn, is);
-			if(S->nloops || S->nif ? !x->lazy || x->before >= 0 : !x->lazy && S->steps[i] >= SHARE_STEPS) {
+			if(in->ccUpdate)
+				continue;
+			/* (with one written on a condition goes at least what was there before) */
+			S->steps[i] = when ? SHARE_STEPS : ShareSteps(S, i, x->insn, is);
+			if(S->nloops || S->nif ? !x->lazy || x->before >= 0 : S->straight && !x->lazy && S->steps[i] >= SHARE_STEPS) {
 				S->copyOf[i] = v;
 				S->copyNeg[i] = is < 0;
 			}
@@ -26816,12 +26867,17 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 			memset(x, 0, sizeof(*x));
 			x->insn = x->start = x->end = i;
 			x->before = -1;
-			x->lazy = in->op == RSX_FP_MOV && in->src[0].type != RSX_FP_SRC_TEMP;
+			x->lazy = in->op == RSX_FP_MOV && in->src[0].type != RSX_FP_SRC_TEMP && !when;
 			x->level = S->nloops;
 			for(k = 0; k < in->nsrc; k++)
 				for(p = 0; p < 4; p++)
 					num[i][k][p] = in->src[k].type == RSX_FP_SRC_TEMP ? S->vn[in->src[k].index][in->src[k].swz[p]] : -1;
-			if(S->nloops && !x->lazy && !((G.reserved >> in->dst) & 1))
+			for(c = 0; c < 4 && when; c++)
+				if((in->mask >> c) & 1) {
+					S->when[i][c] = S->vn[SHARE_CC][in->ccSwz[c]];
+					S->old[i][c] = S->vn[to][c];
+				}
+			if(S->nloops && !x->lazy && !when && to != SHARE_CC && !((G.reserved >> to) & 1))
 				l = ShareLoop(S, i);
 			if(l >= 0) {
 				x->before = S->loops[l];
@@ -26845,13 +26901,15 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 					}
 				}
 			}
-			S->valOf[i] = v;
+			if(to != SHARE_CC)
+				S->valOf[i] = v;
 			for(c = 0; c < 4; c++)
 				if((in->mask >> c) & 1) {
-					x->num[c] = S->vn[in->dst][c] = ShareNumber(S, x->level);
+					x->num[c] = S->vn[to][c] = ShareNumber(S, x->level);
 					S->ofNum[x->num[c]] = v;
 				}
-			avail[navail++] = v;
+			if(!when || !((G.reserved >> to) & 1))
+				avail[navail++] = v;
 		}
 	}
 }
@@ -26974,16 +27032,21 @@ static void ShareNeeded(Share *S, int (*num)[3][4])
 	int n = G.nfucode, i, k, c, p, u, v, live;
 	size_t size = ((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long);
 	unsigned long long *lv = (unsigned long long *) malloc(size), *lo = (unsigned long long *) malloc(size);
-	int *nsrc = (int *) malloc((n + 1) * sizeof(int));
+	int *nsrc = (int *) malloc((n + 1) * 2 * sizeof(int)), *cond = nsrc + n + 1;
 
 	for(i = 0; i < n; i++) {
 		nsrc[i] = G.fucode[i].nsrc;
-		if(S->copyOf[i] >= 0)
+		cond[i] = G.fucode[i].cond;
+		if(S->copyOf[i] >= 0) {
 			G.fucode[i].nsrc = 0;		/* reads its value, nothing else */
+			G.fucode[i].cond = RSX_FP_COND_TR;
+		}
 	}
 	FpUsefulLiveness(lv, lo);
-	for(i = 0; i < n; i++)
+	for(i = 0; i < n; i++) {
 		G.fucode[i].nsrc = nsrc[i];
+		G.fucode[i].cond = cond[i];
+	}
 	for(v = 0; v < S->nval; v++) {
 		S->val[v].keep = 0;
 		S->val[v].end = S->val[v].start;
@@ -27025,8 +27088,67 @@ static void ShareNeeded(Share *S, int (*num)[3][4])
 	free(nsrc);
 }
 
+/* The one that stands for all read together with v. */
+static int ShareGroup(const Share *S, int v)
+{
+	while(S->val[v].with != v)
+		v = S->val[v].with;
+	return v;
+}
+
+/* The value position p of source k of x reads that goes in front of a loop too (-1: none, or it does not). */
+static int ShareMoved(const Share *S, const ShareVal *x, int (*num)[3][4], int k, int p)
+{
+	const RsxFpInsn *in = &G.fucode[x->insn];
+	int u;
+
+	if(in->src[k].type != RSX_FP_SRC_TEMP || !((RsxFpReadPositions(in->op, k, in->mask) >> p) & 1) || num[x->insn][k][p] < 0)
+		return -1;
+	u = S->ofNum[num[x->insn][k][p] & ~SHARE_NEG];
+	return u >= 0 && S->val[u].before >= 0 ? u : -1;
+}
+
+/* The elements of register r other values hold while x needs its own. */
+static int ShareHeld(const Share *S, const ShareVal *x, int r)
+{
+	int u, held = 0;
+
+	for(u = 0; u < S->nval; u++) {
+		const ShareVal *y = &S->val[u];
+
+		if(y != x && y->keep && y->reg == r && y->start <= x->end && x->start <= y->end)
+			held |= y->mask;
+	}
+	return held;
+}
+
+/* Values that are computed one by one, but read as one vector in front of a loop ("RCP R1.x, R0.x; RCP R1.y,
+   R0.y; MUL R2, R3, R1"): a register with room for all of them (those of group g), from first on. */
+static void ShareGroupRegister(Share *S, int g, int first)
+{
+	int r, u;
+
+	for(r = first; r < SHARE_REGS; r++) {
+		for(u = 0; u < S->nval; u++) {
+			ShareVal *x = &S->val[u];
+
+			if(!x->keep || ShareGroup(S, u) != g)
+				continue;
+			x->mask = G.fucode[x->insn].mask;
+			if(ShareHeld(S, x, r) & x->mask)
+				break;
+			x->reg = r;
+		}
+		if(u == S->nval)
+			return;
+		for(u = 0; u < S->nval; u++)
+			if(ShareGroup(S, u) == g)
+				S->val[u].reg = -1;
+	}
+}
+
 /* The pass, for code just generated: nothing in H registers yet. */
-static void ShareInFlowFp(void)
+static void ShareInFlowFp(int straight)
 {
 	Share S;
 	int n = G.nfucode, i, k, p, c, r, v, regs, first, *avail, *at;
@@ -27043,8 +27165,9 @@ static void ShareInFlowFp(void)
 				return;
 	}
 	memset(&S, 0, sizeof(S));
-	S.maxnum = 4 * FP_LIVE_REGS + 4 * n + 64;
-	S.vn = (int (*)[4]) malloc(FP_LIVE_REGS * sizeof(*S.vn));
+	S.straight = straight;
+	S.maxnum = 4 * (FP_LIVE_REGS + 1) + 4 * n + 64;
+	S.vn = (int (*)[4]) malloc((FP_LIVE_REGS + 1) * sizeof(*S.vn));
 	S.ofNum = (int *) malloc(S.maxnum * sizeof(int));
 	S.level = (int *) malloc(S.maxnum * sizeof(int));
 	S.val = (ShareVal *) malloc((n + 1) * sizeof(ShareVal));
@@ -27052,6 +27175,8 @@ static void ShareInFlowFp(void)
 	S.copyNeg = (char *) calloc(n + 1, 1);
 	S.def = (int (*)[4]) malloc(FP_LIVE_REGS * sizeof(*S.def));
 	S.read = (int (*)[3][4]) malloc((n + 1) * sizeof(*S.read));
+	S.when = (int (*)[4]) malloc((n + 1) * 2 * sizeof(*S.when));
+	S.old = S.when + n + 1;
 	S.steps = (int *) calloc(n + 1, sizeof(int));
 	S.first = (int *) malloc((n + 1) * sizeof(int));
 	S.mixed = (char *) calloc(n + 1, 1);
@@ -27060,7 +27185,7 @@ static void ShareInFlowFp(void)
 	num = (int (*)[3][4]) malloc((n + 1) * sizeof(*num));
 	avail = (int *) malloc((n + 1) * sizeof(int));
 	at = (int *) malloc((n + 1) * sizeof(int));
-	for(r = 0; r < FP_LIVE_REGS; r++)
+	for(r = 0; r <= SHARE_CC; r++)
 		for(c = 0; c < 4; c++)
 			S.vn[r][c] = ShareNumber(&S, 0);
 	for(r = 0; r < FP_LIVE_REGS; r++)
@@ -27075,36 +27200,66 @@ static void ShareInFlowFp(void)
 	/* registers for them: elements as computed, where no other value is held in that stretch */
 	first = regs = FpTempsUsed();
 	for(v = 0; v < S.nval; v++) {
+		S.val[v].reg = -1;
+		S.val[v].with = v;
+	}
+	for(v = 0; v < S.nval; v++)
+		for(k = 0; k < G.fucode[S.val[v].insn].nsrc && S.val[v].keep && S.val[v].before >= 0; k++)
+			for(p = 0, c = -1; p < 4; p++) {
+				int u = ShareMoved(&S, &S.val[v], num, k, p);
+
+				if(u >= 0 && c >= 0 && ShareGroup(&S, u) != ShareGroup(&S, c))
+					S.val[ShareGroup(&S, u)].with = ShareGroup(&S, c);
+				c = u >= 0 ? u : c;
+			}
+	for(v = 0; v < S.nval; v++) {
 		ShareVal *x = &S.val[v];
 		const RsxFpInsn *in = &G.fucode[x->insn];
 		int m = in->mask, t, u, held, from = FpFirstElement(m);
 
 		if(!x->keep)
 			continue;
-		/* its own element where that is free in one of them, else one alone in any */
-		for(t = 0, r = first; t < 2; r++) {
-			if(r >= SHARE_REGS) {
-				if(t++ || !FpMovableDef(in))
-					break;
-				r = first;
-			}
-			for(u = held = 0; u < v; u++)
-				if(S.val[u].keep && S.val[u].reg == r && S.val[u].start <= x->end && x->start <= S.val[u].end)
-					held |= S.val[u].mask;
-			x->mask = m;
-			for(c = 0; c < 4 && t && (x->mask & held); c++)
-				if(!((held >> c) & 1) && FpMovesElement(in, from, c))
-					x->mask = 1 << c;
-			if(!(x->mask & held))
-				break;
-		}
-		if(x->before >= 0)		/* (not without what it reads) */
-			for(k = 0; k < in->nsrc; k++)
-				for(p = 0; p < 4; p++) {
-					u = num[x->insn][k][p] >= 0 ? S.ofNum[num[x->insn][k][p] & ~SHARE_NEG] : -1;
-					if(u >= 0 && ((RsxFpReadPositions(in->op, k, m) >> p) & 1) && S.val[u].before >= 0 && !S.val[u].keep)
-						r = SHARE_REGS;
+		for(u = 0; u < S.nval && (u == v || !S.val[u].keep || ShareGroup(&S, u) != ShareGroup(&S, v)); u++)
+			;
+		if(u < S.nval) {
+			if(x->reg < 0)
+				ShareGroupRegister(&S, ShareGroup(&S, v), first);
+			r = x->reg < 0 ? SHARE_REGS : x->reg;
+		} else
+			/* its own element where that is free in one of them, else one alone in any */
+			for(t = 0, r = first; t < 2; r++) {
+				if(r >= SHARE_REGS) {
+					if(t++ || !ShareMovable(in))
+						break;
+					r = first;
 				}
+				held = ShareHeld(&S, x, r);
+				x->mask = m;
+				for(c = 0; c < 4 && t && (x->mask & held); c++)
+					if(!((held >> c) & 1) && FpMovesElement(in, from, c))
+						x->mask = 1 << c;
+				if(!(x->mask & held))
+					break;
+			}
+		if(x->before >= 0)		/* not without what it reads: of one operand all, and from one register */
+			for(k = 0; k < in->nsrc; k++) {
+				int with = 0, without = 0, reg = -1;
+
+				for(p = 0; p < 4; p++) {
+					if(in->src[k].type != RSX_FP_SRC_TEMP || !((RsxFpReadPositions(in->op, k, m) >> p) & 1))
+						continue;
+					if((u = ShareMoved(&S, x, num, k, p)) < 0) {
+						without = 1;
+						continue;
+					}
+					if(!S.val[u].keep || (with && S.val[u].reg != reg))
+						r = SHARE_REGS;
+					reg = S.val[u].reg;
+					with = 1;
+				}
+				if(with && without)
+					r = SHARE_REGS;
+			}
 		if(r >= SHARE_REGS) {
 			x->keep = 0;
 			continue;
@@ -27168,8 +27323,12 @@ static void ShareInFlowFp(void)
 				free(G.lines[G.fline[at[i]]]);
 				G.lines[G.fline[at[i]]] = strdup(text);
 			} else if(S.valOf[i] >= 0 && (x = &S.val[S.valOf[i]])->keep && x->before < 0) {	/* computed here */
-				ShareCopy(&cp, text, in->dst, in->mask, x->reg, x->mask, 0);
-				ShareInto(in, x);
+				if(in->cond != RSX_FP_COND_TR) {		/* in part: copied from there */
+					ShareCopy(&cp, text, x->reg, x->mask, in->dst, in->mask, 0);
+				} else {
+					ShareCopy(&cp, text, in->dst, in->mask, x->reg, x->mask, 0);
+					ShareInto(in, x);
+				}
 				FpSetLineDst(at[i]);
 				for(k = 0; k < in->nsrc; k++)
 					FpSetLineAnySrc(at[i], k);
@@ -27181,7 +27340,7 @@ static void ShareInFlowFp(void)
 		ForwardMovesFp(0);
 		DropDeadResultsFp();
 	}
-	free(S.vn); free(S.ofNum); free(S.level); free(S.val); free(S.copyOf); free(S.copyNeg); free(S.def); free(S.read); free(S.steps); free(S.first); free(S.mixed); free(S.valOf);
+	free(S.vn); free(S.ofNum); free(S.level); free(S.val); free(S.copyOf); free(S.copyNeg); free(S.def); free(S.read); free(S.when); free(S.steps); free(S.first); free(S.mixed); free(S.valOf);
 	free(num); free(avail); free(at);
 }
 
@@ -27374,43 +27533,48 @@ static int SearchFp(void)
 }
 
 /* SearchFp, at -O3 then also as at -O2, taken where that is cheaper: the longer search takes other
-   turns early, and now and then ends dearer. */
-static void SearchLevelsFp(void)
+   turns early, and now and then ends dearer. For the same reason then from other code for the same, plain,
+   if any (PlainCodeFp). */
+static void SearchLevelsFp(const FpState *plain)
 {
-	FpState start, full;
+	FpState start, best;
 	PoolReg *pool = NULL;
-	int level = Cg->options.OptLevel, cost, cost2, npool = G.npool, nfull;
+	int level = Cg->options.OptLevel, cost, bestCost, npool = G.npool, nbest, t;
 
 	if(level < 3) {
 		SearchFp();
 		return;
 	}
 	FpSaveState(&start);
-	cost = SearchFp();
-	if(cost >= 0 && !G.failed) {
-		FpSaveState(&full);
-		nfull = G.npool;
-		if(nfull > npool) {				/* literals the search added */
-			pool = (PoolReg *) malloc((nfull - npool) * sizeof(PoolReg));
-			memcpy(pool, G.pool + npool, (nfull - npool) * sizeof(PoolReg));
+	bestCost = SearchFp();
+	for(t = 0; t < (plain ? 2 : 1) && bestCost >= 0 && !G.failed; t++) {
+		FpSaveState(&best);
+		nbest = G.npool;
+		if(nbest > npool) {				/* literals the search added */
+			pool = (PoolReg *) malloc((nbest - npool) * sizeof(PoolReg));
+			memcpy(pool, G.pool + npool, (nbest - npool) * sizeof(PoolReg));
 		}
-		FpLoadState(&start);
+		FpLoadState(t ? plain : &start);
 		G.npool = npool;
 		RsxFpRenameForget();
-		Cg->options.OptLevel = 2;
-		FpSecondSearch = 1;
-		cost2 = SearchFp();
+		if(!t) {
+			Cg->options.OptLevel = 2;
+			FpSecondSearch = 1;
+		}
+		cost = SearchFp();
 		FpSecondSearch = 0;
 		Cg->options.OptLevel = level;
-		if(G.failed || cost2 < 0 || cost2 >= cost) {
-			FpLoadState(&full);
-			if(nfull > npool)			/* (the pool never shrinks: there is room) */
-				memcpy(G.pool + npool, pool, (nfull - npool) * sizeof(PoolReg));
-			G.npool = nfull;
+		if(G.failed || cost < 0 || cost >= bestCost) {
+			FpLoadState(&best);
+			if(nbest > npool)			/* (the pool never shrinks: there is room) */
+				memcpy(G.pool + npool, pool, (nbest - npool) * sizeof(PoolReg));
+			G.npool = nbest;
 			G.failed = 0;
-		}
+		} else
+			bestCost = cost;
 		free(pool);
-		FpFreeState(&full);
+		pool = NULL;
+		FpFreeState(&best);
 	}
 	FpFreeState(&start);
 }
@@ -27705,6 +27869,43 @@ void RsxCodegenReset(void)
 	FreeState();
 }
 
+/*
+ * The rewrites that leave fewer instructions: ScaledResultsFp, ShareInFlowFp, JoinCopiesFp. Where they
+ * save few (up to PLAIN_PERCENT), the search now and then ends dearer from there: at -O3 *plain is then
+ * the code without them, for a search of its own (SearchLevelsFp). Returns whether it is. (With 3 percent
+ * two of 110 programs less end as cheap, with 10 none more, and that takes a quarter longer.)
+ */
+enum { PLAIN_PERCENT = 4 };
+
+static int PlainCodeFp(FpState *plain)
+{
+	int n;
+
+	if(Cg->options.OptLevel >= 3)
+		FpSaveState(plain);
+	ScaledResultsFp();
+	ShareInFlowFp(1);
+	JoinCopiesFp(1);
+	if(Cg->options.OptLevel >= 3) {
+		FpState less;
+
+		n = G.nfucode;
+		FpSaveState(&less);
+		FpLoadState(plain);
+		FpFreeState(plain);
+		ShareInFlowFp(0);
+		if(n < G.nfucode && (G.nfucode - n) * 100 <= G.nfucode * PLAIN_PERCENT) {
+			FpSaveState(plain);
+			FpLoadState(&less);
+			FpFreeState(&less);
+			return 1;
+		}
+		FpLoadState(&less);
+		FpFreeState(&less);
+	}
+	return 0;
+}
+
 static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg, int fp)
 {
 	FILE *out = Cg->options.outfd;
@@ -27797,10 +27998,12 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		CompareOperandsFp();
 		AndNotFp();
 		ScaledProductsFp();
-		ScaledResultsFp();
-		ShareInFlowFp();
-		JoinCopiesFp(1);
-		SearchLevelsFp();
+		FpState plain;
+		int other = PlainCodeFp(&plain);
+
+		SearchLevelsFp(other ? &plain : NULL);
+		if(other)
+			FpFreeState(&plain);
 		ClampedPacksFp();
 		FenceOutputFp();
 		RsxFpLiteralsPlaced = 0;
