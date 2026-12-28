@@ -17096,44 +17096,16 @@ static int FpOrderRegs;				/* and the registers its colouring takes; */
 #define FP_ORDERS 11
 static int FpOrderCandRegs[FP_ORDERS];		/* those of each order (-1: not coloured, or as an earlier one) */
 
-static void ReallocateTemps(void)
+/* Marks the instructions whose results cannot stand in for a later same computation: those a write keeping
+   the old value elsewhere (a condition, a branch) later changes, which hold more than one value; and those
+   an instruction reads together with other values of the register (its other components), which would make
+   one group of values that may live at once. */
+static void FpMixedValues(char *dirty)
 {
 	enum { NREG = RSX_FP_WORK_TEMPS };
-	FpWeb *w;
+	int cur[NREG][4], n = G.nfucode, i, j, k, c, r, kill, *depth = (int *) calloc(n + 1, sizeof(int));
 	RsxFpInsn *in;
-	int cur[NREG][4], *dstWeb, *srcWeb, *depth, *order, *killAt, savedMaxTemp = G.maxTemp;
-	RsxFpInsn *saved, *orig;
-	char **savedLines, **origLines;
-	int nw = 0, n = G.nfucode, i, j, k, c, r, a, b, kill, changed, g, ng, *vn, *defWeb;
-	int endWeb[12], endWas[12], nends;
-	char buf[512], *l, *q, *same, *dirty;
 
-	/* the hardware's registers, unless the code has more now: then what does not fit is reported in the end */
-	ColourLimit = G.fp && FpTempsUsed() > RSX_FP_MAX_TEMPS ? RSX_FP_WORK_TEMPS : RSX_FP_MAX_TEMPS;
-	for(i = 0; i < n; i++) {
-		in = &G.fucode[i];
-		if(in->flow)
-			continue;
-		if(in->dstHalf || (in->dst != RSX_FP_NO_DST && in->dst >= NREG))
-			return;
-		for(k = 0; k < in->nsrc; k++) {
-			if(in->src[k].type == RSX_FP_SRC_TEMP && (in->src[k].half || in->src[k].index >= NREG))
-				return;
-		}
-		if(G.fline[i] < 0 && (in->dst != RSX_FP_NO_DST || in->nsrc))
-			return;
-	}
-	w = (FpWeb *) malloc((n * 8 + NREG + 1) * sizeof(FpWeb));
-	dstWeb = (int *) malloc((n + 1) * sizeof(int));
-	srcWeb = (int *) malloc((n * 3 + 1) * sizeof(int));
-	depth = (int *) calloc(n + 1, sizeof(int));
-	order = (int *) malloc((n * 8 + NREG + 1) * sizeof(int));
-	killAt = (int *) calloc(n + 1, sizeof(int));
-	vn = (int *) malloc((n * 12 + 1) * sizeof(int));
-	defWeb = (int *) malloc((n * 4 + 1) * sizeof(int));
-	same = (char *) calloc(n + 1, 1);
-	dirty = (char *) calloc(n + 1, 1);
-	/* IF and loop bodies */
 	for(i = 0; i < n; i++) {
 		in = &G.fucode[i];
 		if(in->flow && (in->op == RSX_FP_IFE || in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
@@ -17141,10 +17113,6 @@ static void ReallocateTemps(void)
 				depth[j]++;
 		}
 	}
-	/* results that cannot stand in for a later same computation (dirty): those a write keeping
-	   the old value elsewhere (a condition, a branch) later changes, which hold more than one
-	   value; and those an instruction reads together with other values of the register (its
-	   other components), which would make one group of values that may live at once */
 	for(r = 0; r < NREG; r++)
 		for(c = 0; c < 4; c++)
 			cur[r][c] = -1;
@@ -17198,6 +17166,55 @@ static void ReallocateTemps(void)
 				cur[r][c] = i;
 		}
 	}
+	free(depth);
+}
+
+static void ReallocateTemps(void)
+{
+	enum { NREG = RSX_FP_WORK_TEMPS };
+	FpWeb *w;
+	RsxFpInsn *in;
+	int cur[NREG][4], *dstWeb, *srcWeb, *depth, *order, *killAt, savedMaxTemp = G.maxTemp;
+	RsxFpInsn *saved, *orig;
+	char **savedLines, **origLines;
+	int nw = 0, n = G.nfucode, i, j, k, c, r, a, b, kill, changed, g, ng, *vn, *defWeb;
+	int endWeb[12], endWas[12], nends;
+	char buf[512], *l, *q, *same, *dirty;
+
+	/* the hardware's registers, unless the code has more now: then what does not fit is reported in the end */
+	ColourLimit = G.fp && FpTempsUsed() > RSX_FP_MAX_TEMPS ? RSX_FP_WORK_TEMPS : RSX_FP_MAX_TEMPS;
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(in->flow)
+			continue;
+		if(in->dstHalf || (in->dst != RSX_FP_NO_DST && in->dst >= NREG))
+			return;
+		for(k = 0; k < in->nsrc; k++) {
+			if(in->src[k].type == RSX_FP_SRC_TEMP && (in->src[k].half || in->src[k].index >= NREG))
+				return;
+		}
+		if(G.fline[i] < 0 && (in->dst != RSX_FP_NO_DST || in->nsrc))
+			return;
+	}
+	w = (FpWeb *) malloc((n * 8 + NREG + 1) * sizeof(FpWeb));
+	dstWeb = (int *) malloc((n + 1) * sizeof(int));
+	srcWeb = (int *) malloc((n * 3 + 1) * sizeof(int));
+	depth = (int *) calloc(n + 1, sizeof(int));
+	order = (int *) malloc((n * 8 + NREG + 1) * sizeof(int));
+	killAt = (int *) calloc(n + 1, sizeof(int));
+	vn = (int *) malloc((n * 12 + 1) * sizeof(int));
+	defWeb = (int *) malloc((n * 4 + 1) * sizeof(int));
+	same = (char *) calloc(n + 1, 1);
+	dirty = (char *) calloc(n + 1, 1);
+	/* IF and loop bodies */
+	for(i = 0; i < n; i++) {
+		in = &G.fucode[i];
+		if(in->flow && (in->op == RSX_FP_IFE || in->op == RSX_FP_LOOP || in->op == RSX_FP_REP)) {
+			for(j = i + 1; j < in->endTarget && j < n; j++)
+				depth[j]++;
+		}
+	}
+	FpMixedValues(dirty);
 	for(r = 0; r < NREG; r++)
 		for(c = 0; c < 4; c++)
 			cur[r][c] = -1;
@@ -24944,6 +24961,98 @@ static int ScaleFactorsFp(void)
 }
 
 /*
+ * Fragment programs: a value times 2, 4, 8 or a half, quarter or eighth, "FRC R1, |R0|; MUL R1, R1, 2",
+ * as the scale of the result that computes it: "FRC_M2 R1, |R0|", as the reference compiler has fmod().
+ * What else reads the value takes only its sign ("MOVC RC, R0", which fmod(x, 2) tests besides x / 2).
+ */
+static void ScaledResultsFp(void)
+{
+	static const char *suffix[] = { "", "_M2", "_M4", "_M8", "", "_D2", "_D4", "_D8" };
+	int n = G.nfucode, i, j, k, m, c, t, last, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i], *y = NULL;
+		char buf[256], *line, *a, *b;
+		int r, code = 0, nuse;
+
+		if(x->flow || (x->op != RSX_FP_FRC && x->op != RSX_FP_ADD && x->op != RSX_FP_MUL && x->op != RSX_FP_MAD &&
+					   x->op != RSX_FP_DP2 && x->op != RSX_FP_DP3 && x->op != RSX_FP_DP4) || x->scale || x->sat || x->bx2 ||
+		   x->ccUpdate || x->cond != RSX_FP_COND_TR || x->dst == RSX_FP_NO_DST || x->dstHalf || x->prec || G.fline[i] < 0 ||
+		   (r = x->dst) >= FP_LIVE_REGS || ((G.reserved >> r) & 1))
+			continue;
+		if((nuse = FpVectorReaders(i, r, x->mask, lv, lo, use, useK, &last)) < 1)
+			continue;
+		for(t = 0, j = -1, k = 0; t < nuse; t++) {
+			const RsxFpInsn *u = &G.fucode[use[t]];
+
+			if(u->op == RSX_FP_MOV && u->ccUpdate && u->dst == RSX_FP_NO_DST && u->cond == RSX_FP_COND_TR && !u->sat && !u->prec)
+				continue;
+			if(j >= 0 || u->op != RSX_FP_MUL || useK[t] > 1)
+				break;
+			j = use[t];
+			k = useK[t];
+		}
+		if(t < nuse || j < 0)
+			continue;
+		y = &G.fucode[j];
+		if(y->prec || y->scale || y->sat || y->bx2 || y->fixedSrc || !y->poolReg || G.fline[j] < 0 || y->src[k].cut ||
+		   y->src[1 - k].type != RSX_FP_SRC_CONST || y->src[1 - k].neg || y->src[1 - k].abs)
+			continue;
+		for(c = 0; c < 4; c++) {
+			int e = (y->mask >> c) & 1 ? ScaleCode(FpConstElement(y, 1 - k, c)) : code;
+
+			if(!((y->mask >> c) & 1))
+				continue;
+			if(!e || (code && e != code))
+				break;
+			code = e;
+		}
+		if(c < 4)
+			continue;
+		/* the listing: the scale after the first's name, the second a MOV without the constant */
+		line = G.lines[G.fline[j]];
+		if(strncmp(line, "MUL", 3) || !(a = strstr(line, ", ")) || !(b = strstr(a + 2, ", ")))
+			continue;
+		if(k)
+			snprintf(buf, sizeof(buf), "MOV%.*s%s", (int) (a - line - 3), line + 3, b);
+		else
+			snprintf(buf, sizeof(buf), "MOV%.*s;", (int) (b - line - 3), line + 3);
+		line = G.lines[G.fline[i]];
+		if(!(a = strchr(line, ' ')))
+			continue;
+		free(G.lines[G.fline[j]]);
+		G.lines[G.fline[j]] = strdup(buf);
+		for(b = a; *b == ' '; b++)
+			;
+		m = snprintf(buf, sizeof(buf), "%.*s%s", (int) (a - line), line, suffix[code]);
+		snprintf(buf + m, sizeof(buf) - m, "%*s%s", m < 8 ? 8 - m : 1, "", b);
+		free(line);
+		G.lines[G.fline[i]] = strdup(buf);
+		x->scale = code;
+		y->op = RSX_FP_MOV;
+		y->src[0] = y->src[k];
+		y->nsrc = 1;
+		memset(&y->src[1], 0, sizeof(y->src[1]));
+		y->poolReg = 0;
+		y->constParam = -1;
+		memset(y->constVal, 0, sizeof(y->constVal));
+		any = 1;
+		FpLiveness(lv, lo);
+	}
+	if(any) {
+		ForwardMovesFp(0);
+		DropDeadResultsFp();
+	}
+	free(lv);
+	free(lo);
+	free(use);
+}
+
+/*
  * Fragment programs: a product taken times two (four, eight, a half ...) off a literal, "MUL R2, R0, R1;
  * MAD R3, -R2, 2, 0.5", as one instruction with that as its result's scale: "MAD_M2 R3, -R0, R1, 0.25", as
  * the reference compiler has "(0.5 - c * uv) - c * uv". The product is a value only the MAD reads, in full
@@ -25926,8 +26035,10 @@ static int FpPlainCopy(int i)
  * s goes to the copy's register from the start and the copy goes. (Reallocation keeps values apart
  * whose lives overlap; ForwardMovesFp forwards only copies not written again while read.) Not always
  * better: the copy also lets both be changed at a time. Returns whether any changed, as below.
+ * signs: only the copy a "x < 0 ? -s : s" begins with, "MOV R0, R1; MOV R0(LT), -R1": one instruction
+ * always does.
  */
-static int JoinCopiesFp(void)
+static int JoinCopiesFp(int signs)
 {
 	static const int same[4] = { 0, 1, 2, 3 };
 	int n = G.nfucode, i, d, t, c, r, s, nuse, last, any = 0;
@@ -25963,6 +26074,17 @@ static int JoinCopiesFp(void)
 			;
 		if(t < last)
 			continue;			/* s is still read when the copy is something else */
+		if(signs) {
+			const RsxFpInsn *y = &G.fucode[last];
+
+			if(y->op != RSX_FP_MOV || y->flow || y->cond == RSX_FP_COND_TR || y->dstHalf || y->dst != r || y->mask != m->mask ||
+			   y->ccUpdate || y->src[0].type != RSX_FP_SRC_TEMP || y->src[0].half || y->src[0].index != s)
+				continue;
+			for(c = 0; c < 4 && (!((y->mask >> c) & 1) || y->src[0].swz[c] == c); c++)
+				;
+			if(c < 4)
+				continue;
+		}
 		FpMoveVector(d, r, same, use, useK, nuse, 1);
 		gone[i] = 1;			/* a copy onto itself */
 		any = 1;
@@ -26213,7 +26335,7 @@ static int FpPipelineFp(void)
 				FpLoadState(&pre);
 				changed = like <= 4 ? ShareElementsFp(like) : like == 5 ? ScaleFactorsFp() :
 						  like == 6 ? SwapConstCopiesFp() : like == 7 ? NormalizedDotsFp() :
-						  like == 8 ? SplitCopyReadersFp() : like == 9 ? JoinCopiesFp() :
+						  like == 8 ? SplitCopyReadersFp() : like == 9 ? JoinCopiesFp(0) :
 						  NarrowCopiesFp();
 				if(like == 9 && changed)
 					SplitCopyReadersFp();
@@ -26299,15 +26421,20 @@ static int FpPipelineFp(void)
 
 /*
  * Fragment programs: values computed again inside ifs and loops, and values a loop computes anew
- * each time round though they stay the same. (ReallocateTemps finds what is computed twice outside
- * both.) Each element of each register gets the number of the value it holds; the same operation on
+ * each time round though they stay the same. Outside both, only what ReallocateTemps does not find
+ * computed twice: read from a register with other values in it ("float3(17 + m, 20, 3 - m)"), with the
+ * factors or terms swapped, or with the other sign ("b - a" after "a - b"). Each element of each register gets the number of the value it holds; the same operation on
  * the same values gives the same number. An instruction in an if or a loop whose value one that ran
  * before it computed becomes a copy of that; one in a loop that reads only what was there before the
  * loop goes in front of it. Such values get a register of their own; ForwardMovesFp has their readers
  * read it.
  */
 enum { MAX_SHARE_LOOPS = 64 };
-enum { SHARE_REGS = 32 };		/* those registers end here: the code's own are fewer, mostly, and 48 all there are */
+enum { SHARE_REGS = RSX_FP_WORK_TEMPS };		/* those registers end here (ReallocateTemps needs fewer after) */
+
+enum { SHARE_STEPS = 2 };	/* outside ifs and loops a copy has to save so many instructions: a short value is as good
+								   computed again in the vector instruction that needs it */
+enum { SHARE_NEG = 1 << 29 };		/* a number with this: the value with the other sign */
 
 typedef struct ShareVal {
 	int insn;			/* the instruction computing it */
@@ -26328,6 +26455,13 @@ typedef struct Share {
 	ShareVal *val;
 	int nval;
 	int *copyOf;			/* by instruction: the ShareVal it copies (-1: none) */
+	char *copyNeg;			/* with the other sign */
+	int (*def)[4];			/* the instruction that computed what each element holds (of those ReallocateTemps
+							   finds the same: the first; -1: none, or several) */
+	int (*read)[3][4];		/* by instruction: those its sources read */
+	int *steps;				/* by instruction: how many go with it if it copies an earlier value */
+	int *first;				/* by instruction: itself, or the first ReallocateTemps finds the same */
+	char *mixed;			/* by instruction: ReallocateTemps leaves it (FpMixedValues) */
 	int *valOf;				/* and the one it computes */
 	int loops[MAX_SHARE_LOOPS], nloops;	/* the loops around, */
 	int ifs[MAX_SHARE_LOOPS];			/* and how many ifs are inside each */
@@ -26362,6 +26496,65 @@ static void ShareForget(Share *S, int a, int b)
 	}
 }
 
+/* The instructions computing what instruction i reads, and that it now holds the value of from (itself, or
+   the one ReallocateTemps finds the same). */
+static void ShareDefs(Share *S, int i, int from)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int c;
+
+	for(c = 0; c < 4; c++)
+		if((in->mask >> c) & 1)
+			S->def[in->dst][c] = from;
+}
+
+static void ShareReads(Share *S, int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, p;
+
+	for(k = 0; k < 3; k++)
+		for(p = 0; p < 4; p++)
+			S->read[i][k][p] = k < in->nsrc && in->src[k].type == RSX_FP_SRC_TEMP ? S->def[in->src[k].index][in->src[k].swz[p]] : -1;
+}
+
+/*
+ * Instruction i computes what the earlier one j did (sign -1: with the other sign). How many instructions
+ * go when it copies that (at most SHARE_STEPS): itself and those before it only it needed, not counting
+ * what ReallocateTemps shares anyway (0: all of it).
+ */
+static int ShareSteps(Share *S, int i, int j, int sign)
+{
+	const RsxFpInsn *a = &G.fucode[j], *b = &G.fucode[i];
+	int k, p, q, n, from[12], nfrom = 0;
+
+	if(sign > 0 && a->mask == b->mask && !S->mixed[i] && !S->mixed[j] && FpPureInsn(i) && FpPureInsn(j) &&
+	   !memcmp(S->read[i], S->read[j], sizeof(S->read[i]))) {
+		for(k = 0; k < b->nsrc && !memcmp(a->src[k].swz, b->src[k].swz, 4) && a->src[k].neg == b->src[k].neg; k++)
+			;
+		if(k == b->nsrc) {
+			ShareDefs(S, i, S->first[j]);
+			S->first[i] = S->first[j];
+			return 0;
+		}
+	}
+	n = !(b->op == RSX_FP_MOV && b->src[0].type != RSX_FP_SRC_TEMP);
+	for(k = 0; k < b->nsrc; k++)
+		for(p = 0; p < 4; p++) {
+			int d = S->read[i][k][p];
+
+			if(d < 0 || !((RsxFpReadPositions(b->op, k, b->mask) >> p) & 1))
+				continue;
+			for(q = 0; q < nfrom && from[q] != d; q++)
+				;
+			if(q == nfrom) {
+				from[nfrom++] = d;
+				n += S->steps[d];
+			}
+		}
+	return n < SHARE_STEPS ? n : SHARE_STEPS;		/* (all that matters) */
+}
+
 /* Arithmetic whose result depends on nothing but what it reads. */
 static int SharePure(const RsxFpInsn *in)
 {
@@ -26369,9 +26562,63 @@ static int SharePure(const RsxFpInsn *in)
 		   in->op != RSX_FP_KIL && !IsFpLookup(in->op) && in->op != RSX_FP_DDX && in->op != RSX_FP_DDY;
 }
 
+/* What position p of instruction in's source k reads, as a number: a value's (num, of a temporary), its sign
+   in *neg. Constants and inputs: as they are, no number (-1). */
+static int ShareRead(const RsxFpSrc *s, int num, int *neg)
+{
+	*neg = s->neg;
+	if(s->type != RSX_FP_SRC_TEMP)
+		return -1;
+	if(!s->abs && (num & SHARE_NEG))
+		*neg = !*neg;
+	return num & ~SHARE_NEG;
+}
+
+/*
+ * Does source k of a read what source t of b does, signs aside? sign[]: for each element read, in order,
+ * whether the signs differ (-1 after the last).
+ */
+static int ShareSameSource(const Share *S, const RsxFpInsn *a, const int (*num)[4], int k, const RsxFpInsn *b, int t, int *sign)
+{
+	const RsxFpSrc *x = &a->src[k], *y = &b->src[t];
+	int pa = RsxFpReadPositions(a->op, k, a->mask), pb = RsxFpReadPositions(b->op, t, b->mask), p, q, e = 0, na, nb;
+
+	if(x->type != y->type || x->abs != y->abs || x->cut != y->cut)
+		return 0;
+	if(x->type == RSX_FP_SRC_INPUT && (a->input != b->input || a->noPersp != b->noPersp))
+		return 0;
+	if(x->type == RSX_FP_SRC_CONST && a->constParam != b->constParam)
+		return 0;
+	for(p = q = 0; p < 4; p++) {
+		if(!((pa >> p) & 1))
+			continue;
+		while(q < 4 && !((pb >> q) & 1))
+			q++;
+		if(q == 4)
+			return 0;
+		if(ShareRead(x, num[k][p], &na) != ShareRead(y, y->type == RSX_FP_SRC_TEMP ? S->vn[y->index][y->swz[q]] : -1, &nb))
+			return 0;
+		if(x->type == RSX_FP_SRC_CONST && a->constParam < 0) {
+			if(memcmp(&a->constVal[x->swz[p]], &b->constVal[y->swz[q]], sizeof(float)))
+				return 0;
+		} else if(x->type != RSX_FP_SRC_TEMP && x->swz[p] != y->swz[q])
+			return 0;
+		sign[e++] = na != nb;
+		q++;
+	}
+	while(e < 4)
+		sign[e++] = -1;
+	return 1;
+}
+
+/*
+ * Does b compute what a did (1), or that with the other sign (-1)? The factors of a product and the terms
+ * of a sum in either order; "x - y" is -(y - x), and "dot(x - y, x - y)" the same both ways.
+ */
 static int ShareSame(const Share *S, const RsxFpInsn *a, const int (*num)[4], const RsxFpInsn *b)
 {
-	int k, p, q, ea = 0, eb = 0;
+	int k, e, ea = 0, eb = 0, swap, flips, add = a->op == RSX_FP_ADD, mad = a->op == RSX_FP_MAD;
+	int prod = a->op == RSX_FP_MUL || a->op == RSX_FP_DP2 || a->op == RSX_FP_DP3 || a->op == RSX_FP_DP4;
 
 	if(a->op != b->op || a->nsrc != b->nsrc || a->prec != b->prec || a->fixedSrc != b->fixedSrc || a->sat != b->sat ||
 	   a->scale != b->scale || a->bx2 != b->bx2 || a->halfOut != b->halfOut)
@@ -26386,35 +26633,42 @@ static int ShareSame(const Share *S, const RsxFpInsn *a, const int (*num)[4], co
 		if(!FpMovableDef(a) || !FpMovableDef(b) || !FpMovesElement(a, ea, eb))
 			return 0;
 	}
-	for(k = 0; k < a->nsrc; k++) {
-		const RsxFpSrc *s = &a->src[k], *t = &b->src[k];
-		int pa = RsxFpReadPositions(a->op, k, a->mask), pb = RsxFpReadPositions(b->op, k, b->mask);
+	flips = !a->prec && !a->fixedSrc && !a->bx2 && !a->src[0].cut && !a->src[1].cut && !a->src[2].cut;
+	for(swap = 0; swap <= (add || mad || prod); swap++) {
+		int sign[3][4], flip = -1;
 
-		if(s->type != t->type || s->neg != t->neg || s->abs != t->abs || s->cut != t->cut)
-			return 0;
-		if(s->type == RSX_FP_SRC_INPUT && (a->input != b->input || a->noPersp != b->noPersp))
-			return 0;
-		if(s->type == RSX_FP_SRC_CONST && a->constParam != b->constParam)
-			return 0;
-		for(p = q = 0; p < 4; p++) {
-			if(!((pa >> p) & 1))
-				continue;
-			while(q < 4 && !((pb >> q) & 1))
-				q++;
-			if(q == 4)
-				return 0;
-			if(s->type == RSX_FP_SRC_TEMP) {
-				if(num[k][p] != S->vn[t->index][t->swz[q]])
-					return 0;
-			} else if(s->type == RSX_FP_SRC_CONST && a->constParam < 0) {
-				if(memcmp(&a->constVal[s->swz[p]], &b->constVal[t->swz[q]], sizeof(float)))
-					return 0;
-			} else if(s->swz[p] != t->swz[q])
-				return 0;
-			q++;
+		for(k = 0; k < a->nsrc; k++)
+			if(!ShareSameSource(S, a, num, k, b, swap && k < 2 ? 1 - k : k, sign[k]))
+				break;
+		if(k < a->nsrc)
+			continue;
+		for(e = 0; e < 4 && sign[0][e] >= 0; e++) {
+			int f = sign[0][e], other = add ? sign[1][e] : mad ? sign[2][e] : f;
+
+			if(prod || mad)
+				f ^= sign[1][e];
+			if(prod)
+				other = f;
+			if(!(add || mad || prod))
+				for(k = 1; k < a->nsrc; k++)
+					other |= sign[k][e] > 0;
+			if(f != other || (flip >= 0 && f != flip))
+				break;
+			flip = f;
 		}
+		for(k = 1; k < a->nsrc && !(add || mad || prod); k++)
+			for(e = 0; e < 4; e++)
+				if(sign[k][e] > 0)
+					flip = 2;
+		if(e < 4 && sign[0][e] >= 0)
+			continue;
+		if(flip == 1 && ((!add && !mad && !prod) || !flips || a->sat))
+			continue;
+		if(flip > 1)
+			continue;
+		return flip == 1 ? -1 : 1;
 	}
-	return 1;
+	return 0;
 }
 
 /* Is element c of register r written from a to b? */
@@ -26449,6 +26703,8 @@ static int ShareLoop(const Share *S, int i)
 				if(!((pos >> p) & 1))
 					continue;
 				n = S->vn[in->src[k].index][in->src[k].swz[p]];
+				if(n & SHARE_NEG)
+					break;
 				x = S->ofNum[n] >= 0 ? &S->val[S->ofNum[n]] : NULL;
 				if(x && x->before >= 0) {		/* in front of a loop itself */
 					if(x->before > a)
@@ -26472,7 +26728,7 @@ static int ShareLoop(const Share *S, int i)
    computed on every way to here. num: the numbers each instruction reads. */
 static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int navail)
 {
-	int i, j, k, c, p, v;
+	int i, j, k, c, p, v, is = 0;
 
 	for(i = a; i < b; i++) {
 		RsxFpInsn *in = &G.fucode[i];
@@ -26511,6 +26767,8 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 		}
 		if(in->op == RSX_FP_KIL || in->dst == RSX_FP_NO_DST)
 			continue;
+		ShareReads(S, i);
+		ShareDefs(S, i, i);
 		if(!SharePure(in)) {
 			ShareForget(S, i, i + 1);
 			continue;
@@ -26523,12 +26781,14 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 			for(c = 0; c < 4; c++)
 				n[c] = S->vn[in->src[0].index][in->src[0].swz[c]];
 			for(c = 0; c < 4; c++)
-				if((in->mask >> c) & 1)
+				if((in->mask >> c) & 1) {
 					S->vn[in->dst][c] = n[c];
+					S->def[in->dst][c] = S->read[i][0][c];
+				}
 			continue;
 		}
 		for(j = navail - 1; j >= 0; j--)
-			if(ShareSame(S, &G.fucode[S->val[avail[j]].insn], (const int (*)[4]) num[S->val[avail[j]].insn], in))
+			if((is = ShareSame(S, &G.fucode[S->val[avail[j]].insn], (const int (*)[4]) num[S->val[avail[j]].insn], in)))
 				break;
 		if(j >= 0) {
 			ShareVal *x = &S->val[v = avail[j]];
@@ -26539,10 +26799,13 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 					continue;
 				while(!((G.fucode[x->insn].mask >> e) & 1))
 					e++;
-				S->vn[in->dst][c] = x->num[e++];
+				S->vn[in->dst][c] = x->num[e++] ^ (is < 0 ? SHARE_NEG : 0);
 			}
-			if((S->nloops || S->nif) && (!x->lazy || x->before >= 0))
+			S->steps[i] = ShareSteps(S, i, x->insn, is);
+			if(S->nloops || S->nif ? !x->lazy || x->before >= 0 : !x->lazy && S->steps[i] >= SHARE_STEPS) {
 				S->copyOf[i] = v;
+				S->copyNeg[i] = is < 0;
+			}
 			continue;
 		}
 		v = S->nval++;
@@ -26572,12 +26835,12 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 					for(p = 0; p < 4; p++) {
 						ShareVal *y;
 
-						if(!((pos >> p) & 1) || num[i][k][p] < 0 || S->ofNum[num[i][k][p]] < 0)
+						if(!((pos >> p) & 1) || num[i][k][p] < 0 || S->ofNum[num[i][k][p] & ~SHARE_NEG] < 0)
 							continue;
-						y = &S->val[S->ofNum[num[i][k][p]]];
+						y = &S->val[S->ofNum[num[i][k][p] & ~SHARE_NEG]];
 						if(y->lazy && y->before < 0 && y->insn >= x->before) {
 							y->before = y->start = x->before;
-							S->copyOf[y->insn] = S->ofNum[num[i][k][p]];
+							S->copyOf[y->insn] = S->ofNum[num[i][k][p] & ~SHARE_NEG];
 						}
 					}
 				}
@@ -26636,8 +26899,8 @@ static void InsertFpInsn(int at, RsxFpInsn in, const char *text, int after)
 	CountInsn();
 }
 
-/* "MOV dst.mask, reg", with the elements of reg in order. */
-static void ShareCopy(RsxFpInsn *cp, char *text, int dst, int mask, int reg, int from)
+/* "MOV dst.mask, reg", with the elements of reg in order (neg: "-reg"). */
+static void ShareCopy(RsxFpInsn *cp, char *text, int dst, int mask, int reg, int from, int neg)
 {
 	int c, e = 0, last = 0;
 	char m[8], swz[8];
@@ -26650,6 +26913,7 @@ static void ShareCopy(RsxFpInsn *cp, char *text, int dst, int mask, int reg, int
 	cp->nsrc = 1;
 	cp->src[0].type = RSX_FP_SRC_TEMP;
 	cp->src[0].index = reg;
+	cp->src[0].neg = neg;
 	while(!((from >> last) & 1))
 		last++;
 	for(c = 0; c < 4; c++) {
@@ -26663,7 +26927,7 @@ static void ShareCopy(RsxFpInsn *cp, char *text, int dst, int mask, int reg, int
 	}
 	m[k] = '\0';
 	SwizzleText(swz, cp->src[0].swz);
-	sprintf(text, "MOV     R%d%s%s, R%d%s;", dst, k < 4 ? "." : "", k < 4 ? m : "", reg, swz);
+	sprintf(text, "MOV     R%d%s%s, %sR%d%s;", dst, k < 4 ? "." : "", k < 4 ? m : "", neg ? "-" : "", reg, swz);
 }
 
 static int FpFirstElement(int mask)
@@ -26749,7 +27013,7 @@ static void ShareNeeded(Share *S, int (*num)[3][4])
 			continue;
 		for(k = 0; k < in->nsrc; k++)
 			for(p = 0; p < 4; p++) {
-				u = num[x->insn][k][p] >= 0 ? S->ofNum[num[x->insn][k][p]] : -1;
+				u = num[x->insn][k][p] >= 0 ? S->ofNum[num[x->insn][k][p] & ~SHARE_NEG] : -1;
 				if(u < 0 || !((RsxFpReadPositions(in->op, k, in->mask) >> p) & 1) || S->val[u].before < 0)
 					continue;
 				S->val[u].keep = 1;
@@ -26765,7 +27029,7 @@ static void ShareNeeded(Share *S, int (*num)[3][4])
 static void ShareInFlowFp(void)
 {
 	Share S;
-	int n = G.nfucode, i, k, p, c, r, v, regs, first, any = 0, *avail, *at;
+	int n = G.nfucode, i, k, p, c, r, v, regs, first, *avail, *at;
 	int (*num)[3][4];
 	char text[96];
 
@@ -26777,10 +27041,7 @@ static void ShareInFlowFp(void)
 		for(k = 0; k < in->nsrc && !in->flow; k++)
 			if(in->src[k].type == RSX_FP_SRC_TEMP && (in->src[k].half || in->src[k].index >= FP_LIVE_REGS))
 				return;
-		any |= in->flow;
 	}
-	if(!any)
-		return;
 	memset(&S, 0, sizeof(S));
 	S.maxnum = 4 * FP_LIVE_REGS + 4 * n + 64;
 	S.vn = (int (*)[4]) malloc(FP_LIVE_REGS * sizeof(*S.vn));
@@ -26788,6 +27049,13 @@ static void ShareInFlowFp(void)
 	S.level = (int *) malloc(S.maxnum * sizeof(int));
 	S.val = (ShareVal *) malloc((n + 1) * sizeof(ShareVal));
 	S.copyOf = (int *) malloc((n + 1) * sizeof(int));
+	S.copyNeg = (char *) calloc(n + 1, 1);
+	S.def = (int (*)[4]) malloc(FP_LIVE_REGS * sizeof(*S.def));
+	S.read = (int (*)[3][4]) malloc((n + 1) * sizeof(*S.read));
+	S.steps = (int *) calloc(n + 1, sizeof(int));
+	S.first = (int *) malloc((n + 1) * sizeof(int));
+	S.mixed = (char *) calloc(n + 1, 1);
+	FpMixedValues(S.mixed);
 	S.valOf = (int *) malloc((n + 1) * sizeof(int));
 	num = (int (*)[3][4]) malloc((n + 1) * sizeof(*num));
 	avail = (int *) malloc((n + 1) * sizeof(int));
@@ -26795,8 +27063,13 @@ static void ShareInFlowFp(void)
 	for(r = 0; r < FP_LIVE_REGS; r++)
 		for(c = 0; c < 4; c++)
 			S.vn[r][c] = ShareNumber(&S, 0);
-	for(i = 0; i < n; i++)
+	for(r = 0; r < FP_LIVE_REGS; r++)
+		for(c = 0; c < 4; c++)
+			S.def[r][c] = -1;
+	for(i = 0; i < n; i++) {
 		S.copyOf[i] = S.valOf[i] = -1;
+		S.first[i] = i;
+	}
 	ShareBlock(&S, 0, n, num, avail, 0);
 	ShareNeeded(&S, num);
 	/* registers for them: elements as computed, where no other value is held in that stretch */
@@ -26828,7 +27101,7 @@ static void ShareInFlowFp(void)
 		if(x->before >= 0)		/* (not without what it reads) */
 			for(k = 0; k < in->nsrc; k++)
 				for(p = 0; p < 4; p++) {
-					u = num[x->insn][k][p] >= 0 ? S.ofNum[num[x->insn][k][p]] : -1;
+					u = num[x->insn][k][p] >= 0 ? S.ofNum[num[x->insn][k][p] & ~SHARE_NEG] : -1;
 					if(u >= 0 && ((RsxFpReadPositions(in->op, k, m) >> p) & 1) && S.val[u].before >= 0 && !S.val[u].keep)
 						r = SHARE_REGS;
 				}
@@ -26860,7 +27133,7 @@ static void ShareInFlowFp(void)
 				if(in.src[k].type != RSX_FP_SRC_TEMP)
 					continue;
 				for(p = 0; p < 4; p++) {
-					int u = num[x->insn][k][p] >= 0 ? S.ofNum[num[x->insn][k][p]] : -1;
+					int u = num[x->insn][k][p] >= 0 ? S.ofNum[num[x->insn][k][p] & ~SHARE_NEG] : -1;
 
 					if(!((pos >> p) & 1) || u < 0 || !S.val[u].keep)
 						continue;
@@ -26890,12 +27163,12 @@ static void ShareInFlowFp(void)
 
 			if(S.copyOf[i] >= 0 && S.val[S.copyOf[i]].keep) {		/* a copy of the value */
 				x = &S.val[S.copyOf[i]];
-				ShareCopy(&cp, text, in->dst, in->mask, x->reg, x->mask);
+				ShareCopy(&cp, text, in->dst, in->mask, x->reg, x->mask, S.copyNeg[i]);
 				*in = cp;
 				free(G.lines[G.fline[at[i]]]);
 				G.lines[G.fline[at[i]]] = strdup(text);
 			} else if(S.valOf[i] >= 0 && (x = &S.val[S.valOf[i]])->keep && x->before < 0) {	/* computed here */
-				ShareCopy(&cp, text, in->dst, in->mask, x->reg, x->mask);
+				ShareCopy(&cp, text, in->dst, in->mask, x->reg, x->mask, 0);
 				ShareInto(in, x);
 				FpSetLineDst(at[i]);
 				for(k = 0; k < in->nsrc; k++)
@@ -26908,7 +27181,7 @@ static void ShareInFlowFp(void)
 		ForwardMovesFp(0);
 		DropDeadResultsFp();
 	}
-	free(S.vn); free(S.ofNum); free(S.level); free(S.val); free(S.copyOf); free(S.valOf);
+	free(S.vn); free(S.ofNum); free(S.level); free(S.val); free(S.copyOf); free(S.copyNeg); free(S.def); free(S.read); free(S.steps); free(S.first); free(S.mixed); free(S.valOf);
 	free(num); free(avail); free(at);
 }
 
@@ -27524,7 +27797,9 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		CompareOperandsFp();
 		AndNotFp();
 		ScaledProductsFp();
+		ScaledResultsFp();
 		ShareInFlowFp();
+		JoinCopiesFp(1);
 		SearchLevelsFp();
 		ClampedPacksFp();
 		FenceOutputFp();
