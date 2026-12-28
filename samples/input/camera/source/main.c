@@ -79,8 +79,8 @@ void init_screen() {
 	gcmSetFlipMode(GCM_FLIP_VSYNC); // Wait for VSYNC to flip
 
 	// Allocate two buffers for the RSX to draw to the screen (double buffering)
-	buffer[0] = rsxMemalign(16, buffer_size);
-	buffer[1] = rsxMemalign(16, buffer_size);
+	buffer[0] = rsxMemalign(64, buffer_size);
+	buffer[1] = rsxMemalign(64, buffer_size);
 	assert(buffer[0] != NULL && buffer[1] != NULL);
 
 	u32 offset[2];
