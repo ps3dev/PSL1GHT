@@ -21,7 +21,11 @@ export AS		:=	$(PREFIX)as
 export CC		:=	$(PREFIX)gcc
 export CXX		:=	$(PREFIX)g++
 export AR		:=	$(PREFIX)ar
-export LD		?=	$(PREFIX)gcc
+# make has a default for LD (ld), so ?= would not set it
+ifeq ($(origin LD),default)
+  LD			:=	$(PREFIX)gcc
+endif
+export LD
 export STRIP	:=	$(PREFIX)strip
 export OBJCOPY	:=	$(PREFIX)objcopy
 

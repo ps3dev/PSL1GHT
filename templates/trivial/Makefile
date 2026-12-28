@@ -53,5 +53,5 @@ run:
 	ps3load $(TARGET).self
 
 clean:
-	rm -rf $(TARGET)*.pkg $(TARGET)*.self $(BUILDDIR)
+	rm -rf $(TARGET)*.pkg $(TARGET)*.self $(TARGET).elf $(OFILES) $(BUILDDIR)
 

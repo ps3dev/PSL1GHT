@@ -149,6 +149,14 @@ jobs:
         done
         exit $failed
 
+      # Links with the LD that base_rules sets; the samples all set their own.
+    - name: Build trivial template
+      shell: bash
+      run: |
+        set -euo pipefail
+        make -C templates/trivial
+        test -f templates/trivial/trivial.pkg
+
     - name: Push package artifact
       uses: actions/upload-artifact@v4
       with:
