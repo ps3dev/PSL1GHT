@@ -35,9 +35,9 @@ $(error "bin2c is not defined: the installed base_rules is older than this tree,
 endif
 
 LD					:= $(CC)
-LIBRARYBASE			:= $(LIBDIR)/libspumars
-LIBRARYTASK			:= $(LIBDIR)/libspumarstask
-LIBRARYJQ			:= $(LIBDIR)/libspumarsjq
+LIBRARYBASE			:= $(LIBDIR)/libspumars$(DEBUG_SUFFIX)
+LIBRARYTASK			:= $(LIBDIR)/libspumarstask$(DEBUG_SUFFIX)
+LIBRARYJQ			:= $(LIBDIR)/libspumarsjq$(DEBUG_SUFFIX)
 
 KERNELMODULE		:= $(BASEDIR)/../spu/lib/mars_kernel.elf
 TASKMODULE			:= $(BASEDIR)/../spu/lib/mars_task_module.elf

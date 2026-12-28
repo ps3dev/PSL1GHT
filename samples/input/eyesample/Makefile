@@ -75,10 +75,10 @@ $(OUTPUT).elf: $(OFILES)
 	@echo $(notdir $<)
 	@$(bin2o)
 
-$(SOURCES)/%.c.o: $(GAMEROOT)/$(SOURCES)/%.c
+$(SOURCES)/%.c.o: $(GAMEROOT)/$(SOURCES)/%.c $(BUILDMODE)
 	@echo $(notdir $<)
 	@mkdir -p $(dir $@)
-	@$(CC) $(CFLAGS) $(INCLUDE) -c $< -o $@
+	@$(CC) $(CFLAGS) $(DEBUG_CFLAGS) $(INCLUDE) -c $< -o $@
 
 $(DATA)/%.bin.o: $(GAMEROOT)/$(DATA)/%.bin
 	@echo $(notdir $<)

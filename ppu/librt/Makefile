@@ -30,7 +30,7 @@ export DEPSDIR		:= $(DEPS)/$(PLATFORM)
 endif
 #---------------------------------------------------------------------------------
 
-LIBRARY		:= $(LIBDIR)/librt
+LIBRARY		:= $(LIBDIR)/librt$(DEBUG_SUFFIX)
 
 #---------------------------------------------------------------------------------
 INCLUDES	:= -I$(BASEDIR) -I$(BASEDIR)/../include -I$(BASEDIR)/../include/lv2 -I$(BASEDIR)/../include/sys

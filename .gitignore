@@ -35,3 +35,4 @@ tools/prxgen/tests/out/
 tools/geohot/make_sprx
 *.prx
 *.sprx
+.build-mode

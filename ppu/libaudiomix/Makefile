@@ -19,7 +19,7 @@ endif
 
 include $(PSL1GHT)/ppu_rules
 
-TARGET		:=	libaudiomix
+TARGET		:=	libaudiomix$(DEBUG_SUFFIX)
 LIBDIR		:=	lib
 BUILD		:=	build
 

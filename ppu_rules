@@ -20,7 +20,42 @@ PREFIX			:=	ppu-
 
 MACHDEP			=	-mhard-float -fmodulo-sched -ffunction-sections -fdata-sections
 
+#---------------------------------------------------------------------------------
+# make DEBUG=1: programs and libraries for a debugger
+#
+# Adds DEBUG_CFLAGS after a project's own flags (so -Og replaces its -O2), and links the
+# debug library libfoo_dbg.a for each -lfoo in LIBS that has one in LIBPATHS or in PSL1GHT,
+# whose own come from make DEBUG=1 install. Load the .fake.self in the debugger, its symbols are in
+# the .elf. DEBUG_OPT=-O0 turns optimization off altogether.
+#
+# DWARF 4 because the assembler's DWARF 5 line tables are not read by every PS3 debugger.
+#---------------------------------------------------------------------------------
+DEBUG_OPT		?=	-Og
+
+ifeq ($(strip $(DEBUG)),1)
+DEBUG_SUFFIX	:=	_dbg
+DEBUG_ASFLAGS	:=	-gdwarf-4
+# librsx needs r31, which -O0 would keep as the frame pointer
+DEBUG_CFLAGS	:=	$(DEBUG_OPT) $(DEBUG_ASFLAGS) -fno-modulo-sched -fomit-frame-pointer
+
+# $(call debug_libs,-lfoo ...)
+debug_libs		=	$(foreach lib,$(1),$(if $(filter -l%,$(lib)),$(if $(wildcard \
+					$(patsubst -L%,%/lib$(patsubst -l%,%,$(lib))_dbg.a,$(filter -L%,$(LIBPATHS) $(LIBPSL1GHT_LIB)))),$(lib)_dbg,$(lib)),$(lib)))
+
+# GCC ends each link with -lsysbase -lc -lrt -llv2: get what the C library needs from the
+# debug libraries first
+LINKLIBS		=	$(call debug_libs,$(LIBS)) -Wl,--start-group -lsysbase -lc $(call debug_libs,-lrt -llv2) -Wl,--end-group
+endif
+
+# objects depend on this file, which changes with DEBUG, so that no build mixes the two kinds
+BUILDMODE		:=	.build-mode
+
 include $(PSL1GHT)/base_rules
+
+.PHONY: .force-build-mode
+$(BUILDMODE): .force-build-mode
+	@echo '$(or $(DEBUG_CFLAGS),release)' | cmp -s - $@ || echo '$(or $(DEBUG_CFLAGS),release)' > $@
+
 include $(PSL1GHT)/data_rules
 
 PKG			:=	pkg

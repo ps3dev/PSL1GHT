@@ -29,7 +29,7 @@ export DEPSDIR		:=	$(DEPS)/$(PLATFORM)
 endif
 #---------------------------------------------------------------------------------
 
-LIBRARY		:= $(LIBDIR)/libsimdmath
+LIBRARY		:= $(LIBDIR)/libsimdmath$(DEBUG_SUFFIX)
 
 #---------------------------------------------------------------------------------
 DEFINCS		:= -I$(BASEDIR) -I$(BASEDIR)/../common -I$(BASEDIR)/../common/simdmath

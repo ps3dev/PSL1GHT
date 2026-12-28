@@ -47,7 +47,7 @@ endif
 #---------------------------------------------------------------------------------
 
 
-LIBRARY		:= $(LIBDIR)/libsysutil_gameexec
+LIBRARY		:= $(LIBDIR)/libsysutil_gameexec$(DEBUG_SUFFIX)
 
 #---------------------------------------------------------------------------------
 LD			:=	$(PREFIX)ld

@@ -123,6 +123,46 @@ jobs:
         "$PS3DEV/bin/prxgen" check templates/vsh-plugin/vsh-plugin.prx
         test -f templates/vsh-plugin/vsh-plugin.sprx
 
+      # Debug libraries: installed next to the normal ones, as libfoo_dbg.a.
+      # After the samples, which are release builds and must not need them.
+    - name: Build debug libraries
+      shell: bash
+      run: |
+        set -euo pipefail
+        make DEBUG=1
+        make DEBUG=1 install
+        failed=0
+        libs=$(grep -rhoE 'lib[A-Za-z0-9_]+\$\(DEBUG_SUFFIX\)' ppu common --include=Makefile | sed 's/\$.*//' | sort -u)
+        [ -n "$libs" ]
+        has_debug_info() { "$PS3DEV/ppu/bin/ppu-readelf" -SW "$1" | grep -c '\.debug_info' > /dev/null; }
+        for lib in $libs; do
+          dbg="$PSL1GHT/ppu/lib/${lib}_dbg.a"
+          if [ ! -f "$dbg" ]; then
+            echo "MISSING $dbg"; failed=1
+          elif ! has_debug_info "$dbg"; then
+            echo "NO DEBUG INFO $dbg"; failed=1
+          elif has_debug_info "$PSL1GHT/ppu/lib/$lib.a"; then
+            echo "OVERWRITTEN BY A DEBUG BUILD $PSL1GHT/ppu/lib/$lib.a"; failed=1
+          else
+            echo "ok      $dbg"
+          fi
+        done
+        exit $failed
+
+      # A sample and a program without LIBPATHS must link the debug libraries.
+      # In copies: the uploaded samples are the release builds.
+    - name: Build programs with DEBUG=1
+      shell: bash
+      run: |
+        set -euo pipefail
+        cp -r samples/graphics templates/trivial "$RUNNER_TEMP"
+        make -C "$RUNNER_TEMP/graphics/rsxtest" DEBUG=1
+        grep -q 'librsx_dbg\.a' "$RUNNER_TEMP/graphics/rsxtest/build/rsxtest.elf.map"
+        make -C "$RUNNER_TEMP/trivial" DEBUG=1 LDFLAGS=-Wl,-Map,trivial.map
+        grep -q 'librt_dbg\.a' "$RUNNER_TEMP/trivial/trivial.map"
+        # the README's DEBUG_OPT=-O0; not installed
+        make -C ppu/librsx DEBUG=1 DEBUG_OPT=-O0
+
       # Links with the LD that base_rules sets; the samples all set their own.
     - name: Build trivial template
       shell: bash

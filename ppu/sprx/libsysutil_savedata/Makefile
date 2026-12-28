@@ -47,7 +47,7 @@ endif
 #---------------------------------------------------------------------------------
 
 
-LIBRARY		:= $(LIBDIR)/libsysutil_savedata
+LIBRARY		:= $(LIBDIR)/libsysutil_savedata$(DEBUG_SUFFIX)
 
 #---------------------------------------------------------------------------------
 LD			:=	$(PREFIX)ld

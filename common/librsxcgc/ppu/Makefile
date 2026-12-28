@@ -29,7 +29,7 @@ export DEPSDIR		:=	$(DEPS)/$(PLATFORM)
 endif
 #---------------------------------------------------------------------------------
 
-LIBRARY		:= $(LIBDIR)/librsxcgc
+LIBRARY		:= $(LIBDIR)/librsxcgc$(DEBUG_SUFFIX)
 
 #---------------------------------------------------------------------------------
 DEFINCS		:= -I$(BASEDIR) -I$(BASEDIR)/../common -I$(BASEDIR)/../../../ppu/include
