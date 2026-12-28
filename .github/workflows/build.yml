@@ -149,6 +149,20 @@ jobs:
         done
         exit $failed
 
+      # A sample and a program without LIBPATHS must link the debug libraries.
+      # In copies: the uploaded samples are the release builds.
+    - name: Build programs with DEBUG=1
+      shell: bash
+      run: |
+        set -euo pipefail
+        cp -r samples/graphics templates/trivial "$RUNNER_TEMP"
+        make -C "$RUNNER_TEMP/graphics/rsxtest" DEBUG=1
+        grep -q 'librsx_dbg\.a' "$RUNNER_TEMP/graphics/rsxtest/build/rsxtest.elf.map"
+        make -C "$RUNNER_TEMP/trivial" DEBUG=1 LDFLAGS=-Wl,-Map,trivial.map
+        grep -q 'librt_dbg\.a' "$RUNNER_TEMP/trivial/trivial.map"
+        # the README's DEBUG_OPT=-O0; not installed
+        make -C ppu/librsx DEBUG=1 DEBUG_OPT=-O0
+
       # Links with the LD that base_rules sets; the samples all set their own.
     - name: Build trivial template
       shell: bash
