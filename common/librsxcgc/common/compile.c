@@ -3144,6 +3144,8 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
                 lUnrolled = 0;
                 PostApplyToExpressions(StructLeafExpr, lStmt, lScope, 0);
                 PostApplyToExpressions(StructLeftExpr, lStmt, &lUnrolled, 0);
+                if (GetErrorCount() == 0)
+                    CheckUnsetVariables(program, lStmt);
                 lBranchNestedIfs = theHAL->GetCapsBit(CAPS_BRANCH_NESTED_IFS);
                 lBranchSelects = theHAL->GetCapsBit(CAPS_BRANCH_SELECTS);
                 if (!theHAL->GetCapsBit(CAPS_DONT_FLATTEN_IF_STATEMENTS))

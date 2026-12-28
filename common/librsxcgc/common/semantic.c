@@ -563,10 +563,12 @@ static int lBindUniformVariable(Symbol *fSymb, int gname, int IsParameter)
         if (IsUniformStructType(fSymb->type)) {
             // its members instead, each a uniform of its own
             SymbolList **lTail = &fSymb->details.var.leaves;
+            char name[512];     // (the members' names, added, may move the table of names)
 
             if (lIsSampler(fSymb->type) && (ltree = LookupBinding(gname, fSymb->name)) != NULL)
                 lPragmaSemantic(fSymb, &ltree->binding);
-            lAddUniformLeaves(fSymb, GetAtomString(atable, fSymb->name), fSymb->type,
+            snprintf(name, sizeof(name), "%s", GetAtomString(atable, fSymb->name));
+            lAddUniformLeaves(fSymb, name, fSymb->type,
                               lIsSampler(fSymb->type) ? fSymb->details.var.semantics : 0, gname,
                               IsParameter, &lTail);
             return 0;

@@ -53,6 +53,7 @@ int CheckFunctionDefinitions(SourceLoc *loc, Scope *fScope, Symbol *program);
 void ReportFunctionErrors(Scope *fScope);
 void FindGlobalCopies(Scope *fScope, Symbol *program);
 void CheckConnectorUsageMain(Symbol *program, stmt *fStmt);
+void CheckUnsetVariables(Symbol *program, stmt *fStmt);
 expr *CheckForHiddenVaryingReferences(expr *fExpr, void *arg1, int arg2);
 void LowerEarlyReturns(Symbol *funSymb);
 
