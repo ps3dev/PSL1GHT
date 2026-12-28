@@ -1029,14 +1029,34 @@ static int MentionedFrom(int t, VarInfo *v)
 	return 0;
 }
 
-/* Notes statement s in the symbols e names (UncondLocalWrites: the last one stays). */
+/* UncondLocalWrites: the first and the last statement naming a symbol (its tempptr: 1 + the index here). */
+typedef struct Mention { int first, last; } Mention;
+static Mention *mentions;
+static int nmentions, maxmentions;
+
+/* Notes statement s in the symbols e names (s -1: forgets what is noted there). */
 static void NoteMentions(expr *e, int s)
 {
+	Mention *m;
+
 	if(!e)
 		return;
 	switch(e->common.kind) {
 	case SYMB_N:
-		e->sym.symbol->tempptr = (void *) (size_t) s;
+		if(s < 0) {
+			e->sym.symbol->tempptr = NULL;
+			break;
+		}
+		if(!e->sym.symbol->tempptr) {
+			if(nmentions == maxmentions) {
+				maxmentions = maxmentions ? maxmentions * 2 : 256;
+				mentions = (Mention *) realloc(mentions, maxmentions * sizeof(*mentions));
+			}
+			mentions[nmentions++].first = s;
+			e->sym.symbol->tempptr = (void *) (size_t) nmentions;
+		}
+		m = &mentions[(size_t) e->sym.symbol->tempptr - 1];
+		m->last = s;
 		break;
 	case UNARY_N:
 		NoteMentions(e->un.arg, s);
@@ -1055,16 +1075,93 @@ static void NoteMentions(expr *e, int s)
 	}
 }
 
+static int IsStraightStmt(int s)
+{
+	return G.info[s].kind == SK_STMT && G.stmts[s]->commonst.kind == EXPR_STMT;
+}
+
+/* What becomes of a value x holds only where the conditions gv[0..ng) (negated: gneg) do not: */
+enum { UNCOND_SEEN, UNCOND_REPLACED, UNCOND_THERE };	/* something reads it; x is written anew; neither, up to the end */
+
+/* in statements t to end, or up to control flow (*at: where it stopped). both: replaced also once x is
+   written both under gv[0] and under its negation. */
+static int UncondFate(VarInfo *x, int t, int end, VarInfo **gv, int *gneg, int ng, int both, int *at)
+{
+	int last = mentions[(size_t) x->sym->tempptr - 1].last, i, neg, guarded;
+	VarInfo *w, *c;
+	expr *f;
+
+	for(; t < end; t++) {
+		if(G.removed[t])
+			continue;
+		if(!IsStraightStmt(t))
+			break;
+		f = G.stmts[t]->exprst.exp;
+		if(!f || t > last)
+			continue;		/* (past the last statement naming x only control flow counts) */
+		w = NULL;
+		if(f->common.kind == BINARY_N && IsAssignOp(f->bin.op))
+			w = LValueBase(f->bin.left);
+		else if(f->common.kind == TRINARY_N && IsCondAssignOp(f->tri.op))
+			w = LValueBase(f->tri.arg1);
+		guarded = 0;
+		if(f->common.kind == TRINARY_N && IsCondAssignOp(f->tri.op) && CondVar(f->tri.arg2, &c, &neg)) {
+			for(i = 0; i < ng; i++) {
+				if(gv[i] == c && gneg[i] == neg)
+					guarded = 1;
+			}
+			if(!guarded && w == x && PlainRefBase(f->tri.arg1) == x && !ReadsVar(f->tri.arg3, x) &&
+			   c != x && ng < MAX_GUARDS) {
+				gv[ng] = c;		/* where c holds, x no longer has the value */
+				gneg[ng++] = neg;
+				guarded = 1;
+			}
+		}
+		if(!guarded) {
+			if(StmtReads(f, x))
+				return UNCOND_SEEN;
+			if(w == x && f->common.kind == BINARY_N && f->bin.op != ASSIGN_MASKED_KV_OP &&
+			   PlainRefBase(f->bin.left) == x)
+				return UNCOND_REPLACED;		/* assigned as a whole */
+		}
+		if(w) {
+			for(i = 0; i < ng; i++) {
+				if(gv[i] == w)
+					gv[i] = NULL;	/* the condition changes */
+			}
+		}
+		for(i = 1; both && i < ng && !(gv[i] && gv[i] == gv[0] && gneg[i] != gneg[0]); i++)
+			;
+		if(both && i < ng)
+			return UNCOND_REPLACED;		/* replaced where c holds and where it does not */
+	}
+	*at = t;
+	return UNCOND_THERE;
+}
+
 static void UncondLocalWrites(void)
 {
-	VarInfo *x, *c, *gv[MAX_GUARDS], *w;
-	expr *e, *f;
-	int s, t, neg, gneg[MAX_GUARDS], ng, i, seen, len, guarded, selfRead;
+	VarInfo *x, *c, *gv[MAX_GUARDS];
+	expr *e;
+	int s, t, neg, gneg[MAX_GUARDS], i, len, selfRead, fate, top = 0;
 
-	for(s = 0; s < G.nstmts; s++)
-		NoteMentions(StmtExpr(s), s);
-	for(s = 0; s < G.nstmts; s++) {
+	mentions = NULL;
+	nmentions = maxmentions = 0;
+	for(t = 0; t < 2; t++) {
+		for(s = 0; s < G.nstmts; s++) {
+			stmt *st = G.stmts[s];
+
+			if(G.removed[s])
+				continue;
+			NoteMentions(st->commonst.kind == EXPR_STMT ? st->exprst.exp :
+						 st->commonst.kind == DISCARD_STMT ? st->discardst.cond :
+						 st->commonst.kind == RETURN_STMT ? st->returnst.exp : NULL, t ? s : -1);
+		}
+	}
+	for(s = 0; s < G.nstmts; s++) {		/* top: where the straight run s is in begins */
 		e = StmtExpr(s);
+		if(!G.removed[s] && !IsStraightStmt(s))
+			top = s + 1;
 		if(!e || G.info[s].kind != SK_STMT || e->common.kind != TRINARY_N ||
 		   (e->tri.op != ASSIGN_COND_OP && e->tri.op != ASSIGN_COND_SV_OP && e->tri.op != ASSIGN_COND_GEN_OP))
 			continue;
@@ -1085,68 +1182,36 @@ static void UncondLocalWrites(void)
 		if(!x || x->cls != VC_LOCAL || !CondVar(e->tri.arg2, &c, &neg) || c == x || ReadsVar(e->tri.arg2, x) ||
 		   (ReadsVar(e->tri.arg3, x) && ConstAt(c, s)))
 			continue;
-		ng = 1;
 		gv[0] = c;
 		gneg[0] = neg;
-		seen = 0;
 		selfRead = ReadsVar(e->tri.arg3, x);
-		for(t = s + 1; t < G.nstmts && !seen; t++) {
-			if(G.removed[t])
-				continue;
-			if(G.info[t].kind != SK_STMT || G.stmts[t]->commonst.kind != EXPR_STMT) {
-				/* control flow: give up, unless the write is outside loops and x is not mentioned
-				   from here on (the copies of a flattened if before a branch or inside one) */
-				seen = InLoop(s) || MentionedFrom(t, x);
-				break;
+		fate = UncondFate(x, s + 1, G.nstmts, gv, gneg, 1, selfRead, &t);
+		if(fate == UNCOND_THERE && t < G.nstmts) {
+			/* control flow */
+			const Mention *m = &mentions[(size_t) x->sym->tempptr - 1];
+
+			if(m->last < t && m->first >= top) {
+				/* x is mentioned in this straight run alone: in a loop, the next to come to x is the
+				   run from its top again, up to this write (which does not read it either) */
+				if(InLoop(s))
+					fate = UncondFate(x, top, s, gv, gneg, 0, 0, &t);
+				if(fate == UNCOND_THERE && InLoop(s) && selfRead)
+					fate = UNCOND_SEEN;
+			} else if(InLoop(s) || MentionedFrom(t, x)) {
+				/* outside loops: unless x is not mentioned from here on (the copies of a flattened if
+				   before a branch or inside one) */
+				fate = UNCOND_SEEN;
 			}
-			f = G.stmts[t]->exprst.exp;
-			if(!f || t > (int) (size_t) x->sym->tempptr)
-				continue;		/* (past the last statement naming x only control flow counts) */
-			w = NULL;
-			if(f->common.kind == BINARY_N && IsAssignOp(f->bin.op))
-				w = LValueBase(f->bin.left);
-			else if(f->common.kind == TRINARY_N && IsCondAssignOp(f->tri.op))
-				w = LValueBase(f->tri.arg1);
-			guarded = 0;
-			if(f->common.kind == TRINARY_N && IsCondAssignOp(f->tri.op) && CondVar(f->tri.arg2, &c, &neg)) {
-				for(i = 0; i < ng; i++) {
-					if(gv[i] == c && gneg[i] == neg)
-						guarded = 1;
-				}
-				if(!guarded && w == x && PlainRefBase(f->tri.arg1) == x && !ReadsVar(f->tri.arg3, x) &&
-				   c != x && ng < MAX_GUARDS) {
-					gv[ng] = c;		/* where c holds, x no longer has the value */
-					gneg[ng++] = neg;
-					guarded = 1;
-				}
-			}
-			if(!guarded) {
-				if(StmtReads(f, x)) {
-					seen = 1;
-					break;
-				}
-				if(w == x && f->common.kind == BINARY_N && f->bin.op != ASSIGN_MASKED_KV_OP &&
-				   PlainRefBase(f->bin.left) == x)
-					break;			/* assigned as a whole */
-			}
-			if(w) {
-				for(i = 0; i < ng; i++) {
-					if(gv[i] == w)
-						gv[i] = NULL;	/* the condition changes */
-				}
-			}
-			for(i = 1; selfRead && i < ng && !(gv[i] && gv[i] == gv[0] && gneg[i] != gneg[0]); i++)
-				;
-			if(selfRead && i < ng)
-				break;				/* replaced where c holds and where it does not */
 		}
-		if(seen)
+		if(fate == UNCOND_SEEN)
 			continue;
 		G.stmts[s]->exprst.exp = (expr *) NewBinopSubNode(e->tri.op == ASSIGN_COND_OP ? ASSIGN_OP :
 														   e->tri.op == ASSIGN_COND_GEN_OP ? ASSIGN_GEN_OP : ASSIGN_V_OP,
 														   e->tri.subop, e->tri.arg1, e->tri.arg3);
 		G.stmts[s]->exprst.exp->bin.type = e->tri.type;
 	}
+	free(mentions);
+	mentions = NULL;
 }
 
 /*
@@ -2827,6 +2892,22 @@ static int InnerCopyRegion(int s, VarInfo *x)
 	return 0;
 }
 
+/* Up to where the value of a copy at s is needed whose last read is at last: a loop the copy is not in
+   reads it again in each round ("l = a; for(...) { c += l; a = c; }"). */
+static int CopyNeededTo(int s, int last)
+{
+	int i, more;
+
+	do {
+		for(i = more = 0; i < G.nloops; i++)
+			if(G.loops[i].top > s && G.loops[i].top <= last && last < G.loops[i].bottom) {
+				last = G.loops[i].bottom;
+				more = 1;
+			}
+	} while(more);
+	return last;
+}
+
 static int SameVector(expr *a, expr *b);
 
 /* Vertex programs: "float3(f, f, f)" or "float3(f)" with f a scalar pure leaf: read where it is
@@ -2889,7 +2970,7 @@ static void PropagateCopies(void)
 			continue;
 		if(G.info[s].depth > 0 && !InnerCopyRegion(s, x))
 			continue;		/* values change per pass */
-		pureUntil = G.info[s].depth > 0 ? x->last : -1;
+		pureUntil = G.info[s].depth > 0 ? CopyNeededTo(s, x->last) : -1;
 		pureLastRead = G.info[s].depth == 0 ? x->last : -1;
 		if(e->bin.right->common.kind == UNARY_N && e->bin.right->un.op == VECTOR_V_OP) {
 			expr *whole = WholeOfElements(e->bin.right);
@@ -2933,7 +3014,7 @@ static void PropagateCopies(void)
 			continue;
 		/* y must keep the value while x is read: written again only after x's last read (a loop
 		   unrolled into copies of its body reuses its locals) */
-		if(y->cls == VC_LOCAL && y->lastDef > s && (x->last < 0 || AssignedIn(y, s + 1, x->last)))
+		if(y->cls == VC_LOCAL && y->lastDef > s && (x->last < 0 || AssignedIn(y, s + 1, CopyNeededTo(s, x->last))))
 			continue;
 		if(y->subst && !LeavesKept(y->subst, s))
 			continue;		/* and so must what an expression standing for y reads */
@@ -26569,6 +26650,19 @@ static void ShareInto(RsxFpInsn *in, const ShareVal *x)
 	in->dst = x->reg;
 }
 
+/* Value x is read at instruction i: it is kept up to there, or to the end of a loop around that it was there before. */
+static void ShareReadAt(ShareVal *x, int i)
+{
+	int f;
+
+	if(i > x->end)
+		x->end = i;
+	for(f = x->start; f < i; f++)
+		if((G.fucode[f].op == RSX_FP_LOOP || G.fucode[f].op == RSX_FP_REP) && G.fucode[f].flow &&
+		   G.fucode[f].endTarget > x->end && i < G.fucode[f].endTarget)
+			x->end = G.fucode[f].endTarget;
+}
+
 /*
  * Which values need their register, and how long: of a chain of steps computed twice only the last
  * copy is read, the others go. Those stay as they are (DropDeadResultsFp drops them), so that they are
@@ -26576,7 +26670,7 @@ static void ShareInto(RsxFpInsn *in, const ShareVal *x)
  */
 static void ShareNeeded(Share *S, int (*num)[3][4])
 {
-	int n = G.nfucode, i, k, c, p, f, u, v, live;
+	int n = G.nfucode, i, k, c, p, u, v, live;
 	size_t size = ((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long);
 	unsigned long long *lv = (unsigned long long *) malloc(size), *lo = (unsigned long long *) malloc(size);
 	int *nsrc = (int *) malloc((n + 1) * sizeof(int));
@@ -26607,12 +26701,7 @@ static void ShareNeeded(Share *S, int (*num)[3][4])
 		}
 		x = &S->val[v];
 		x->keep = 1;
-		if(i > x->end)
-			x->end = i;
-		for(f = x->start; f < i; f++)		/* to the end of a loop it was there before */
-			if((G.fucode[f].op == RSX_FP_LOOP || G.fucode[f].op == RSX_FP_REP) && G.fucode[f].flow &&
-			   G.fucode[f].endTarget > x->end && i < G.fucode[f].endTarget)
-				x->end = G.fucode[f].endTarget;
+		ShareReadAt(x, i);
 	}
 	/* what is computed in front of a loop reads others there */
 	for(v = S->nval - 1; v >= 0; v--) {
@@ -26627,8 +26716,7 @@ static void ShareNeeded(Share *S, int (*num)[3][4])
 				if(u < 0 || !((RsxFpReadPositions(in->op, k, in->mask) >> p) & 1) || S->val[u].before < 0)
 					continue;
 				S->val[u].keep = 1;
-				if(x->before > S->val[u].end)
-					S->val[u].end = x->before;
+				ShareReadAt(&S->val[u], x->before);
 			}
 	}
 	free(lv);
@@ -26716,7 +26804,6 @@ static void ShareInFlowFp(void)
 			regs = r + 1;
 	}
 	if(regs > first) {
-		if(getenv("SHDBG")) for(v = 0; v < S.nval; v++) if(S.val[v].keep) fprintf(stderr, "val %d insn %d before %d reg %d [%d %d] %s\n", v, S.val[v].insn, S.val[v].before, S.val[v].reg, S.val[v].start, S.val[v].end, G.lines[G.fline[S.val[v].insn]]);
 		if(G.maxTemp < regs)
 			G.maxTemp = regs;
 		for(i = 0; i <= n; i++)
