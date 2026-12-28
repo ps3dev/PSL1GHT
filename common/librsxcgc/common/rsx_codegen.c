@@ -15101,7 +15101,7 @@ static int FpOutputsWhole;
 static int VpViewBase;				/* VpReallocateRange: the vertex instruction the view's first stands for */
 static int FpReallocKept;			/* ReallocateTemps: the new order and registers were kept */
 
-typedef struct FpWeb { int parent, start, end, startDef, comps, color, hBad, exact, hsel, units, reg, pref, shared, joined, coloured;
+typedef struct FpWeb { int parent, start, end, startDef, fresh, comps, color, hBad, exact, hsel, units, reg, pref, shared, joined, coloured;
 					   int perm[4], permuted, partner;
 					   int es[4], ee[4], edef[4];	/* each element's lifetime (FpElementLives) */ } FpWeb;
 
@@ -15138,7 +15138,7 @@ static int NewWeb(FpWeb *w, int *n, int i, int def, int comp, int reg)
 	w[*n].reg = reg;
 	w[*n].parent = *n;
 	w[*n].start = w[*n].end = i;
-	w[*n].startDef = def;
+	w[*n].startDef = w[*n].fresh = def;
 	w[*n].comps = 1 << comp;
 	w[*n].color = -1;
 	w[*n].hBad = w[*n].exact = 0;
@@ -15245,20 +15245,54 @@ static int FpInLoopWith(int d, int j)
 	return 0;
 }
 
-/* Fragment programs: is the value of register r component c that instruction i (in an if,
-   outside loops) overwrites read nowhere later, other than after i on every path? A write in a
-   branch then starts a new value, as one outside does. */
+/* Does an instruction read component c of temp r? */
+static int FpReadsElement(const RsxFpInsn *in, int r, int c)
+{
+	int k;
+
+	for(k = 0; k < in->nsrc && !in->flow; k++)
+		if(in->src[k].type == RSX_FP_SRC_TEMP && in->src[k].index == r && !in->src[k].half &&
+		   (in->src[k].swz[0] == c || in->src[k].swz[1] == c || in->src[k].swz[2] == c || in->src[k].swz[3] == c))
+			return 1;
+	return 0;
+}
+
+/* May the next round of a loop around instruction i read what i writes to component c of temp r?
+   Where something before i reads it that no write of the same round always comes before. */
+static int FpReadNextRound(int i, int r, int c)
+{
+	int f, j, d;
+
+	for(f = 0; f < i; f++) {
+		const RsxFpInsn *l = &G.fucode[f];
+
+		if(!l->flow || (l->op != RSX_FP_LOOP && l->op != RSX_FP_REP) || i >= l->endTarget)
+			continue;
+		for(j = f + 1; j <= i; j++) {
+			if(!FpReadsElement(&G.fucode[j], r, c))
+				continue;
+			for(d = j - 1; d > f; d--) {
+				const RsxFpInsn *in = &G.fucode[d];
+
+				if(!in->flow && in->dst == r && !in->dstHalf && (in->mask & (1 << c)) && in->cond == RSX_FP_COND_TR &&
+				   FpDominates(d, j))
+					break;
+			}
+			if(d == f)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/* Fragment programs: is the value of register r component c that instruction i (in an if or a
+   loop) overwrites read nowhere later, other than after i on every path? A write in a branch then
+   starts a new value, as one outside does. */
 static int FpOldValueDead(int i, int r, int c)
 {
-	int j, k, f;
+	int j, f;
 
-	for(f = 0; f < G.nfucode; f++) {
-		RsxFpInsn *in = &G.fucode[f];
-
-		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP) && i > f && i < in->endTarget)
-			return 0;
-	}
-	if((G.reserved >> r) & 1)
+	if((G.reserved >> r) & 1 || FpReadNextRound(i, r, c))
 		return 0;
 	for(j = i + 1; j < G.nfucode; j++) {
 		RsxFpInsn *in = &G.fucode[j];
@@ -15266,12 +15300,8 @@ static int FpOldValueDead(int i, int r, int c)
 
 		if(in->flow)
 			continue;
-		for(k = 0; k < in->nsrc; k++) {
-			if(in->src[k].type == RSX_FP_SRC_TEMP && in->src[k].index == r && !in->src[k].half &&
-			   (in->src[k].swz[0] == c || in->src[k].swz[1] == c || in->src[k].swz[2] == c ||
-				in->src[k].swz[3] == c) && !FpDominates(i, j))
-				return 0;
-		}
+		if(FpReadsElement(in, r, c) && !FpDominates(i, j))
+			return 0;
 		if(in->dst == r && !in->dstHalf && (in->mask & (1 << c)) && in->cond == RSX_FP_COND_TR) {
 			for(f = 0; f < G.nfucode; f++) {
 				RsxFpInsn *fl = &G.fucode[f];
@@ -16521,6 +16551,11 @@ static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcW
 			w[i].edef[c] = w[i].startDef;
 		}
 	}
+	/* a loop's next round: what is there before it stays to its end; not what each round
+	   writes anew (FpOldValueDead) and reads last */
+	for(i = 0; i < nw; i++)
+		if(!w[i].fresh)
+			w[WebFind(w, i)].fresh = 0;
 	do {
 		changed = 0;
 		for(i = 0; i < n; i++) {
@@ -16531,6 +16566,8 @@ static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcW
 			b = in->endTarget;
 			for(j = 0; j < nw; j++) {
 				if(WebFind(w, j) != j || w[j].end < a || w[j].start > b)
+					continue;
+				if(w[j].fresh && w[j].start > a && w[j].end < b)
 					continue;
 				if(w[j].start > a) {
 					w[j].start = a;
