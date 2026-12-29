@@ -280,6 +280,7 @@ static struct {
 	TempMask copyValid;
 	TempMask copyOut;				/* fragment programs: copies held by the temp of an output */
 	TempMask copyHalf;				/* of those, rounded to half (read only by a half copy) */
+	int halfCmp;					/* the instruction emitted compares two half values */
 	TempMask copyNoPersp;			/* copies of an input without perspective correction (g[]) */
 	/* fragment programs */
 	int fp;
@@ -5438,6 +5439,8 @@ static RsxFpInsn *NewFpInsn(void)
 }
 
 /* Records a fragment program instruction (see AddUcode for the name's suffixes). */
+static int FpSetOp(int op);
+
 static void AddFpUcode(const char *opname, const Dest *d, int nsrc, const Operand *s, int layout,
 					   int texUnit)
 {
@@ -5478,6 +5481,7 @@ static void AddFpUcode(const char *opname, const Dest *d, int nsrc, const Operan
 	in->prec = prec;
 	in->fixedSrc = prec == 2 && G.prec == 2 && G.fixedSrc;
 	in->ccUpdate = cc;
+	in->halfCmp = nsrc == 2 && FpSetOp(op) && (G.halfCmp || prec == 1);
 	in->texUnit = texUnit >= 0 ? texUnit : 0;
 	in->mask = 0;
 	for(i = 0; i < d->len; i++) {
@@ -5549,17 +5553,21 @@ static void CountInsn(void)
 
 static Operand InputInTemp(Operand a, int inPrec);
 
-/* Is the input register that of a varying declared fixed, or a color (in range)? */
-static int IsFixedInput(int index)
+/* Is the input register that of a varying of this base type? */
+static int IsInputOf(int index, int base)
 {
 	VarInfo *v;
 
-	if(index == REG_FPIN_COL0 || index == REG_FPIN_COL1)
-		return 1;
 	for(v = G.vars; v; v = v->next)
-		if(v->cls == VC_INPUT && v->homeIndex == index && IsTypeBase(v->type, TYPE_BASE_FIXED))
+		if(v->cls == VC_INPUT && v->homeIndex == index && IsTypeBase(v->type, base))
 			return 1;
 	return 0;
+}
+
+/* Is the input register that of a varying declared fixed, or a color (in range)? */
+static int IsFixedInput(int index)
+{
+	return index == REG_FPIN_COL0 || index == REG_FPIN_COL1 || IsInputOf(index, TYPE_BASE_FIXED);
 }
 
 /* Does MOV d, o leave every component as it is? */
@@ -5813,6 +5821,12 @@ static int MirrorCond(int cond)
 
 static int GenCCNode(expr *e);
 
+/* Are both sides of a comparison half values? */
+static int ComparesHalves(expr *e)
+{
+	return PrecOf(e->bin.left) == 1 && PrecOf(e->bin.right) == 1;
+}
+
 /* Conditions are computed at full precision: a half MOVC would flush small values to zero. */
 static int GenCC(expr *e)
 {
@@ -5866,7 +5880,9 @@ static int GenCCNode(expr *e)
 		for(i = 0; i < 4; i++)
 			d.comp[i] = i < n ? i : -1;
 		snprintf(name, sizeof(name), "%sC", op);
+		G.halfCmp = ComparesHalves(e);
 		Emit2(name, &d, a, b, SL_DEST);
+		G.halfCmp = 0;
 		G.ccBase = 0;		/* (a or b may hold a "?:", which tested its condition elsewhere) */
 		if(!a.owned && !b.owned && a.kind != RK_ADDR && b.kind != RK_ADDR && !a.rel && !b.rel) {
 			G.ccCmp = e;
@@ -8299,6 +8315,7 @@ static void GenCompare(expr *e, Dest *d, const char *op)
 			comp = d->comp[i];
 		}
 	}
+	G.halfCmp = op[0] == 'S' && ComparesHalves(e);
 	if(op[0] == 'S' && n == 1 && (comp == 0 || G.fp) && d->kind == RK_TEMP && !d->ccTest && !d->cond) {
 		/* "SGTC R1.x, a, b": the condition is usually tested next (flattened if); CC.x then
 		   holds what SetCC(R1.x) would put there (fragment programs test any component) */
@@ -8316,6 +8333,7 @@ static void GenCompare(expr *e, Dest *d, const char *op)
 		if(G.fp && !G.failed && (e->bin.op == BAND_OP || e->bin.op == BOR_OP))
 			G.fucode[G.nfucode - 1].tag = 1;
 	}
+	G.halfCmp = 0;
 	Release(&a);
 	Release(&b);
 }
@@ -19488,6 +19506,102 @@ static void FpClearLineCC(int l)
 	G.lines[l] = strdup(buf);
 }
 
+/* Instruction i computes in half precision, or in full, from now on ("MOVH" for "MOV"). */
+static void FpSetPrec(int i, int half)
+{
+	char *line = G.lines[G.fline[i]], buf[256];
+	int n = (int) strcspn(line, " _"), cc = G.fucode[i].ccUpdate && n && line[n - 1] == 'C';
+
+	if(G.fucode[i].prec == half)
+		return;
+	n -= cc;
+	snprintf(buf, sizeof(buf), "%.*s%s%s%s", half ? n : n - 1, line, half ? "H" : "", cc ? "C" : "", line + n + cc);
+	G.fucode[i].prec = half;
+	free(line);
+	G.lines[G.fline[i]] = strdup(buf);
+}
+
+/* Is instruction i a copy of an input, whole ("MOV R1, f[TEX0]")? */
+static int FpWholeInput(int i)
+{
+	const RsxFpInsn *m = &G.fucode[i];
+
+	return !m->flow && m->op == RSX_FP_MOV && m->src[0].type == RSX_FP_SRC_INPUT && m->mask == 15 && m->prec <= 1 &&
+		   m->dst != RSX_FP_NO_DST && m->cond == RSX_FP_COND_TR && !m->sat && !m->scale && !m->ccUpdate &&
+		   !m->src[0].neg && !m->src[0].abs && G.fline[i] >= 0;
+}
+
+/*
+ * Fragment programs, as generated: the precision of the copies of inputs. One is made in that of its
+ * first reader, but
+ * - one of a varying declared float is full where an instruction computing in full precision reads it.
+ * - a comparison of two half values reads what it reads as it is, "SLTH" too (seen on the PS3), so it
+ *   may not find a value rounded to half differ from the same one that is not. Where it reads a
+ *   computed value, or another it compares with that one, the copies are half ones; where it compares
+ *   inputs only, all are full (it may then read one of them itself: "SGT RC, f[TEX0], R1"). It
+ *   computes in full precision, as do those of step(): the result is the same.
+ */
+static void InputPrecisionFp(void)
+{
+	int n = G.nfucode, i, j, k, changed, *def = (int *) malloc((n + 1) * 2 * sizeof(int)), last[MAX_TEMPS];
+	char *full = (char *) calloc(n + 1, 1), *half = (char *) calloc(n + 1, 1);
+
+	for(i = 0; i < MAX_TEMPS; i++)
+		last[i] = -1;
+	for(j = 0; j < n; j++) {
+		const RsxFpInsn *q = &G.fucode[j];
+
+		def[j * 2] = def[j * 2 + 1] = -1;
+		if(q->flow)
+			continue;
+		for(k = 0; k < q->nsrc; k++) {
+			if(q->src[k].type != RSX_FP_SRC_TEMP || q->src[k].index >= MAX_TEMPS || (i = last[q->src[k].index]) < 0)
+				continue;
+			if(q->halfCmp)
+				def[j * 2 + k] = i;
+			else if(q->prec == 0 && FpWholeInput(i) && !IsInputOf(G.fucode[i].input, TYPE_BASE_HALF))
+				full[i] = 1;
+		}
+		if(q->dst != RSX_FP_NO_DST && q->dst < MAX_TEMPS)
+			last[q->dst] = j;
+	}
+	/* the values compared with a computed one, and those compared with them */
+	do {
+		changed = 0;
+		for(j = 0; j < n; j++) {
+			int a = def[j * 2], b = def[j * 2 + 1];
+
+			if(a < 0 || b < 0)
+				continue;
+			for(k = 0; k < 2; k++, i = a, a = b, b = i)
+				if((half[a] || !FpWholeInput(a)) && !half[b]) {
+					half[b] = 1;
+					changed = 1;
+				}
+		}
+	} while(changed);
+	for(j = 0; j < n; j++)
+		for(k = 0; k < 2; k++) {
+			i = def[j * 2 + k];
+			if(i < 0)
+				continue;
+			if(FpWholeInput(i))
+				full[i] |= !half[i];
+			else if(half[i] && G.fucode[i].prec == 0 && !G.fucode[i].halfOut && !IsFpLookup(G.fucode[i].op) &&
+					!FpPackOp(G.fucode[i].op) && G.fucode[i].dst != RSX_FP_NO_DST && G.fline[i] >= 0)
+				FpSetPrec(i, 1);
+		}
+	for(i = 0; i < n; i++) {
+		if(FpWholeInput(i) && (full[i] || half[i]))
+			FpSetPrec(i, !full[i]);
+		if(G.fucode[i].halfCmp && G.fucode[i].prec == 1 && G.fline[i] >= 0)
+			FpSetPrec(i, 0);		/* step(): what reads in half precision may be given a rounded copy */
+	}
+	free(def);
+	free(full);
+	free(half);
+}
+
 /*
  * Fragment programs: "DP2 R4.x, a, b; SLTC R0.x, 0, R4.x; ADD R1(NE.x), ..." becomes
  * "DP2C R4.x, a, b; ADD R1(GT.x), ...", as the reference compiler writes it. An if statement
@@ -19847,13 +19961,16 @@ static void FpLiveness(unsigned long long *live, unsigned long long *liveOut)
  * FpLiveness without the values only their own computation reads ("s = s * 1.5 + 0.25" in a loop
  * whose s.w nothing else reads): an instruction's reads count only for the elements of its result
  * something counted reads, starting from none (outputs, kills, flow and the condition register
- * count from the start), until that settles.
+ * count from the start), until that settles. needed, if any: by instruction the elements that count from
+ * the start too.
  */
-static void FpUsefulLiveness(unsigned long long *live, unsigned long long *liveOut)
+static void FpUsefulLiveness(unsigned long long *live, unsigned long long *liveOut, const int *needed)
 {
 	int n = G.nfucode, i, c, r, changed;
 	int *useful = (int *) calloc(n + 1, sizeof(int));
 
+	if(needed)
+		memcpy(useful, needed, n * sizeof(int));
 	fpUseful = useful;
 	do {
 		changed = 0;
@@ -21167,7 +21284,7 @@ static void DropDeadResultsFp(void)
 				for(c = i; c < n && c <= in->endTarget; c++)
 					inLoop[c] = 1;
 		}
-		FpUsefulLiveness(lv, lo);
+		FpUsefulLiveness(lv, lo, NULL);
 		for(i = 0; i < n; i++) {
 			RsxFpInsn *in = &G.fucode[i];
 			const unsigned long long *out = lo + i * FP_LIVE_WORDS;
@@ -23357,7 +23474,7 @@ static int NarrowDeadFp(void)
 	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 
-	FpUsefulLiveness(lv, lo);
+	FpUsefulLiveness(lv, lo, NULL);
 	for(i = 0; i < n; i++) {
 		RsxFpInsn *in = &G.fucode[i];
 		const unsigned long long *out = lo + (size_t) i * FP_LIVE_WORDS;
@@ -24566,7 +24683,7 @@ static void NormalizedSumsFp(void)
 		return;
 	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
 	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
-	FpUsefulLiveness(lv, lo);
+	FpUsefulLiveness(lv, lo, NULL);
 	for(q = 0; q < n; q++) {
 		const RsxFpInsn *Q = &G.fucode[q];
 		const RsxFpSrc *ts = &Q->src[0];
@@ -27022,27 +27139,49 @@ static void ShareReadAt(ShareVal *x, int i)
 			x->end = G.fucode[f].endTarget;
 }
 
+/* Does anything read an element instruction i writes (lo: what is live behind each instruction)? */
+static int ShareLive(const unsigned long long *lo, int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int c;
+
+	for(c = 0; c < 4; c++)
+		if(((in->mask >> c) & 1) && FP_LIVE_BIT(lo + (size_t) i * FP_LIVE_WORDS, in->dst * 4 + c))
+			return 1;
+	return 0;
+}
+
 /*
  * Which values need their register, and how long: of a chain of steps computed twice only the last
  * copy is read, the others go. Those stay as they are (DropDeadResultsFp drops them), so that they are
- * right whatever else keeps its place.
+ * right whatever else keeps its place. A value with copies is needed where it is computed even if nothing
+ * reads it there (of an unrolled loop's rounds, each computing it, only the last one's is read).
  */
 static void ShareNeeded(Share *S, int (*num)[3][4])
 {
-	int n = G.nfucode, i, k, c, p, u, v, live;
+	int n = G.nfucode, i, k, p, u, v, more;
 	size_t size = ((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long);
 	unsigned long long *lv = (unsigned long long *) malloc(size), *lo = (unsigned long long *) malloc(size);
-	int *nsrc = (int *) malloc((n + 1) * 2 * sizeof(int)), *cond = nsrc + n + 1;
+	int *nsrc = (int *) malloc((n + 1) * 3 * sizeof(int)), *cond = nsrc + n + 1, *needed = cond + n + 1;
 
 	for(i = 0; i < n; i++) {
 		nsrc[i] = G.fucode[i].nsrc;
 		cond[i] = G.fucode[i].cond;
+		needed[i] = 0;
 		if(S->copyOf[i] >= 0) {
 			G.fucode[i].nsrc = 0;		/* reads its value, nothing else */
 			G.fucode[i].cond = RSX_FP_COND_TR;
 		}
 	}
-	FpUsefulLiveness(lv, lo);
+	do {
+		FpUsefulLiveness(lv, lo, needed);
+		for(i = more = 0; i < n; i++) {
+			if((v = S->copyOf[i]) < 0 || S->val[v].before >= 0 || needed[u = S->val[v].insn] || !ShareLive(lo, i))
+				continue;
+			needed[u] = G.fucode[u].mask;
+			more |= !ShareLive(lo, u);
+		}
+	} while(more);
 	for(i = 0; i < n; i++) {
 		G.fucode[i].nsrc = nsrc[i];
 		G.fucode[i].cond = cond[i];
@@ -27052,14 +27191,11 @@ static void ShareNeeded(Share *S, int (*num)[3][4])
 		S->val[v].end = S->val[v].start;
 	}
 	for(i = 0; i < n; i++) {
-		const RsxFpInsn *in = &G.fucode[i];
 		ShareVal *x;
 
 		if((v = S->copyOf[i]) < 0)
 			continue;
-		for(c = live = 0; c < 4; c++)
-			live |= ((in->mask >> c) & 1) && FP_LIVE_BIT(lo + (size_t) i * FP_LIVE_WORDS, in->dst * 4 + c);
-		if(!live) {
+		if(!ShareLive(lo, i)) {
 			S->copyOf[i] = -1;
 			continue;
 		}
@@ -27994,6 +28130,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	RsxFpLiteralsPlaced = 0;
 	RsxFpDotHalf1 = 1;
 	if(!G.failed && fp) {
+		InputPrecisionFp();
 		FoldZeroComparesFp();
 		CompareOperandsFp();
 		AndNotFp();
