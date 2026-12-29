@@ -13560,7 +13560,7 @@ static void PairUnits(void)
 	VpUse *rd, *wr;
 	unsigned int w[RSX_VP_UCODE_WORDS];
 	char *dead;
-	int n = G.nucode, i, j, k, e, l, dist, dir, at, *blk, *live;
+	int n = G.nucode, i, j, k, e, l, dist, dir, at, lo = 0, hi = 0, *blk, *live;
 
 	/* blocks: pairs form within one; a branch, call, return or push/pop is a block of its own,
 	   and a branch target starts one */
@@ -13583,12 +13583,15 @@ static void PairUnits(void)
 	for(i = 0; i < n; i++)
 		VpUses(&c[i], &rd[i], &wr[i]);
 	for(j = 0; j < n; j++) {
+		if(j >= hi)						/* j's block: from lo up to hi */
+			for(lo = j, hi = j + 1; hi < n && blk[hi] == blk[j]; hi++)
+				;
 		if(dead[j] || !ScaOnly(&c[j]))
 			continue;
-		for(dist = 1; dist < n; dist++) {
+		for(dist = 1; j - dist >= lo || j + dist < hi; dist++) {
 			for(dir = -1; dir <= 1; dir += 2) {
 				i = j + dir * dist;
-				if(i < 0 || i >= n || dead[i] || blk[i] != blk[j] || !VecOnly(&c[i]) || c[i].sat != c[j].sat)
+				if(i < lo || i >= hi || dead[i] || !VecOnly(&c[i]) || c[i].sat != c[j].sat)
 					continue;
 				e = i < j ? i : j;
 				l = i < j ? j : i;
@@ -14951,8 +14954,8 @@ static int VpWriteCopied(int p, int i, int d, const char *start, const unsigned 
 	return 1;
 }
 
-/* The value copy i writes an element of, begun after the last read of its register, moves to a temp of its own. */
-static int VpOwnTemp(int i, const char *start, const unsigned long long *live)
+/* The value copy i writes an element of, begun after the last read of its register, moves to a temp of its own. only: just whether it can. */
+static int VpOwnTemp(int i, const char *start, const unsigned long long *live, int only)
 {
 	RsxVpInsn *c = G.ucode;
 	int q = c[i].vec.temp, f, a, b, e, k, t, has = 0, read = 0, wr;
@@ -14986,6 +14989,8 @@ static int VpOwnTemp(int i, const char *start, const unsigned long long *live)
 	}
 	if((f = VpUnusedTemp()) < 0)
 		return 0;
+	if(only)
+		return 1;
 	for(t = a; t <= b && (t < b || !start[b]); t++) {
 		for(k = 0; k < 3; k++)
 			if(c[t].src[k].type == RSX_SRC_TEMP && c[t].src[k].index == q)
@@ -15028,7 +15033,7 @@ static int VpCopyBack(int i, const char *start, const unsigned long long *live)
 		d[n++] = m;
 		left &= ~m;
 	}
-	if(own && c[i].vec.temp == RSX_VP_NO_REG)
+	if(own && (c[i].vec.temp == RSX_VP_NO_REG || !VpOwnTemp(i, start, live, 1)))
 		return 0;
 	for(a = i; !start[a]; a--)
 		;
@@ -15037,7 +15042,7 @@ static int VpCopyBack(int i, const char *start, const unsigned long long *live)
 	kept = (RsxVpInsn *) malloc((b - a) * sizeof(RsxVpInsn));
 	memcpy(kept, &c[a], (b - a) * sizeof(RsxVpInsn));
 	if(own)
-		ok = VpOwnTemp(i, start, live);
+		ok = VpOwnTemp(i, start, live, 0);
 	for(k = 0; k < n && ok; k++)
 		ok = (!own || VpCopyProducer(i, d[k], start) == at[k]) && VpWriteCopied(at[k], i, d[k], start, live);
 	if(ok)
@@ -15325,9 +15330,18 @@ static int VpTidyStep(int i, const char *start, const unsigned long long *live)
 	if(c[i].vecOp != RSX_VEC_TXL && c[i].vecOp != RSX_VEC_ADD && c[i].vecOp != RSX_VEC_MOV && c[i].vecOp != RSX_VEC_MUL)
 		return 0;
 	for(j = i + 1; !start[j]; j++) {
-		if(c[i].vecOp == RSX_VEC_TXL ? c[j].vecOp == RSX_VEC_TXL && VpSameCoordinate(i, j, start, live) :
-		   c[i].vecOp == RSX_VEC_MUL ? VpHalfSums(i, j, start, live) || VpJoinCopied(i, j, start, live) :
-		   VpSumAndCopy(i, j) || (c[i].vecOp == RSX_VEC_ADD && VpJoinCopied(i, j, start, live)))
+		if(c[i].vecOp == RSX_VEC_TXL) {
+			if(c[j].vecOp == RSX_VEC_TXL && VpSameCoordinate(i, j, start, live))
+				return 1;
+			continue;
+		}
+		/* all of these join two writes of different elements of one register */
+		if(c[j].vecOp == RSX_VEC_NOP || c[i].vec.temp != c[j].vec.temp || c[i].vec.out != c[j].vec.out ||
+		   (c[i].vec.mask & c[j].vec.mask))
+			continue;
+		if(c[i].vecOp == RSX_VEC_MUL ? c[j].vecOp == RSX_VEC_MUL &&
+		   (VpHalfSums(i, j, start, live) || VpJoinCopied(i, j, start, live)) :
+		   VpSumAndCopy(i, j) || (c[i].vecOp == RSX_VEC_ADD && c[j].vecOp == RSX_VEC_ADD && VpJoinCopied(i, j, start, live)))
 			return 1;
 	}
 	return 0;
@@ -15342,14 +15356,68 @@ static void SettleVp(void)
 	PairRenamed();
 }
 
+/* What a step can depend on outside its stretch besides the values that live after it: free temps and the literals. */
+static int VpTidyShared(void)
+{
+	int i, n = G.npool;
+
+	for(i = 0; i < G.npool; i++)
+		n += G.pool[i].n;			/* (literals are only ever added) */
+	return VpUnusedTemp() < 0 ? -1 : n;
+}
+
+/*
+ * The steps above, always the first there is in the program, until there is none. After one the search goes
+ * on in its stretch, a, or in an earlier one that it reaches.
+ */
+static int VpTidySteps(void)
+{
+	unsigned long long *live, *was = NULL;
+	int k = 0, a = 0, i, shared, changed = 0, n;
+	char *start;
+
+	for(;;) {
+		live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
+		start = VpStretches();
+		if(!VpTempLiveness(live, 1))
+			break;
+		if(was) {
+			/* the stretches before a stay searched where the same values live after them */
+			for(i = 1; i <= a; i++)
+				if(start[i] && memcmp(&live[i * 4], &was[i * 4], 4 * sizeof(live[0]))) {
+					for(a = i - 1; !start[a]; a--)
+						;
+					break;
+				}
+			free(was);
+			was = NULL;
+			k = a;
+		}
+		shared = VpTidyShared();
+		n = G.nucode;
+		while(k < n && !VpTidyStep(k, start, live))
+			k++;
+		if(k == n)
+			break;
+		changed = 1;
+		for(a = k; !start[a]; a--)
+			;
+		if(shared < 0 || VpTidyShared() != shared)
+			a = 0;
+		was = live;
+		free(start);
+	}
+	free(live);
+	free(start);
+	return changed;
+}
+
 /* The steps above as long as they find something, and SettleVp; without them where that is as short. */
 static void TidyCodeVp(void)
 {
-	int n = G.nucode, npool = G.npool, i, k, changed = 0, any = 1, branches = 0, *lines, *lines2 = NULL, plain;
-	unsigned long long *live;
+	int n = G.nucode, npool = G.npool, i, k, changed = 0, branches = 0, *lines, *lines2 = NULL, plain;
 	RsxVpInsn *code, *code2 = NULL;
 	PoolReg *pool;
-	char *start;
 
 	if(n <= 0)
 		return;
@@ -15362,17 +15430,8 @@ static void TidyCodeVp(void)
 		memcpy(pool, G.pool, npool * sizeof(PoolReg));
 	for(i = 0; i < n && ((G.ucode[i].vecOp == RSX_VEC_NOP) != (G.ucode[i].scaOp == RSX_SCA_NOP)); i++)
 		;
-	while(any && i == n) {
-		any = 0;
-		live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
-		start = VpStretches();
-		if(VpTempLiveness(live, 1))
-			for(k = 0; k < G.nucode && !any; k++)
-				any = VpTidyStep(k, start, live);
-		free(live);
-		free(start);
-		changed |= any;
-	}
+	if(i == n)
+		changed = VpTidySteps();
 	if(changed) {
 		/* the temps the steps took: back into the registers there were, where they fit */
 		for(i = plain = 0; i < n; i++) {
@@ -18954,6 +19013,40 @@ static int VpPairedCount(void)
 	return count;
 }
 
+/* The instructions the block around the stretch [a, b) takes once PairUnits has paired its units: units
+   pair within a block, so that is all that differs between two versions of the stretch. */
+static int VpPairedBlock(int a, int b)
+{
+	RsxVpInsn *code = G.ucode;
+	int *uline = G.uline, n = G.nucode, k, count;
+	char *target = (char *) calloc(n + 1, 1);
+
+	for(k = 0; k < G.nfixes; k++)
+		if(G.fixes[k].insn >= 0 && G.fixes[k].insn < n && G.labelInsn[G.fixes[k].label] >= 0 &&
+		   G.labelInsn[G.fixes[k].label] <= n)
+			target[G.labelInsn[G.fixes[k].label]] = 1;
+	for(; a > 0 && !target[a] && !VpBranchInsn(&code[a - 1]); a--)
+		;
+	for(; b < n && !target[b] && !VpBranchInsn(&code[b]); b++)
+		;
+	free(target);
+	if(b <= a)
+		return 0;
+	G.nucode = b - a;
+	G.ucode = (RsxVpInsn *) malloc((b - a) * sizeof(RsxVpInsn));
+	G.uline = (int *) malloc((b - a + 1) * sizeof(int));
+	memcpy(G.ucode, code + a, (b - a) * sizeof(RsxVpInsn));
+	memcpy(G.uline, uline + a, (b - a) * sizeof(int));
+	PairUnits();
+	count = G.nucode;
+	free(G.ucode);
+	free(G.uline);
+	G.ucode = code;
+	G.uline = uline;
+	G.nucode = n;
+	return count;
+}
+
 /* Temps from limit up that only the stretch [a, b) uses (moved there by VpSplitStretchValues and
    left by the colouring) go to the lowest temp the stretch does not mention and that is not
    reserved (live into or out of it). */
@@ -19003,7 +19096,7 @@ static void VpLowerStretchTemps(int a, int b, TempMask reserved, int limit)
 
 /* Reallocates the stretch [a, b) with the given temps reserved (their values that do not
    live outside moved away first, by live, the elements live before each instruction); sn
-   holds the code before. Returns the instructions it then takes paired, -1 if not reallocated. */
+   holds the code before. Returns the instructions its block then takes paired, -1 if not reallocated. */
 static int VpTryStretch(int a, int b, TempMask reserved, const unsigned long long *live, TempMask base, TempMask liveMask,
 						VpSnapshot *sn)
 {
@@ -19018,7 +19111,7 @@ static int VpTryStretch(int a, int b, TempMask reserved, const unsigned long lon
 	G.reserved = base;
 	if(FpReallocKept)
 		VpLowerStretchTemps(a, b - (n0 - G.nucode), liveMask, limit);
-	return FpReallocKept ? VpPairedCount() : -1;
+	return FpReallocKept ? VpPairedBlock(a, b - (n0 - G.nucode)) : -1;
 }
 
 /*
@@ -19026,7 +19119,7 @@ static int VpTryStretch(int a, int b, TempMask reserved, const unsigned long lon
  * and their labels, from the last stretch back so that earlier ones keep their places. The temps
  * whose values may live into or out of a stretch (VpTempLiveness) stay where they are (reserved),
  * or else every temp other code mentions (fewer moves, which can leave the units pairing better);
- * a stretch takes whichever pairs into fewer instructions (VpPairedCount), within 32 temps or as
+ * a stretch takes whichever pairs into fewer instructions (VpPairedBlock), within 32 temps or as
  * many as the program had, and stays as it was unless that is fewer than before (or as many in
  * fewer temps). Values of reserved temps that live only in the stretch move to temps of their own
  * first (VpSplitStretchValues), and back down after (VpLowerStretchTemps).
@@ -19071,7 +19164,7 @@ static void VpReallocate(void)
 		}
 		for(c = 0; c < 4; c++)
 			liveMask |= live[sa * 4 + c] | live[sb * 4 + c];
-		best = VpPairedCount();
+		best = VpPairedBlock(sa, sb);
 		bestRegs = VpTempsUsed();
 		regLimit = bestRegs > 32 ? bestRegs : 32;
 		/* reserved: 0 the temps live into or out of the stretch, 1 every temp other code mentions
