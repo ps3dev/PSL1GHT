@@ -193,6 +193,7 @@ typedef struct VarInfo {
 	int inLoop;				/* referenced by a statement inside a loop or a branching if */
 	int inRealLoop;			/* referenced by a statement inside a loop */
 	int selfReads;			/* RemoveDeadStores: reads by statements that write it ("x += e") */
+	int varies;				/* WidenCalls: not known when compiling */
 	int kmask;				/* code generation: components known to hold kval (set by "x.w = 1") */
 	float kval[4];
 	int readMask;			/* RemoveDeadStores: the components some statement reads */
@@ -6303,6 +6304,7 @@ static int SetCCAtProducerVp(const Operand *c)
 		return 0;
 	in->ccUpdate = 1;
 	in->ccReg = 0;
+	G.ccCmpValid = 0;
 	G.ccOp = *c;
 	G.ccOp.owned = 0;
 	G.ccValid = 1;
@@ -6339,6 +6341,7 @@ static int SetCCAtProducer(const Operand *c)
 	if(!SetLineCC(G.lastLine))
 		return 0;
 	in->ccUpdate = 1;
+	G.ccCmpValid = 0;		/* (Emit clears it for an instruction made to set CC) */
 	G.ccOp = *c;
 	G.ccOp.owned = 0;
 	G.ccValid = 1;
@@ -23165,6 +23168,7 @@ static void CombineScalarsFp(void)
 			if(!JoinScalars(i, j, &xc, &yc, gone))
 				break;
 			any = 1;
+			xm = FpWriteMask(i, d);		/* what it writes now */
 		}
 	}
 	if(any)
@@ -30234,8 +30238,631 @@ static void ShareCtorsFp(Scope *scope)
 	free(use);
 }
 
+/*
+ * Fragment programs: a function of scalars called several times in a row, "float4(weight(x - 2), weight(x - 1),
+ * weight(x), weight(x + 1))", leaves its body as many times, on other variables. Up to four such blocks of
+ * statements become one on vectors, an element for each: "x2 = x0 - 2; a2 = abs(x2); ... x3 = x0 - 1; a3 =
+ * abs(x3); ..." as "x = x0 + { -2, -1, ... }; a = abs(x); ...". (The reference compiler joins two of a kind.)
+ * Statements of the blocks write scalar locals alone, each block its own, and read no other's. What is not
+ * alike in them is computed by elements (WidenGather); a variable read after its block is copied there.
+ */
+enum { MAX_WIDE_STMTS = 64, MAX_WIDE_VARS = 64 };
+
+/* What m blocks have to save, in instructions (two scalars alike are often issued together as they are),
+   and what an element costs that is put in its place. Fitted to some 1000 shaders. */
+#define MIN_WIDE_GAIN(m)	((m) == 2 ? 16 : 8)
+#define WIDE_GATHER_COST	3
+
+static int nwide;		/* variables WidenCalls made in this compile */
+
+typedef struct Widen_Rec {
+	int m, nvars, gain;				/* blocks; variables of each; instructions less, about */
+	int dry;						/* only count: WidenExpr returns vec for a vector */
+	expr vec;
+	VarInfo *var[MAX_WIDE_VARS][4];
+	Symbol *wide[MAX_WIDE_VARS];
+} Widen;
+
+static expr *SwizzleOf(expr *x, int mask, int n);
+static int SameExpr(expr *a, expr *b);
+static void InsertStatement(stmt *st, int s);
+
+/* The shape of an expression: its operators and functions, neither variables nor constants. */
+static unsigned int WidenShape(expr *e)
+{
+	unsigned int h;
+
+	if(!e)
+		return 1;
+	if(PlainRefBase(e))
+		return 2;
+	h = e->common.kind * 31 + 3;
+	switch(e->common.kind) {
+	case SYMB_N:
+		return h + (unsigned int) ((size_t) e->sym.symbol >> 4);
+	case UNARY_N:
+		if(e->un.op == SWIZZLE_Z_OP)
+			return 2;
+		return (h + e->un.op) * 16777619u ^ WidenShape(e->un.arg);
+	case BINARY_N:
+		return ((h + e->bin.op) * 16777619u ^ WidenShape(e->bin.left)) * 16777619u ^ WidenShape(e->bin.right);
+	case TRINARY_N:
+		return (((h + e->tri.op) * 16777619u ^ WidenShape(e->tri.arg1)) * 16777619u ^ WidenShape(e->tri.arg2)) * 16777619u ^
+			   WidenShape(e->tri.arg3);
+	default:
+		return h;
+	}
+}
+
+/* The scalar local statement s writes ("x = e", "x@@(c) = e"), or NULL; *cond: under a condition. */
+static VarInfo *WidenTarget(int s, int *cond)
+{
+	expr *e = StmtExpr(s), *l;
+	VarInfo *v;
+
+	if(!e || !IsStraightStmt(s) || G.info[s].depth > 0)
+		return NULL;
+	if(e->common.kind == BINARY_N && e->bin.op == ASSIGN_OP) {
+		l = e->bin.left;
+		*cond = 0;
+	} else if(e->common.kind == TRINARY_N && e->tri.op == ASSIGN_COND_OP) {
+		l = e->tri.arg1;
+		*cond = 1;
+	} else {
+		return NULL;
+	}
+	if(l->common.kind != SYMB_N || !(v = PlainRefBase(l)) || v->cls != VC_LOCAL || TypeLen(v->type) != 1 || HoldsLookup(e))
+		return NULL;
+	return v;
+}
+
+/* Does e's value depend on more than constants (VarInfo.varies)? */
+static int WidenVaries(expr *e)
+{
+	VarInfo *v;
+
+	if(!e)
+		return 0;
+	if((v = PlainRefBase(e)) != NULL)
+		return v->cls != VC_LOCAL || v->varies;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return WidenVaries(e->un.arg);
+	case BINARY_N:
+		if(e->bin.op == MEMBER_SELECTOR_OP)
+			return 1;
+		return WidenVaries(e->bin.left) || WidenVaries(e->bin.right);
+	case TRINARY_N:
+		return WidenVaries(e->tri.arg1) || WidenVaries(e->tri.arg2) || WidenVaries(e->tri.arg3);
+	default:
+		return 0;
+	}
+}
+
+/* Finds the locals some statement gives a value that varies. */
+static void FindVarying(void)
+{
+	VarInfo *v;
+	expr *e, *l, *x;
+	int s, again;
+
+	do {
+		again = 0;
+		for(s = 0; s < G.nstmts; s++) {
+			if(G.removed[s] || !(e = StmtExpr(s)))
+				continue;
+			if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op)) {
+				l = e->bin.left;
+				x = e->bin.right;
+			} else if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op)) {
+				l = e->tri.arg1;
+				x = e->tri.arg3;
+			} else {
+				continue;
+			}
+			if((v = LValueBase(l)) != NULL && !v->varies && (G.info[s].depth > 0 || WidenVaries(x)))
+				again = v->varies = 1;
+		}
+	} while(again);
+}
+
+/* The number of block i's variable v, -1 if none, -2 if another block's. */
+static int WidenVar(const Widen *w, VarInfo *v, int i)
+{
+	int k, j;
+
+	for(k = 0; k < w->nvars; k++)
+		for(j = 0; j < w->m; j++)
+			if(w->var[k][j] == v)
+				return j == i ? k : -2;
+	return -1;
+}
+
+/* Does e read a variable of another block than i? */
+static int WidenCrosses(const Widen *w, expr *e, int i)
+{
+	VarInfo *v;
+
+	if(!e)
+		return 0;
+	if((v = PlainRefBase(e)) != NULL)
+		return WidenVar(w, v, i) == -2;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return WidenCrosses(w, e->un.arg, i);
+	case BINARY_N:
+		return WidenCrosses(w, e->bin.left, i) || WidenCrosses(w, e->bin.right, i);
+	case TRINARY_N:
+		return WidenCrosses(w, e->tri.arg1, i) || WidenCrosses(w, e->tri.arg2, i) || WidenCrosses(w, e->tri.arg3, i);
+	default:
+		return 0;
+	}
+}
+
+/* Block i's expression *pe with its variables read as elements of the wide ones. */
+static void WidenElements(const Widen *w, expr **pe, int i)
+{
+	expr *e = *pe;
+	VarInfo *v;
+	int k;
+
+	if(!e)
+		return;
+	if((v = PlainRefBase(e)) != NULL) {
+		if((k = WidenVar(w, v, i)) >= 0)
+			*pe = SwizzleOf(GenSymb(w->wide[k]), i, 1);
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		WidenElements(w, &e->un.arg, i);
+		break;
+	case BINARY_N:
+		if(e->bin.op != FUN_BUILTIN_OP && e->bin.op != FUN_CALL_OP)
+			WidenElements(w, &e->bin.left, i);
+		WidenElements(w, &e->bin.right, i);
+		break;
+	case TRINARY_N:
+		WidenElements(w, &e->tri.arg1, i);
+		WidenElements(w, &e->tri.arg2, i);
+		WidenElements(w, &e->tri.arg3, i);
+		break;
+	default:
+		break;
+	}
+}
+
+/* "{ e[0], e[1], ... }" */
+static expr *WidenGather(Widen *w, expr **e)
+{
+	int i, base = GetBase(e[0]->common.type);
+	expr *list = NULL, *x;
+
+	if(w->dry)
+		return &w->vec;
+	for(i = 0; i < w->m; i++) {
+		x = DupExpr(e[i]);
+		WidenElements(w, &x, i);
+		list = GenExprList(list, x, GetStandardType(base, 1, 0));
+	}
+	x = (expr *) NewUnopSubNode(VECTOR_V_OP, SUBOP_V(w->m, base), list);
+	x->un.type = GetStandardType(base, w->m, 0);
+	return x;
+}
+
+static expr *WidenSmear(Widen *w, expr *e)
+{
+	int base = GetBase(e->common.type);
+
+	if(TypeLen(e->common.type) == w->m)
+		return e;
+	if(w->dry)
+		return &w->vec;
+	e = (expr *) NewUnopSubNode(SWIZZLE_Z_OP, SUBOP_Z(0, w->m, 0, base), e);
+	e->un.type = GetStandardType(base, w->m, 0);
+	return e;
+}
+
+/* The scalars e[0..m-1], one of each block, as a vector, or as a scalar where all are the same. */
+static expr *WidenExpr(Widen *w, expr **e)
+{
+	expr *l[4], *r[4], *a, *b, *c, *v;
+	VarInfo *x;
+	float val[4], one[4];
+	int i, k, m = w->m, mask, op, sub, base = GetBase(e[0]->common.type), la, lb, own = 0;
+
+	for(i = 0; i < m; i++)
+		if(GetBase(e[i]->common.type) != base || TypeLen(e[i]->common.type) != 1)
+			return NULL;
+	if((x = PlainRefBase(e[0])) != NULL && (k = WidenVar(w, x, 0)) >= 0) {
+		for(i = 1; i < m && PlainRefBase(e[i]) == w->var[k][i]; i++)
+			;
+		if(i == m)
+			return w->dry ? &w->vec : GenSymb(w->wide[k]);
+		own = 1;
+	}
+	for(i = 1; i < m && SameExpr(e[0], e[i]); i++)
+		;
+	if(i == m && !own) {
+		for(i = 0; i < w->nvars && !ReadsVar(e[0], w->var[i][0]); i++)
+			;
+		if(i == w->nvars)
+			return w->dry ? e[0] : DupExpr(e[0]);
+	}
+	for(i = 1; i < m; i++)
+		if(e[i]->common.kind != e[0]->common.kind)
+			break;
+	if(i < m || PlainRefBase(e[0]))
+		goto gather;
+	switch(e[0]->common.kind) {
+	case CONST_N:
+		if(!IsFloatLikeBase(base))
+			break;
+		for(i = 0; i < m && ConstValues(e[i], one) == 1; i++)
+			val[i] = one[0];
+		if(i < m)
+			break;
+		return w->dry ? &w->vec : GenFConstV(val, m, base);
+	case UNARY_N:
+		op = e[0]->un.op;
+		for(i = 1; i < m && e[i]->un.op == op; i++)
+			;
+		if(i < m)
+			break;
+		if(op == SWIZZLE_Z_OP) {
+			for(i = mask = 0; i < m; i++) {
+				if(SUBOP_GET_S2(e[i]->un.subop) > 1 || !PlainRefBase(e[i]->un.arg) || !SameExpr(e[i]->un.arg, e[0]->un.arg))
+					break;
+				mask |= (SUBOP_GET_MASK(e[i]->un.subop) & 3) << (i * 2);
+			}
+			if(i < m)
+				break;
+			return w->dry ? &w->vec : SwizzleOf(DupExpr(e[0]->un.arg), mask, m);
+		}
+		if(op != NEG_OP && op != BNOT_OP && op != POS_OP && op != CAST_CS_OP)
+			break;
+		for(i = 0; i < m; i++) {
+			if(op == CAST_CS_OP && e[i]->un.subop != e[0]->un.subop)
+				return WidenGather(w, e);
+			l[i] = e[i]->un.arg;
+		}
+		if(!(a = WidenExpr(w, l)))
+			return NULL;
+		a = WidenSmear(w, a);
+		if(w->dry)
+			return a;
+		if(op == CAST_CS_OP)
+			v = (expr *) NewUnopSubNode(CAST_CV_OP, SUBOP_CV(SUBOP_GET_T2(e[0]->un.subop), m, SUBOP_GET_T1(e[0]->un.subop)), a);
+		else
+			v = (expr *) NewUnopSubNode(op + 1, SUBOP_V(m, base), a);
+		v->un.type = GetStandardType(base, m, 0);
+		return v;
+	case BINARY_N:
+		op = e[0]->bin.op;
+		for(i = 1; i < m && e[i]->bin.op == op; i++)
+			;
+		if(i < m)
+			break;
+		if(op == FUN_BUILTIN_OP) {
+			Symbol *f = e[0]->bin.left->common.kind == SYMB_N ? e[0]->bin.left->sym.symbol : NULL;
+			expr *list = NULL;
+			int id, sq = 0;
+
+			for(i = 0; i < m; i++) {
+				if(!f || e[i]->bin.left->common.kind != SYMB_N || e[i]->bin.left->sym.symbol != f)
+					return WidenGather(w, e);
+				l[i] = e[i]->bin.right;
+			}
+			if(f->details.fun.group != RSX_BUILTIN_GROUP)
+				break;
+			id = f->details.fun.index;
+			if(id == RSX_BI_POW) {		/* a square; other powers go by elements */
+				for(i = 0; i < m && l[i] && l[i]->bin.right && PlainRefBase(l[i]->bin.left) &&
+					ConstValues(l[i]->bin.right->bin.left, one) == 1 && one[0] == 2; i++)
+					;
+				sq = i == m;
+			}
+			if(!sq && id != RSX_BI_ABS && id != RSX_BI_MAX && id != RSX_BI_MIN && id != RSX_BI_FLOOR && id != RSX_BI_FRAC &&
+			   id != RSX_BI_SATURATE)
+				break;
+			for(; l[0]; ) {
+				for(i = 0; i < m; i++)
+					r[i] = l[i]->bin.left;
+				if(!(a = WidenExpr(w, r)))
+					return NULL;
+				a = WidenSmear(w, a);
+				if(sq) {
+					w->gain += m - 1;
+					if(w->dry)
+						return a;
+					v = (expr *) NewBinopSubNode(MUL_V_OP, SUBOP_V(m, base), a, DupExpr(a));
+					v->bin.type = GetStandardType(base, m, 0);
+					return v;
+				}
+				if(!w->dry)
+					list = GenExprList(list, a, a->common.type);
+				for(i = 0; i < m; i++)
+					l[i] = l[i]->bin.right;
+			}
+			for(v = list; v; v = v->bin.right)
+				v->bin.op = FUN_ARG_OP;
+			if(id != RSX_BI_ABS && id != RSX_BI_SATURATE)
+				w->gain += m - 1;
+			if(w->dry)
+				return &w->vec;
+			v = (expr *) NewBinopNode(FUN_BUILTIN_OP, DupExpr(e[0]->bin.left), list);
+			v->bin.type = GetStandardType(base, m, 0);
+			return v;
+		}
+		switch(op) {
+		case ADD_OP: case SUB_OP: case MUL_OP: case DIV_OP: case LT_OP: case GT_OP: case LE_OP: case GE_OP: case EQ_OP: case NE_OP:
+		case BAND_OP: case BOR_OP:
+			break;
+		default:
+			goto gather;
+		}
+		sub = SUBOP_GET_T(e[0]->bin.subop);
+		for(i = 0; i < m && w->dry && WidenVaries(e[i]); i++)
+			;
+		if(i < m && w->dry) {
+			/* computed when compiling; a comparison then chooses for this element alone */
+			if(base == TYPE_BASE_BOOLEAN)
+				return NULL;
+			w->gain -= m - 1;
+		}
+		for(i = 0; i < m; i++) {
+			l[i] = e[i]->bin.left;
+			r[i] = e[i]->bin.right;
+		}
+		if(!(a = WidenExpr(w, l)) || !(b = WidenExpr(w, r)))
+			return NULL;
+		la = TypeLen(a->common.type);
+		lb = TypeLen(b->common.type);
+		if(la == 1 && lb == 1)
+			a = WidenSmear(w, a);
+		if(op != DIV_OP || lb == 1)
+			w->gain += m - 1;
+		if(w->dry)
+			return &w->vec;
+		if(la == 1 && lb == m)
+			v = (expr *) NewBinopSubNode(op + 2, SUBOP_SV(m, sub), a, b);
+		else if(lb == 1)
+			v = (expr *) NewBinopSubNode(op + 3, SUBOP_VS(m, sub), a, b);
+		else
+			v = (expr *) NewBinopSubNode(op + 1, SUBOP_V(m, sub), a, b);
+		v->bin.type = GetStandardType(base, m, 0);
+		return v;
+	case TRINARY_N:
+		if(e[0]->tri.op != COND_OP)
+			break;
+		for(i = 0; i < m; i++) {
+			if(e[i]->tri.op != COND_OP)
+				goto gather;
+			l[i] = e[i]->tri.arg1;
+			r[i] = e[i]->tri.arg2;
+		}
+		if(!(c = WidenExpr(w, l)) || !(a = WidenExpr(w, r)))
+			return NULL;
+		for(i = 0; i < m; i++)
+			r[i] = e[i]->tri.arg3;
+		if(!(b = WidenExpr(w, r)))
+			return NULL;
+		w->gain += m - 1;
+		if(w->dry)
+			return &w->vec;
+		v = (expr *) NewTriopSubNode(COND_V_OP, SUBOP_V(m, base), WidenSmear(w, c), WidenSmear(w, a), WidenSmear(w, b));
+		v->tri.type = GetStandardType(base, m, 0);
+		return v;
+	default:
+		break;
+	}
+gather:
+	/* "x - 2", "x - 1", "x", "x + 1": x plus a constant for each */
+	for(i = 0; i < m && base == TYPE_BASE_FLOAT; i++) {
+		l[i] = e[i];
+		val[i] = 0;
+		if(e[i]->common.kind == BINARY_N && (e[i]->bin.op == ADD_OP || e[i]->bin.op == SUB_OP) &&
+		   ConstValues(e[i]->bin.right, one) == 1) {
+			l[i] = e[i]->bin.left;
+			val[i] = e[i]->bin.op == ADD_OP ? one[0] : -one[0];
+		}
+		if(!PlainRefBase(l[i]) || !SameExpr(l[i], l[0]) || WidenVar(w, PlainRefBase(l[i]), i) != -1)
+			break;
+	}
+	if(i == m) {
+		w->gain += m - 2;
+		if(w->dry)
+			return &w->vec;
+		v = (expr *) NewBinopSubNode(ADD_SV_OP, SUBOP_SV(m, base), DupExpr(l[0]), GenFConstV(val, m, base));
+		v->bin.type = GetStandardType(base, m, 0);
+		return v;
+	}
+	w->gain -= WIDE_GATHER_COST * m;
+	return WidenGather(w, e);
+}
+
+/* Blocks of n statements each, m of them, from the p-th of the statements at[]: one, where that is shorter. */
+static int WidenBlocks(Scope *scope, const int *at, int p, int n, int m, int *varying)
+{
+	Widen w;
+	expr *e[4], *new[MAX_WIDE_STMTS], *x, *c, *r[4];
+	VarInfo *v;
+	int first[MAX_WIDE_VARS], firstAt[MAX_WIDE_VARS], i, j, k, t, cond, cond0 = 0, after = at[p + n * m - 1] + 1, base;
+
+	memset(&w, 0, sizeof(w));
+	w.m = m;
+	for(k = 0; k < n; k++) {
+		for(i = 0; i < m; i++) {
+			if(!(v = WidenTarget(at[p + i * n + k], &cond)))
+				return 0;
+			if(!i)
+				cond0 = cond;
+			j = WidenVar(&w, v, i);
+			if(j == -2 || cond != cond0)
+				return 0;
+			if(!i) {
+				t = j;
+				if(j < 0) {
+					if(w.nvars == MAX_WIDE_VARS)
+						return 0;
+					first[t = w.nvars] = cond;
+					firstAt[t] = k;
+				}
+			} else if(j != t || !SameValueType(v->type, w.var[t][0]->type)) {
+				if(j != -1 || t != w.nvars)
+					return 0;
+			}
+			if(t == w.nvars) {
+				if(i && GetBase(v->type) != GetBase(w.var[t][0]->type))
+					return 0;
+				for(j = 0; j < i; j++)
+					if(w.var[t][j] == v)
+						return 0;
+				w.var[t][i] = v;
+			}
+		}
+		w.nvars += t == w.nvars;
+	}
+	for(k = 0; k < n; k++)
+		for(i = 0; i < m; i++)
+			if(WidenCrosses(&w, StmtExpr(at[p + i * n + k]), i))
+				return 0;
+	/* read before the block writes it, or written first under a condition: what it held before is not in
+	   the wide one */
+	for(t = 0; t < w.nvars; t++)
+		for(i = 0; i < m; i++) {
+			for(k = 0; k <= firstAt[t]; k++) {
+				x = StmtExpr(at[p + i * n + k]);
+				if(x->common.kind == BINARY_N ? ReadsVar(x->bin.right, w.var[t][i]) :
+				   ReadsVar(x->tri.arg2, w.var[t][i]) || ReadsVar(x->tri.arg3, w.var[t][i]))
+					return 0;
+			}
+			for(k = 0; k < at[p] && first[t]; k++)
+				if(!G.removed[k] && StmtMentions(k, w.var[t][i]))
+					return 0;
+		}
+	if(!*varying)
+		FindVarying();
+	*varying = 1;
+	w.vec.common.type = GetStandardType(TYPE_BASE_FLOAT, m, 0);
+	for(w.dry = 1; w.dry >= 0; w.dry--) {
+		for(k = 0; k < w.nvars && !w.dry; k++) {
+			w.wide[k] = DefineVar(G.loc, scope, GetNumberedAtom("$wide", ++nwide, 4, '\0'),
+								  GetStandardType(GetBase(w.var[k][0]->type), m, 0));
+		}
+		for(k = 0; k < n; k++) {
+			for(i = 0; i < m; i++) {
+				e[i] = StmtExpr(at[p + i * n + k]);
+				r[i] = e[i]->common.kind == BINARY_N ? e[i]->bin.right : e[i]->tri.arg3;
+			}
+			v = WidenTarget(at[p + k], &cond);
+			j = WidenVar(&w, v, 0);
+			base = GetBase(v->type);
+			if(!(x = WidenExpr(&w, r)))
+				return 0;
+			x = WidenSmear(&w, x);
+			if(cond) {
+				for(i = 0; i < m; i++)
+					r[i] = e[i]->tri.arg2;
+				if(!(c = WidenExpr(&w, r)))
+					return 0;
+				w.gain += m - 1;
+			}
+			if(w.dry)
+				continue;
+			new[k] = !cond ? GenVAssign(GenSymb(w.wide[j]), x, base, m) :
+					 TypeLen(c->common.type) == 1 ? GenCondSVAssign(GenSymb(w.wide[j]), c, x, base, m) :
+					 GenCondVAssign(GenSymb(w.wide[j]), c, x, base, m);
+		}
+		if(w.dry && w.gain < MIN_WIDE_GAIN(m))
+			return 0;
+	}
+	for(k = 0; k < n * m; k++)
+		G.removed[at[p + k]] = 1;
+	for(k = 0; k < n; k++) {
+		G.removed[at[p + k]] = 0;
+		G.stmts[at[p + k]]->exprst.exp = new[k];
+	}
+	for(k = 0; k < w.nvars; k++)
+		for(i = 0; i < m; i++) {
+			for(t = after; t < G.nstmts && !StmtMentions(t, w.var[k][i]); t++)
+				;
+			if(t == G.nstmts)
+				continue;
+			base = GetBase(w.var[k][i]->type);
+			InsertStatement(CopyStmt(&G.stmts[at[p]]->commonst.loc, GenSymb(w.var[k][i]->sym),
+							SwizzleOf(GenSymb(w.wide[k]), i, 1)), after);
+		}
+	return 1;
+}
+
+/* The operators in e, no fewer than it takes instructions. */
+static int WidenOps(expr *e)
+{
+	if(!e)
+		return 0;
+	switch(e->common.kind) {
+	case UNARY_N:
+		return WidenOps(e->un.arg);
+	case BINARY_N:
+		return (e->bin.op != EXPR_LIST_OP && e->bin.op != FUN_ARG_OP && e->bin.op != MEMBER_SELECTOR_OP) + WidenOps(e->bin.left) +
+			   WidenOps(e->bin.right);
+	case TRINARY_N:
+		return 1 + WidenOps(e->tri.arg1) + WidenOps(e->tri.arg2) + WidenOps(e->tri.arg3);
+	default:
+		return 0;
+	}
+}
+
+static void WidenCalls(Scope *scope)
+{
+	int *at = NULL, *ops = NULL, n, p, len, m, k, s, cond, loose, any, from = 0, varying = 0;
+	unsigned int *shape = NULL, a, b;
+
+	do {
+		at = (int *) realloc(at, (G.nstmts + 1) * sizeof(int));
+		ops = (int *) realloc(ops, (G.nstmts + 1) * sizeof(int));
+		shape = (unsigned int *) realloc(shape, (G.nstmts + 1) * sizeof(int));
+		for(s = from, n = 0; s < G.nstmts; s++) {
+			if(G.removed[s])
+				continue;
+			/* 0: no block goes over it; bit 0 set: a plain write, which may be of other shape */
+			shape[n] = !WidenTarget(s, &cond) ? 0 : cond ? (WidenShape(StmtExpr(s)) | 2) & ~1u : WidenShape(StmtExpr(s)) | 1;
+			ops[n] = shape[n] ? WidenOps(StmtExpr(s)) : 0;
+			at[n++] = s;
+		}
+		for(p = 0, any = 0; p < n && !any; p++) {
+			int sum = 0;
+
+			for(len = 1; len <= MAX_WIDE_STMTS && p + 2 * len <= n && shape[p + len - 1] && shape[p + len] && !any; len++) {
+				sum += ops[p + len - 1];
+				if(shape[p] != shape[p + len] && !(shape[p] & shape[p + len] & 1))
+					continue;
+				for(m = 1; m < 4 && p + (m + 1) * len <= n; m++) {
+					for(k = loose = 0; k < len; k++) {
+						a = shape[p + k];
+						b = shape[p + m * len + k];
+						if(!b || (a != b && (!(a & b & 1) || ++loose > 2)))
+							break;
+					}
+					if(k < len || loose == len)
+						break;
+				}
+				for(; m >= 2 && !any; m--)
+					if(sum * (m - 1) >= MIN_WIDE_GAIN(m))
+						any = WidenBlocks(scope, at, p, len, m, &varying);
+			}
+			from = at[p];
+		}
+	} while(any);
+	free(at);
+	free(ops);
+	free(shape);
+}
+
 void RsxCodegenReset(void)
 {
+	nwide = 0;
 	pureUntil = pureLastRead = -1;
 	recipReads = fwdBad = foldedZero = foldDef = 0;
 	recipDiv = NULL;
@@ -30339,8 +30966,10 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		G.labelInsn[i] = -1;
 	G.removed = (char *) calloc(G.nstmts + 1, 1);
 
-	if(fp)
+	if(fp) {
 		ChainedIfs();
+		WidenCalls(fScope);
+	}
 	UncondLocalWrites();
 	CoalesceMatrixCopies();
 	CoalesceRowCopies();
