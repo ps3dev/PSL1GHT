@@ -16926,8 +16926,20 @@ static int FpJoins(int t)
 	return 0;
 }
 
+/* Does group g hold a value ShareInFlowFp keeps for copies of it? */
+static int FpKeptGroup(FpWeb *w, const int *dstWeb, int g)
+{
+	int i;
+
+	for(i = 0; i < G.nfucode; i++)
+		if(G.fucode[i].kept && dstWeb[i] >= 0 && WebFind(w, dstWeb[i]) == g)
+			return 1;
+	return 0;
+}
+
 /* The groups copies (FpTempCopy) write need an R register where their sources do, through chains of
-   copies. A copy whose source no write reaches keeps one. */
+   copies. A copy whose source no write reaches keeps one. The other way round only for values
+   ShareInFlowFp keeps: written where the copies are, "float x = dot(half4, half4)" is not cut to half. */
 static void CopyPrecision(FpWeb *w, const int *dstWeb, const int *srcWeb)
 {
 	int i, changed;
@@ -16943,6 +16955,9 @@ static void CopyPrecision(FpWeb *w, const int *dstWeb, const int *srcWeb)
 			sg = srcWeb[i * 3] >= 0 ? WebFind(w, srcWeb[i * 3]) : -1;
 			if(!w[d].hBad && (sg < 0 || w[sg].hBad)) {
 				w[d].hBad = 1;
+				changed = 1;
+			} else if(w[d].hBad && sg >= 0 && !w[sg].hBad && FpKeptGroup(w, dstWeb, sg)) {
+				w[sg].hBad = 1;
 				changed = 1;
 			}
 		}
@@ -27215,6 +27230,7 @@ static void ShareInto(RsxFpInsn *in, const ShareVal *x)
 			memset(in->src[k].swz, in->src[k].swz[c], sizeof(in->src[k].swz));
 	in->mask = x->mask;
 	in->dst = x->reg;
+	in->kept = 1;
 }
 
 /* Value x is read at instruction i: it is kept up to there, or to the end of a loop around that it was there before. */

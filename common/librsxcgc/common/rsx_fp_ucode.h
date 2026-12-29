@@ -96,6 +96,7 @@ typedef struct RsxFpInsn {
 	int constParam;
 	int poolReg;				/* 1 + the literal pool register constVal is a copy of (0: none) */
 	int halfCmp;				/* compares two half values: both have to be rounded to half, or neither */
+	int kept;					/* computes a value kept for copies of it (ShareInFlowFp): as exact as they are */
 	int tag;					/* free for the code generator's passes */
 } RsxFpInsn;
 
