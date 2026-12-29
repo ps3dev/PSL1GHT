@@ -194,6 +194,7 @@ typedef struct VarInfo {
 	int inRealLoop;			/* referenced by a statement inside a loop */
 	int selfReads;			/* RemoveDeadStores: reads by statements that write it ("x += e") */
 	int varies;				/* WidenCalls: not known when compiling */
+	int wideId, wideAt;		/* WidenVar: the blocks it was last a variable of, and where */
 	int kmask;				/* code generation: components known to hold kval (set by "x.w = 1") */
 	float kval[4];
 	int readMask;			/* RemoveDeadStores: the components some statement reads */
@@ -29929,7 +29930,9 @@ static void PlaceLiteralsFp(void)
    still are and without: the reloads that go let the tests after them run sooner, but the condition
    register then holds the condition longer, which may keep the scheduler from an order it finds
    otherwise (the FXAA shaders: their conditional writes then wait for the end). The cheaper by the
-   pass model. Returns its cost, or -1. */
+   pass model. At -O1 only the first in longer programs: the second takes as long again, and ends cheaper
+   for one in five of those that have such conditions, by 1% on average. Returns its cost, or -1. */
+#define BOTH_CC_PROGRAM 100
 static int SearchFp(void)
 {
 	FpState pre, with;
@@ -29939,7 +29942,7 @@ static int SearchFp(void)
 	reused = ReuseSavedCCFp();
 	RsxFpLiteralsPlaced = 1;
 	costWith = FpPipelineFp();
-	if(reused && costWith >= 0 && !G.failed) {
+	if(reused && (Cg->options.OptLevel > 1 || pre.ncode <= BOTH_CC_PROGRAM) && costWith >= 0 && !G.failed) {
 		FpSaveState(&with);
 		FpLoadState(&pre);
 		RsxFpLiteralsPlaced = 1;
@@ -30280,8 +30283,10 @@ enum { MAX_WIDE_STMTS = 64, MAX_WIDE_VARS = 64 };
 #define WIDE_GATHER_COST	3
 
 static int nwide;		/* variables WidenCalls made in this compile */
+static int nwideId;		/* blocks WidenBlocks looked at, ever */
 
 typedef struct Widen_Rec {
+	int id;							/* VarInfo.wideId of its variables */
 	int m, nvars, gain;				/* blocks; variables of each; instructions less, about */
 	int dry;						/* only count: WidenExpr returns vec for a vector */
 	expr vec;
@@ -30393,15 +30398,38 @@ static void FindVarying(void)
 }
 
 /* The number of block i's variable v, -1 if none, -2 if another block's. */
-static int WidenVar(const Widen *w, VarInfo *v, int i)
+static int WidenVar(const Widen *w, const VarInfo *v, int i)
 {
-	int k, j;
+	if(v->wideId != w->id)
+		return -1;
+	return (v->wideAt & 3) == i ? v->wideAt >> 2 : -2;
+}
 
-	for(k = 0; k < w->nvars; k++)
-		for(j = 0; j < w->m; j++)
-			if(w->var[k][j] == v)
-				return j == i ? k : -2;
-	return -1;
+/* Does e read a variable of block i? With firstAt: one the block writes first in statement k or later. */
+static int WidenReads(const Widen *w, expr *e, int i, const int *firstAt, int k)
+{
+	VarInfo *r;
+	int t;
+
+	if(!e)
+		return 0;
+	if((r = PlainRef(e)) != NULL) {		/* (as ReadsVar) */
+		r = Resolve(r);
+		if((t = WidenVar(w, r, i)) >= 0 && (!firstAt || firstAt[t] >= k))
+			return 1;
+		return r->subst && WidenReads(w, r->subst, i, firstAt, k);
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		return WidenReads(w, e->un.arg, i, firstAt, k);
+	case BINARY_N:
+		return WidenReads(w, e->bin.left, i, firstAt, k) || WidenReads(w, e->bin.right, i, firstAt, k);
+	case TRINARY_N:
+		return WidenReads(w, e->tri.arg1, i, firstAt, k) || WidenReads(w, e->tri.arg2, i, firstAt, k) ||
+			   WidenReads(w, e->tri.arg3, i, firstAt, k);
+	default:
+		return 0;
+	}
 }
 
 /* Does e read a variable of another block than i? */
@@ -30510,9 +30538,7 @@ static expr *WidenExpr(Widen *w, expr **e)
 	for(i = 1; i < m && SameExpr(e[0], e[i]); i++)
 		;
 	if(i == m && !own) {
-		for(i = 0; i < w->nvars && !ReadsVar(e[0], w->var[i][0]); i++)
-			;
-		if(i == w->nvars)
+		if(!WidenReads(w, e[0], 0, NULL, 0))
 			return w->dry ? e[0] : DupExpr(e[0]);
 	}
 	for(i = 1; i < m; i++)
@@ -30708,7 +30734,7 @@ gather:
 }
 
 /* Blocks of n statements each, m of them, from the p-th of the statements at[]: one, where that is shorter. */
-static int WidenBlocks(Scope *scope, const int *at, int p, int n, int m, int *varying)
+static int WidenBlocks(Scope *scope, const int *at, VarInfo **target, const int *conds, int p, int n, int m, int *varying)
 {
 	Widen w;
 	expr *e[4], *new[MAX_WIDE_STMTS], *x, *c, *r[4];
@@ -30717,10 +30743,11 @@ static int WidenBlocks(Scope *scope, const int *at, int p, int n, int m, int *va
 
 	memset(&w, 0, sizeof(w));
 	w.m = m;
+	w.id = ++nwideId;
 	for(k = 0; k < n; k++) {
 		for(i = 0; i < m; i++) {
-			if(!(v = WidenTarget(at[p + i * n + k], &cond)))
-				return 0;
+			v = target[p + i * n + k];
+			cond = conds[p + i * n + k];
 			if(!i)
 				cond0 = cond;
 			j = WidenVar(&w, v, i);
@@ -30741,10 +30768,9 @@ static int WidenBlocks(Scope *scope, const int *at, int p, int n, int m, int *va
 			if(t == w.nvars) {
 				if(i && GetBase(v->type) != GetBase(w.var[t][0]->type))
 					return 0;
-				for(j = 0; j < i; j++)
-					if(w.var[t][j] == v)
-						return 0;
 				w.var[t][i] = v;
+				v->wideId = w.id;
+				v->wideAt = t * 4 + i;
 			}
 		}
 		w.nvars += t == w.nvars;
@@ -30755,14 +30781,15 @@ static int WidenBlocks(Scope *scope, const int *at, int p, int n, int m, int *va
 				return 0;
 	/* read before the block writes it, or written first under a condition: what it held before is not in
 	   the wide one */
+	for(k = 0; k < n; k++)
+		for(i = 0; i < m; i++) {
+			x = StmtExpr(at[p + i * n + k]);
+			if(x->common.kind == BINARY_N ? WidenReads(&w, x->bin.right, i, firstAt, k) :
+			   WidenReads(&w, x->tri.arg2, i, firstAt, k) || WidenReads(&w, x->tri.arg3, i, firstAt, k))
+				return 0;
+		}
 	for(t = 0; t < w.nvars; t++)
 		for(i = 0; i < m; i++) {
-			for(k = 0; k <= firstAt[t]; k++) {
-				x = StmtExpr(at[p + i * n + k]);
-				if(x->common.kind == BINARY_N ? ReadsVar(x->bin.right, w.var[t][i]) :
-				   ReadsVar(x->tri.arg2, w.var[t][i]) || ReadsVar(x->tri.arg3, w.var[t][i]))
-					return 0;
-			}
 			for(k = 0; k < at[p] && first[t]; k++)
 				if(!G.removed[k] && StmtMentions(k, w.var[t][i]))
 					return 0;
@@ -30781,7 +30808,8 @@ static int WidenBlocks(Scope *scope, const int *at, int p, int n, int m, int *va
 				e[i] = StmtExpr(at[p + i * n + k]);
 				r[i] = e[i]->common.kind == BINARY_N ? e[i]->bin.right : e[i]->tri.arg3;
 			}
-			v = WidenTarget(at[p + k], &cond);
+			v = target[p + k];
+			cond = conds[p + k];
 			j = WidenVar(&w, v, 0);
 			base = GetBase(v->type);
 			if(!(x = WidenExpr(&w, r)))
@@ -30842,18 +30870,23 @@ static int WidenOps(expr *e)
 
 static void WidenCalls(Scope *scope)
 {
-	int *at = NULL, *ops = NULL, n, p, len, m, k, s, cond, loose, any, from = 0, varying = 0;
+	VarInfo **target = NULL;		/* WidenTarget of each, and its cond */
+	int *at = NULL, *ops = NULL, *conds = NULL, n, p, len, m, k, s, cond = 0, loose, any, from = 0, varying = 0;
 	unsigned int *shape = NULL, a, b;
 
 	do {
 		at = (int *) realloc(at, (G.nstmts + 1) * sizeof(int));
 		ops = (int *) realloc(ops, (G.nstmts + 1) * sizeof(int));
+		conds = (int *) realloc(conds, (G.nstmts + 1) * sizeof(int));
+		target = (VarInfo **) realloc(target, (G.nstmts + 1) * sizeof(VarInfo *));
 		shape = (unsigned int *) realloc(shape, (G.nstmts + 1) * sizeof(int));
 		for(s = from, n = 0; s < G.nstmts; s++) {
 			if(G.removed[s])
 				continue;
 			/* 0: no block goes over it; bit 0 set: a plain write, which may be of other shape */
-			shape[n] = !WidenTarget(s, &cond) ? 0 : cond ? (WidenShape(StmtExpr(s)) | 2) & ~1u : WidenShape(StmtExpr(s)) | 1;
+			target[n] = WidenTarget(s, &cond);
+			conds[n] = cond;
+			shape[n] = !target[n] ? 0 : cond ? (WidenShape(StmtExpr(s)) | 2) & ~1u : WidenShape(StmtExpr(s)) | 1;
 			ops[n] = shape[n] ? WidenOps(StmtExpr(s)) : 0;
 			at[n++] = s;
 		}
@@ -30876,13 +30909,15 @@ static void WidenCalls(Scope *scope)
 				}
 				for(; m >= 2 && !any; m--)
 					if(sum * (m - 1) >= MIN_WIDE_GAIN(m))
-						any = WidenBlocks(scope, at, p, len, m, &varying);
+						any = WidenBlocks(scope, at, target, conds, p, len, m, &varying);
 			}
 			from = at[p];
 		}
 	} while(any);
 	free(at);
 	free(ops);
+	free(conds);
+	free(target);
 	free(shape);
 }
 
