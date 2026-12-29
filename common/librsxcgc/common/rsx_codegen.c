@@ -213,6 +213,22 @@ typedef struct VarInfo {
 
 typedef struct PoolReg { float v[4]; int n; } PoolReg;
 
+/* A vertex program before and after TidyCodeVp. */
+#define VP_TIDIED	4
+typedef struct VpTidied {
+	RsxVpInsn *code, *newCode;
+	int *lines, *newLines, n, newN, npool;
+	PoolReg *pool, *newPool;
+} VpTidied;
+
+/* Vertex programs: a stretch ReallocateTemps had, and the order it kept (-1: none fitted). */
+#define VP_ORDERS_KEPT	8
+typedef struct VpOrderKept {
+	RsxVpInsn *code;
+	int n, whole, order;
+	unsigned long long reserved;
+} VpOrderKept;
+
 /* Reference node -> the version of its variable it reads or writes (see RenameVersions). */
 typedef struct NodeVer { expr *node; VarInfo *v; } NodeVer;
 
@@ -249,6 +265,10 @@ static struct {
 	TempMask busyMask;				/* temps holding variables live at the current statement */
 	TempMask tempMask;				/* temps used by expressions of the current statement */
 	int maxTemp;
+	VpTidied tidied[VP_TIDIED];
+	int nextTidied;
+	VpOrderKept orderKept[VP_ORDERS_KEPT];
+	int nextOrderKept;
 	int tex9;						/* vertex programs: o[6] holds TEXCOORD9 */
 	char **lines;
 	int nlines, maxlines;
@@ -14849,7 +14869,7 @@ static void SettleVp(void)
 }
 
 /* The steps above as long as they find something, and SettleVp; without them where that is as short. */
-static void TidyVp(void)
+static void TidyCodeVp(void)
 {
 	int n = G.nucode, npool = G.npool, i, k, changed = 0, any = 1, branches = 0, *lines, *lines2 = NULL, plain;
 	unsigned long long *live;
@@ -14920,6 +14940,55 @@ static void TidyVp(void)
 	free(code2);
 	free(lines2);
 	free(pool);
+}
+
+/* Is this what code (n instructions), its lines and literals were? */
+static int VpSameCode(const RsxVpInsn *code, const int *lines, const PoolReg *pool, int n, int npool)
+{
+	return n == G.nucode && npool == G.npool && !memcmp(code, G.ucode, n * sizeof(RsxVpInsn)) &&
+		   !memcmp(lines, G.uline, n * sizeof(int)) && (!npool || !memcmp(pool, G.pool, npool * sizeof(PoolReg)));
+}
+
+/* TidyCodeVp, or what it made of the same program before (VpFinalCount counts the programs FinishVp chooses from). */
+static void TidyVp(void)
+{
+	VpTidied *t;
+	int i, n = G.nucode, npool = G.npool;
+
+	if(n <= 0)
+		return;
+	for(i = 0; i < VP_TIDIED; i++) {
+		t = &G.tidied[i];
+		if(t->code && VpSameCode(t->code, t->lines, t->pool, t->n, t->npool)) {
+			memcpy(G.ucode, t->newCode, t->newN * sizeof(RsxVpInsn));
+			memcpy(G.uline, t->newLines, t->newN * sizeof(int));
+			if(npool)
+				memcpy(G.pool, t->newPool, npool * sizeof(PoolReg));
+			G.nucode = t->newN;
+			return;
+		}
+	}
+	t = &G.tidied[G.nextTidied++ % VP_TIDIED];
+	free(t->code); free(t->lines); free(t->pool); free(t->newCode); free(t->newLines); free(t->newPool);
+	memset(t, 0, sizeof(*t));
+	t->n = n;
+	t->npool = npool;
+	t->lines = (int *) malloc(n * sizeof(int));
+	t->pool = (PoolReg *) malloc((npool + 1) * sizeof(PoolReg));
+	t->code = (RsxVpInsn *) malloc(n * sizeof(RsxVpInsn));
+	memcpy(t->lines, G.uline, n * sizeof(int));
+	memcpy(t->code, G.ucode, n * sizeof(RsxVpInsn));
+	if(npool)
+		memcpy(t->pool, G.pool, npool * sizeof(PoolReg));
+	TidyCodeVp();
+	t->newN = G.nucode;
+	t->newCode = (RsxVpInsn *) malloc((G.nucode + 1) * sizeof(RsxVpInsn));
+	t->newLines = (int *) malloc((G.nucode + 1) * sizeof(int));
+	t->newPool = (PoolReg *) malloc((npool + 1) * sizeof(PoolReg));
+	memcpy(t->newCode, G.ucode, G.nucode * sizeof(RsxVpInsn));
+	memcpy(t->newLines, G.uline, G.nucode * sizeof(int));
+	if(npool)
+		memcpy(t->newPool, G.pool, npool * sizeof(PoolReg));
 }
 
 static int WriteBinary(FILE *out, Symbol *program)
@@ -17693,8 +17762,22 @@ static void ReallocateTemps(void)
 		int *bSrc = (int *) malloc((n * 3 + 1) * sizeof(int)), *bKill = (int *) malloc((n + 1) * sizeof(int));
 		RsxFpInsn *bCode = (RsxFpInsn *) malloc((n + 1) * sizeof(RsxFpInsn));
 		char **bLines = (char **) malloc((G.nlines + 1) * sizeof(char *));
-		int cand, regs, bestRegs = -1;
+		int cand, regs, bestRegs = -1, fewest = 1, only = FpOrderOnly;
+		VpOrderKept *had = NULL;
 
+		for(r = 0; r < NREG; r++)
+			if((G.reserved >> r) & 1)
+				fewest = r + 1;
+		/* the same stretch again (another version of the program): the order it kept */
+		for(i = 0; i < VP_ORDERS_KEPT && !G.fp && !had; i++) {
+			VpOrderKept *h = &G.orderKept[i];
+
+			if(h->code && h->n == n && h->reserved == (unsigned long long) G.reserved && h->whole == FpOutputsWhole &&
+			   !memcmp(h->code, G.ucode + VpViewBase, n * sizeof(RsxVpInsn)))
+				had = h;
+		}
+		if(had)
+			only = had->order < 0 ? FP_ORDERS : had->order;
 		memcpy(oDst, dstWeb, n * sizeof(int));
 		memcpy(oSrc, srcWeb, n * 3 * sizeof(int));
 		memcpy(oKill, killAt, n * sizeof(int));
@@ -17705,8 +17788,13 @@ static void ReallocateTemps(void)
 			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3, 5: the passes'
 			   order (FP_SCHED_PASS), 6..8: that as RsxFpPassOrderMode 1..3 has it, 9, 10: from the
 			   end (FP_SCHED_UP), in fragment programs that take many registers */
-			if(FpOrderOnly >= 0 && cand != FpOrderOnly)
+			if(only >= 0 && cand != only)
 				continue;
+			if(!G.fp && bestRegs >= 0 && bestRegs <= fewest)
+				break;				/* no order takes fewer */
+			if(cand >= 6 && !G.fp && only < 0 && bestRegs >= 0 && bestRegs <= 32)
+				break;				/* the passes' searches: slow, and a vertex program's registers
+									   cost nothing as long as they fit */
 			if(cand >= 9 && FpOrderOnly < 0 && (!G.fp || (bestRegs >= 0 && bestRegs <= TIGHT_REGS)))
 				continue;
 			memcpy(G.fucode, saved, n * sizeof(RsxFpInsn));
@@ -17743,6 +17831,16 @@ static void ReallocateTemps(void)
 			memcpy(srcWeb, bSrc, n * 3 * sizeof(int));
 			memcpy(killAt, bKill, n * sizeof(int));
 			bestRegs = ColourGroups(w, nw, dstWeb, srcWeb, killAt, order);
+		}
+		if(!G.fp && !had) {
+			had = &G.orderKept[G.nextOrderKept++ % VP_ORDERS_KEPT];
+			free(had->code);
+			had->code = (RsxVpInsn *) malloc((n + 1) * sizeof(RsxVpInsn));
+			memcpy(had->code, G.ucode + VpViewBase, n * sizeof(RsxVpInsn));
+			had->n = n;
+			had->whole = FpOutputsWhole;
+			had->reserved = (unsigned long long) G.reserved;
+			had->order = bestRegs >= 0 ? FpOrderKept : -1;
 		}
 		free(oDst); free(oSrc); free(oKill); free(bDst); free(bSrc); free(bKill); free(bCode); free(bLines);
 		FpReallocKept = bestRegs >= 0;
@@ -18222,6 +18320,31 @@ static int VpTempsUsed(void)
 	return m;
 }
 
+/* live, what is live after instruction in, to what is live before it: bit r of live[c] for element c of temp r. */
+static void VpLiveBefore(const RsxVpInsn *in, unsigned long long *live)
+{
+	int c, k, m;
+
+	if(!in->ccTest) {
+		if(in->vecOp != RSX_VEC_NOP && in->vecOp != RSX_VEC_ARL && in->vecOp != RSX_VEC_ARR && in->vecOp != RSX_VEC_ARA &&
+		   in->vec.temp >= 0 && in->vec.temp < 48)
+			for(c = 0; c < 4; c++)
+				if((in->vec.mask >> c) & 1)
+					live[c] &= ~(1ULL << in->vec.temp);
+		if(in->scaOp != RSX_SCA_NOP && in->sca.temp >= 0 && in->sca.temp < 48)
+			for(c = 0; c < 4; c++)
+				if((in->sca.mask >> c) & 1)
+					live[c] &= ~(1ULL << in->sca.temp);
+	}
+	for(k = 0; k < 3; k++) {
+		if(in->src[k].type != RSX_SRC_TEMP || in->src[k].index < 0 || in->src[k].index >= 48 || !(m = VpSrcComps(in, k)))
+			continue;
+		for(c = 0; c < 4; c++)
+			if((m >> c) & 1)
+				live[c] |= 1ULL << in->src[k].index;
+	}
+}
+
 /*
  * The temp elements live before each instruction of a program with branches: live[i * 4 + c]
  * has bit r when element c of temp r may be read from instruction i on before it is written
@@ -18231,7 +18354,7 @@ static int VpTempsUsed(void)
  */
 static int VpTempLiveness(unsigned long long *live, int resolved)
 {
-	int n = G.nucode, i, k, c, r, changed, *target;
+	int n = G.nucode, i, k, c, changed, back = 0, *target;
 
 	target = (int *) malloc((n + 1) * sizeof(int));
 	for(i = 0; i < n; i++) {
@@ -18261,40 +18384,25 @@ static int VpTempLiveness(unsigned long long *live, int resolved)
 		changed = 0;
 		for(i = n - 1; i >= 0; i--) {
 			const RsxVpInsn *in = &G.ucode[i];
-			unsigned long long out[4], v;
+			unsigned long long out[4];
 
 			for(c = 0; c < 4; c++) {
 				out[c] = 0;
 				if(in->scaOp != RSX_SCA_BRI || in->cond != RSX_COND_TR)
 					out[c] |= live[(i + 1) * 4 + c];
-				if(in->scaOp == RSX_SCA_BRI)
+				if(in->scaOp == RSX_SCA_BRI) {
 					out[c] |= live[target[i] * 4 + c];
-			}
-			if(!in->ccTest) {
-				for(r = 0; r < 48; r++) {
-					int m = VpTempWriteMask(in, r);
-
-					for(c = 0; c < 4; c++)
-						if((m >> c) & 1)
-							out[c] &= ~(1ULL << r);
+					back |= target[i] <= i;
 				}
 			}
-			for(r = 0; r < 48; r++) {
-				int m = VpTempReadMask(in, r);
-
-				for(c = 0; c < 4; c++)
-					if((m >> c) & 1)
-						out[c] |= 1ULL << r;
-			}
-			for(c = 0; c < 4; c++) {
-				v = out[c];
-				if(v != live[i * 4 + c]) {
-					live[i * 4 + c] = v;
+			VpLiveBefore(in, out);
+			for(c = 0; c < 4; c++)
+				if(out[c] != live[i * 4 + c]) {
+					live[i * 4 + c] = out[c];
 					changed = 1;
 				}
-			}
 		}
-	} while(changed);
+	} while(changed && back);		/* (once is all without a branch back) */
 	free(target);
 	return 1;
 }
@@ -18479,6 +18587,7 @@ static void VpReallocate(void)
 	FpOutputsWhole = 1;
 	while(nseg-- > 0) {
 		int sa = segA[nseg], sb = segB[nseg], c, best, mode, bestMode = -1, cnt, bestRegs, regLimit, regs;
+		VpSnapshot kept;
 		unsigned long long *live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
 		TempMask liveMask = 0;
 
@@ -18496,21 +18605,22 @@ static void VpReallocate(void)
 		   the code as it is (on a tie the first) */
 		for(mode = 0; mode < 2; mode++) {
 			VpSnapshot sn;
+			int better;
 
-			if((cnt = VpTryStretch(sa, sb, mode ? VpTempsOutside(sa, sb) : liveMask, mode ? NULL : live, savedReserved, liveMask, &sn)) >= 0 &&
-			   (regs = VpTempsUsed()) <= regLimit && (cnt < best || (cnt == best && regs < bestRegs))) {
+			better = (cnt = VpTryStretch(sa, sb, mode ? VpTempsOutside(sa, sb) : liveMask, mode ? NULL : live, savedReserved, liveMask, &sn)) >= 0 &&
+			   (regs = VpTempsUsed()) <= regLimit && (cnt < best || (cnt == best && regs < bestRegs));
+			if(better) {
 				best = cnt;
 				bestRegs = regs;
+				if(bestMode >= 0)
+					VpEndSnapshot(&kept, 0);
+				VpTakeSnapshot(&kept);
 				bestMode = mode;
 			}
 			VpEndSnapshot(&sn, 1);
 		}
-		if(bestMode >= 0) {
-			VpSnapshot sn;
-
-			VpTryStretch(sa, sb, bestMode ? VpTempsOutside(sa, sb) : liveMask, bestMode ? NULL : live, savedReserved, liveMask, &sn);
-			VpEndSnapshot(&sn, 0);
-		}
+		if(bestMode >= 0)
+			VpEndSnapshot(&kept, 1);
 		free(live);
 	}
 	FpOutputsWhole = 0;
@@ -19088,33 +19198,44 @@ static void VpNarrowWrite(int i, int mask)
    too. Returns the instructions removed. */
 static int VpRemoveDead(int narrow)
 {
-	unsigned long long *live;
-	int i, c, mask, any = 1, n = G.nucode;
+	unsigned long long *live, cur[4];
+	int i, c, mask, any = 1, branches, n = G.nucode;
 
 	while(any) {
-		any = 0;
+		any = branches = 0;
 		live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
-		if(VpTempLiveness(live, 0))
+		if(VpTempLiveness(live, 0)) {
+			memcpy(cur, live + G.nucode * 4, sizeof(cur));	/* what is live after instruction i */
 			for(i = G.nucode - 1; i >= 0; i--) {
 				const RsxVpInsn *in = &G.ucode[i];
 				const RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
 
-				if(G.uline[i] < 0 || VpBranchInsn(in) || (in->vecOp != RSX_VEC_NOP) == (in->scaOp != RSX_SCA_NOP) || in->ccUpdate ||
-				   in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA ||
-				   d->temp == RSX_VP_NO_REG || d->temp >= 48 || d->out != RSX_VP_NO_REG)
+				if(VpBranchInsn(in)) {
+					branches = 1;
+					memcpy(cur, live + i * 4, sizeof(cur));
 					continue;
-				for(c = mask = 0; c < 4; c++)
-					if((d->mask >> c) & 1 && (live[(i + 1) * 4 + c] >> d->temp) & 1)
-						mask |= 1 << c;
-				if(!mask) {
-					VpRemoveInsn(i);	/* (what is live before it stays right for those above) */
-					any = 1;
-				} else if(narrow && mask != d->mask && d == &in->vec && in->vecOp != RSX_VEC_TXL) {
-					VpNarrowWrite(i, mask);
-					any = 1;
 				}
+				if(G.uline[i] >= 0 && (in->vecOp != RSX_VEC_NOP) != (in->scaOp != RSX_SCA_NOP) && !in->ccUpdate &&
+				   in->vecOp != RSX_VEC_ARL && in->vecOp != RSX_VEC_ARR && in->vecOp != RSX_VEC_ARA &&
+				   d->temp != RSX_VP_NO_REG && d->temp < 48 && d->out == RSX_VP_NO_REG) {
+					for(c = mask = 0; c < 4; c++)
+						if((d->mask >> c) & 1 && (cur[c] >> d->temp) & 1)
+							mask |= 1 << c;
+					if(!mask) {
+						VpRemoveInsn(i);
+						any = 1;
+						continue;
+					}
+					if(narrow && mask != d->mask && d == &in->vec && in->vecOp != RSX_VEC_TXL) {
+						VpNarrowWrite(i, mask);
+						any = 1;
+					}
+				}
+				VpLiveBefore(&G.ucode[i], cur);
 			}
+		}
 		free(live);
+		any &= branches;			/* (without branches cur is exact: nothing is left) */
 	}
 	return n - G.nucode;
 }
