@@ -26567,6 +26567,13 @@ typedef struct ShareVal {
 	int num[4];			/* the numbers of its elements */
 } ShareVal;
 
+typedef struct ShareFrom {
+	int type;				/* what an operand of an instruction moved in front of a loop reads there: RSX_FP_SRC_TEMP
+							   or _INPUT, or -1: as it is, or the register of a value that goes there, too */
+	int index, noPersp;
+	unsigned char swz[4];
+} ShareFrom;
+
 typedef struct Share {
 	int (*vn)[4];			/* the number of what each element holds, the condition register's as SHARE_CC */
 	int next;				/* the next number */
@@ -26585,6 +26592,7 @@ typedef struct Share {
 	int *first;				/* by instruction: itself, or the first ReallocateTemps finds the same */
 	char *mixed;			/* by instruction: ReallocateTemps leaves it (FpMixedValues) */
 	int *valOf;				/* and the one it computes */
+	ShareFrom (*from)[3];	/* by instruction moved in front of a loop */
 	int loops[MAX_SHARE_LOOPS], nloops;	/* the loops around, */
 	int ifs[MAX_SHARE_LOOPS];			/* and how many ifs are inside each */
 	int nif;
@@ -26839,8 +26847,71 @@ static int ShareWritten(int a, int b, int r, int c)
 	return 0;
 }
 
+/*
+ * Can source k of instruction in read its value in front of the loop at a, though the loop writes the
+ * register it reads: where it was computed before ("MOV R1, f[TEX0]", copied again to R5 in the loop), if
+ * that still holds it, or, a copy of an input, the input? Where, in *f.
+ */
+static int ShareElsewhere(const Share *S, const RsxFpInsn *in, int k, int a, ShareFrom *f)
+{
+	int pos = RsxFpReadPositions(in->op, k, in->mask), p, c, t, end, home = 1, input = 1, any = -1;
+	ShareFrom o;
+
+	f->type = o.type = -1;
+	for(p = 0; p < 4; p++) {
+		const RsxFpInsn *q;
+		const ShareVal *x;
+		int n;
+
+		if(!((pos >> p) & 1))
+			continue;
+		n = S->vn[in->src[k].index][in->src[k].swz[p]];
+		if((n & SHARE_NEG) || S->ofNum[n] < 0)
+			return 0;
+		x = &S->val[S->ofNum[n]];
+		q = &G.fucode[x->insn];
+		if(x->before >= 0 || x->insn >= a || q->ccUpdate || q->dst == RSX_FP_NO_DST)
+			return 0;
+		for(c = 0; c < 4 && (!((q->mask >> c) & 1) || x->num[c] != n); c++)
+			;
+		if(c == 4)
+			return 0;
+		/* (written behind a, in a loop around that began after the value was computed: gone the next time round) */
+		end = a;
+		for(t = 0; t < S->nloops && end == a; t++)
+			if(S->loops[t] > x->insn && S->loops[t] < a)
+				end = G.fucode[S->loops[t]].endTarget;
+		if((any >= 0 && f->index != q->dst) || ShareWritten(x->insn + 1, end, q->dst, c))
+			home = 0;
+		f->index = q->dst;
+		f->swz[p] = (unsigned char) c;
+		if(!x->lazy || q->src[0].type != RSX_FP_SRC_INPUT || q->prec || q->sat || q->scale || q->bx2 ||
+		   q->src[0].neg || q->src[0].abs || (any >= 0 && (o.index != q->input || o.noPersp != q->noPersp)))
+			input = 0;
+		o.index = q->input;
+		o.noPersp = q->noPersp;
+		o.swz[p] = q->src[0].swz[c];
+		any = p;
+	}
+	if(any < 0)
+		return 0;
+	if(!home) {
+		if(!input || in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ || in->prec == 2 || !FpSourceMayReadInput(in->op, k, o.index))
+			return 0;
+		for(t = 0; t < in->nsrc; t++)
+			if(in->src[t].type == RSX_FP_SRC_INPUT && (in->input != o.index || in->noPersp != o.noPersp))
+				return 0;
+		*f = o;
+	}
+	f->type = home ? RSX_FP_SRC_TEMP : RSX_FP_SRC_INPUT;
+	for(p = 0; p < 4; p++)
+		if(!((pos >> p) & 1))
+			f->swz[p] = f->swz[any];
+	return 1;
+}
+
 /* The outermost loop instruction i can go in front of (index in S->loops, -1: none). What it reads is there before the loop, or goes there too. */
-static int ShareLoop(const Share *S, int i)
+static int ShareLoop(Share *S, int i)
 {
 	const RsxFpInsn *in = &G.fucode[i];
 	const ShareVal *x;
@@ -26856,6 +26927,7 @@ static int ShareLoop(const Share *S, int i)
 		for(k = 0; k < in->nsrc; k++) {
 			int pos = RsxFpReadPositions(in->op, k, in->mask);
 
+			S->from[i][k].type = -1;
 			if(in->src[k].type != RSX_FP_SRC_TEMP)
 				continue;
 			for(p = 0; p < 4; p++) {
@@ -26874,8 +26946,19 @@ static int ShareLoop(const Share *S, int i)
 				} else if((!x && S->level[n] > l) || ShareWritten(a, b, in->src[k].index, in->src[k].swz[p]))
 					break;
 			}
-			if(p < 4)
-				break;
+			if(p < 4) {
+				int t;
+
+				if(!ShareElsewhere(S, in, k, a, &S->from[i][k]))
+					break;
+				/* (an instruction reads one input) */
+				for(t = 0; t < k && S->from[i][k].type == RSX_FP_SRC_INPUT; t++)
+					if(S->from[i][t].type == RSX_FP_SRC_INPUT &&
+					   (S->from[i][t].index != S->from[i][k].index || S->from[i][t].noPersp != S->from[i][k].noPersp))
+						break;
+				if(t < k && S->from[i][k].type == RSX_FP_SRC_INPUT)
+					break;
+			}
 		}
 		if(k == in->nsrc)
 			return l;
@@ -27318,6 +27401,7 @@ static void ShareInFlowFp(int straight)
 	S.mixed = (char *) calloc(n + 1, 1);
 	FpMixedValues(S.mixed);
 	S.valOf = (int *) malloc((n + 1) * sizeof(int));
+	S.from = (ShareFrom (*)[3]) malloc((n + 1) * sizeof(*S.from));
 	num = (int (*)[3][4]) malloc((n + 1) * sizeof(*num));
 	avail = (int *) malloc((n + 1) * sizeof(int));
 	at = (int *) malloc((n + 1) * sizeof(int));
@@ -27423,6 +27507,19 @@ static void ShareInFlowFp(int straight)
 
 				if(in.src[k].type != RSX_FP_SRC_TEMP)
 					continue;
+				if(S.from[x->insn][k].type >= 0) {
+					const ShareFrom *f = &S.from[x->insn][k];
+
+					in.src[k].type = f->type;
+					memcpy(in.src[k].swz, f->swz, 4);
+					if(f->type == RSX_FP_SRC_TEMP) {
+						in.src[k].index = f->index;
+					} else {
+						in.input = f->index;
+						in.noPersp = f->noPersp;
+					}
+					continue;
+				}
 				for(p = 0; p < 4; p++) {
 					int u = num[x->insn][k][p] >= 0 ? S.ofNum[num[x->insn][k][p] & ~SHARE_NEG] : -1;
 
@@ -27476,7 +27573,7 @@ static void ShareInFlowFp(int straight)
 		ForwardMovesFp(0);
 		DropDeadResultsFp();
 	}
-	free(S.vn); free(S.ofNum); free(S.level); free(S.val); free(S.copyOf); free(S.copyNeg); free(S.def); free(S.read); free(S.when); free(S.steps); free(S.first); free(S.mixed); free(S.valOf);
+	free(S.vn); free(S.ofNum); free(S.level); free(S.val); free(S.copyOf); free(S.copyNeg); free(S.def); free(S.read); free(S.when); free(S.steps); free(S.first); free(S.mixed); free(S.valOf); free(S.from);
 	free(num); free(avail); free(at);
 }
 

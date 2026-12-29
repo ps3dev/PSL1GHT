@@ -721,13 +721,13 @@ unary_expression:         postfix_expression
                               { $$ = NewIncDecOperator(PREINC_OP, $2); }
                         | MINUSMINUS_SY unary_expression
                               { $$ = NewIncDecOperator(PREDEC_OP, $2); }
-                        | '+' unary_expression
+                        | '+' cast_expression
                               { $$ = NewUnaryOperator(Cg->tokenLoc, POS_OP, '+', $2, 0); }
-                        | '-' unary_expression
+                        | '-' cast_expression
                               { $$ = NewUnaryOperator(Cg->tokenLoc, NEG_OP, '-', $2, 0); }
-                        | '!' unary_expression
+                        | '!' cast_expression
                               { $$ = NewUnaryOperator(Cg->tokenLoc, BNOT_OP, '!', $2, 0); }
-                        | '~' unary_expression
+                        | '~' cast_expression
                               { $$ = NewUnaryOperator(Cg->tokenLoc, NOT_OP, '~', $2, 1); }
 ;
 
