@@ -13986,6 +13986,7 @@ static int VpBranchInsn(const RsxVpInsn *in);
 static int VpWritesTemp(const RsxVpInsn *in, int r, int c);
 static int VpReadsTemp(const RsxVpInsn *in, int r, int c);
 static int VpSrcComps(const RsxVpInsn *in, int slot);
+static int VpPerElementOp(int op);
 static int VpTempLiveness(unsigned long long *live, int resolved);
 
 /*
@@ -14839,6 +14840,332 @@ static int VpHalfSums(int i, int j, const char *start, const unsigned long long 
 	return 1;
 }
 
+/* The scalar operations with one result, the same in every element. */
+static int VpOneResult(int op)
+{
+	return op == RSX_SCA_MOV || op == RSX_SCA_RCP || op == RSX_SCA_RCC || op == RSX_SCA_RSQ || op == RSX_SCA_LG2 ||
+		   op == RSX_SCA_EX2 || op == RSX_SCA_SIN || op == RSX_SCA_COS;
+}
+
+/* Is source k of an instruction read in the elements the instruction writes? */
+static int VpSlotElement(const RsxVpInsn *in, int e)
+{
+	return in->vecOp == RSX_VEC_NOP || !VpPerElementOp(in->vecOp) || ((in->vec.mask >> e) & 1);
+}
+
+/*
+ * The instruction before i, in its stretch, that computes what copy i takes into its elements d of
+ * temp r (swizzle swz): all it writes, and it could write the copy's destination instead: nothing
+ * in between uses that or writes r's elements. -1: there is none.
+ */
+static int VpCopyProducer(int i, int d, const char *start)
+{
+	const RsxVpInsn *c = G.ucode, *copy = &c[i], *p;
+	int r = copy->src[0].index, q = copy->vec.temp, m = 0, e, t = i, wr;
+
+	for(e = 0; e < 4; e++)
+		if((d >> e) & 1)
+			m |= 1 << (copy->src[0].swz[e] & 3);
+	while(!start[t]) {
+		p = &c[--t];
+		for(e = wr = 0; e < 4; e++)
+			if((m >> e) & 1 && VpWritesTemp(p, r, e))
+				wr |= 1 << e;
+		if(wr) {
+			if(wr != m || p->ccTest || p->ccUpdate || (p->vecOp != RSX_VEC_NOP) == (p->scaOp != RSX_SCA_NOP))
+				return -1;
+			if(p->vecOp != RSX_VEC_NOP)
+				return VpSingleWrite(p) && p->vec.mask == m ? t : -1;
+			return VpOneResult(p->scaOp) && p->sca.out == RSX_VP_NO_REG && p->sca.mask == m ? t : -1;
+		}
+		for(e = 0; e < 4; e++) {
+			if(!((d >> e) & 1))
+				continue;
+			if(q != RSX_VP_NO_REG ? VpReadsTemp(p, q, e) || VpWritesTemp(p, q, e) :
+			   ((p->vecOp != RSX_VEC_NOP && p->vec.out == copy->vec.out && (p->vec.mask >> e) & 1) ||
+				(p->scaOp != RSX_SCA_NOP && p->sca.out == copy->vec.out && (p->sca.mask >> e) & 1)))
+				return -1;
+		}
+	}
+	return -1;
+}
+
+/* Lets the instruction at p write elements d of copy i's destination, and what reads its value read that. */
+static int VpWriteCopied(int p, int i, int d, const char *start, const unsigned long long *live)
+{
+	RsxVpInsn *c = G.ucode, x = c[p];
+	const RsxVpInsn copy = c[i];
+	int r = copy.src[0].index, q = copy.vec.temp, map[4] = {-1, -1, -1, -1}, left = 0, lost = 0, e, k, t, m, any;
+	unsigned int w[RSX_VP_UCODE_WORDS];
+	RsxVpDst *to = x.vecOp != RSX_VEC_NOP ? &x.vec : &x.sca;
+
+	for(e = 0; e < 4; e++)
+		if((d >> e) & 1) {
+			map[copy.src[0].swz[e] & 3] = e;
+			left |= 1 << (copy.src[0].swz[e] & 3);
+		}
+	to->temp = q;
+	to->out = copy.vec.out;
+	to->mask = d;
+	if(x.vecOp != RSX_VEC_NOP && VpPerElementOp(x.vecOp))
+		for(k = 0; k < 3; k++)
+			for(e = 0; e < 4; e++)
+				if((d >> e) & 1)
+					x.src[k].swz[e] = c[p].src[k].swz[copy.src[0].swz[e] & 3];
+	if(RsxVpEncode(&x, w))
+		return 0;
+	c[p] = x;
+	for(t = p + 1; !start[t] && left; t++) {
+		if(t == i)
+			continue;
+		for(k = any = 0; k < 3; k++) {
+			RsxVpSrc *s = &c[t].src[k];
+
+			if(s->type != RSX_SRC_TEMP || s->index != r || !((m = VpSrcComps(&c[t], k)) & left))
+				continue;
+			if((m & ~left) || q == RSX_VP_NO_REG)
+				return 0;
+			for(e = 0; e < 4; e++)
+				if(VpSlotElement(&c[t], e) && (m >> (s->swz[e] & 3)) & 1 && (lost >> map[s->swz[e] & 3]) & 1)
+					return 0;
+			for(e = 0; e < 4; e++)
+				s->swz[e] = (unsigned char) (map[s->swz[e] & 3] >= 0 ? map[s->swz[e] & 3] : map[__builtin_ctz(m)]);
+			s->index = q;
+			any = 1;
+		}
+		if(any && RsxVpEncode(&c[t], w))
+			return 0;
+		for(e = 0; e < 4; e++) {
+			if((left >> e) & 1 && VpWritesTemp(&c[t], r, e)) {
+				if(c[t].ccTest)
+					return 0;
+				left &= ~(1 << e);
+			}
+			if(q != RSX_VP_NO_REG && (d >> e) & 1 && VpWritesTemp(&c[t], q, e))
+				lost |= 1 << e;
+		}
+	}
+	for(e = 0; e < 4; e++)
+		if((left >> e) & 1 && (live[t * 4 + e] >> r) & 1)
+			return 0;
+	return 1;
+}
+
+/* The value copy i writes an element of, begun after the last read of its register, moves to a temp of its own. */
+static int VpOwnTemp(int i, const char *start, const unsigned long long *live)
+{
+	RsxVpInsn *c = G.ucode;
+	int q = c[i].vec.temp, f, a, b, e, k, t, has = 0, read = 0, wr;
+
+	for(a = i; !start[a] && !VpReadsTemp(&c[a - 1], q, 0) && !VpReadsTemp(&c[a - 1], q, 1) &&
+		!VpReadsTemp(&c[a - 1], q, 2) && !VpReadsTemp(&c[a - 1], q, 3); a--)
+		;
+	/* b: where it ends, at the first write after its reads */
+	for(b = a; b == a || !start[b]; b++) {
+		for(e = wr = 0; e < 4; e++) {
+			if(VpWritesTemp(&c[b], q, e))
+				wr |= 1 << e;
+			if(VpReadsTemp(&c[b], q, e)) {
+				if(!((has >> e) & 1))
+					return 0;
+				read = 1;
+			}
+		}
+		if(wr && read && b > i)
+			break;
+		if(wr && c[b].ccTest)
+			return 0;
+		has |= wr;
+	}
+	for(e = 0; e < 4; e++) {
+		if(!((has >> e) & 1))
+			continue;
+		if(start[b] ? (live[b * 4 + e] >> q) & 1 :
+		   (!VpWritesTemp(&c[b], q, e) || c[b].ccTest) && VpReadLater(b + 1, q, e, start, live))
+			return 0;
+	}
+	if((f = VpUnusedTemp()) < 0)
+		return 0;
+	for(t = a; t <= b && (t < b || !start[b]); t++) {
+		for(k = 0; k < 3; k++)
+			if(c[t].src[k].type == RSX_SRC_TEMP && c[t].src[k].index == q)
+				c[t].src[k].index = f;
+		if(t < b && c[t].vecOp != RSX_VEC_NOP && c[t].vec.temp == q)
+			c[t].vec.temp = f;
+		if(t < b && c[t].scaOp != RSX_SCA_NOP && c[t].sca.temp == q)
+			c[t].sca.temp = f;
+	}
+	return 1;
+}
+
+/*
+ * "RCP R0.y, c[1].y; MOV R1.y, -R0.y; MOV R1.w, R0.y": the RCP writes R1.w itself, and the last MOV
+ * goes. Also into an output, and what several instructions computed.
+ */
+static int VpCopyBack(int i, const char *start, const unsigned long long *live)
+{
+	RsxVpInsn *c = G.ucode, *kept;
+	const RsxVpSrc *s = &c[i].src[0];
+	int at[4], d[4], n = 0, a, b, e, k, m, left = c[i].vec.mask, ok = 1, own = 0;
+
+	if(!VpSingleWrite(&c[i]) || c[i].vecOp != RSX_VEC_MOV || c[i].sat || s->rel || s->type != RSX_SRC_TEMP || s->neg ||
+	   s->abs || s->index == c[i].vec.temp || start[i])
+		return 0;
+	while(left) {
+		/* the elements the last instruction computed that wrote one of them */
+		for(a = i, m = 0; !m; ) {
+			if(start[a])
+				return 0;
+			a--;
+			for(e = 0; e < 4; e++)
+				if((left >> e) & 1 && VpWritesTemp(&c[a], s->index, s->swz[e] & 3))
+					m |= 1 << e;
+		}
+		if(VpBranchInsn(&c[a]))
+			return 0;
+		own |= VpCopyProducer(i, m, start) != a;
+		at[n] = a;
+		d[n++] = m;
+		left &= ~m;
+	}
+	if(own && c[i].vec.temp == RSX_VP_NO_REG)
+		return 0;
+	for(a = i; !start[a]; a--)
+		;
+	for(b = i + 1; !start[b]; b++)
+		;
+	kept = (RsxVpInsn *) malloc((b - a) * sizeof(RsxVpInsn));
+	memcpy(kept, &c[a], (b - a) * sizeof(RsxVpInsn));
+	if(own)
+		ok = VpOwnTemp(i, start, live);
+	for(k = 0; k < n && ok; k++)
+		ok = (!own || VpCopyProducer(i, d[k], start) == at[k]) && VpWriteCopied(at[k], i, d[k], start, live);
+	if(ok)
+		VpDropInsn(i);
+	else
+		memcpy(&c[a], kept, (b - a) * sizeof(RsxVpInsn));
+	free(kept);
+	return ok;
+}
+
+/* The copy of an input or a constant that source k of instruction i alone reads, -1 without one. */
+static int VpOnlyCopy(int i, int k, const char *start, const unsigned long long *live)
+{
+	const RsxVpInsn *c = G.ucode, *in = &c[i];
+	int r = in->src[k].index, m = VpSrcComps(in, k), t = i, e, o;
+
+	if(in->src[k].type != RSX_SRC_TEMP || in->src[k].rel)
+		return -1;
+	for(o = 0; o < 3; o++)
+		if(o != k && in->src[o].type == RSX_SRC_TEMP && in->src[o].index == r && VpSrcComps(in, o) & m)
+			return -1;
+	while(!start[t]) {
+		t--;
+		for(e = 0; e < 4; e++)
+			if((m >> e) & 1 && VpWritesTemp(&c[t], r, e))
+				break;
+		if(e < 4)
+			break;
+		for(e = 0; e < 4; e++)
+			if(VpReadsTemp(&c[t], r, e) && (m >> e) & 1)
+				return -1;
+	}
+	if(t == i || !VpSingleWrite(&c[t]) || c[t].vecOp != RSX_VEC_MOV || c[t].sat || c[t].vec.temp != r || (m & ~c[t].vec.mask) ||
+	   (c[t].src[0].type != RSX_SRC_CONST && c[t].src[0].type != RSX_SRC_INPUT) || c[t].src[0].rel)
+		return -1;
+	/* the whole copy goes: nobody reads another element of it either */
+	for(e = 0; e < 4; e++) {
+		if(!((c[t].vec.mask >> e) & 1))
+			continue;
+		for(o = t + 1; o < i; o++) {
+			if(VpReadsTemp(&c[o], r, e))
+				return -1;
+			if(VpWritesTemp(&c[o], r, e))
+				break;
+		}
+		if(o == i && !(in->vec.temp == r && (in->vec.mask >> e) & 1) && VpReadLater(i + 1, r, e, start, live))
+			return -1;
+	}
+	return t;
+}
+
+/* The copy at t as source s reads it into the elements d, into temp f. */
+static RsxVpInsn VpCopyFor(int t, const RsxVpSrc *s, int d, int f)
+{
+	RsxVpInsn x = G.ucode[t];
+	int e, first = __builtin_ctz(d);
+
+	x.vec.temp = f;
+	x.vec.mask = d;
+	for(e = 0; e < 4; e++)
+		x.src[0].swz[e] = G.ucode[t].src[0].swz[s->swz[(d >> e) & 1 ? e : first] & 3];
+	if(s->abs) {
+		x.src[0].abs = 1;
+		x.src[0].neg = 0;
+	}
+	x.src[0].neg ^= s->neg;
+	return x;
+}
+
+/*
+ * "MOV R0, c[5]; MUL R1.xy, c[4].x, R0; MOV R0, c[6]; MUL R1.zw, c[4].x, R0.xxxy": the two copies
+ * into one register, and one MUL.
+ */
+static int VpJoinCopied(int i, int j, const char *start, const unsigned long long *live)
+{
+	RsxVpInsn *c = G.ucode, x = c[j], copy[2];
+	int k, e, t, other = -1, at[2], f;
+	unsigned int w[RSX_VP_UCODE_WORDS];
+	VpUse rd, wr, r, u;
+
+	if(c[i].vecOp != c[j].vecOp || !VpSingleWrite(&c[i]) || !VpSingleWrite(&c[j]) || c[i].sat != c[j].sat ||
+	   c[i].vec.temp != c[j].vec.temp || c[i].vec.out != c[j].vec.out || (c[i].vec.mask & c[j].vec.mask))
+		return 0;
+	for(k = 0; k < 3; k++) {
+		const RsxVpSrc *a = &c[i].src[k], *b = &c[j].src[k];
+
+		if(!(RsxVpSlots(&c[i]) & (1 << k)))
+			continue;
+		if(a->type == RSX_SRC_TEMP && b->type == RSX_SRC_TEMP && other < 0 && VpOnlyCopy(j, k, start, live) >= 0) {
+			other = k;
+			continue;
+		}
+		if(a->type != b->type || a->index != b->index || a->neg != b->neg || a->abs != b->abs || a->rel || b->rel)
+			return 0;
+		for(e = 0; e < 4; e++)
+			if((c[i].vec.mask >> e) & 1)
+				x.src[k].swz[e] = a->swz[e];
+	}
+	if(other < 0 || (at[0] = VpOnlyCopy(i, other, start, live)) < 0 || (at[1] = VpOnlyCopy(j, other, start, live)) < 0 ||
+	   at[0] == at[1])
+		return 0;
+	/* the first one moves down to the second */
+	VpUses(&c[i], &rd, &wr);
+	for(t = i + 1; t < j; t++) {
+		VpUses(&c[t], &r, &u);
+		if(UsesMeet(&wr, &r) || UsesMeet(&wr, &u))
+			return 0;
+		for(k = 0; k < 3; k++)
+			for(e = 0; e < 4; e++)
+				if(k != other && c[i].src[k].type == RSX_SRC_TEMP && (VpSrcComps(&c[i], k) >> e) & 1 &&
+				   VpWritesTemp(&c[t], c[i].src[k].index, e))
+					return 0;
+	}
+	if((f = VpUnusedTemp()) < 0)
+		return 0;
+	copy[0] = VpCopyFor(at[0], &c[i].src[other], c[i].vec.mask, f);
+	copy[1] = VpCopyFor(at[1], &c[j].src[other], c[j].vec.mask, f);
+	x.vec.mask |= c[i].vec.mask;
+	x.src[other] = RsxVpMakeSrc(RSX_SRC_TEMP, f);
+	if(RsxVpEncode(&x, w) || RsxVpEncode(&copy[0], w) || RsxVpEncode(&copy[1], w))
+		return 0;
+	c[at[0]] = copy[0];
+	c[at[1]] = copy[1];
+	c[j] = x;
+	VpDropInsn(i);
+	return 1;
+}
+
 /* One step at instruction i: whether something changed. */
 static int VpTidyStep(int i, const char *start, const unsigned long long *live)
 {
@@ -14847,13 +15174,14 @@ static int VpTidyStep(int i, const char *start, const unsigned long long *live)
 
 	if(VpBranchInsn(&c[i]))
 		return 0;
-	if(VpDeadWrite(i, start, live) || VpWrittenAgain(i, start) || VpForwardCopy(i, start, live))
+	if(VpDeadWrite(i, start, live) || VpWrittenAgain(i, start) || VpForwardCopy(i, start, live) || VpCopyBack(i, start, live))
 		return 1;
 	if(c[i].vecOp != RSX_VEC_TXL && c[i].vecOp != RSX_VEC_ADD && c[i].vecOp != RSX_VEC_MOV && c[i].vecOp != RSX_VEC_MUL)
 		return 0;
 	for(j = i + 1; !start[j]; j++) {
 		if(c[i].vecOp == RSX_VEC_TXL ? c[j].vecOp == RSX_VEC_TXL && VpSameCoordinate(i, j, start, live) :
-		   c[i].vecOp == RSX_VEC_MUL ? VpHalfSums(i, j, start, live) : VpSumAndCopy(i, j))
+		   c[i].vecOp == RSX_VEC_MUL ? VpHalfSums(i, j, start, live) || VpJoinCopied(i, j, start, live) :
+		   VpSumAndCopy(i, j) || (c[i].vecOp == RSX_VEC_ADD && VpJoinCopied(i, j, start, live)))
 			return 1;
 	}
 	return 0;
