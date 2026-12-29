@@ -19169,9 +19169,775 @@ static int TransposedDotsVp(VpSnapshot *first)
 	return changed;
 }
 
+/*
+ * Vertex programs: values computed again. In a straight stretch each element an instruction writes
+ * to a temp gets a number, the same for the same operation on elements of the same numbers (the two
+ * factors or summands either way round, a sign kept beside the number; what is written where a
+ * condition holds: by the condition, the old and the new value). A source whose elements are all in
+ * another register already, one that holds them until then, reads them there; what nothing reads
+ * then goes. "RCP R1.x, c[0].x; ... RCP R4.y, c[0].x; MUL R5, R4.y, ..." thus reads R1.x, although
+ * the elements differ (ReallocateTemps shares equal instructions only), and a selection by the same
+ * comparison of the same values is made once. A comparison setting only the condition register goes
+ * where the register holds its result; elements of it the program does not use keep others.
+ *
+ * For the registers a value is reused in not to be written in between, every group of values
+ * that have to be in one register gets a register of its own, up to VP_SHARE_TEMPS: the
+ * reallocation after it packs them (VpReallocate).
+ */
+enum { VP_SHARE_TEMPS = 48 };
+
+typedef struct VpValue {
+	int id, neg;				/* its number, and whether it is the negative of that */
+	int at;						/* the instruction writing it (a - 1: from before the stretch) */
+	int next;					/* the value written over it in the same register element, or -1 */
+	int older;					/* an earlier value with the same number, or -1 */
+	int newer;					/* the next one with it */
+	int web;					/* values that have to be in one register (parent) */
+	int used, last;				/* read by an instruction that stays; the last one reading it */
+	unsigned char reg, comp;
+	char pinned;				/* other code writes or reads it: its group keeps its register (at the group's first) */
+} VpValue;
+
+typedef struct VpShare {
+	int a, b;					/* the stretch */
+	int nv, nkeys, maxKeys, nid, *hash, hashSize;
+	VpValue *v;
+	int *def;					/* [i * 4 + c]: the value instruction i writes to element c */
+	int *old;					/* and the one it writes over, where a condition holds */
+	int *src;					/* [i * 12 + slot * 4 + p]: the value position p of a source reads, or -1 */
+	int *orig;					/* src as it was */
+	char *flip;					/* [i * 3 + slot]: the source reads the negative */
+	int (*key)[14];				/* 13 words and the number */
+	int *first, *lastOf;		/* [number]: the first and the last value with it */
+} VpShare;
+
+/* The positions of source slot that instruction in (one unit) reads. */
+static int VpReadPositions(const RsxVpInsn *in, int slot)
+{
+	if(!((RsxVpSlots(in) >> slot) & 1))
+		return 0;
+	if(in->scaOp != RSX_SCA_NOP)
+		return in->scaOp == RSX_SCA_LIT ? 15 : 1;
+	if(VpPerElementOp(in->vecOp))
+		return in->vec.mask;
+	return in->vecOp == RSX_VEC_DP3 || (in->vecOp == RSX_VEC_DPH && slot == 0) ? 7 : 15;
+}
+
+static int VpWebOf(VpShare *s, int x)
+{
+	while(s->v[x].web != x)
+		x = s->v[x].web = s->v[s->v[x].web].web;
+	return x;
+}
+
+static void VpWebJoin(VpShare *s, int x, int y)
+{
+	x = VpWebOf(s, x);
+	y = VpWebOf(s, y);
+	if(x < y)
+		s->v[y].web = x;
+	else
+		s->v[x].web = y;
+}
+
+/* The number of what key says. */
+static int VpNumber(VpShare *s, const int *key)
+{
+	unsigned int h = 2166136261u;
+	int k;
+
+	for(k = 0; k < 13; k++)
+		h = (h ^ (unsigned int) key[k]) * 16777619u;
+	for(h &= s->hashSize - 1; s->hash[h] >= 0; h = (h + 1) & (s->hashSize - 1))
+		if(!memcmp(s->key[s->hash[h]], key, 13 * sizeof(int)))
+			return s->key[s->hash[h]][13];
+	if(s->nkeys == s->maxKeys)
+		return s->nid++;		/* (as if new: not met, the table is large enough) */
+	memcpy(s->key[s->nkeys], key, 13 * sizeof(int));
+	s->hash[h] = s->nkeys;
+	return s->key[s->nkeys++][13] = s->nid++;
+}
+
+/* The number of element comp of a constant or an input; of a literal by its value. */
+static int VpRegisterNumber(VpShare *s, const RsxVpSrc *src, int comp, int *neg)
+{
+	int key[13] = { 0 }, p = src->index - G.firstConst;
+
+	*neg = 0;
+	if(src->type == RSX_SRC_CONST && src->rel)
+		return s->nid++;
+	key[0] = src->type == RSX_SRC_CONST ? -1 : -2;
+	key[1] = src->index;
+	key[2] = comp;
+	if(src->type == RSX_SRC_CONST && p >= 0 && p < G.npool && comp < G.pool[p].n) {
+		float f = G.pool[p].v[comp];
+
+		if(f < 0) {
+			f = -f;
+			*neg = 1;
+		}
+		key[0] = -3;
+		key[2] = 0;
+		memcpy(&key[1], &f, sizeof(float));
+	}
+	return VpNumber(s, key);
+}
+
+static void VpSetNumber(VpShare *s, int x, int id, int neg)
+{
+	VpValue *v = &s->v[x];
+
+	v->id = id;
+	v->neg = neg;
+	v->older = v->newer = -1;
+}
+
+/* The number of element c of what instruction in computes, from the numbers of its sources. */
+static int VpComputedNumber(VpShare *s, const RsxVpInsn *in, int c, int (*id)[4], int (*neg)[4], int *sign)
+{
+	int key[13] = { 0 }, slots = RsxVpSlots(in), k, p, n = 1, each = in->scaOp == RSX_SCA_NOP && VpPerElementOp(in->vecOp), t;
+
+	*sign = 0;
+	if(in->vecOp == RSX_VEC_MOV && !in->sat && in->scaOp == RSX_SCA_NOP && !in->src[0].abs) {
+		*sign = neg[0][c];
+		return id[0][c];
+	}
+	key[0] = in->vecOp | in->scaOp << 8 | (in->sat ? 1 << 16 : 0);
+	/* what does not give the same in all elements it writes */
+	if(!each && !(in->scaOp != RSX_SCA_NOP ? in->scaOp != RSX_SCA_LIT && in->scaOp != RSX_SCA_EXP && in->scaOp != RSX_SCA_LOG :
+				  in->vecOp == RSX_VEC_DP3 || in->vecOp == RSX_VEC_DP4 || in->vecOp == RSX_VEC_DPH))
+		key[0] |= (c + 1) << 20;
+	for(k = 0; k < 3; k++) {
+		if(!((slots >> k) & 1))
+			continue;
+		for(p = 0; p < 4; p++) {
+			if(each ? p != c : !((VpReadPositions(in, k) >> p) & 1))
+				continue;
+			key[n++] = id[k][p] * 4 + (in->src[k].abs ? 2 : 0) + neg[k][p];
+		}
+	}
+	if(each && (in->vecOp == RSX_VEC_MUL || in->vecOp == RSX_VEC_MAD)) {
+		/* a product: its sign apart, the factors in order */
+		t = (key[1] ^ key[2]) & 1;
+		key[1] &= ~1;
+		key[2] &= ~1;
+		if(in->vecOp == RSX_VEC_MUL && !in->sat)
+			*sign = t;
+		else
+			key[4] = t;
+	}
+	if(each && key[1] > key[2] && (in->vecOp == RSX_VEC_MUL || in->vecOp == RSX_VEC_MAD || in->vecOp == RSX_VEC_ADD ||
+								   in->vecOp == RSX_VEC_MIN || in->vecOp == RSX_VEC_MAX || in->vecOp == RSX_VEC_SEQ || in->vecOp == RSX_VEC_SNE)) {
+		t = key[1];
+		key[1] = key[2];
+		key[2] = t;
+	}
+	return VpNumber(s, key);
+}
+
+/* Does value x still stand in its register when instruction j reads? */
+static int VpStillThere(VpShare *s, int x, int j)
+{
+	int web = VpWebOf(s, x), y;
+
+	if(s->v[x].at >= j)
+		return 0;
+	for(y = s->v[x].next; y >= 0 && s->v[y].at < j; y = s->v[y].next)
+		if(VpWebOf(s, y) == web)
+			return 0;
+	return 1;
+}
+
+/* A register that holds what source slot of instruction j reads: its first element there, the others in to. */
+static int VpFindHeld(VpShare *s, int j, int slot, int reach, int *to, char *flip)
+{
+	const int *from = &s->src[j * 12 + slot * 4];
+	int p, q, x, y, web, own, f, abs = G.ucode[s->a + j].src[slot].abs;
+
+	for(p = 0; p < 4 && from[p] < 0; p++)
+		;
+	if(p == 4)
+		return 0;
+	own = VpWebOf(s, from[p]);
+	for(x = s->first[s->v[from[p]].id]; x >= 0; x = s->v[x].newer) {
+		web = VpWebOf(s, x);
+		if(web == own || s->v[x].at >= j)
+			break;				/* the first there is */
+		if(j - s->v[x].at > reach || !VpStillThere(s, x, j))
+			continue;
+		f = s->v[x].neg ^ s->v[from[p]].neg;
+		for(q = 0; q < 4; q++) {
+			to[q] = -1;
+			if(from[q] < 0)
+				continue;
+			for(y = s->first[s->v[from[q]].id]; y >= 0 && s->v[y].at < j; y = s->v[y].newer)
+				if(VpWebOf(s, y) == web && (abs || (s->v[y].neg ^ s->v[from[q]].neg) == f) && VpStillThere(s, y, j))
+					break;
+			if(y < 0 || s->v[y].at >= j)
+				break;
+			to[q] = y;
+		}
+		if(q == 4) {
+			*flip = abs ? 0 : f;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* Marks what has to stay (keep), and the values it reads. */
+static void VpShareKeep(VpShare *s, char *keep, const unsigned long long *liveOut)
+{
+	int n = s->b - s->a, i, c, k, x;
+
+	for(x = 0; x < s->nv; x++) {
+		s->v[x].used = 0;
+		s->v[x].last = s->v[x].at;
+		if(s->v[x].next < 0 && (liveOut[s->v[x].comp] >> s->v[x].reg) & 1) {
+			s->v[x].used = 1;
+			s->v[x].last = n;
+		}
+	}
+	for(i = n - 1; i >= 0; i--) {
+		const RsxVpInsn *in = &G.ucode[s->a + i];
+
+		keep[i] = in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA || in->ccUpdate ||
+				  (in->scaOp != RSX_SCA_NOP ? in->sca.out : in->vec.out) != RSX_VP_NO_REG;
+		for(c = 0; c < 4; c++)
+			if(s->def[i * 4 + c] >= 0 && s->v[s->def[i * 4 + c]].used)
+				keep[i] = 1;
+		if(!keep[i])
+			continue;
+		for(k = 0; k < 16; k++) {
+			x = k < 12 ? s->src[i * 12 + k] : s->old[i * 4 + k - 12];
+			if(x < 0)
+				continue;
+			s->v[x].used = 1;
+			if(s->v[x].last < i)
+				s->v[x].last = i;
+		}
+	}
+}
+
+/*
+ * Comparisons setting only the condition register, again: held[e] is the number of what element e
+ * has. The text of a line names an element of it after "RC." or in "(NE.x)".
+ */
+static void VpSetLineCond(int i)
+{
+	const RsxVpInsn *in = &G.ucode[i];
+	const RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+	char *line = G.lines[G.uline[i]], *p, *q, text[8];
+	int c;
+
+	if(in->ccTest && (p = strchr(line, '(')) && (q = strchr(p, ')')) && (p = strchr(p, '.')) && p < q) {
+		SwizzleText(text, in->ccSwz);
+		VpLineReplace(i, p, q, text);
+	} else if(in->ccUpdate && d->temp == RSX_VP_NO_REG && (p = strstr(line, "RC."))) {
+		for(c = 0; !((d->mask >> c) & 1); c++)
+			;
+		text[0] = "xyzw"[c];
+		text[1] = '\0';
+		VpLineReplace(i, p + 3, p + 4, text);
+	}
+}
+
+static int VpShareConds(VpShare *s, const int *ccNumber, char *gone)
+{
+	int n = s->b - s->a, i, j, c, e, k, spare = 15, held[4], until[4], map[4], uses, changed = 0, id, lastWrite[4], best, bestAt;
+
+	for(i = 0; i < G.nucode; i++) {
+		const RsxVpInsn *in = &G.ucode[i];
+
+		if((in->ccUpdate || in->ccTest) && in->ccReg)
+			return 0;
+		if(in->ccUpdate)
+			spare &= ~(in->vecOp != RSX_VEC_NOP ? in->vec.mask : in->sca.mask);
+		if(in->ccTest || in->scaOp == RSX_SCA_BRI)
+			for(c = 0; c < 4; c++)
+				if(in->scaOp == RSX_SCA_BRI || ((in->vecOp != RSX_VEC_NOP ? in->vec.mask : in->sca.mask) >> c) & 1)
+					spare &= ~(1 << in->ccSwz[c]);
+	}
+	for(e = 0; e < 4; e++) {
+		held[e] = -1;
+		until[e] = -1;			/* read that far as it is */
+		map[e] = e;
+		lastWrite[e] = -1;
+	}
+	for(i = 0; i < n; i++) {
+		const RsxVpInsn *in = &G.ucode[s->a + i];
+
+		for(c = 0; c < 4 && in->ccUpdate; c++)
+			if((in->vecOp != RSX_VEC_NOP ? in->vec.mask : in->sca.mask) >> c & 1)
+				lastWrite[c] = i;
+	}
+	for(i = 0; i < n; i++) {
+		RsxVpInsn *in = &G.ucode[s->a + i];
+		RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+
+		if(in->ccTest) {
+			for(c = 0, k = 0; c < 4; c++) {
+				k |= map[in->ccSwz[c]] != in->ccSwz[c];
+				in->ccSwz[c] = (unsigned char) map[in->ccSwz[c]];
+			}
+			if(k)
+				VpSetLineCond(s->a + i);
+		}
+		if(!in->ccUpdate)
+			continue;
+		for(c = 0; c < 4 && !((d->mask >> c) & 1); c++)
+			;
+		id = ccNumber[i * 4 + c];
+		if(in->ccTest || d->mask != 1 << c || d->temp != RSX_VP_NO_REG || d->out != RSX_VP_NO_REG ||
+		   (lastWrite[c] == i && s->b < G.nucode)) {
+			/* stays where it is */
+			for(c = 0; c < 4; c++)
+				if((d->mask >> c) & 1) {
+					held[c] = in->ccTest ? -1 : ccNumber[i * 4 + c];
+					map[c] = c;
+				}
+			continue;
+		}
+		/* how far its readers go */
+		for(uses = i, j = i + 1; j < n; j++) {
+			const RsxVpInsn *x = &G.ucode[s->a + j];
+
+			if(x->ccTest)
+				for(e = 0; e < 4; e++)
+					if(((x->vecOp != RSX_VEC_NOP ? x->vec.mask : x->sca.mask) >> e) & 1 && x->ccSwz[e] == c)
+						uses = j;
+			if(x->ccUpdate && ((x->vecOp != RSX_VEC_NOP ? x->vec.mask : x->sca.mask) >> c) & 1)
+				break;
+		}
+		for(e = 0; e < 4 && (held[e] != id || !(e == c || (spare >> e) & 1)); e++)
+			;
+		if(e < 4) {
+			map[c] = e;
+			if(uses > until[e])
+				until[e] = uses;
+			gone[i] = 1;
+			changed = 1;
+			continue;
+		}
+		/* the element whose result is needed again last, if at all */
+		for(e = 0, best = c, bestAt = -1; e < 4; e++) {
+			if((e != c && !((spare >> e) & 1)) || until[e] > i)
+				continue;
+			for(j = i + 1; j < n && held[e] >= 0; j++) {
+				const RsxVpInsn *x = &G.ucode[s->a + j];
+
+				if(x->ccUpdate && ((ccNumber[j * 4] == held[e]) || (ccNumber[j * 4 + 1] == held[e]) ||
+								   (ccNumber[j * 4 + 2] == held[e]) || (ccNumber[j * 4 + 3] == held[e])))
+					break;
+			}
+			if(held[e] < 0)
+				j = n + 1;
+			if(j > bestAt) {
+				bestAt = j;
+				best = e;
+			}
+		}
+		held[best] = id;
+		until[best] = uses;
+		map[c] = best;
+		if(best != c) {
+			d->mask = 1 << best;
+			for(k = 0; k < 3 && VpPerElementOp(in->vecOp); k++)		/* (what the element reads, for all of them) */
+				if((RsxVpSlots(in) >> k) & 1 && in->src[k].swz[best] != in->src[k].swz[c]) {
+					memset(in->src[k].swz, in->src[k].swz[c], 4);
+					VpSetLineSrc(s->a + i, k);
+				}
+			VpSetLineCond(s->a + i);
+		}
+	}
+	return changed;
+}
+
+/* The registers of the groups of values: s->v[web].used is then the register. Returns 0 if there are too few. */
+static int VpShareRegisters(VpShare *s, const char *keep)
+{
+	int *next = (int *) malloc((s->nv + 1) * sizeof(int)), *tail = (int *) malloc((s->nv + 1) * sizeof(int));
+	int *reg = (int *) malloc((s->nv + 1) * sizeof(int)), *inReg[VP_SHARE_TEMPS], nIn[VP_SHARE_TEMPS] = { 0 }, r, k, t, x, y, ok = 1, n = 0, turn;
+
+	for(r = 0; r < VP_SHARE_TEMPS; r++)
+		inReg[r] = NULL;
+	for(x = 0; x < s->nv; x++) {
+		next[x] = -1;
+		tail[x] = x;
+		reg[x] = -1;
+	}
+	for(x = 0; x < s->nv; x++) {			/* (a web's first value is its parent) */
+		int w = VpWebOf(s, x);
+
+		if(w != x) {
+			next[tail[w]] = x;
+			tail[w] = x;
+		}
+	}
+	/* first what other code reads or has written: it stays where it is */
+	for(turn = 0; turn < 2; turn++) for(x = 0; x < s->nv && ok; x++) {
+		int any = 0;
+
+		if(VpWebOf(s, x) != x || s->v[x].pinned != !turn)
+			continue;
+		for(y = x; y >= 0; y = next[y])
+			any |= s->v[y].at < 0 || keep[s->v[y].at];
+		if(!any)
+			continue;
+		for(t = -1; t < VP_SHARE_TEMPS; t++) {		/* the one it has, first */
+			r = t < 0 ? s->v[x].reg : t;
+			if(!turn)
+				break;
+			for(k = 0; k < nIn[r]; k++) {
+				const VpValue *u = &s->v[inReg[r][k]];
+
+				for(y = x; y >= 0; y = next[y])
+					if(s->v[y].comp == u->comp && s->v[y].at < u->last && u->at < s->v[y].last)
+						break;
+				if(y >= 0)
+					break;
+			}
+			if(k == nIn[r])
+				break;
+		}
+		if(t == VP_SHARE_TEMPS) {
+			ok = 0;
+			break;
+		}
+		reg[x] = r;
+		for(y = x, n = nIn[r]; y >= 0; y = next[y])
+			n++;
+		inReg[r] = (int *) realloc(inReg[r], (n + 1) * sizeof(int));
+		for(y = x; y >= 0; y = next[y])
+			if(s->v[y].at < 0 || keep[s->v[y].at])
+				inReg[r][nIn[r]++] = y;
+	}
+	if(ok)
+		for(x = 0; x < s->nv; x++)
+			s->v[x].used = reg[VpWebOf(s, x)];
+	for(r = 0; r < VP_SHARE_TEMPS; r++)
+		free(inReg[r]);
+	free(next);
+	free(tail);
+	free(reg);
+	return ok;
+}
+
+/* The stretch [a, b), values up to reach instructions back; live: before each instruction. Returns whether it changed. */
+static int VpShareStretch(int a, int b, int reach, const unsigned long long *live)
+{
+	VpShare s;
+	int n = b - a, i, c, k, p, x, r, any = 0, changed = 0, cur[VP_SHARE_TEMPS][4], cc[4], ccNeg[4], *ccNumber, id[3][4], neg[3][4], to[4];
+	const unsigned long long *liveIn = live + a * 4, *liveOut = live + b * 4;
+	char *keep, *gone, f;
+
+	for(i = a; i < b; i++) {
+		const RsxVpInsn *in = &G.ucode[i];
+		const RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+
+		if(G.uline[i] < 0 || (in->vecOp != RSX_VEC_NOP) == (in->scaOp != RSX_SCA_NOP) || (in->ccReg && (in->ccTest || in->ccUpdate)))
+			return 0;
+		if(in->vecOp != RSX_VEC_ARL && in->vecOp != RSX_VEC_ARR && in->vecOp != RSX_VEC_ARA && d->temp != RSX_VP_NO_REG &&
+		   d->temp >= VP_SHARE_TEMPS)
+			return 0;
+		for(k = 0; k < 3; k++)
+			if((RsxVpSlots(in) >> k) & 1 && in->src[k].type == RSX_SRC_TEMP && in->src[k].index >= VP_SHARE_TEMPS)
+				return 0;
+	}
+	memset(&s, 0, sizeof(s));
+	s.a = a;
+	s.b = b;
+	s.maxKeys = n * 20 + 16;
+	for(s.hashSize = 64; s.hashSize < s.maxKeys * 2; s.hashSize *= 2)
+		;
+	s.v = (VpValue *) malloc((n * 4 + VP_SHARE_TEMPS * 4 + 1) * sizeof(VpValue));
+	s.def = (int *) malloc((n * 4 + 1) * sizeof(int));
+	s.old = (int *) malloc((n * 4 + 1) * sizeof(int));
+	s.src = (int *) malloc((n * 12 + 1) * sizeof(int));
+	s.orig = (int *) malloc((n * 12 + 1) * sizeof(int));
+	s.flip = (char *) calloc(n * 3 + 1, 1);
+	s.key = (int (*)[14]) malloc(s.maxKeys * sizeof(s.key[0]));
+	s.hash = (int *) malloc(s.hashSize * sizeof(int));
+	ccNumber = (int *) malloc((n * 4 + 1) * sizeof(int));
+	keep = (char *) malloc(n + 1);
+	gone = (char *) calloc(n + 1, 1);
+	memset(s.hash, -1, s.hashSize * sizeof(int));
+	memset(cur, -1, sizeof(cur));
+	memset(s.def, -1, (n * 4 + 1) * sizeof(int));
+	memset(s.old, -1, (n * 4 + 1) * sizeof(int));
+	memset(s.src, -1, (n * 12 + 1) * sizeof(int));
+	memset(ccNumber, -1, (n * 4 + 1) * sizeof(int));
+	for(c = 0; c < 4; c++) {
+		cc[c] = s.nid++;
+		ccNeg[c] = 0;
+	}
+	/* what comes in, read here or only passing through */
+	for(r = 0; r < VP_SHARE_TEMPS; r++)
+		for(c = 0; c < 4; c++) {
+			if(!((liveIn[c] >> r) & 1))
+				continue;
+			x = cur[r][c] = s.nv++;
+			memset(&s.v[x], 0, sizeof(s.v[x]));
+			s.v[x].at = s.v[x].next = -1;
+			s.v[x].web = x;
+			s.v[x].reg = (unsigned char) r;
+			s.v[x].comp = (unsigned char) c;
+			s.v[x].pinned = 1;
+			VpSetNumber(&s, x, s.nid++, 0);
+		}
+	/* the values, their numbers, and which have to be in one register */
+	for(i = 0; i < n; i++) {
+		const RsxVpInsn *in = &G.ucode[a + i];
+		const RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+		int addr = in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA, number[4], sign[4];
+
+		memset(id, -1, sizeof(id));
+		memset(neg, 0, sizeof(neg));
+		for(k = 0; k < 3; k++) {
+			int pos = VpReadPositions(in, k), one = -1;
+
+			for(p = 0; p < 4; p++) {
+				if(!((pos >> p) & 1))
+					continue;
+				c = in->src[k].swz[p] & 3;
+				if(in->src[k].type != RSX_SRC_TEMP) {
+					id[k][p] = VpRegisterNumber(&s, &in->src[k], c, &neg[k][p]);
+				} else {
+					r = in->src[k].index;
+					if(cur[r][c] < 0) {		/* from before */
+						x = cur[r][c] = s.nv++;
+						memset(&s.v[x], 0, sizeof(s.v[x]));
+						s.v[x].at = -1;
+						s.v[x].next = -1;
+						s.v[x].web = x;
+						s.v[x].reg = (unsigned char) r;
+						s.v[x].comp = (unsigned char) c;
+						VpSetNumber(&s, x, s.nid++, 0);
+					}
+					x = cur[r][c];
+					s.src[i * 12 + k * 4 + p] = x;
+					id[k][p] = s.v[x].id;
+					neg[k][p] = s.v[x].neg;
+					if(one >= 0)
+						VpWebJoin(&s, one, x);
+					one = x;
+				}
+				if(in->src[k].abs)
+					neg[k][p] = 0;
+				neg[k][p] ^= in->src[k].neg ? 1 : 0;
+			}
+		}
+		if(addr)
+			continue;
+		for(c = 0, x = -1; c < 4; c++) {
+			int was;
+
+			if(!((d->mask >> c) & 1))
+				continue;
+			if(in->vecOp == RSX_VEC_TXL) {
+				number[c] = s.nid++;
+				sign[c] = 0;
+			} else {
+				number[c] = VpComputedNumber(&s, in, c, id, neg, &sign[c]);
+			}
+			if(d->temp == RSX_VP_NO_REG)
+				continue;
+			r = d->temp;
+			was = cur[r][c];
+			if(in->ccTest && was < 0) {
+				was = cur[r][c] = s.nv++;
+				memset(&s.v[was], 0, sizeof(s.v[was]));
+				s.v[was].at = s.v[was].next = -1;
+				s.v[was].web = was;
+				s.v[was].reg = (unsigned char) r;
+				s.v[was].comp = (unsigned char) c;
+				VpSetNumber(&s, was, s.nid++, 0);
+			}
+			k = s.nv++;
+			memset(&s.v[k], 0, sizeof(s.v[k]));
+			s.v[k].at = i;
+			s.v[k].next = -1;
+			s.v[k].web = k;
+			s.v[k].reg = (unsigned char) r;
+			s.v[k].comp = (unsigned char) c;
+			if(was >= 0)
+				s.v[was].next = k;
+			if(in->ccTest) {
+				int key[13] = { -4 }, e = in->ccSwz[c];
+
+				key[1] = in->cond;
+				key[2] = cc[e] * 2 + ccNeg[e];
+				key[3] = s.v[was].id * 2 + s.v[was].neg;
+				key[4] = number[c] * 2 + sign[c];
+				if(key[3] == key[4]) {
+					VpSetNumber(&s, k, number[c], sign[c]);
+				} else {
+					VpSetNumber(&s, k, VpNumber(&s, key), 0);
+				}
+				s.old[i * 4 + c] = was;
+				VpWebJoin(&s, was, k);
+			} else {
+				VpSetNumber(&s, k, number[c], sign[c]);
+			}
+			cur[r][c] = s.def[i * 4 + c] = k;
+			if(x >= 0)
+				VpWebJoin(&s, x, k);
+			x = k;
+		}
+		if(in->ccUpdate)
+			for(c = 0; c < 4; c++)
+				if((d->mask >> c) & 1) {
+					cc[c] = in->ccTest ? s.nid++ : number[c];
+					ccNeg[c] = in->ccTest ? 0 : sign[c];
+					ccNumber[i * 4 + c] = cc[c] * 2 + ccNeg[c];
+				}
+	}
+	/* what other code has written or reads: one group for each register */
+	for(x = 0; x < s.nv; x++)
+		if(s.v[x].next < 0 && (liveOut[s.v[x].comp] >> s.v[x].reg) & 1)
+			s.v[x].pinned = 1;
+	for(x = 0; x < s.nv; x++)
+		if(s.v[x].pinned)
+			s.v[VpWebOf(&s, x)].pinned = 1;
+	for(r = 0; r < VP_SHARE_TEMPS; r++)
+		for(x = 0, k = -1; x < s.nv; x++)
+			if(s.v[x].reg == r && s.v[x].pinned) {
+				if(k >= 0)
+					VpWebJoin(&s, k, x);
+				k = x;
+			}
+	for(x = 0; x < s.nv; x++)
+		if(s.v[x].pinned)
+			s.v[VpWebOf(&s, x)].pinned = 1;
+	s.first = (int *) malloc((s.nid + 1) * sizeof(int));
+	s.lastOf = (int *) malloc((s.nid + 1) * sizeof(int));
+	memset(s.first, -1, (s.nid + 1) * sizeof(int));
+	for(x = 0; x < s.nv; x++) {
+		k = s.v[x].id;
+		if(s.first[k] < 0)
+			s.first[k] = x;
+		else
+			s.v[s.lastOf[k]].newer = x;
+		s.lastOf[k] = x;
+	}
+	memcpy(s.orig, s.src, (n * 12 + 1) * sizeof(int));
+	for(i = 0; i < n; i++)
+		for(k = 0; k < 3; k++)
+			if(VpFindHeld(&s, i, k, reach, to, &f)) {
+				memcpy(&s.src[i * 12 + k * 4], to, sizeof(to));
+				s.flip[i * 3 + k] = f;
+				any = 1;
+			}
+	if(any) {
+		VpShareKeep(&s, keep, liveOut);
+		/* read elsewhere for nothing: what it read is computed all the same */
+		for(i = 0, any = 0; i < n; i++)
+			for(k = 0; k < 3; k++) {
+				int *now = &s.src[i * 12 + k * 4], *was = &s.orig[i * 12 + k * 4];
+
+				if(!keep[i] || !memcmp(now, was, 4 * sizeof(int)))
+					continue;
+				for(p = 0; p < 4 && (was[p] < 0 || s.v[was[p]].at < 0 || keep[s.v[was[p]].at]); p++)
+					;
+				if(p == 4) {
+					memcpy(now, was, 4 * sizeof(int));
+					s.flip[i * 3 + k] = 0;
+				} else {
+					any = 1;
+				}
+			}
+		VpShareKeep(&s, keep, liveOut);
+	}
+	if(any && VpShareRegisters(&s, keep)) {
+		for(i = 0; i < n; i++) {
+			RsxVpInsn *in = &G.ucode[a + i];
+			RsxVpDst *d = in->vecOp != RSX_VEC_NOP ? &in->vec : &in->sca;
+
+			if(!keep[i]) {
+				gone[i] = 1;
+				continue;
+			}
+			for(k = 0; k < 3; k++) {
+				int *now = &s.src[i * 12 + k * 4], l = -1;
+
+				for(p = 0; p < 4; p++)
+					if(now[p] >= 0)
+						l = l < 0 ? p : l;
+				if(l < 0)
+					continue;
+				in->src[k].index = s.v[now[l]].used;
+				for(p = 0; p < 4; p++) {
+					if(now[p] >= 0)
+						l = p;
+					in->src[k].swz[p] = s.v[now[l]].comp;
+				}
+				in->src[k].neg ^= s.flip[i * 3 + k];
+				VpSetLineSrc(a + i, k);
+			}
+			for(c = 0; c < 4 && s.def[i * 4 + c] < 0; c++)
+				;
+			if(c < 4) {
+				d->temp = s.v[s.def[i * 4 + c]].used;
+				VpSetLineDstReg(a + i, d->temp);
+			}
+		}
+		changed = 1;
+	}
+	changed |= VpShareConds(&s, ccNumber, gone);
+	for(i = n - 1; i >= 0; i--)
+		if(gone[i])
+			VpRemoveInsn(a + i);
+	free(s.v);
+	free(s.def);
+	free(s.old);
+	free(s.src);
+	free(s.orig);
+	free(s.flip);
+	free(s.key);
+	free(s.hash);
+	free(s.first);
+	free(s.lastOf);
+	free(ccNumber);
+	free(keep);
+	free(gone);
+	return changed;
+}
+
+/* Returns whether it changed the program. */
+static int ShareValuesVp(int reach)
+{
+	int b, a, l, changed = 0;
+	char *start = (char *) calloc(G.nucode + 2, 1);
+
+	for(l = 0; l < G.nlabels; l++)
+		if(G.labelInsn[l] >= 0 && G.labelInsn[l] <= G.nucode)
+			start[G.labelInsn[l]] = 1;
+	for(b = G.nucode; b > 0; b = a) {
+		unsigned long long *live;
+
+		if(VpBranchInsn(&G.ucode[b - 1])) {
+			a = b - 1;
+			continue;
+		}
+		for(a = b - 1; a > 0 && !start[a] && !VpBranchInsn(&G.ucode[a - 1]); a--)
+			;
+		if(b - a < 2)
+			continue;
+		live = (unsigned long long *) malloc((G.nucode + 1) * 4 * sizeof(unsigned long long));
+		l = VpTempLiveness(live, 0);
+		if(l)
+			changed |= VpShareStretch(a, b, reach, live);
+		free(live);
+		if(!l)
+			break;
+	}
+	free(start);
+	return changed;
+}
+
 /* Registers and joined scalars of a vertex program; one TransposedDotsVp changed also as it was before,
    which other passes may make shorter. */
-static void FinishVp(void)
+static void VpRegisters(void)
 {
 	VpSnapshot before, with;
 	int changed, count, maxTemp = G.maxTemp, withTemp;
@@ -19193,6 +19959,85 @@ static void FinishVp(void)
 	VpEndSnapshot(&with, changed);
 	if(changed)
 		G.maxTemp = withTemp;
+}
+
+/* The instructions a vertex program takes in the end, its units paired. */
+static int VpFinalCount(void)
+{
+	VpSnapshot sn;
+	PoolReg *pool = (PoolReg *) malloc((G.npool + 1) * sizeof(PoolReg));
+	int count, k, npool = G.npool, maxTemp = G.maxTemp;
+
+	if(npool)
+		memcpy(pool, G.pool, npool * sizeof(PoolReg));
+	VpTakeSnapshot(&sn);
+	for(k = 0; k < G.nfixes; k++)
+		if(G.fixes[k].insn >= 0 && G.fixes[k].insn < G.nucode)
+			G.ucode[G.fixes[k].insn].target = G.labelInsn[G.fixes[k].label];
+	TidyVp();
+	count = G.nucode;
+	VpEndSnapshot(&sn, 1);
+	if(npool)
+		memcpy(G.pool, pool, npool * sizeof(PoolReg));
+	G.npool = npool;
+	G.maxTemp = maxTemp;
+	free(pool);
+	return count;
+}
+
+/* VpRegisters, with what is computed again read from where it is (ShareValuesVp) if that makes the
+   program shorter: from anywhere before, or if that takes too many registers, from close by. */
+static void FinishVp(void)
+{
+	static const int reaches[2] = { 1 << 30, 48 };
+	VpSnapshot start, plain;
+	int maxTemp = G.maxTemp, plainTemp = 0, plainCount = 0, plainInsns = 0, have = 0, k, count, better, fits;
+
+	for(k = 0; k < 2; k++) {
+		VpTakeSnapshot(&start);
+		if(!ShareValuesVp(reaches[k])) {
+			VpEndSnapshot(&start, 0);
+			break;
+		}
+		VpRegisters();
+		count = VpFinalCount();
+		if(!have) {
+			VpSnapshot shared;
+			int sharedTemp = G.maxTemp;
+
+			/* the program without */
+			VpTakeSnapshot(&shared);
+			VpEndSnapshot(&start, 1);
+			VpTakeSnapshot(&start);
+			G.maxTemp = maxTemp;
+			VpRegisters();
+			VpTakeSnapshot(&plain);
+			plainTemp = G.maxTemp;
+			plainCount = VpFinalCount();
+			plainInsns = G.nucode;
+			have = 1;
+			VpEndSnapshot(&shared, 1);
+			G.maxTemp = sharedTemp;
+		}
+		fits = VpTempsUsed() <= (plainTemp > 32 ? plainTemp : 32);
+		better = fits && (count < plainCount || (count == plainCount && (G.nucode < plainInsns ||
+																		 (G.nucode == plainInsns && G.maxTemp < plainTemp))));
+		if(better || fits) {
+			VpEndSnapshot(&start, 0);
+			VpEndSnapshot(&plain, !better);
+			if(!better)
+				G.maxTemp = plainTemp;
+			return;
+		}
+		VpEndSnapshot(&start, 1);
+		G.maxTemp = maxTemp;
+	}
+	if(have) {
+		VpEndSnapshot(&plain, 1);
+		G.maxTemp = plainTemp;
+	} else {
+		VpRegisters();
+	}
 }
 
 /* Fragment programs: drops the MOVs reallocation left copying a register onto itself (the
@@ -28168,7 +29013,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	FILE *out = Cg->options.outfd;
 	slHAL *hal = Cg->theHAL;
 	Binding *b;
-	int s, i, maxInsns;
+	int s, i, maxInsns, count;
 
 	memset(&G, 0, sizeof(G));
 	G.loc = loc;
@@ -28283,11 +29128,14 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		G.failed = 1;
 	}
 	maxInsns = fp ? RSX_FP_MAX_INSTRUCTIONS : RSX_VP_MAX_INSTRUCTIONS;
-	if(!G.failed && G.ninsns > maxInsns) {
+	count = G.ninsns;
+	if(!G.failed && !fp && count > maxInsns)
+		count = VpFinalCount();
+	if(!G.failed && count > maxInsns) {
 		if(fp)
-			SemanticError(G.insnsFull ? &G.insnsFullLoc : loc, ERROR_DD_RSX_FP_TOO_MANY_INSNS, G.ninsns, maxInsns);
+			SemanticError(G.insnsFull ? &G.insnsFullLoc : loc, ERROR_DD_RSX_FP_TOO_MANY_INSNS, count, maxInsns);
 		else
-			SemanticError(G.insnsFull ? &G.insnsFullLoc : loc, ERROR_DD_RSX_VP_TOO_MANY_INSNS, G.ninsns, maxInsns);
+			SemanticError(G.insnsFull ? &G.insnsFullLoc : loc, ERROR_DD_RSX_VP_TOO_MANY_INSNS, count, maxInsns);
 		G.failed = 1;
 	}
 	if(G.failed || GetErrorCount()) {

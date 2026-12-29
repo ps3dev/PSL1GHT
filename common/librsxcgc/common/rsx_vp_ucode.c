@@ -21,7 +21,8 @@
  *   source (17 bits): 16 negate, 8-15 swizzle (x = bits 14-15), 2-7 temp, 0-1 register file.
  *   Unused source slots hold an input read with the identity swizzle (0x01b02).
  *
- *   Branches (BRI, BRB, CAL) keep their target in src2's swizzle and negate bits (9 bits); BRB
+ *   Branches (BRI, BRB, CAL) keep their target in src2's swizzle and negate bits (9 bits) and its
+ *   highest bit in src2's absolute value bit (word 0, bit 23); BRB
  *   keeps the boolean register in src2's temp bits 2-6 and "branch if true" in bit 7.
  *   TXL keeps its texture unit in src1's temp bits.
  */
@@ -190,9 +191,9 @@ const char *RsxVpEncode(const RsxVpInsn *in, unsigned int w[RSX_VP_UCODE_WORDS])
 	if(in->vecOp == RSX_VEC_TXL)
 		src[1] = (unsigned int) RSX_SRC_INPUT | ((in->texUnit & 0x3f) << 2) | (0x1bu << 8);
 	if(IsBranch(in->scaOp)) {
-		if(in->target < 0 || in->target > 0x1ff)
+		if(in->target < 0 || in->target > 0x3ff)
 			return "branch target out of range";
-		src[2] = (unsigned int) RSX_SRC_INPUT | ((unsigned int) in->target << 8);
+		src[2] = (unsigned int) RSX_SRC_INPUT | ((unsigned int) (in->target & 0x1ff) << 8);
 		if(in->scaOp == RSX_SCA_BRB)
 			src[2] |= ((in->boolReg & 0x1f) << 2) | ((in->boolTrue ? 1u : 0u) << 7);
 	}
@@ -211,7 +212,7 @@ const char *RsxVpEncode(const RsxVpInsn *in, unsigned int w[RSX_VP_UCODE_WORDS])
 	w[0] = ((in->vec.out != RSX_VP_NO_REG) << 30) | ((in->ccUpdate ? 1u : 0u) << 29) |
 		   ((in->ccUpdate ? 1u : 0u) << 14) | ((in->sat ? 1u : 0u) << 26) |
 		   ((in->ccReg ? 1u : 0u) << 25) | ((addrReg & 1) << 24) |
-		   ((in->src[2].abs && (slots & 4) ? 1u : 0u) << 23) |
+		   ((IsBranch(in->scaOp) ? (unsigned int) in->target >> 9 : in->src[2].abs && (slots & 4) ? 1u : 0u) << 23) |
 		   ((in->src[1].abs && (slots & 2) ? 1u : 0u) << 22) |
 		   ((in->src[0].abs && (slots & 1) ? 1u : 0u) << 21) |
 		   ((unsigned int) (in->vec.temp == RSX_VP_NO_REG ? NO_TEMP : in->vec.temp) << 15) |
@@ -270,7 +271,7 @@ void RsxVpDecode(const unsigned int w[RSX_VP_UCODE_WORDS], RsxVpInsn *in)
 	if(in->vecOp == RSX_VEC_TXL)
 		in->texUnit = (src[1] >> 2) & 0x3f;
 	if(IsBranch(in->scaOp)) {
-		in->target = (src[2] >> 8) & 0x1ff;
+		in->target = ((src[2] >> 8) & 0x1ff) | (((w[0] >> 23) & 1) << 9);
 		in->boolReg = (src[2] >> 2) & 0x1f;
 		in->boolTrue = (src[2] >> 7) & 1;
 	}

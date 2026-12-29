@@ -29,7 +29,7 @@
 #define RSX_VP_MAX_TEXUNITS			4		/* vertex texture samplers, TXL only */
 #define RSX_VP_MAX_TEMPS			48		/* R0..R47; more than 32 run two vertices at once, not three */
 #define RSX_VP_MAX_ADDR_REGS		2		/* A0..A1 */
-#define RSX_VP_MAX_INSTRUCTIONS		512
+#define RSX_VP_MAX_INSTRUCTIONS		544
 #define RSX_VP_NUM_INPUTS			16		/* v[0..15] */
 #define RSX_VP_NUM_OUTPUTS			16		/* o[0..15] */
 
