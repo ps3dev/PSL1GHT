@@ -1649,7 +1649,7 @@ int RsxFpCountStretch(const RsxFpInsn *prog, int a, int b)
 typedef struct BeamState {
 	Sched s;
 	int *perm, *preds;
-	int *ready, nready;		/* the instructions that can come next, in program order */
+	int *ready, nready;		/* the instructions that can come next, by number in BeamReady's rank */
 	int rank;				/* where the greedy choices put it among the states (lower first) */
 } BeamState;
 
@@ -1693,13 +1693,29 @@ static void WaitListsFree(WaitLists *w)
 	free(w->list);
 }
 
+/* What goes first of the instructions that go in one pass (rank; numOf: where each is there): one something
+   waits for, then the longest chain, then the first. */
+static void PassRank(int n, const char *waited, const int *height, int *rank, int *numOf)
+{
+	int i, j;
+
+	for(i = 0; i < n; i++) {
+		for(j = i; j > 0 && (waited[i] != waited[rank[j - 1]] ? waited[i] > waited[rank[j - 1]] :
+							 height[i] > height[rank[j - 1]]); j--)
+			rank[j] = rank[j - 1];
+		rank[j] = i;
+	}
+	for(i = 0; i < n; i++)
+		numOf[rank[i]] = i;
+}
+
 /* Instruction i of the ready ones has been placed: takes it off the list and puts on it what
-   waited for nothing else. The number that are ready now. */
-static int ReadyNext(const WaitLists *w, int i, int *preds, int *ready, int nready)
+   waited for nothing else, all by their numbers numOf, in order. The number that are ready now. */
+static int ReadyNext(const WaitLists *w, int i, const int *numOf, int *preds, int *ready, int nready)
 {
 	int j, k, x;
 
-	for(k = 0; ready[k] != i; k++)
+	for(k = 0; ready[k] != numOf[i]; k++)
 		;
 	for(nready--; k < nready; k++)
 		ready[k] = ready[k + 1];
@@ -1707,35 +1723,41 @@ static int ReadyNext(const WaitLists *w, int i, int *preds, int *ready, int nrea
 		j = w->list[x];
 		if(--preds[j])
 			continue;
-		for(k = nready++; k > 0 && ready[k - 1] > j; k--)
+		for(k = nready++; k > 0 && ready[k - 1] > numOf[j]; k--)
 			ready[k] = ready[k - 1];
-		ready[k] = j;
+		ready[k] = numOf[j];
 	}
 	return nready;
 }
 
 /* The BEAM_FAN best of the ready instructions of state b, best first as the greedy order has it, into cand (their
    number back): an instruction something waits for before one nothing does, then the earliest
-   pass, then the longest chain. */
-static int BeamReady(Sched *s, const Info *f, const int *ready, int nready, const char *waited, const int *height,
-					 int *cand, int *key, Place *place, char *found)
+   pass, then the longest chain, then the first. rank has all in the order that makes in one pass: where the
+   best cannot be beaten, none after it can either. */
+static int BeamReady(Sched *s, const Info *f, const int *rank, const int *ready, int nready, const char *waited,
+					 const int *height, int *cand, int *key, Place *place, char *found)
 {
 	int i, j, c, nc = 0, pass, kv, fd;
 
 	for(c = 0; c < nready; c++) {
-		i = ready[c];
-		if(nc == BEAM_FAN && key[nc - 1] <= (!waited[i]) * 1000000 + s->curPass * 1000 - height[i])
-			continue;		/* no better, even in the pass reached */
+		i = rank[ready[c]];
+		kv = (!waited[i]) * 1000000 + s->curPass * 1000 - height[i];
+		if(nc == BEAM_FAN && key[nc - 1] <= kv) {		/* no better, even in the pass reached */
+			if(key[nc - 1] < kv)
+				break;
+			if(cand[nc - 1] < i)
+				continue;
+		}
 		fd = !f[i].skip && Find(s, (Info *) &f[i], &place[i]);
 		pass = fd ? place[i].pass : s->curPass;
 		kv = (!waited[i]) * 1000000 + pass * 1000 - height[i];
 		found[i] = (char) fd;
 		if(nc == BEAM_FAN) {
-			if(key[nc - 1] <= kv)
+			if(key[nc - 1] < kv || (key[nc - 1] == kv && cand[nc - 1] < i))
 				continue;
 			nc--;
 		}
-		for(j = nc++; j > 0 && key[j - 1] > kv; j--) {
+		for(j = nc++; j > 0 && (key[j - 1] > kv || (key[j - 1] == kv && cand[j - 1] > i)); j--) {
 			key[j] = key[j - 1];
 			cand[j] = cand[j - 1];
 		}
@@ -1774,6 +1796,7 @@ static int BeamWaste(const Sched *s, int upto)
 static int BeamOrder(const Info *f, int n, const WaitLists *wait, const char *waited, const int *height, int width,
 					 int waste, int *perm)
 {
+	int *rank = (int *) malloc((n + 1) * sizeof(int)), *numOf = (int *) malloc((n + 1) * sizeof(int));
 	int fan = BEAM_FAN, cap = width * fan, nb = 1, nn, i, j, k, t, c, step, *cand, *key, *sc2, ok = 0, np, cp;
 	long long *sc1;
 	BeamState *cur = (BeamState *) calloc(cap, sizeof(BeamState));
@@ -1799,19 +1822,20 @@ static int BeamOrder(const Info *f, int n, const WaitLists *wait, const char *wa
 		nxt[i].preds = (int *) malloc((n + 1) * sizeof(int));
 		nxt[i].ready = (int *) malloc((n + 1) * sizeof(int));
 	}
+	PassRank(n, waited, height, rank, numOf);
 	SchedInit(&cur[0].s);
 	memset(cur[0].preds, 0, (n + 1) * sizeof(int));
 	for(i = 0; i < wait->off[n]; i++)
 		cur[0].preds[wait->list[i]]++;
 	for(i = cur[0].nready = 0; i < n; i++)
-		if(!cur[0].preds[i])
+		if(!cur[0].preds[rank[i]])
 			cur[0].ready[cur[0].nready++] = i;
 	for(step = 0; step < n; step++) {
 		nn = 0;
 		for(t = 0; t < nb; t++) {
 			BeamState *b = &cur[t];
 
-			c = BeamReady(&b->s, f, b->ready, b->nready, waited, height, cand, key, place, found);
+			c = BeamReady(&b->s, f, rank, b->ready, b->nready, waited, height, cand, key, place, found);
 			if(!c)
 				goto out;
 			for(k = 0; k < c; k++) {
@@ -1864,7 +1888,7 @@ static int BeamOrder(const Info *f, int n, const WaitLists *wait, const char *wa
 			if(chFound[sc2[i]])
 				Commit(&d->s, &f[ii], &chPlace[sc2[i]]);
 			d->perm[step] = ii;
-			d->nready = ReadyNext(wait, ii, d->preds, d->ready, b->nready);
+			d->nready = ReadyNext(wait, ii, numOf, d->preds, d->ready, b->nready);
 			d->rank = chRank[sc2[i]];
 		}
 		swap = cur;
@@ -1884,6 +1908,8 @@ out:
 		free(nxt[i].preds);
 		free(nxt[i].ready);
 	}
+	free(rank);
+	free(numOf);
 	free(cur);
 	free(nxt);
 	free(cand);
@@ -2013,15 +2039,8 @@ greedy:
 	SchedInit(&s);
 	rank = (int *) malloc((n + 1) * sizeof(int));
 	numOf = (int *) malloc((n + 1) * sizeof(int));
-	for(i = 0; i < n; i++) {
-		for(j = i; j > 0 && (waited[i] != waited[rank[j - 1]] ? waited[i] > waited[rank[j - 1]] :
-							 height[i] > height[rank[j - 1]]); j--)
-			rank[j] = rank[j - 1];
-		rank[j] = i;
-	}
+	PassRank(n, waited, height, rank, numOf);
 	/* ready: those ready now, by number in rank */
-	for(i = 0; i < n; i++)
-		numOf[rank[i]] = i;
 	for(i = 0; i < n; i++)
 		if(!preds[rank[i]])
 			ready[nready++] = i;
@@ -2083,19 +2102,27 @@ static int StretchTail(const RsxFpInsn *prog, int n, int b)
 }
 
 /* RsxFpStretchCycles's last stretches, instruction by instruction: a pass trying changes one by one
-   asks again and again for a stretch with one or two of them changed. */
+   asks again and again for a stretch with one or two of them changed. The places before the first
+   changed are as they were: from the snapshot before it on, all are placed again. */
 #define STRETCH_MEMO 4
+#define STRETCH_SNAP 4		/* instructions from one snapshot to the next */
 
 typedef struct StretchMemo {
 	RsxFpInsn *code;
 	Info *info;
 	int a, n, cap, placed, strict, dotHalf1;
+	/* the stretch costed last: */
+	int m, tail, afterFlow, cost;
+	unsigned long long outputs;
+	Place *at;
+	struct { Sched s; int prevPass, lastI; } *snap;		/* before instructions 0, STRETCH_SNAP, ... */
 } StretchMemo;
 
 static StretchMemo stretchMemo[STRETCH_MEMO];
 static int stretchMemoNext;
 
-static const Info *StretchInfo(const RsxFpInsn *code, int a, int m)
+/* The analyses of a stretch; in *first the first instruction not as before, m for none. */
+static StretchMemo *StretchInfo(const RsxFpInsn *code, int a, int m, int *first)
 {
 	StretchMemo *t = NULL;
 	int i;
@@ -2106,19 +2133,28 @@ static const Info *StretchInfo(const RsxFpInsn *code, int a, int m)
 	if(!t) {
 		t = &stretchMemo[stretchMemoNext];
 		stretchMemoNext = (stretchMemoNext + 1) % STRETCH_MEMO;
-		t->n = 0;
+		t->n = t->m = 0;
 	}
 	if(m > t->cap || !t->code) {
+		int had = (t->cap + STRETCH_SNAP - 1) / STRETCH_SNAP, nsnap;
+
 		t->cap = m + 16;
+		nsnap = (t->cap + STRETCH_SNAP - 1) / STRETCH_SNAP;
 		t->code = (RsxFpInsn *) realloc(t->code, t->cap * sizeof(RsxFpInsn));
 		t->info = (Info *) realloc(t->info, t->cap * sizeof(Info));
+		t->at = (Place *) realloc(t->at, t->cap * sizeof(Place));
+		t->snap = realloc(t->snap, nsnap * sizeof(*t->snap));
+		memset(t->snap + had, 0, (nsnap - had) * sizeof(*t->snap));
 	}
 	if(t->placed != RsxFpLiteralsPlaced || t->strict != (RsxFpStrict | strictOrder) ||
 	   t->dotHalf1 != RsxFpDotHalf1)
 		t->n = 0;		/* (what Analyse goes by besides the instruction) */
+	*first = m;
 	for(i = 0; i < m; i++) {
 		if(i < t->n && !memcmp(&t->code[i], &code[i], sizeof(RsxFpInsn)))
 			continue;
+		if(*first == m)
+			*first = i;
 		memcpy(&t->code[i], &code[i], sizeof(RsxFpInsn));
 		Analyse(&code[i], &t->info[i]);
 	}
@@ -2128,15 +2164,58 @@ static const Info *StretchInfo(const RsxFpInsn *code, int a, int m)
 	t->placed = RsxFpLiteralsPlaced;
 	t->strict = RsxFpStrict | strictOrder;
 	t->dotHalf1 = RsxFpDotHalf1;
-	return t->info;
+	return t;
+}
+
+/* Cost of the stretch, whose first instruction not as before is number first. */
+static int StretchCost(StretchMemo *t, int m, int first, int tail, unsigned long long outputs)
+{
+	Run r;
+	int i, from;
+
+	if(t->afterFlow != afterFlow)
+		t->m = 0;
+	if(first == m && t->m == m && m && t->tail == tail && t->outputs == outputs)
+		return t->cost;
+	RunInit(&r, m, tail, outputs);
+	/* (the last one's place depends on its being that) */
+	from = first < t->m - 1 ? first : t->m - 1;
+	if(from > m - 1)
+		from = m - 1;
+	if(from > 0) {
+		from -= from % STRETCH_SNAP;
+		SchedCopy(&r.s, &t->snap[from / STRETCH_SNAP].s);
+		r.prevPass = t->snap[from / STRETCH_SNAP].prevPass;
+		r.lastI = t->snap[from / STRETCH_SNAP].lastI;
+		memcpy(r.at, t->at, from * sizeof(Place));
+	} else
+		from = 0;
+	for(i = from; i < m; i++) {
+		if(i % STRETCH_SNAP == 0 && (i > from || !i)) {
+			SchedPack(&t->snap[i / STRETCH_SNAP].s, &r.s);
+			t->snap[i / STRETCH_SNAP].prevPass = r.prevPass;
+			t->snap[i / STRETCH_SNAP].lastI = r.lastI;
+		}
+		RunPlace(&r, &t->info[i], i);
+	}
+	memcpy(t->at + from, r.at + from, (m - from) * sizeof(Place));
+	t->cost = RunCost(&r, t->info, NULL, m, tail, outputs);
+	t->m = m;
+	t->tail = tail;
+	t->afterFlow = afterFlow;
+	t->outputs = outputs;
+	RunFree(&r);
+	return t->cost;
 }
 
 int RsxFpStretchCycles(const RsxFpInsn *prog, int n, int a, int b, unsigned long long outputs)
 {
-	int cycles;
+	StretchMemo *t;
+	int cycles, first;
 
 	afterFlow = a > 0 && prog[a - 1].flow;
-	cycles = Cost(StretchInfo(prog + a, a, b - a), NULL, b - a, StretchTail(prog, n, b), outputs);
+	t = StretchInfo(prog + a, a, b - a, &first);
+	cycles = StretchCost(t, b - a, first, StretchTail(prog, n, b), outputs);
 	afterFlow = 0;
 	return cycles;
 }
@@ -3612,8 +3691,14 @@ void RsxFpRenameForget(void)
 	memset(stretchBest, 0, sizeof(stretchBest));
 	memset(beamMemo, 0, sizeof(beamMemo));
 	for(i = 0; i < STRETCH_MEMO; i++) {
+		int k, nsnap = (stretchMemo[i].cap + STRETCH_SNAP - 1) / STRETCH_SNAP;
+
 		free(stretchMemo[i].code);
 		free(stretchMemo[i].info);
+		free(stretchMemo[i].at);
+		for(k = 0; k < nsnap; k++)
+			free(stretchMemo[i].snap[k].s.pass);
+		free(stretchMemo[i].snap);
 	}
 	memset(stretchMemo, 0, sizeof(stretchMemo));
 	stretchMemoNext = 0;
