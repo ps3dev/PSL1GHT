@@ -317,6 +317,7 @@ static struct {
 	FlowOpen *open;					/* structured instructions not yet closed, innermost last */
 	int nopen, maxopen;
 	int hasFlow;					/* fragment programs: a flow instruction was emitted */
+	int nflow, *flowAt, nflowAt;	/* ... how many, and where they were last (FpFlows) */
 	int texTarget[RSX_FP_MAX_TEXUNITS];	/* sampler type base of each texture unit read */
 	int kill;						/* the program has a KIL */
 	int *paramReg;					/* binary output: the uniform register of each record, or -1 */
@@ -11180,6 +11181,7 @@ static RsxFpInsn *EmitFlow(int op)
 
 	in->flow = 1;
 	G.hasFlow = 1;
+	G.nflow++;
 	in->op = op;
 	in->prec = 1;
 	in->mask = 0;
@@ -16176,18 +16178,40 @@ static int SegGroups(const int *grp, int i, int *gs)
 	return grp[i * 5];
 }
 
+/* Fragment programs: the flow instructions' places in G.flowAt, in order. Returns how many. They
+   are looked for again only where one is no longer where it was: none is added or lost after code
+   generation, so as many as there were, all of them flow instructions, are all. */
+static int FpFlows(void)
+{
+	int i;
+
+	if(!G.hasFlow)
+		return 0;
+	for(i = 0; i < G.nflowAt && G.flowAt[i] < G.nfucode && G.fucode[G.flowAt[i]].flow; i++)
+		;
+	if(i == G.nflow && i == G.nflowAt)
+		return i;
+	if(G.nflowAt < G.nflow || !G.flowAt) {
+		free(G.flowAt);
+		G.flowAt = (int *) malloc((G.nflow + 1) * sizeof(int));
+	}
+	G.nflowAt = 0;
+	for(i = 0; i < G.nfucode && G.nflowAt < G.nflow; i++)
+		if(G.fucode[i].flow)
+			G.flowAt[G.nflowAt++] = i;
+	return G.nflowAt;
+}
+
 /* Fragment programs: does instruction d run whenever instruction j (after it) runs? Not if d
    is in a branch or loop body j is not in. */
 static int FpDominates(int d, int j)
 {
-	int f;
+	int k, n = FpFlows();
 
-	for(f = 0; f < G.nfucode; f++) {
+	for(k = 0; k < n && G.flowAt[k] <= d; k++) {
+		int e, f = G.flowAt[k];
 		RsxFpInsn *in = &G.fucode[f];
-		int e;
 
-		if(!in->flow || f > d)
-			continue;
 		if(in->op == RSX_FP_IFE) {
 			e = in->elseTarget >= 0 && in->elseTarget < in->endTarget ? in->elseTarget : in->endTarget;
 			if(d > f && d < e && !(j > f && j < e))
@@ -16205,12 +16229,13 @@ static int FpDominates(int d, int j)
 /* Fragment programs: are instructions d and j in one loop body? */
 static int FpInLoopWith(int d, int j)
 {
-	int f;
+	int k, n = FpFlows();
 
-	for(f = 0; f < G.nfucode; f++) {
+	for(k = 0; k < n; k++) {
+		int f = G.flowAt[k];
 		RsxFpInsn *in = &G.fucode[f];
 
-		if(in->flow && (in->op == RSX_FP_LOOP || in->op == RSX_FP_REP) && d > f && d < in->endTarget &&
+		if((in->op == RSX_FP_LOOP || in->op == RSX_FP_REP) && d > f && d < in->endTarget &&
 		   j > f && j < in->endTarget)
 			return 1;
 	}
@@ -17872,10 +17897,10 @@ static int FpTempCopy(const RsxFpInsn *in)
    there)? A straight run of instructions ends there as at a flow instruction. */
 static int FpJoins(int t)
 {
-	int i;
+	int k, n = FpFlows();
 
-	for(i = 0; G.hasFlow && i < G.nfucode; i++)
-		if(G.fucode[i].flow && (G.fucode[i].endTarget == t || G.fucode[i].elseTarget == t))
+	for(k = 0; k < n; k++)
+		if(G.fucode[G.flowAt[k]].endTarget == t || G.fucode[G.flowAt[k]].elseTarget == t)
 			return 1;
 	return 0;
 }
@@ -18425,12 +18450,13 @@ static void ReallocateTemps(void)
 				other |= readers > 1;
 				if(!used)
 					continue;
-				/* the group's other writes: one always before j writing all it reads hides the copy;
+				/* the group's other writes: one after the copy and always before j,
+				   writing all it reads, hides the copy;
 				   any other before j, or after j in a loop around both, may reach it */
 				for(d = 0; d < n; d++) {
 					if(d == i || dstWeb[d] < 0 || WebFind(w, dstWeb[d]) != g)
 						continue;
-					if(d < j && G.fucode[d].cond == RSX_FP_COND_TR && !(used & ~G.fucode[d].mask) &&
+					if(d > i && d < j && G.fucode[d].cond == RSX_FP_COND_TR && !(used & ~G.fucode[d].mask) &&
 					   FpDominates(d, j))
 						cover = 1;
 					else if(d < j || d < i || FpInLoopWith(d, j))

@@ -84,6 +84,7 @@ typedef struct slProfile_Rec slProfile;
 #define CAPS_BRANCH_NESTED_IFS         10  // an if holding another if stays a branch (not flattened)
 #define CAPS_NO_CONTINUE               11  // every loop loses its continue statements (unroll.c), not only those unrolled
 #define CAPS_BRANCH_SELECTS            12  // an if holding a select ("c ? a : b") stays a branch (not flattened)
+#define CAPS_BRANCH_UNIFORM_IFS        13  // a large if on uniforms only stays a branch (not flattened)
 
 struct slProfile_Rec {
     slProfile *next;

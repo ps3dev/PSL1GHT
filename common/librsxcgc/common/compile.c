@@ -2366,6 +2366,313 @@ static int HasSelect(stmt *fStmt)
 }
 
 /*
+ * Ifs on uniforms.  With CAPS_BRANCH_UNIFORM_IFS a large if whose condition is made of uniforms and
+ *         constants only stays a branch: all pixels go the same way, and skip the rest.  A branch
+ *         takes about five clocks on the RSX, what small ifs hold is computed in less.  Two ifs on
+ *         the same condition are flattened: they often repeat a calculation, shared only then.  So
+ *         is a chain of several ("if ... else if ... else if ..."): the last one would pay for all
+ *         the tests, and what its cases have in common is computed in each.
+ */
+
+#define MIN_BRANCH_WORK 40
+#define MAX_BRANCH_CHAIN 2
+
+static int lBranchUniformIfs;
+typedef struct UniformIf_Rec {
+    stmt *ifstmt;
+    int flatten;                // there is another one on the same condition, or it is in a chain
+} UniformIf;
+
+static UniformIf *lUniformIfs;
+static int lnUniformIfs, lmaxUniformIfs;
+
+/* The uniforms the program writes: these are variables like any other. */
+static Symbol **lWrittenUniforms;
+static int lnWrittenUniforms, lmaxWrittenUniforms;
+
+static int IsWrittenUniform(Symbol *fSymb)
+{
+    int ii;
+
+    for (ii = 0; ii < lnWrittenUniforms; ii++)
+        if (lWrittenUniforms[ii] == fSymb)
+            return 1;
+    return 0;
+} // IsWrittenUniform
+
+static expr *FindWrittenUniforms(expr *fExpr, void *arg1, int arg2)
+{
+    expr *e = NULL;
+
+    if (fExpr->common.kind == UNARY_N &&
+        (fExpr->un.op == PREINC_OP || fExpr->un.op == PREDEC_OP ||
+         fExpr->un.op == POSTINC_OP || fExpr->un.op == POSTDEC_OP)) {
+        e = fExpr->un.arg;
+    } else if (fExpr->common.kind == BINARY_N) {
+        switch (fExpr->bin.op) {
+        case ASSIGN_OP: case ASSIGN_V_OP: case ASSIGN_GEN_OP: case ASSIGN_MASKED_KV_OP: case ASSIGNMINUS_OP:
+        case ASSIGNMOD_OP: case ASSIGNPLUS_OP: case ASSIGNSLASH_OP: case ASSIGNSTAR_OP:
+            e = fExpr->bin.left;
+            break;
+        default:
+            break;
+        }
+    } else if (fExpr->common.kind == TRINARY_N &&
+               (fExpr->tri.op == ASSIGN_COND_OP || fExpr->tri.op == ASSIGN_COND_V_OP ||
+                fExpr->tri.op == ASSIGN_COND_SV_OP || fExpr->tri.op == ASSIGN_COND_GEN_OP)) {
+        e = fExpr->tri.arg1;
+    }
+    while (e && e->common.kind != SYMB_N)
+        e = e->common.kind == UNARY_N ? e->un.arg : e->common.kind == BINARY_N ? e->bin.left : NULL;
+    if (e && GetDomain(e->sym.symbol->type) == TYPE_DOMAIN_UNIFORM && !IsWrittenUniform(e->sym.symbol)) {
+        if (lnWrittenUniforms == lmaxWrittenUniforms) {
+            int max = lmaxWrittenUniforms ? lmaxWrittenUniforms * 2 : 16;
+
+            lWrittenUniforms = (Symbol **) mem_Check((realloc)(lWrittenUniforms, max * sizeof(Symbol *)));
+            lmaxWrittenUniforms = max;  // (the list stays for the next compilation)
+        }
+        lWrittenUniforms[lnWrittenUniforms++] = e->sym.symbol;
+    }
+    return fExpr;
+} // FindWrittenUniforms
+
+/*
+ * IsUniformCond() - Is this expression made of constants and uniforms (never written) only?
+ */
+
+static int IsUniformCond(expr *e, int *nuniforms)
+{
+    switch (e->common.kind) {
+    case SYMB_N:
+        if (e->sym.op != VARIABLE_OP)
+            return 1;
+        (*nuniforms)++;
+        return GetDomain(e->sym.symbol->type) == TYPE_DOMAIN_UNIFORM && !IsWrittenUniform(e->sym.symbol);
+    case CONST_N:
+        return 1;
+    case UNARY_N:
+        return IsUniformCond(e->un.arg, nuniforms);
+    case BINARY_N:
+        if (e->bin.op == FUN_CALL_OP || e->bin.op == FUN_BUILTIN_OP || IsAssignSVOp(e) || !e->bin.right)
+            return 0;
+        return IsUniformCond(e->bin.left, nuniforms) && IsUniformCond(e->bin.right, nuniforms);
+    default:
+        return 0;
+    }
+} // IsUniformCond
+
+static int IsSameCond(expr *a, expr *b)
+{
+    int ii;
+
+    if (a->common.kind != b->common.kind)
+        return 0;
+    switch (a->common.kind) {
+    case SYMB_N:
+        return a->sym.op == b->sym.op && a->sym.symbol == b->sym.symbol;
+    case CONST_N:
+        if (a->co.op != b->co.op || a->co.subop != b->co.subop)
+            return 0;
+        for (ii = 0; ii < SUBOP_GET_S(a->co.subop) || ii < 1; ii++)
+            if (a->co.val[ii].i != b->co.val[ii].i)
+                return 0;
+        return 1;
+    case UNARY_N:
+        return a->un.op == b->un.op && a->un.subop == b->un.subop && IsSameCond(a->un.arg, b->un.arg);
+    case BINARY_N:
+        return a->bin.op == b->bin.op && a->bin.subop == b->bin.subop &&
+               IsSameCond(a->bin.left, b->bin.left) && IsSameCond(a->bin.right, b->bin.right);
+    default:
+        return 0;
+    }
+} // IsSameCond
+
+/*
+ * ResolveKnownIfs() - An if inside another on the same uniforms is decided there: its statements
+ *         that apply take its place.  (Functions called in both branches of an if test an option
+ *         again.)
+ */
+
+typedef struct KnownCond_Rec {
+    struct KnownCond_Rec *outer;
+    expr *cond;
+    int value;
+} KnownCond;
+
+static void ResolveKnownIfs(stmt *fStmt, KnownCond *fKnown)
+{
+    KnownCond lKnown, *k;
+    stmt *lBody;
+    int n;
+
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        switch (fStmt->commonst.kind) {
+        case IF_STMT:
+            n = 0;
+            if (!IsUniformCond(fStmt->ifst.cond, &n) || !n) {
+                ResolveKnownIfs(fStmt->ifst.thenstmt, fKnown);
+                ResolveKnownIfs(fStmt->ifst.elsestmt, fKnown);
+                break;
+            }
+            for (k = fKnown; k && !IsSameCond(k->cond, fStmt->ifst.cond); k = k->outer)
+                ;
+            if (k) {
+                lBody = k->value ? fStmt->ifst.thenstmt : fStmt->ifst.elsestmt;
+                fStmt->commonst.kind = BLOCK_STMT;
+                fStmt->blockst.body = lBody;
+                ResolveKnownIfs(lBody, fKnown);
+                break;
+            }
+            lKnown.outer = fKnown;
+            lKnown.cond = fStmt->ifst.cond;
+            lKnown.value = 1;
+            ResolveKnownIfs(fStmt->ifst.thenstmt, &lKnown);
+            lKnown.value = 0;
+            ResolveKnownIfs(fStmt->ifst.elsestmt, &lKnown);
+            break;
+        case WHILE_STMT:
+        case DO_STMT:
+            ResolveKnownIfs(fStmt->whilest.body, fKnown);
+            break;
+        case FOR_STMT:
+            ResolveKnownIfs(fStmt->forst.body, fKnown);
+            break;
+        case BLOCK_STMT:
+            ResolveKnownIfs(fStmt->blockst.body, fKnown);
+            break;
+        default:
+            break;
+        }
+    }
+} // ResolveKnownIfs
+
+/*
+ * ExprWork(), StmtWork() - About how many operations do these take?  Counts up to MIN_BRANCH_WORK.
+ */
+
+static int ExprWork(expr *e, int work)
+{
+    if (!e || work >= MIN_BRANCH_WORK)
+        return work;
+    switch (e->common.kind) {
+    case UNARY_N:
+        return ExprWork(e->un.arg, work);
+    case BINARY_N:
+        if (e->bin.op != MEMBER_SELECTOR_OP && e->bin.op != ARRAY_INDEX_OP && e->bin.op != EXPR_LIST_OP &&
+            e->bin.op != FUN_ARG_OP && !IsAssignSVOp(e))
+            work++;
+        return ExprWork(e->bin.right, ExprWork(e->bin.left, work));
+    case TRINARY_N:
+        work = ExprWork(e->tri.arg1, work + 1);
+        return ExprWork(e->tri.arg3, ExprWork(e->tri.arg2, work));
+    default:
+        return work;
+    }
+} // ExprWork
+
+static int StmtWork(stmt *fStmt, int work)
+{
+    for (; fStmt && work < MIN_BRANCH_WORK; fStmt = fStmt->commonst.next) {
+        switch (fStmt->commonst.kind) {
+        case EXPR_STMT:
+            work = ExprWork(fStmt->exprst.exp, work);
+            break;
+        case IF_STMT:
+            work = ExprWork(fStmt->ifst.cond, work);
+            work = StmtWork(fStmt->ifst.elsestmt, StmtWork(fStmt->ifst.thenstmt, work));
+            break;
+        case BLOCK_STMT:
+            work = StmtWork(fStmt->blockst.body, work);
+            break;
+        default:
+            break;
+        }
+    }
+    return work;
+} // StmtWork
+
+/* Outside of loops: there ifs are flattened as before. */
+
+static void FindUniformIfs(stmt *fStmt)
+{
+    int n;
+
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        switch (fStmt->commonst.kind) {
+        case IF_STMT:
+            n = 0;
+            if (IsUniformCond(fStmt->ifst.cond, &n) && n &&
+                StmtWork(fStmt->ifst.elsestmt, StmtWork(fStmt->ifst.thenstmt, 0)) >= MIN_BRANCH_WORK) {
+                if (lnUniformIfs == lmaxUniformIfs) {
+                    int max = lmaxUniformIfs ? lmaxUniformIfs * 2 : 16;
+
+                    lUniformIfs = (UniformIf *) mem_Check((realloc)(lUniformIfs, max * sizeof(UniformIf)));
+                    lmaxUniformIfs = max;       // (the list stays for the next compilation)
+                }
+                lUniformIfs[lnUniformIfs].ifstmt = fStmt;
+                lUniformIfs[lnUniformIfs++].flatten = 0;
+            }
+            FindUniformIfs(fStmt->ifst.thenstmt);
+            FindUniformIfs(fStmt->ifst.elsestmt);
+            break;
+        case BLOCK_STMT:
+            FindUniformIfs(fStmt->blockst.body);
+            break;
+        default:
+            break;
+        }
+    }
+} // FindUniformIfs
+
+/* The one that is all the else part of this one holds, or NULL. */
+
+static UniformIf *NextInChain(UniformIf *fIf)
+{
+    stmt *lStmt = fIf->ifstmt->ifst.elsestmt;
+    int ii;
+
+    while (lStmt && lStmt->commonst.kind == BLOCK_STMT && !lStmt->commonst.next)
+        lStmt = lStmt->blockst.body;
+    if (lStmt && !lStmt->commonst.next)
+        for (ii = 0; ii < lnUniformIfs; ii++)
+            if (lUniformIfs[ii].ifstmt == lStmt)
+                return &lUniformIfs[ii];
+    return NULL;
+} // NextInChain
+
+static void FindFlattenedUniformIfs(void)
+{
+    UniformIf *lIf;
+    int ii, jj, n;
+
+    for (ii = 0; ii < lnUniformIfs; ii++) {
+        for (jj = 0; jj < ii; jj++)
+            if (!(lUniformIfs[ii].flatten && lUniformIfs[jj].flatten) &&
+                IsSameCond(lUniformIfs[ii].ifstmt->ifst.cond, lUniformIfs[jj].ifstmt->ifst.cond))
+                lUniformIfs[ii].flatten = lUniformIfs[jj].flatten = 1;
+    }
+    for (ii = 0; ii < lnUniformIfs; ii++) {
+        for (n = 0, lIf = &lUniformIfs[ii]; lIf && n <= MAX_BRANCH_CHAIN; lIf = NextInChain(lIf))
+            n++;
+        if (n > MAX_BRANCH_CHAIN)
+            for (lIf = &lUniformIfs[ii]; lIf; lIf = NextInChain(lIf))
+                lIf->flatten = 1;
+    }
+} // FindFlattenedUniformIfs
+
+/* Is this if one of them, and to stay a branch? */
+
+static int IsBranchingUniformIf(stmt *fStmt)
+{
+    int ii;
+
+    for (ii = 0; ii < lnUniformIfs; ii++)
+        if (lUniformIfs[ii].ifstmt == fStmt)
+            return !lUniformIfs[ii].flatten;
+    return 0;
+} // IsBranchingUniformIf
+
+/*
  * CheckJumps() - Report break and continue statements outside of loops.
  *
  */
@@ -2418,7 +2725,7 @@ static stmt *FlattenIfStatementsStmt(stmt *fStmt, void *arg1, int flevel)
         level = flevel >= 0 ? flevel : -flevel;
         switch (fStmt->commonst.kind) {
         case IF_STMT:
-            if (level == 0 && (NeedsBranch(fStmt->ifst.thenstmt) || NeedsBranch(fStmt->ifst.elsestmt) ||
+            if (level == 0 && (IsBranchingUniformIf(fStmt) || NeedsBranch(fStmt->ifst.thenstmt) || NeedsBranch(fStmt->ifst.elsestmt) ||
                                (lBranchNestedIfs && (HasIf(fStmt->ifst.thenstmt) || HasIf(fStmt->ifst.elsestmt)) &&
                                 !IsLoopIf(fStmt)) ||
                                (lBranchSelects && (HasSelect(fStmt->ifst.thenstmt) || HasSelect(fStmt->ifst.elsestmt))))) {
@@ -2675,8 +2982,16 @@ static stmt *FlattenIfStatements(Scope *fScope, stmt *fStmt)
     lnLoopIfs = 0;
     if (lBranchNestedIfs)
         FindLoopIfs(fStmt, 0);
+    lnUniformIfs = 0;
+    if (lBranchUniformIfs) {
+        lnWrittenUniforms = 0;
+        PostApplyToExpressions(FindWrittenUniforms, fStmt, NULL, 0);
+        ResolveKnownIfs(fStmt, NULL);
+        FindUniformIfs(fStmt);
+    }
+    FindFlattenedUniformIfs();
     lStmt = PreApplyToStatements(FlattenIfStatementsStmt, fStmt, &lFlatten, 0);
-    lnLoopIfs = 0;
+    lnLoopIfs = lnUniformIfs = 0;
     return lStmt;
 } // FlattenIfStatements
 
@@ -3148,6 +3463,7 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
                     CheckUnsetVariables(program, lStmt);
                 lBranchNestedIfs = theHAL->GetCapsBit(CAPS_BRANCH_NESTED_IFS);
                 lBranchSelects = theHAL->GetCapsBit(CAPS_BRANCH_SELECTS);
+                lBranchUniformIfs = theHAL->GetCapsBit(CAPS_BRANCH_UNIFORM_IFS);
                 if (!theHAL->GetCapsBit(CAPS_DONT_FLATTEN_IF_STATEMENTS))
                     lStmt = FlattenIfStatements(lScope, lStmt);
 

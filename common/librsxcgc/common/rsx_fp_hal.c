@@ -264,6 +264,7 @@ static int GetCapBits_rsx_fp(int bitNumber)
 	case CAPS_LATE_BINDINGS:
 	case CAPS_INDEXED_ARRAYS:
 	case CAPS_UNROLL_LOOPS:
+	case CAPS_BRANCH_UNIFORM_IFS:
 	case CAPS_UNROLL_BREAK_LOOPS:	/* uniform arrays have no index register: indices must be constant */
 	case CAPS_NO_CONTINUE:			/* a loop branches only out of itself (BRK) */
 		return 1;
