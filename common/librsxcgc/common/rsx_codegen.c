@@ -8164,7 +8164,7 @@ static void GenDiv(expr *e, Dest *d)
 	Operand a, b, rcp;
 	Dest td;
 	float val[4];
-	int i, n, t, prec = G.prec;
+	int i, n, t, prec = G.prec, ones = 0, direct;
 
 	if(!G.fp && TypeLen(e->bin.right->common.type) == 1) {
 		expr *y, *y2;
@@ -8263,14 +8263,44 @@ static void GenDiv(expr *e, Dest *d)
 		Release(&b);
 		return;
 	}
-	t = NewTemp();
+	if(!G.fp && b.len > 1 && (n = ConstEval(e->bin.left, val)) >= 1) {
+		/* "1.0 / v": the reciprocals alone, of -v.x for a -1 */
+		for(i = 0; i < b.len && fabs(val[n == 1 ? 0 : i]) == 1.0; i++)
+			;
+		ones = i == b.len && (n == 1 || n >= b.len);
+	}
+	/* where the value goes, unless that is what is divided by */
+	direct = ones && d->kind == RK_TEMP && !d->cond && !d->ccTest && d->len == b.len &&
+			 !(b.kind == RK_TEMP && b.index == d->index);
+	t = direct ? -1 : NewTemp();
 	for(i = 0; i < b.len; i++) {
-		td = DestTemp(t, 1);
-		td.comp[0] = i;
-		Emit1("RCP", &td, Elem1(b, i), SL_SCALAR);
+		Operand y = Elem1(b, i);
+
+		if(direct) {
+			if(d->comp[i] < 0)
+				continue;
+			td = *d;
+			td.len = 1;
+			td.comp[0] = d->comp[i];
+			td.comp[1] = td.comp[2] = td.comp[3] = -1;
+		} else {
+			td = DestTemp(t, 1);
+			td.comp[0] = i;
+		}
+		if(ones && val[n == 1 ? 0 : i] < 0)
+			y.neg = !y.neg;
+		Emit1("RCP", &td, y, SL_SCALAR);
+	}
+	if(direct) {
+		Release(&a);
+		Release(&b);
+		return;
 	}
 	rcp = OpTemp(t, b.len);
-	Emit2("MUL", d, a, rcp, SL_DEST);
+	if(ones)
+		Emit1("MOV", d, rcp, SL_DEST);
+	else
+		Emit2("MUL", d, a, rcp, SL_DEST);
 	Release(&a);
 	Release(&b);
 	Release(&rcp);
@@ -18664,6 +18694,77 @@ static int VpJoinCandidate(const RsxVpInsn *in)
 		   in->vec.out == RSX_VP_NO_REG && !in->ccTest && !in->ccUpdate && in->vec.mask;
 }
 
+/*
+ * "MUL R1.y, c[7].y, R0.x; MUL R1.z, c[7].z, R0.x;": j computes other elements of the register i
+ * writes, from the same registers. One instruction where i is, or where j is; the elements stay
+ * where they are, so nothing else changes.
+ */
+static int VpJoinInPlace(int i, int j)
+{
+	RsxVpInsn *c = G.ucode, *x = &c[i], *y = &c[j], m;
+	int slots = RsxVpSlots(x), k, t, e, swap, at, have[4];
+	VpUse rx, wx, ry, wy, r, w;
+
+	if(!VpJoinCandidate(y) || y->vecOp != x->vecOp || y->sat != x->sat || y->vec.temp != x->vec.temp ||
+	   (y->vec.mask & x->vec.mask) || RsxVpSlots(y) != slots)
+		return 0;
+	for(swap = 0; swap < (x->vecOp == RSX_VEC_MUL || x->vecOp == RSX_VEC_ADD ? 2 : 1); swap++) {
+		int other = x->vecOp == RSX_VEC_ADD ? 2 : 1;	/* (ADD reads the slots 0 and 2) */
+
+		m = *y;
+		if(swap) {
+			m.src[0] = y->src[other];
+			m.src[other] = y->src[0];
+		}
+		for(k = 0; k < 3; k++) {
+			const RsxVpSrc *a = &x->src[k], *b = &m.src[k];
+
+			if(((slots >> k) & 1) &&
+			   (a->type != b->type || a->index != b->index || a->neg != b->neg || a->abs != b->abs || a->rel != b->rel ||
+				(a->rel && (a->addrReg != b->addrReg || a->addrSwz != b->addrSwz))))
+				break;
+		}
+		if(k == 3)
+			break;
+	}
+	if(swap == (x->vecOp == RSX_VEC_MUL || x->vecOp == RSX_VEC_ADD ? 2 : 1))
+		return 0;
+	VpUses(x, &rx, &wx);
+	VpUses(y, &ry, &wy);
+	if(UsesMeet(&wx, &ry))
+		return 0;				/* j reads what i computes */
+	/* where i is: j's sources and elements are the same there; where j is: i's */
+	for(at = i, t = i + 1; t < j && at == i; t++) {
+		VpUses(&c[t], &r, &w);
+		if(VpDepends(&r, &w, &ry, &wy))
+			at = j;
+	}
+	for(t = i + 1; t < j && at == j; t++) {
+		VpUses(&c[t], &r, &w);
+		if(VpDepends(&rx, &wx, &r, &w))
+			return 0;
+	}
+	for(e = 0; e < 4; e++) {
+		if((y->vec.mask >> e) & 1) {
+			for(k = 0; k < 3; k++)
+				x->src[k].swz[e] = m.src[k].swz[e];
+		}
+		have[e] = ((x->vec.mask | y->vec.mask) >> e) & 1;
+	}
+	x->vec.mask |= y->vec.mask;
+	for(k = 0; k < 3; k++)
+		if((slots >> k) & 1)
+			FillUnwritten(x->src[k].swz, have);
+	if(at == j)
+		*y = *x;
+	VpSetLineTempDst(at);
+	for(k = 0; k < 3; k++)
+		if((slots >> k) & 1)
+			VpSetLineSrc(at, k);
+	VpRemoveInsn(at == j ? i : j);
+	return 1;
+}
+
 static int VpJoinInto(int i, int j, int n, const unsigned long long *liveEnd)
 {
 	RsxVpInsn *c = G.ucode, *x = &c[i], *y = &c[j];
@@ -18806,10 +18907,8 @@ static void CombineScalarsVp(void)
 		while(any) {
 			any = 0;
 			for(i = 0; i < G.nucode; i++) {
-				if(!VpJoinCandidate(&G.ucode[i]))
-					continue;
-				for(j = i + 1; j < G.nucode; j++)
-					if(VpJoinInto(i, j, G.nucode, NULL)) {
+				for(j = i + 1; j < G.nucode && VpJoinCandidate(&G.ucode[i]); j++)
+					if(VpJoinInPlace(i, j) || VpJoinInto(i, j, G.nucode, NULL)) {
 						any = 1;
 						j--;			/* the next instruction is now at j */
 					}
@@ -18846,10 +18945,8 @@ static void CombineScalarsVp(void)
 		for(any = 1; any; ) {
 			any = 0;
 			for(i = a; i < b; i++) {
-				if(!VpJoinCandidate(&G.ucode[i]))
-					continue;
-				for(j = i + 1; j < b; j++)
-					if(VpJoinInto(i, j, b, liveEnd)) {
+				for(j = i + 1; j < b && VpJoinCandidate(&G.ucode[i]); j++)
+					if(VpJoinInPlace(i, j) || VpJoinInto(i, j, b, liveEnd)) {
 						any = 1;
 						b--;
 						j--;
@@ -18963,12 +19060,36 @@ static void VpInsertInsn(int j, const RsxVpInsn *in, const char *line)
 			G.fixes[i].insn++;
 }
 
+/*
+ * Instruction i, of one unit, writes only the elements in mask from now on: "MUL R0.xy, c[4].xyyy,
+ * R0.xyyy" with R0.x not read after is "MUL R0.y, c[4].y, R0.y", and the RCP that computed R0.x
+ * has no reader left.
+ */
+static void VpNarrowWrite(int i, int mask)
+{
+	RsxVpInsn *in = &G.ucode[i];
+	int k, c, have[4];
+
+	in->vec.mask = mask;
+	VpSetLineTempDst(i);
+	if(!VpPerElementOp(in->vecOp))
+		return;
+	for(c = 0; c < 4; c++)
+		have[c] = (mask >> c) & 1;
+	for(k = 0; k < 3; k++)
+		if((RsxVpSlots(in) >> k) & 1) {
+			FillUnwritten(in->src[k].swz, have);
+			VpSetLineSrc(i, k);
+		}
+}
+
 /* Removes instructions of one unit that only write a temp, elements nothing reads after (also
-   where a condition holds: "MOV R4(GT.x), R8"). */
-static void VpRemoveDead(void)
+   where a condition holds: "MOV R4(GT.x), R8"); narrow: single such elements of a vector operation,
+   too. Returns the instructions removed. */
+static int VpRemoveDead(int narrow)
 {
 	unsigned long long *live;
-	int i, c, any = 1;
+	int i, c, mask, any = 1, n = G.nucode;
 
 	while(any) {
 		any = 0;
@@ -18982,16 +19103,20 @@ static void VpRemoveDead(void)
 				   in->vecOp == RSX_VEC_ARL || in->vecOp == RSX_VEC_ARR || in->vecOp == RSX_VEC_ARA ||
 				   d->temp == RSX_VP_NO_REG || d->temp >= 48 || d->out != RSX_VP_NO_REG)
 					continue;
-				for(c = 0; c < 4; c++)
+				for(c = mask = 0; c < 4; c++)
 					if((d->mask >> c) & 1 && (live[(i + 1) * 4 + c] >> d->temp) & 1)
-						break;
-				if(c == 4) {
+						mask |= 1 << c;
+				if(!mask) {
 					VpRemoveInsn(i);	/* (what is live before it stays right for those above) */
+					any = 1;
+				} else if(narrow && mask != d->mask && d == &in->vec && in->vecOp != RSX_VEC_TXL) {
+					VpNarrowWrite(i, mask);
 					any = 1;
 				}
 			}
 		free(live);
 	}
+	return n - G.nucode;
 }
 
 /* The dots from instruction i on, in the stretch [a, b), as products, if that is shorter: source
@@ -19125,7 +19250,7 @@ static int VpTransposedDots(int i, int a, int b, int vs, VpSnapshot *first, int 
 	for(t = last; t >= i; t--)
 		if(t == at[0] || t == at[1] || t == at[2] || t == at[3])
 			VpRemoveInsn(t);
-	VpRemoveDead();
+	VpRemoveDead(0);
 	k = G.nucode < sn.nucode;
 	if(k && !*changed) {
 		*first = sn;
@@ -19942,7 +20067,7 @@ static void VpRegisters(void)
 	VpSnapshot before, with;
 	int changed, count, maxTemp = G.maxTemp, withTemp;
 
-	VpRemoveDead();
+	VpRemoveDead(0);
 	changed = TransposedDotsVp(&before);
 	VpReallocate();
 	CombineScalarsVp();
@@ -19987,7 +20112,7 @@ static int VpFinalCount(void)
 
 /* VpRegisters, with what is computed again read from where it is (ShareValuesVp) if that makes the
    program shorter: from anywhere before, or if that takes too many registers, from close by. */
-static void FinishVp(void)
+static void SharedRegistersVp(void)
 {
 	static const int reaches[2] = { 1 << 30, 48 };
 	VpSnapshot start, plain;
@@ -20038,6 +20163,33 @@ static void FinishVp(void)
 	} else {
 		VpRegisters();
 	}
+}
+
+/* SharedRegistersVp, without the elements nothing reads if computations go with them ("(a / b).y":
+   the RCP of b.x) and the program does not get longer: narrower writes share registers otherwise,
+   which can cost pairs. */
+static void FinishVp(void)
+{
+	VpSnapshot start, narrow;
+	int maxTemp = G.maxTemp, narrowTemp, count, keep;
+
+	VpTakeSnapshot(&start);
+	if(!VpRemoveDead(1)) {
+		VpEndSnapshot(&start, 1);
+		SharedRegistersVp();
+		return;
+	}
+	SharedRegistersVp();
+	count = VpFinalCount();
+	narrowTemp = G.maxTemp;
+	VpTakeSnapshot(&narrow);
+	VpEndSnapshot(&start, 1);
+	G.maxTemp = maxTemp;
+	SharedRegistersVp();
+	keep = VpFinalCount() < count || narrowTemp > (G.maxTemp > 32 ? G.maxTemp : 32);
+	VpEndSnapshot(&narrow, !keep);
+	if(!keep)
+		G.maxTemp = narrowTemp;
 }
 
 /* Fragment programs: drops the MOVs reallocation left copying a register onto itself (the
