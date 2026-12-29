@@ -1236,6 +1236,325 @@ static void UncondLocalWrites(void)
 }
 
 /*
+ * Fragment programs: "if(a) x = p; else if(b) x = q; else x = r;" flattened computes conditions of its own
+ * for the inner branches: "x@@(a) = p; t = !a && b; x@@(t) = q; t = !a && !b; x@@(t) = r". With the write
+ * under a last, b and !b do for the others: what they write where a holds is replaced. So also for an if
+ * in the first branch ("t = a && b"), whose x the other branch writes after it anyway. Every variable
+ * written under t has to be written so under the other condition, or be named nowhere else.
+ */
+enum { MAX_CHAIN_VARS = 16, MAX_CHAIN_CONDS = 32 };
+
+/* Is v a condition the flattening of ifs made? */
+static int IsIfCond(const VarInfo *v)
+{
+	return v && v->cls == VC_LOCAL && !strncmp(GetAtomString(atable, v->sym->name), "$if", 3);
+}
+
+/* "t = g && q", g and q conditions or their negations: t; else NULL. */
+static VarInfo *ChainCond(int s, VarInfo **g, int *gneg, expr **q)
+{
+	expr *e = G.removed[s] || !IsStraightStmt(s) ? NULL : G.stmts[s]->exprst.exp;
+	VarInfo *t, *v;
+	int neg;
+
+	if(!e || e->common.kind != BINARY_N || e->bin.op != ASSIGN_OP || e->bin.right->common.kind != BINARY_N ||
+	   e->bin.right->bin.op != BAND_OP || !IsIfCond(t = PlainRefBase(e->bin.left)))
+		return NULL;
+	e = e->bin.right;
+	if(!CondVar(e->bin.left, g, gneg) || !CondVar(e->bin.right, &v, &neg) ||
+	   !IsIfCond(*g) || !IsIfCond(v) || *g == t || v == t || *g == v)
+		return NULL;
+	*q = e->bin.right;
+	return t;
+}
+
+/* Puts q for every read of t in *pe. */
+static void PutCond(expr **pe, VarInfo *t, expr *q)
+{
+	expr *e = *pe;
+
+	if(!e)
+		return;
+	if(PlainRefBase(e) == t) {
+		*pe = DupExpr(q);
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		PutCond(&e->un.arg, t, q);
+		if(e->un.op == BNOT_OP && e->un.arg->common.kind == UNARY_N && e->un.arg->un.op == BNOT_OP)
+			*pe = e->un.arg->un.arg;
+		break;
+	case BINARY_N:
+		if(!IsAssignOp(e->bin.op))
+			PutCond(&e->bin.left, t, q);
+		PutCond(&e->bin.right, t, q);
+		break;
+	case TRINARY_N:
+		if(!IsCondAssignOp(e->tri.op))
+			PutCond(&e->tri.arg1, t, q);
+		PutCond(&e->tri.arg2, t, q);
+		PutCond(&e->tri.arg3, t, q);
+		break;
+	default:
+		break;
+	}
+}
+
+/* Is statement s "x@@(c) = e" for all of x, c (negated: neg) the condition, e not reading x? */
+static int WritesUnder(int s, VarInfo *x, VarInfo *c, int neg)
+{
+	expr *e = StmtExpr(s);
+	VarInfo *v;
+	int n;
+
+	return e && e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op) && e->tri.op != ASSIGN_COND_V_OP &&
+		   PlainRefBase(e->tri.arg1) == x && CondVar(e->tri.arg2, &v, &n) && v == c && n == neg && !ReadsVar(e->tri.arg3, x);
+}
+
+/* Is anything e reads assigned in statements a to b? */
+static int ReadsAssigned(expr *e, int a, int b)
+{
+	expr *f;
+	VarInfo *v;
+
+	for(; a <= b; a++)
+		if((f = StmtExpr(a)) != NULL) {
+			v = f->common.kind == TRINARY_N && IsCondAssignOp(f->tri.op) ? LValueBase(f->tri.arg1) :
+				f->common.kind == BINARY_N && IsAssignOp(f->bin.op) ? LValueBase(f->bin.left) : NULL;
+			if(!v || ReadsVar(e, v))
+				return 1;
+		}
+	return 0;
+}
+
+static int ReadsAnyCond(expr *e, VarInfo **conds, int n)
+{
+	while(n-- > 0)
+		if(ReadsVar(e, conds[n]))
+			return 1;
+	return 0;
+}
+
+/* The chain whose first "t = g && q" is statement s. Returns whether it was rewritten. */
+static int ChainedIf(int s)
+{
+	VarInfo *g, *g2, *t, *v, *w, *own, *vars[MAX_CHAIN_VARS], *conds[MAX_CHAIN_CONDS], *in[MAX_CHAIN_CONDS];
+	expr *q, *e;
+	int gneg, neg, i, k, n, nvars = 0, nconds = 1, nin = 1, end = s, stop, defs = 1, move[MAX_CHAIN_VARS];
+
+	if(!(t = ChainCond(s, &g, &gneg, &q)))
+		return 0;
+	CondVar(q, &w, &neg);
+	own = w && !strncmp(GetAtomString(atable, w->sym->name), "$iflocal", 8) ? w : NULL;	/* (a bool of the source may be read elsewhere) */
+	conds[0] = in[0] = t;
+	/* What runs only where g holds, up to end: writes under t or conditions made from it (in), or under g.
+	   conds: every condition set there. */
+	for(i = s + 1; i < G.nstmts; i++) {
+		if(G.removed[i])
+			continue;
+		if(!IsStraightStmt(i))
+			break;
+		if(!(e = G.stmts[i]->exprst.exp))
+			continue;
+		if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op)) {
+			v = PlainRefBase(e->bin.left);
+			if(!IsIfCond(v) || v == g)
+				break;
+			if(v == t) {
+				if(ChainCond(i, &g2, &neg, &q) != t || g2 != g || neg != gneg)
+					break;
+				CondVar(q, &w, &neg);
+				end = i;
+				defs++;
+				continue;
+			}
+			if(ReadsVar(e->bin.right, t) && !w)
+				return 0;
+			if(strncmp(GetAtomString(atable, v->sym->name), "$iflocal", 8)) {
+				expr *b = e->bin.right;
+
+				if(b->common.kind != BINARY_N || b->bin.op != BAND_OP || !CondVar(b->bin.left, &g2, &neg))
+					break;
+				for(k = 0; k < nin && (in[k] != g2 || neg); k++)
+					;
+				if(k == nin && (g2 != g || neg != gneg))
+					break;			/* another if */
+				for(k = 0; k < nin && in[k] != v; k++)
+					;
+				if(k == MAX_CHAIN_CONDS)
+					return 0;
+				if(k == nin)
+					in[nin++] = v;
+			}
+			if(ReadsAnyCond(e->bin.right, conds, nconds))
+				end = i;
+			for(k = 0; k < nconds && conds[k] != v; k++)
+				;
+			if(k == MAX_CHAIN_CONDS)
+				return 0;
+			if(k == nconds)
+				conds[nconds++] = v;
+			if(v == w)
+				w = NULL;		/* q's own condition changes: t is not q from here on */
+			continue;
+		}
+		if(e->common.kind != TRINARY_N || !IsCondAssignOp(e->tri.op) || !(v = LValueBase(e->tri.arg1)) || IsIfCond(v) ||
+		   ReadsVar(e->tri.arg1, t) || ReadsVar(e->tri.arg3, t))
+			break;
+		if(CondVar(e->tri.arg2, &g2, &neg) && g2 == g) {
+			if(neg != gneg)
+				break;			/* the other branch */
+			continue;
+		}
+		if(!ReadsAnyCond(e->tri.arg2, in, nin))
+			break;				/* behind the if */
+		if(ReadsVar(e->tri.arg2, t) && !w)
+			return 0;
+		for(k = 0; k < nvars && vars[k] != v; k++)
+			;
+		if(k == MAX_CHAIN_VARS)
+			return 0;
+		if(k == nvars)
+			vars[nvars++] = v;
+		end = i;
+	}
+	if(!nvars)
+		return 0;
+	/* one inner branch, and g tested just before for a write of its own: g && q comes from that test */
+	for(i = s - 1; defs == 1 && i >= 0 && (G.removed[i] || IsStraightStmt(i)); i--) {
+		if(!(e = StmtExpr(i)))
+			continue;
+		if(Assigns(e, g))
+			break;
+		if(e->common.kind == TRINARY_N && IsCondAssignOp(e->tri.op) && CondVar(e->tri.arg2, &g2, &neg) && g2 == g && neg == gneg)
+			return 0;
+	}
+	/* none of the conditions is read after, before it is set again */
+	for(stop = end + 1; stop < G.nstmts && nconds; stop++) {
+		if(G.removed[stop])
+			continue;
+		if(G.stmts[stop]->commonst.kind == DISCARD_STMT) {
+			if(ReadsAnyCond(G.stmts[stop]->discardst.cond, conds, nconds))
+				return 0;
+			continue;
+		}
+		if(!IsStraightStmt(stop))
+			return 0;
+		if(!(e = StmtExpr(stop)))
+			continue;
+		if(e->common.kind == BINARY_N && IsAssignOp(e->bin.op) && (v = PlainRefBase(e->bin.left)) != NULL) {
+			if(ReadsAnyCond(e->bin.right, conds, nconds))
+				return 0;
+			for(k = 0; k < nconds; k++)
+				if(conds[k] == v) {
+					conds[k] = conds[--nconds];
+					break;
+				}
+		} else if(ReadsAnyCond(e, conds, nconds))
+			return 0;
+	}
+	for(k = 0; k < nvars; k++) {
+		v = vars[k];
+		move[k] = -1;
+		/* written under the other condition after them, with no read before that */
+		for(i = end + 1; i < G.nstmts && (G.removed[i] || IsStraightStmt(i)); i++) {
+			if(G.removed[i] || !(e = StmtExpr(i)))
+				continue;
+			if(WritesUnder(i, v, g, !gneg))
+				break;
+			if(ReadsVar(e, v) || Assigns(e, v) || Assigns(e, g)) {
+				i = G.nstmts;
+				break;
+			}
+		}
+		if(i < G.nstmts && IsStraightStmt(i) && !G.removed[i])
+			continue;
+		/* or before them, to go after them (this if's own condition, read under g only, may read v) */
+		for(n = 0, i = s - 1; i >= 0 && (G.removed[i] || IsStraightStmt(i)); i--) {
+			if(G.removed[i] || !(e = StmtExpr(i)))
+				continue;
+			if(WritesUnder(i, v, g, !gneg)) {
+				move[k] = i;
+				break;
+			}
+			if(!n && own && Assigns(e, own))
+				n = 1;
+			else if(ReadsVar(e, v))
+				break;
+			if(Assigns(e, v) || Assigns(e, g))
+				break;
+		}
+		if(move[k] >= 0) {
+			e = StmtExpr(move[k]);
+			if(ReadsAssigned(e->tri.arg3, move[k] + 1, end) || ReadsAssigned(e->tri.arg2, move[k] + 1, end))
+				return 0;
+			continue;
+		}
+		/* or named only here */
+		if(InLoop(s))
+			return 0;
+		for(i = 0; i < G.nstmts; i++) {
+			if(i == s)
+				i = end + 1;
+			if(i >= G.nstmts)
+				break;
+			if(G.removed[i])
+				continue;
+			if(G.stmts[i]->commonst.kind == DISCARD_STMT ? ReadsVar(G.stmts[i]->discardst.cond, v) : !IsStraightStmt(i))
+				return 0;
+			if((e = StmtExpr(i)) != NULL && (ReadsVar(e, v) || Assigns(e, v)))
+				return 0;
+		}
+	}
+	/* q for t */
+	for(i = s; i <= end; i++) {
+		expr *next;
+
+		if(G.removed[i])
+			continue;
+		if(ChainCond(i, &g2, &neg, &next) == t) {
+			q = next;
+			G.stmts[i]->exprst.exp->bin.right = DupExpr(q);
+		} else {
+			PutCond(&G.stmts[i]->exprst.exp, t, q);
+		}
+	}
+	/* the writes under the other condition, behind them in their order */
+	for(;;) {
+		stmt *st;
+		StmtInfo info;
+
+		for(n = -1, k = 0; k < nvars; k++)
+			if(move[k] >= 0 && (n < 0 || move[k] < move[n]))
+				n = k;
+		if(n < 0)
+			break;
+		i = move[n];
+		st = G.stmts[i];
+		info = G.info[i];
+		memmove(G.stmts + i, G.stmts + i + 1, (end - i) * sizeof(stmt *));
+		memmove(G.info + i, G.info + i + 1, (end - i) * sizeof(StmtInfo));
+		memmove(G.removed + i, G.removed + i + 1, end - i);
+		G.stmts[end] = st;
+		G.info[end] = info;
+		G.removed[end] = 0;
+		for(move[n] = -1, k = 0; k < nvars; k++)
+			if(move[k] > i)
+				move[k]--;
+	}
+	return 1;
+}
+
+static void ChainedIfs(void)
+{
+	int s;
+
+	for(s = 1; s < G.nstmts; s++)
+		ChainedIf(s);
+}
+
+/*
  * A local matrix x written whole or row by row and read only by a conditional copy "m@@(c) = x"
  * is written into m there instead: "x[k] = e" becomes "m[k]@@(c) = e", and the copy goes. An
  * inlined function's result reaches a matrix assigned in both branches of a flattened if so
@@ -22926,9 +23245,10 @@ static int LookupIntoOther(int i, int j, int need, const unsigned long long *lv,
 		free(use);
 		return 0;
 	}
-	/* r2: i's elements free from i up to the last reader, j's up to j */
+	/* r2: i's elements free from i up to the last reader, j's up to j (from there on they hold the value) */
 	for(c = 0; c < 4; c++) {
-		int end = (m1 >> c) & 1 ? last : (need >> c) & 1 ? j : -1;
+		int both = (m1 >> c) & (need >> c) & 1;
+		int end = (m1 >> c) & 1 ? (both && j > last ? j : last) : (need >> c) & 1 ? j : -1;
 
 		if(end < 0)
 			continue;
@@ -22937,7 +23257,8 @@ static int LookupIntoOther(int i, int j, int need, const unsigned long long *lv,
 			return 0;
 		}
 		for(t = i + 1; t <= end; t++)
-			if(FP_LIVE_BIT(lv + (size_t) t * FP_LIVE_WORDS, r2 * 4 + c) || (t < end && FpWritesReg(t, r2, c))) {
+			if(((!both || t <= j) && FP_LIVE_BIT(lv + (size_t) t * FP_LIVE_WORDS, r2 * 4 + c)) ||
+			   (t < end && !(both && t == j) && FpWritesReg(t, r2, c))) {
 				free(use);
 				return 0;
 			}
@@ -22987,10 +23308,19 @@ static void MergeLookupsFp(void)
 			/* the coordinates as they were, the first's elements kept, the new ones free */
 			add = need & ~a->mask;
 			ok = 1;
-			for(t = i + 1; t < j && ok; t++)
-				for(k = 0; k < a->nsrc; k++)
-					if(a->src[k].type == RSX_FP_SRC_TEMP && FpWriteMask(t, FpRegOf(a->src[k].index, a->src[k].half)))
+			for(t = i; t < j && ok; t++)
+				for(k = 0; k < a->nsrc; k++) {
+					const RsxFpSrc *s = &a->src[k];
+					int pos = RsxFpReadPositions(a->op, k, a->mask | b->mask), reads = 0, p;
+
+					if(s->type != RSX_FP_SRC_TEMP)
+						continue;
+					for(p = 0; p < 4; p++)
+						if((pos >> p) & 1)
+							reads |= 1 << (s->half ? (s->index & 1) * 2 + (s->swz[p] >> 1) : s->swz[p]);
+					if(FpWriteMask(t, FpRegOf(s->index, s->half)) & reads)
 						ok = 0;
+				}
 			if(!ok)
 				break;			/* another place looked up */
 			for(t = i + 1; t < j && ok; t++) {
@@ -23005,7 +23335,7 @@ static void MergeLookupsFp(void)
 					ok = 0;
 			if(!ok) {
 				/* or the first writes the second's register, its own readers reading it there */
-				if(r1 != r2 && !((G.reserved >> r2) & 1) && !((G.reserved >> r1) & 1) && !(a->mask & need) &&
+				if(r1 != r2 && !((G.reserved >> r2) & 1) && !((G.reserved >> r1) & 1) &&
 				   LookupIntoOther(i, j, need, lv, lo)) {
 					gone[j] = 1;
 					any = 1;
@@ -28017,6 +28347,9 @@ static int JoinCopiesFp(int signs)
 	return any;
 }
 
+enum { SEARCH_LONG = 80 };		/* programs of more instructions: the search leaves out what seldom helps */
+static int ShareScalar(int op);
+
 /*
  * Fragment programs: an instruction reading a vector of which some elements are a copy, in two:
  * "MOV R3.zw, R2.xxxy; MAD R0, R2, c, R3" as "MAD R0.xy, R2, c, R3; MAD R0.zw, R2, c, R2.xxxy". As
@@ -28040,6 +28373,14 @@ static int SplitCopyReadersFp(void)
 		   (r = copy.dst) == (ms->type == RSX_FP_SRC_TEMP ? ms->index : -1) || ((G.reserved >> r) & 1) ||
 		   (ms->type == RSX_FP_SRC_TEMP && ms->index >= FP_LIVE_REGS))
 			continue;
+		/* -O1, longer programs: not a reciprocal ShareInFlowFp left for others too. That is rarely cheaper,
+		   and with nothing to split the search has one round less */
+		if(Cg->options.OptLevel < 2 && n > SEARCH_LONG && ms->type == RSX_FP_SRC_TEMP) {
+			for(t = i - 1; t >= 0 && !G.fucode[t].flow && !FpWriteMask(t, ms->index); t--)
+				;
+			if(t >= 0 && !G.fucode[t].flow && ShareScalar(G.fucode[t].op))
+				continue;
+		}
 		for(q = i + 1; q < n && !G.fucode[q].flow && !FpJoins(q) && !(FpReadMask(q, r) & copy.mask) &&
 			!(FpWriteMask(q, r) & copy.mask); q++)
 			if(ms->type == RSX_FP_SRC_TEMP && FpWriteMask(q, ms->index))
@@ -28141,12 +28482,14 @@ static int SplitCopyReadersFp(void)
 
 static int FpSecondSearch;		/* -O3's search as -O2 does (SearchLevelsFp) */
 
-/* Do -O1 and -O2 try rewrite m of FpPipelineFp for a program of n instructions? Those of copies always; vectors
-   sharing elements and normalized dot products where that is not long: they change few programs. What
-   NarrowCopiesFp changes is many, so for shorter ones. */
+/* Do -O1 and -O2 try rewrite m of FpPipelineFp for a program of n instructions? Those of copies always (-O1 joins
+   them, 9, only where that is not long: seldom cheaper in others); vectors sharing elements and normalized dot
+   products where that is not long: they change few programs. What NarrowCopiesFp changes is many, so for shorter
+   ones. */
 static int SeldomRewrite(int m, int n)
 {
-	return m == 8 || m == 9 || ((m == 3 || m == 4 || m == 7) && n <= 80) || (m == 10 && n <= 40);
+	return m == 8 || (m == 9 && Cg->options.OptLevel > 1) || ((m == 3 || m == 4 || m == 7 || m == 9) && n <= SEARCH_LONG) ||
+		   (m == 10 && n <= 40);
 }
 
 /* The last steps on code the search found, of that cost: what may be computed or read elsewhere, then the
@@ -28453,6 +28796,12 @@ static void ShareReads(Share *S, int i)
 			S->read[i][k][p] = k < in->nsrc && in->src[k].type == RSX_FP_SRC_TEMP ? S->def[in->src[k].index][in->src[k].swz[p]] : -1;
 }
 
+/* Operations giving one value: computed again they never go with another element of a vector instruction. */
+static int ShareScalar(int op)
+{
+	return op == RSX_FP_RCP || op == RSX_FP_RSQ || op == RSX_FP_EX2 || op == RSX_FP_LG2 || op == RSX_FP_SIN || op == RSX_FP_COS;
+}
+
 /*
  * Instruction i computes what the earlier one j did (sign -1: with the other sign). How many instructions
  * go when it copies that (at most SHARE_STEPS): itself and those before it only it needed, not counting
@@ -28473,7 +28822,7 @@ static int ShareSteps(Share *S, int i, int j, int sign)
 			return 0;
 		}
 	}
-	n = !(b->op == RSX_FP_MOV && b->src[0].type != RSX_FP_SRC_TEMP);
+	n = ShareScalar(b->op) ? SHARE_STEPS : !(b->op == RSX_FP_MOV && b->src[0].type != RSX_FP_SRC_TEMP);
 	for(k = 0; k < b->nsrc; k++)
 		for(p = 0; p < 4; p++) {
 			int d = S->read[i][k][p];
@@ -29670,10 +30019,12 @@ static int SameValueExpr(expr *a, expr *b)
 	}
 }
 
-/* SameValueLater, also of the values variables in e stand for. */
+/* SameValueLater, also of the values variables in e stand for, and of locals written more than once
+   (in an if and its else), all before s. Outside loops only. */
 static int SameSubstLater(expr *e, int s)
 {
 	expr *x, *l;
+	VarInfo *y;
 	float val[MAX_ELEMS];
 
 	if(!e)
@@ -29682,6 +30033,8 @@ static int SameSubstLater(expr *e, int s)
 	if(x != e)
 		return SameSubstLater(x, s);
 	if(e->common.type && ConstEval(e, val) > 0)
+		return 1;
+	if((y = PlainRef(e)) != NULL && (y = Resolve(y))->cls == VC_LOCAL && y->defs > 1 && y->lastDef < s)
 		return 1;
 	if(PlainRef(e) || e->common.kind == CONST_N)
 		return SameValueLater(e, s);
@@ -29986,6 +30339,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		G.labelInsn[i] = -1;
 	G.removed = (char *) calloc(G.nstmts + 1, 1);
 
+	if(fp)
+		ChainedIfs();
 	UncondLocalWrites();
 	CoalesceMatrixCopies();
 	CoalesceRowCopies();

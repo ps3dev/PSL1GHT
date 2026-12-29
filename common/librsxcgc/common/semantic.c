@@ -52,8 +52,8 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "slglobals.h"
 
 /*
- * lFlattenConst() - The scalars of an initializer in order ({ {1, 2}, 3 } and float3(1, 2, 3)
- * alike), at most max of them. Returns how many, -1 if a part is not constant. Each element is
+ * lFlattenConst() - The scalars of an initializer in order ({ {1, 2}, 3 }, float3(1, 2, 3) and
+ * float3x3(1, 2, ...) alike), at most max of them. Returns how many, -1 if a part is not constant. Each element is
  * folded on its own: FoldConstants of a list of lists keeps only the first list's first elements.
  */
 
@@ -96,6 +96,13 @@ static int lFlattenConst(expr *fExpr, float *fVal, int n, int max)
         }
         return n;
     case BINARY_N:
+        // a matrix constructor: a call with its rows (lMatrixConstructor)
+        if (fExpr->bin.op == FUN_CALL_OP && fExpr->bin.left->common.kind == SYMB_N &&
+            !strncmp(GetAtomString(atable, fExpr->bin.left->sym.symbol->name), "__mrows", 7)) {
+            for (fExpr = fExpr->bin.right; fExpr && n >= 0; fExpr = fExpr->bin.right)
+                n = lFlattenConst(fExpr->bin.left, fVal, n, max);
+            return n;
+        }
         if (fExpr->bin.op != EXPR_LIST_OP)
             return -1;
         n = lFlattenConst(fExpr->bin.left, fVal, n, max);
