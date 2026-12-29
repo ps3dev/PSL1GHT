@@ -26925,7 +26925,7 @@ static int ShareLoop(Share *S, int i)
 		if(k < S->nloops)
 			continue;			/* only where some condition holds */
 		for(k = 0; k < in->nsrc; k++) {
-			int pos = RsxFpReadPositions(in->op, k, in->mask);
+			int pos = RsxFpReadPositions(in->op, k, in->mask), with = 0, without = 0;
 
 			S->from[i][k].type = -1;
 			if(in->src[k].type != RSX_FP_SRC_TEMP)
@@ -26940,12 +26940,20 @@ static int ShareLoop(Share *S, int i)
 				if(x && x->before >= 0) {		/* in front of a loop itself */
 					if(x->before > a)
 						break;
+					with = 1;
 				} else if(x && x->insn >= a) {	/* (computed in the loop) */
 					if(!x->lazy)
 						break;
+					with = 1;
 				} else if((!x && S->level[n] > l) || ShareWritten(a, b, in->src[k].index, in->src[k].swz[p]))
 					break;
+				else
+					without = 1;
 			}
+			/* (one operand cannot read the register of a value that goes there and another one: planned
+			   and given up later, what it reads would stay in the loop with it) */
+			if(p == 4 && with && without)
+				break;
 			if(p < 4) {
 				int t;
 
