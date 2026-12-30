@@ -28851,12 +28851,12 @@ static void NarrowForRegsFp(void)
 static int FpSecondSearch;		/* -O3's search as -O2 does (SearchLevelsFp) */
 
 /* Do -O1 and -O2 try rewrite m of FpPipelineFp for a program of n instructions? Those of copies always (-O1 joins
-   them, 9, only where that is not long: seldom cheaper in others); vectors sharing elements and normalized dot
-   products where that is not long: they change few programs. What NarrowCopiesFp changes is many, so for shorter
+   them, 9, only where that is not long: seldom cheaper in others); vectors sharing elements, normalized dot
+   products and split sums where that is not long: they change few programs, and long ones not for the better. What NarrowCopiesFp changes is many, so for shorter
    ones. */
 static int SeldomRewrite(int m, int n)
 {
-	return m == 8 || (m == 9 && Cg->options.OptLevel > 1) || ((m == 3 || m == 4 || m == 7 || m == 9) && n <= SEARCH_LONG) ||
+	return m == 8 || (m == 9 && Cg->options.OptLevel > 1) || ((m == 3 || m == 4 || m == 7 || m == 9 || m == 12) && n <= SEARCH_LONG) ||
 		   (m == 10 && n <= 40);
 }
 
@@ -29602,6 +29602,125 @@ static int OrProductsFp(void)
 	return any;			/* (the caller loads the program again if not) */
 }
 
+/*
+ * Fragment programs: a lookup's coordinates that are an input and a product, "MAD R1.xy, R0.x, R2, f[TEX0]"
+ * for "uv + height * dir", as "MUL R1.xy, R0.x, R2; ADD R1.xy, f[TEX0], R1", as the reference compiler has
+ * them: SCT adds the input in the pass of the lookup that reads the sum (UnitOptions), and the product is
+ * done a pass before, where the MAD had a pass of its own between. An input copied for the MAD ("MOV R3.xy,
+ * f[TEX0]") is read itself. Longer, so the search tries it (FpPipelineFp). Returns if it changed the program.
+ */
+static int SplitCoordinateSumsFp(void)
+{
+	int n = G.nfucode, i, j, k, p, t, last, any = 0;
+	unsigned long long *lv, *lo;
+	int *use;
+
+	for(i = 0; i < n && G.fucode[i].op != RSX_FP_MAD; i++)
+		;
+	if(i == n)
+		return 0;
+	lv = (unsigned long long *) malloc(((size_t) n * 2 + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	lo = (unsigned long long *) malloc(((size_t) n * 2 + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	use = (int *) malloc((size_t) (n * 2 + 1) * 6 * sizeof(int));
+	FpLiveness(lv, lo);
+	for(; i < G.nfucode; i++) {
+		RsxFpInsn *q = &G.fucode[i], mul, none;
+		RsxFpSrc in;
+		int input, first = -1;
+		char *line, *at, buf[256];
+
+		if(q->flow || q->op != RSX_FP_MAD || G.fline[i] < 0 || q->dst == RSX_FP_NO_DST || q->dstHalf || q->prec || q->scale ||
+		   q->sat || q->bx2 || q->ccUpdate || q->cond != RSX_FP_COND_TR || q->dst >= FP_LIVE_REGS || ((G.reserved >> q->dst) & 1))
+			continue;
+		/* the addend: elements of one interpolated input, or of a copy of it */
+		in = q->src[2];
+		input = q->input;
+		if(in.type == RSX_FP_SRC_INPUT) {
+			if(q->noPersp)
+				continue;
+		} else {
+			input = -1;
+			for(p = 0; p < 4; p++) {
+				const RsxFpInsn *x;
+
+				if(!((q->mask >> p) & 1))
+					continue;
+				if((t = FpValueWriter(i, 2, p)) < 0)
+					break;
+				x = &G.fucode[t];
+				if(x->op != RSX_FP_MOV || x->src[0].type != RSX_FP_SRC_INPUT || x->src[0].neg || x->src[0].abs || x->dstHalf || x->prec ||
+				   x->scale || x->sat || x->bx2 || x->noPersp || (input >= 0 && x->input != input))
+					break;
+				input = x->input;
+				in.swz[p] = x->src[0].swz[q->src[2].swz[p]];
+				if(first < 0)
+					first = p;
+			}
+			if(p < 4)
+				continue;
+			for(p = 0; p < 4; p++)
+				if(!((q->mask >> p) & 1))
+					in.swz[p] = in.swz[first];
+			in.type = RSX_FP_SRC_INPUT;
+			in.index = 0;
+			in.half = 0;
+		}
+		if(input < 4 || input > 13)			/* (TEX0 .. TEX9) */
+			continue;
+		if((k = FpVectorReaders(i, q->dst, q->mask, lv, lo, use, use + (G.nfucode + 1) * 3, &last)) < 1)
+			continue;
+		for(j = 0; j < k && IsFpLookup(G.fucode[use[j]].op) && !use[(G.nfucode + 1) * 3 + j]; j++)
+			;
+		line = G.lines[G.fline[i]];
+		if(j < k || !(at = strstr(line, ", ")))
+			continue;
+		RsxFpInitInsn(&none);
+		mul = *q;
+		mul.op = RSX_FP_MUL;
+		mul.nsrc = 2;
+		mul.src[2] = none.src[2];
+		if(mul.src[0].type != RSX_FP_SRC_INPUT && mul.src[1].type != RSX_FP_SRC_INPUT) {
+			mul.input = none.input;
+			mul.noPersp = none.noPersp;
+		}
+		snprintf(buf, sizeof(buf), "ADD%.*s, R0, R0;", (int) (at - line - 3), line + 3);
+		free(G.lines[G.fline[i]]);
+		G.lines[G.fline[i]] = strdup(buf);
+		q->op = RSX_FP_ADD;
+		q->nsrc = 2;
+		q->input = input;
+		q->noPersp = 0;
+		q->poolReg = none.poolReg;
+		q->constParam = none.constParam;
+		memcpy(q->constVal, none.constVal, sizeof(q->constVal));
+		q->src[0] = in;
+		q->src[1] = none.src[1];
+		q->src[1].type = RSX_FP_SRC_TEMP;
+		q->src[1].index = q->dst;
+		q->src[1].half = 0;
+		for(p = 0, first = 0; !((q->mask >> first) & 1); first++)
+			;
+		for(; p < 4; p++)
+			q->src[1].swz[p] = (unsigned char) ((q->mask >> p) & 1 ? p : first);
+		q->src[2] = none.src[2];
+		FpSetLineAnySrc(i, 0);
+		FpSetLineAnySrc(i, 1);
+		memcpy(buf, "MUL", 3);
+		InsertFpInsn(i, mul, buf, 0);
+		FpSetLineAnySrc(i, 0);
+		FpSetLineAnySrc(i, 1);
+		i++;
+		any = 1;
+		if(G.failed || G.nfucode > n * 2)
+			break;
+		FpLiveness(lv, lo);
+	}
+	free(lv);
+	free(lo);
+	free(use);
+	return any;
+}
+
 /* PairScalarsFp helps where pairs are a good part of a program: with fewer than one for so many
    instructions, the order they ask for costs as much as they save. */
 #define PAIR_SHARE 33
@@ -29648,7 +29767,8 @@ static int FpPipelineFp(void)
 		   (FpTight) but up to LOOSE_REGS would do without, the cheapest of these as they lie; at
 		   -O3 the walks take both, and get further with what lies loose. At -O1, -O2 and in -O3's second search (SearchLevelsFp)
 		   with copies of what is read alone too (NarrowCopiesFp): in -O3's first the walks then as
-		   often end dearer. With conditions "x || (a && b)" in one instruction (OrProductsFp). Where the order kept has lookups ahead of a KIL they came after, all again with those kept
+		   often end dearer. With conditions "x || (a && b)" in one instruction (OrProductsFp), with lookups' coordinates
+		   added up beside them (SplitCoordinateSumsFp). Where the order kept has lookups ahead of a KIL they came after, all again with those kept
 		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		NarrowForRegsFp();
@@ -29659,7 +29779,7 @@ static int FpPipelineFp(void)
 		   tried: with all of it, the walks get further from code found without that */
 		RsxFpDotHalf1 = level < 3;
 		for(m = 1; !G.failed; m++) {
-			if(m > 12) {
+			if(m > 13) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
 				FpLoadState(&best);
@@ -29670,18 +29790,18 @@ static int FpPipelineFp(void)
 				m = 1;
 				FpLoadState(&pre);
 			}
-			if(m == 12) {
+			if(m == 13) {
 				if(!FpTightUsed || FpTightUsed > LOOSE_REGS)
 					continue;
-			} else if(level > 2 ? m == 10 : m > 1 && m != 11 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
+			} else if(level > 2 ? m == 10 || (m == 12 && npre > SEARCH_LONG) : m > 1 && m != 11 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
 				continue;
 			if(m == 2) {
 				if(!regsCost)
 					continue;
 				FpLoadState(&pre);
 			}
-			like = m < 12 ? m : level > 2 ? bestLike : 0;
-			if(m == 12)
+			like = m < 13 ? m : level > 2 ? bestLike : 0;
+			if(m == 13)
 				FpLoadState(&pre);
 			if(like > 2) {
 				int changed;
@@ -29690,7 +29810,7 @@ static int FpPipelineFp(void)
 				changed = like <= 4 ? ShareElementsFp(like) : like == 5 ? ScaleFactorsFp() :
 						  like == 6 ? SwapConstCopiesFp() : like == 7 ? NormalizedDotsFp() :
 						  like == 8 ? SplitCopyReadersFp() : like == 9 ? JoinCopiesFp(0) :
-						  like == 10 ? NarrowCopiesFp() : OrProductsFp();
+						  like == 10 ? NarrowCopiesFp() : like == 11 ? OrProductsFp() : SplitCoordinateSumsFp();
 				if(like == 9 && changed)
 					SplitCopyReadersFp();
 				if(!changed)
@@ -29698,9 +29818,9 @@ static int FpPipelineFp(void)
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
 			}
 			FpRegsFree = m == 1;
-			FpNoTight = m == 12;
+			FpNoTight = m == 13;
 			FpPlainSearch = level < 3 && m > 1 && !(m == 10 && FpSecondSearch);
-			if(like > 2 || m == 12 || RsxFpKillFirst)
+			if(like > 2 || m == 13 || RsxFpKillFirst)
 				FpOrderKnown = -1;		/* other code, or other rules for the registers */
 			cost = AllocateAndScheduleFp();
 			FpPlainSearch = 0;
@@ -29709,7 +29829,7 @@ static int FpPipelineFp(void)
 				regsCost = FpCodeCost() - cost;
 				cost += regsCost;
 			}
-			if(m == 12 && level > 2 && !G.failed && cost >= 0) {
+			if(m == 13 && level > 2 && !G.failed && cost >= 0) {
 				if(looseCost >= 0)
 					FpFreeState(&loose);
 				FpSaveState(&loose);
@@ -29717,8 +29837,10 @@ static int FpPipelineFp(void)
 				loosePool = G.npool;
 				continue;
 			}
-			if(m == 11 && level > 2 && !G.failed && cost >= 0 && cost < bestCost + tie) {
+			if((m == 11 || m == 12) && level > 2 && !G.failed && cost >= 0 && cost < bestCost + tie) {
 				/* the walks can get further from what it is cheaper than: both go on */
+				if(orsCost >= 0 && orsCost <= cost)
+					continue;
 				if(orsCost >= 0)
 					FpFreeState(&ors);
 				FpSaveState(&ors);
