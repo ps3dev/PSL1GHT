@@ -373,6 +373,7 @@ static int OpHalves(const RsxFpInsn *in, int mask)
 #define PASS_LANE_Z(u)	(1u << (10 + (u)))		/* half 0 of the unit takes lane z */
 #define PASS_Z_HALF1(u)	(1u << (14 + (u)))		/* half 1 of the unit computes a z alone */
 #define PASS_W_HALF1(u)	(1u << (18 + (u)))		/* or a w alone (Info.wAlone) */
+#define PASS_SCT_COND	(1u << 22)				/* SCT writes conditionally */
 
 static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int *halves)
 {
@@ -433,13 +434,17 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 
 	if(IsLookup(op)) {
 		/* coordinates from a register: TEX alone, reading what SCT of the same pass computed, or
-		   SCT and TEX. (Reading it in the same pass only from an R register, into the elements
-		   they came from: the hardware's schedules have any other lookup wait for the next pass.) */
+		   SCT and TEX. (Reading it in the same pass only from an R register, in full precision,
+		   overwriting all it reads, and neither the lookup nor what SCT writes conditional:
+		   "TEXR R2.xyz" or "TEXR H4" on R2.xyyy. The hardware's schedules have any other wait for
+		   the next pass: "TEXH R2", "TEXR H4.xyz", "TEXR H5", "TEXR R3".) */
 		const RsxFpSrc *c = &in->src[0];
 		int read = 1 << c->swz[0] | 1 << c->swz[1] | 1 << c->swz[2] | 1 << c->swz[3];
 
-		if(!input && c->type == RSX_FP_SRC_TEMP && !c->half && in->dst != RSX_FP_NO_DST &&
-		   (in->dstHalf ? in->dst >> 1 : in->dst) == c->index && !(read & ~in->mask))
+		if(!input && c->type == RSX_FP_SRC_TEMP && !c->half && in->dst != RSX_FP_NO_DST && !in->prec &&
+		   in->cond == RSX_FP_COND_TR &&
+		   (in->dstHalf ? in->dst == c->index * 2 && in->mask == 15 && !(read & 12) :
+						  in->dst == c->index && !(read & ~in->mask)))
 			ALT(f, TEX, 1, TEX, 1);
 		ALT(f, TEX, 0, SCT, 1, TEX, 1);
 		return;
@@ -741,7 +746,7 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		UnitOptions(in, f, input, mask, h);
 	}
 	for(k = 0; k < f->nalts; k++)
-		f->alt[k].avoid = Avoids(f, &f->alt[k]);
+		f->alt[k].avoid = Avoids(f, &f->alt[k]) | (f->alt[k].fwd ? PASS_SCT_COND : 0);
 	for(c = NextKey(&f->reads, 0); c >= 0 && f->nReadKeys < 32; c = NextKey(&f->reads, c + 1))
 		f->readKey[f->nReadKeys++] = (unsigned short) c;
 	for(c = NextKey(&f->writes, 0); c >= 0 && f->nWriteKeys < 16; c = NextKey(&f->writes, c + 1))
@@ -1171,7 +1176,7 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 			u->flags |= PASS_LANE_Z(un);
 		if(un == SCT) {
 			u->nSct++;
-			u->flags |= PASS_KIND(f->sctKind) | PASS_DIV(f->sctDiv) | (f->besideNrm ? PASS_NRM : 0) |
+			u->flags |= PASS_KIND(f->sctKind) | PASS_DIV(f->sctDiv) | (f->besideNrm ? PASS_NRM : 0) | (f->condWrite ? PASS_SCT_COND : 0) |
 				(f->sctMix && (pl->out == SCT || f->sctMix == SCT_FULL_LOOKUP) ? PASS_KIND(f->sctMix) : 0);
 			if(f->divisor)
 				u->divisor = f->divisor;
