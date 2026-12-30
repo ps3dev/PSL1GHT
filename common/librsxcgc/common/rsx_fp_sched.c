@@ -1110,7 +1110,8 @@ static int Find(Sched *s, const Info *f, Place *best)
 						hb |= alt->halves[i];
 				u = GetPass(s, p);		/* GetPass may have moved the passes */
 				extraReg = 0;
-				if(!(u->used[SCT] & (RsxFpJoinedReads ? 3 : hb)) && !(u->flags & SctLanes(f, hb))) {
+				if(!(u->used[SCT] & (RsxFpJoinedReads ? 3 : hb)) && !(u->flags & SctLanes(f, hb)) &&
+				   !(u->used[TEX] && (u->used[SCT] & 1))) {		/* (nor beside a lookup) */
 					/* the third read takes these halves of SCT, which with SCB of the pass before
 					   reads two registers at most from the file, and leaves SCB the other two: the
 					   first source's register that SCB read, else the last source's; the last's too
