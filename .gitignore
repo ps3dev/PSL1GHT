@@ -14,11 +14,14 @@
 *.fpo*
 *.vpo*
 build/
+build_dbg/
 .idea/
 .vscode/
 common/libspumars/ppu/ppu/
+common/libspumars/ppu/ppu_dbg/
 common/libspumars/spu/spu/
 ppu/sprx/*/ppu/
+ppu/sprx/*/ppu_dbg/
 tools/generic/bin2s
 tools/rsx-cgc/rsx-cgc
 tools/sfo_pkg/pkg

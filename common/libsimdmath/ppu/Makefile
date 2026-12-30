@@ -23,7 +23,7 @@ else
 #---------------------------------------------------------------------------------
 
 export LIBDIR		:= $(LIBS)/$(PLATFORM)
-export DEPSDIR		:=	$(DEPS)/$(PLATFORM)
+export DEPSDIR		:=	$(DEPS)/$(PLATFORM)$(DEBUG_SUFFIX)
 
 #---------------------------------------------------------------------------------
 endif
@@ -56,9 +56,9 @@ all: ppu
 ppu:
 #---------------------------------------------------------------------------------
 	@[ -d $(LIBS)/ppu ] || mkdir -p $(LIBS)/ppu
-	@[ -d $(DEPS)/ppu ] || mkdir -p $(DEPS)/ppu
-	@[ -d ppu ] || mkdir -p ppu
-	@$(MAKE) PLATFORM=ppu lib -C ppu -f $(CURDIR)/Makefile
+	@[ -d $(DEPS)/ppu$(DEBUG_SUFFIX) ] || mkdir -p $(DEPS)/ppu$(DEBUG_SUFFIX)
+	@[ -d ppu$(DEBUG_SUFFIX) ] || mkdir -p ppu$(DEBUG_SUFFIX)
+	@$(MAKE) PLATFORM=ppu lib -C ppu$(DEBUG_SUFFIX) -f $(CURDIR)/Makefile
 
 #---------------------------------------------------------------------------------
 install-header:
@@ -86,7 +86,7 @@ lib: $(LIBRARY).a
 clean:
 #---------------------------------------------------------------------------------
 	@echo clean ...
-	@rm -fr ppu
+	@rm -fr ppu ppu_dbg
 	@rm -fr $(DEPS)
 	@rm -fr $(LIBS)
 

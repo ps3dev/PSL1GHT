@@ -8,6 +8,8 @@ ifeq ($(strip $(PSL1GHT)),)
 $(error "Please set PSL1GHT in your environment. export PSL1GHT=<path>")
 endif
 
+include	$(PSL1GHT)/ppu_rules
+
 BUILD		:=	build
 
 #---------------------------------------------------------------------------------
@@ -22,13 +24,11 @@ else
 #---------------------------------------------------------------------------------
 
 export LIBDIR		:= $(LIBS)/$(PLATFORM)
-export DEPSDIR		:= $(DEPS)/$(PLATFORM)
+export DEPSDIR		:= $(DEPS)/$(PLATFORM)$(DEBUG_SUFFIX)
 
 #---------------------------------------------------------------------------------
 endif
 #---------------------------------------------------------------------------------
-
-include	$(PSL1GHT)/ppu_rules
 
 ifndef bin2c
 $(error "bin2c is not defined: the installed base_rules is older than this tree, run make install-ctrl first")
@@ -77,9 +77,9 @@ all: ppu
 ppu:
 #---------------------------------------------------------------------------------
 	@[ -d $(LIBS)/ppu ] || mkdir -p $(LIBS)/ppu
-	@[ -d $(DEPS)/ppu ] || mkdir -p $(DEPS)/ppu
-	@[ -d ppu ] || mkdir -p ppu
-	@$(MAKE) PLATFORM=ppu libs -C ppu -f $(CURDIR)/Makefile
+	@[ -d $(DEPS)/ppu$(DEBUG_SUFFIX) ] || mkdir -p $(DEPS)/ppu$(DEBUG_SUFFIX)
+	@[ -d ppu$(DEBUG_SUFFIX) ] || mkdir -p ppu$(DEBUG_SUFFIX)
+	@$(MAKE) PLATFORM=ppu libs -C ppu$(DEBUG_SUFFIX) -f $(CURDIR)/Makefile
 
 #---------------------------------------------------------------------------------
 install-header:
@@ -129,7 +129,7 @@ libjq: mars_jq_module.c $(LIBRARYJQ).a
 clean:
 #---------------------------------------------------------------------------------
 	@echo clean ...
-	@rm -rf ppu
+	@rm -rf ppu ppu_dbg
 	@rm -rf $(DEPS)
 	@rm -rf $(LIBS)
 

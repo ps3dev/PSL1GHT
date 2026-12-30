@@ -67,6 +67,10 @@ and links the `_dbg` libraries that are installed. Load the `.fake.self` in the
 debugger; the symbols are in the `.elf`. `DEBUG_OPT=-O0` turns optimization off.
 SPU programs, PRX modules' libraries and the startup code stay release builds.
 
+PSL1GHT's libraries keep the objects of the two kinds in separate folders (`ppu` and
+`ppu_dbg`), so switching between them recompiles only what changed. A sample or program
+has one `build` folder: it is recompiled when `DEBUG` changes, without a `make clean`.
+
 ## Building Applications
 
 PSL1GHT programs are built using their Makefile. The repository currently provides

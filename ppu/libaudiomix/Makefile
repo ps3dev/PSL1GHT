@@ -21,7 +21,7 @@ include $(PSL1GHT)/ppu_rules
 
 TARGET		:=	libaudiomix$(DEBUG_SUFFIX)
 LIBDIR		:=	lib
-BUILD		:=	build
+BUILD		:=	build$(DEBUG_SUFFIX)
 
 CFLAGS		=	-O2 -Wall -mcpu=cell $(MACHDEP) $(INCLUDE)
 
@@ -62,7 +62,7 @@ install: all
 clean:
 	@echo clean ...
 	@$(MAKE) --no-print-directory -C spu clean
-	@rm -fr $(BUILD) $(LIBDIR)
+	@rm -fr build build_dbg $(LIBDIR)
 
 #---------------------------------------------------------------------------------
 else
