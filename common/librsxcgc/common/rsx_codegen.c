@@ -31101,36 +31101,56 @@ static int SearchFp(void)
 
 /* SearchFp, at -O3 then also as at -O2, taken where that is cheaper: the longer search takes other
    turns early, and now and then ends dearer. For the same reason then from other code for the same, plain,
-   if any (PlainCodeFp). */
+   if any (PlainCodeFp), and in a program of up to JOINED_LONG instructions both searches again by
+   another rule for what SCB reads (RsxFpJoinedReads), each where that made a difference to it: in two of
+   three programs it does not. */
+enum { JOINED_LONG = 300 };
+enum { TRY_LEVEL2, TRY_PLAIN, TRY_JOINED2, TRY_JOINED, NTRIES };
+
 static void SearchLevelsFp(const FpState *plain)
 {
 	FpState start, best;
 	PoolReg *pool = NULL;
-	int level = Cg->options.OptLevel, cost, bestCost, npool = G.npool, nbest, t;
+	int level = Cg->options.OptLevel, cost, bestCost, npool = G.npool, nbest, t, differ, differ2 = 0;
 
 	if(level < 3) {
 		SearchFp();
 		return;
 	}
 	FpSaveState(&start);
+	RsxFpReadsDiffer = 0;
 	bestCost = SearchFp();
-	for(t = 0; t < (plain ? 2 : 1) && bestCost >= 0 && !G.failed; t++) {
+	differ = RsxFpReadsDiffer;
+	for(t = 0; t < NTRIES && bestCost >= 0 && !G.failed; t++) {
+		if((t == TRY_PLAIN && !plain) || (t == TRY_JOINED2 && !differ2) || (t == TRY_JOINED && !differ) ||
+		   (t >= TRY_JOINED2 && start.ncode > JOINED_LONG))
+			continue;
 		FpSaveState(&best);
 		nbest = G.npool;
 		if(nbest > npool) {				/* literals the search added */
 			pool = (PoolReg *) malloc((nbest - npool) * sizeof(PoolReg));
 			memcpy(pool, G.pool + npool, (nbest - npool) * sizeof(PoolReg));
 		}
-		FpLoadState(t ? plain : &start);
+		FpLoadState(t == TRY_PLAIN ? plain : &start);
 		G.npool = npool;
 		RsxFpRenameForget();
-		if(!t) {
+		if(t == TRY_LEVEL2 || t == TRY_JOINED2) {
 			Cg->options.OptLevel = 2;
 			FpSecondSearch = 1;
 		}
+		RsxFpJoinedReads = t >= TRY_JOINED2;
+		RsxFpReadsDiffer = 0;
 		cost = SearchFp();
+		if(t == TRY_LEVEL2)
+			differ2 = RsxFpReadsDiffer;
 		FpSecondSearch = 0;
 		Cg->options.OptLevel = level;
+		if(RsxFpJoinedReads) {		/* what it costs by the hardware's rule */
+			RsxFpJoinedReads = 0;
+			RsxFpRenameForget();
+			if(!G.failed && cost >= 0)
+				cost = FpCodeCost();
+		}
 		if(G.failed || cost < 0 || cost >= bestCost) {
 			FpLoadState(&best);
 			if(nbest > npool)			/* (the pool never shrinks: there is room) */

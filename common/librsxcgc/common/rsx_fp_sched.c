@@ -423,6 +423,7 @@ static void AddAlt(Info *f, int out, int fwd, int n, const int *units, const int
  *                         one of RenamePasses' order)
  */
 int RsxFpStrict;
+int RsxFpJoinedReads, RsxFpReadsDiffer;
 /* May a DP2 of x or y go to half 1 (Info.dot2)? The hardware does so; the search of -O3 not until its
    walks (FpPipelineFp). */
 int RsxFpDotHalf1 = 1;
@@ -937,13 +938,16 @@ static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 
 	for(i = 0; p < s->npass && i < 4 && (reg = u->fwd[i].reg - 1) >= 0; i++)
 		if((r >> reg) & 1) {
-			int k, all = 1;
+			int k, all = Forwarded(u, reg, (f->reads.w[reg >> 2] >> (reg & 3) * 8) & 0xff);
 
-			/* each source from an instruction of its own: "ADDX H16.w, H15.x, H14" behind "SNER H15.x"
-			   and "SNER H14.w" */
-			for(k = 0; k < 3 && all; k++)
-				if(f->srcReg[k] == 1ull << reg)
-					all = Forwarded(u, reg, f->srcParts[k]);
+			/* or each source from an instruction of its own: "ADDX H16.w, H15.x, H14" behind "SNER
+			   H15.x" and "SNER H14.w" */
+			if(!all && !RsxFpJoinedReads) {
+				for(k = 0, all = 1; k < 3 && all; k++)
+					if(f->srcReg[k] == 1ull << reg)
+						all = Forwarded(u, reg, f->srcParts[k]);
+				RsxFpReadsDiffer |= all;
+			}
 			if(all)
 				r &= ~(1ull << reg);
 		}
@@ -2400,7 +2404,7 @@ static StretchMemo *StretchInfo(const RsxFpInsn *code, int a, int m, int *first)
 		t->snap = realloc(t->snap, nsnap * sizeof(*t->snap));
 		memset(t->snap + had, 0, (nsnap - had) * sizeof(*t->snap));
 	}
-	if(t->placed != RsxFpLiteralsPlaced || t->strict != (RsxFpStrict | strictOrder) ||
+	if(t->placed != RsxFpLiteralsPlaced || t->strict != (RsxFpStrict | strictOrder | RsxFpJoinedReads << 8) ||
 	   t->dotHalf1 != RsxFpDotHalf1)
 		t->n = 0;		/* (what Analyse goes by besides the instruction) */
 	*first = m;
@@ -2416,7 +2420,7 @@ static StretchMemo *StretchInfo(const RsxFpInsn *code, int a, int m, int *first)
 		t->n = m;		/* (those after a shorter stretch's end are still good) */
 	t->a = a;
 	t->placed = RsxFpLiteralsPlaced;
-	t->strict = RsxFpStrict | strictOrder;
+	t->strict = RsxFpStrict | strictOrder | RsxFpJoinedReads << 8;
 	t->dotHalf1 = RsxFpDotHalf1;
 	return t;
 }
@@ -3914,7 +3918,7 @@ void RsxFpSchedReset(void)
 	memset(stretchMemo, 0, sizeof(stretchMemo));
 	stretchMemoNext = 0;
 	RsxFpLiteralsPlaced = 0;
-	RsxFpStrict = strictOrder = RsxFpQuick = 0;
+	RsxFpStrict = strictOrder = RsxFpQuick = RsxFpJoinedReads = RsxFpReadsDiffer = 0;
 	RsxFpDotHalf1 = 1;
 	afterFlow = beamLoose = 0;
 	lookupsFirst = 0;

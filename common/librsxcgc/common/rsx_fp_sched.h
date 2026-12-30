@@ -64,6 +64,11 @@ extern int RsxFpKillFirst;
 extern int RsxFpStrict;
 extern int RsxFpDotHalf1;
 
+/* Set: what SCB reads of a register reaches it past the register file only where one instruction on SCT
+   wrote all of it, whichever sources read it (another rule for the search, as RsxFpStrict). Without
+   it RsxFpReadsDiffer is set once that would make a difference. */
+extern int RsxFpJoinedReads, RsxFpReadsDiffer;
+
 /* Tries that take less time and find a little less (rsx_fp_sched.c); results are kept apart by it. */
 extern int RsxFpQuick;
 
