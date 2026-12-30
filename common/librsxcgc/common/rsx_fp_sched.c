@@ -929,6 +929,13 @@ static int Forwarded(const Pass *u, int reg, unsigned parts)
 	return 0;
 }
 
+/* The Pass.flags the third read of f does not go with in these halves of SCT: lane z, as its own
+   there (see Avoids). */
+static unsigned SctLanes(const Info *f, int halves)
+{
+	return (f->zAlone && halves == 2 ? PASS_LANE_Z(SCT) : 0) | (f->laneZ && (halves & 1) ? PASS_Z_HALF1(SCT) : 0);
+}
+
 /* The registers f reads from the register file in pass p: all but those Forwarded. */
 static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 {
@@ -1103,31 +1110,22 @@ static int Find(Sched *s, const Info *f, Place *best)
 						hb |= alt->halves[i];
 				u = GetPass(s, p);		/* GetPass may have moved the passes */
 				extraReg = 0;
-				if(!u->used[SCT]) {
-					/* the third read takes SCT, which with SCB of the pass before reads two registers
-					   at most from the file, and leaves SCB the other two: one SCB of the pass before
-					   read, where there is one, else any; of those the last source's, then the first's;
-					   one that pass wrote last */
-					static const char order[3] = { 2, 0, 1 };
-					unsigned long long r, was = ScbFileOf(s, p - 1);
-					int t;
+				if(!(u->used[SCT] & (RsxFpJoinedReads ? 3 : hb)) && !(u->flags & SctLanes(f, hb))) {
+					/* the third read takes these halves of SCT, which with SCB of the pass before
+					   reads two registers at most from the file, and leaves SCB the other two: the
+					   first source's register that SCB read, else the last source's; the last's too
+					   beside another instruction on SCT (measured: tests/timing.json) */
+					unsigned long long was = ScbFileOf(s, p - 1);
 
 					(void) FILE_REGS();
-					for(t = 0; t < 12 && !extraReg; t++) {
-						int fresh = 1, rr = 0;
-
-						r = f->srcReg[(int) order[t % 3]] & file;
-						if(!r || !(r & was) != t / 6)
-							continue;
-						while(!((r >> rr) & 1))
-							rr++;
-						for(j = 0; j < f->nReadKeys && fresh; j++)
-							if(f->readKey[j] < CC_KEY && (f->readKey[j] >> 3) == rr)
-								fresh = s->ready[f->readKey[j]] == (p - 1) * 4 + Stage[SCB] + 1;
-						if(fresh == (t / 3 & 1) && AtMostTwo(SctReadOf(s, p) | was | r) &&
-						   AtMostTwo(ScbFileOf(s, p) | (file & ~r)))
-							extraReg = r;
-					}
+					for(j = 0; j < 3 && !extraReg && !u->used[SCT]; j++)
+						extraReg = f->srcReg[RsxFpJoinedReads ? (j + 2) % 3 : j] & file & was;
+					/* (the old rule: of those the last source's, then the first's) */
+					RsxFpReadsDiffer |= u->used[SCT] || (extraReg && BitCount(file & was) > 1);
+					if(!extraReg)
+						extraReg = f->srcReg[2] & file;
+					if(!AtMostTwo(SctReadOf(s, p) | was | extraReg) || !AtMostTwo(file & ~extraReg))
+						extraReg = 0;
 				}
 				if(extraReg)
 					extra = 1;
@@ -1164,17 +1162,13 @@ static int Find(Sched *s, const Info *f, Place *best)
 				best->halves[best->n] = alt->halves[i];
 				best->dp[best->n++] = twoPass ? -1 : 0;
 			}
-			if(extra) {
-				best->unit[best->n] = SCT;
-				best->halves[best->n] = 3;
-				best->dp[best->n++] = 0;
-			} else if(twoPass) {
+			if(extra || twoPass) {
 				int hb = 0;
 
 				for(i = 0; i < alt->n; i++)
 					if(alt->unit[i] == SCB)
 						hb |= alt->halves[i];
-				best->unit[best->n] = SCB;
+				best->unit[best->n] = extra ? SCT : SCB;
 				best->halves[best->n] = hb;
 				best->dp[best->n++] = 0;
 			}
@@ -1264,8 +1258,12 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	u->scbExtra |= pl->sctExtra;
 	if(pl->sctReads)
 		u->sctRead |= f->regs;
-	else if(pl->out == SCB && !f->grad)
-		u->scbFile |= FileRegs(s, f, p) & ~pl->sctExtra;
+	else if(pl->out == SCB && !f->grad) {
+		unsigned long long file = FileRegs(s, f, p) & ~pl->sctExtra;
+
+		/* in two passes the last source's in the first of them */
+		u->scbFile |= BitCount(file) > 2 ? file & ~f->srcReg[2] : file;
+	}
 	if((pl->out == SCT || pl->out == TEX || pl->out == SRB) && !f->condWrite) {
 		int parts = WrittenParts(f);
 
