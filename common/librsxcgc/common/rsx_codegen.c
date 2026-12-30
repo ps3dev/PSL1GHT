@@ -23852,9 +23852,11 @@ static int FpIsBool(int i, int k, int p, int depth)
 		return 0;
 	if(FpSetOp(G.fucode[t].op))
 		return !G.fucode[t].scale;
+	c = G.fucode[i].src[k].swz[p];
+	if(G.fucode[t].op == RSX_FP_MAD && G.fucode[t].sat && !G.fucode[t].scale && depth <= 8)
+		return FpIsBool(t, 0, c, depth + 1) && FpIsBool(t, 1, c, depth + 1) && FpIsBool(t, 2, c, depth + 1);
 	if((G.fucode[t].op != RSX_FP_MUL && G.fucode[t].op != RSX_FP_MAX) || G.fucode[t].scale || depth > 8)
 		return 0;
-	c = G.fucode[i].src[k].swz[p];
 	return FpIsBool(t, 0, c, depth + 1) && FpIsBool(t, 1, c, depth + 1);
 }
 
@@ -29491,6 +29493,109 @@ static int PairScalarsFp(void)
 	return any;
 }
 
+/*
+ * Fragment programs: "x || (a && b)" as one instruction. Conditions in registers are 0 or 1, so
+ * "MUL R1.x, R2.x, R3.y; MAX R4.x, R5.z, R1.x" is "MAD_SAT R4.x, R2.x, R3.y, R5.z" where nothing else
+ * reads the product, as the reference compiler has it. Cheaper only where the three values are in
+ * two registers, so the search tries it (FpPipelineFp), in programs with one such for so many
+ * instructions (OR_SHARE). Returns if it changed the program.
+ */
+#define OR_SHARE 100
+static int OrProductsFp(void)
+{
+	int n = G.nfucode, i, k, p, t, u, r, m, z, c, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, lo);
+	for(i = 1; i < n; i++) {
+		RsxFpInsn *q = &G.fucode[i];
+
+		if(q->flow || q->op != RSX_FP_MAX || G.fline[i] < 0 || q->nsrc != 2 || q->scale || q->sat || q->ccUpdate || !q->mask)
+			continue;
+		for(k = 0; k < 2; k++) {
+			const RsxFpInsn *x;
+			RsxFpSrc s[3];
+			char *line = G.lines[G.fline[i]], *end, *at, buf[256];
+			int first = -1;
+
+			for(p = 0, t = -1; p < 4; p++) {
+				if(!((q->mask >> p) & 1))
+					continue;
+				if((u = FpValueWriter(i, k, p)) < 0 || (t >= 0 && u != t) || !FpIsBool(i, 1 - k, p, 0) || !FpIsBool(i, k, p, 0))
+					break;
+				t = u;
+			}
+			if(p < 4)
+				continue;
+			x = &G.fucode[t];
+			if(x->op != RSX_FP_MUL || x->nsrc != 2 || x->scale || x->ccUpdate || x->dstHalf || x->halfOut || x->prec != q->prec ||
+			   x->bx2 || x->kept != q->kept || x->fixedSrc != q->fixedSrc || gone[t] || !FpReadsKeep(t, i))
+				continue;
+			/* read here only */
+			r = x->dst;
+			m = x->mask;
+			for(u = t + 1; u < n && m && !G.fucode[u].flow && !FpJoins(u); u++) {
+				if(gone[u])
+					continue;
+				if(FpReadMask(u, r) & m && u != i)
+					break;
+				if(G.fucode[u].cond == RSX_FP_COND_TR)
+					m &= ~FpWriteMask(u, r);
+				for(c = 0; c < 4; c++)
+					if(u >= i && !FP_LIVE_BIT(lo + u * FP_LIVE_WORDS, r * 4 + c))
+						m &= ~(1 << c);
+			}
+			if(m)
+				continue;
+			s[0] = x->src[0];
+			s[1] = x->src[1];
+			s[2] = q->src[1 - k];
+			for(p = 0; p < 4; p++) {
+				if(!((q->mask >> p) & 1))
+					continue;
+				c = q->src[k].swz[p];
+				for(z = 0; z < 2; z++)
+					s[z].swz[p] = x->src[z].swz[c];
+				if(first < 0)
+					first = p;
+			}
+			for(p = 0; p < 4; p++)
+				if(!((q->mask >> p) & 1))
+					for(z = 0; z < 3; z++)
+						s[z].swz[p] = s[z].swz[first];
+			/* "MAXR    R4.x, R5.z, R1.x;" */
+			for(end = line + 3; *end && *end != ' '; end++)
+				;
+			at = strstr(end, ", ");
+			if(!at)
+				continue;
+			snprintf(buf, sizeof(buf), "MAD%.*s_SAT%.*s, R0, R0, R0;", (int) (end - line - 3), line + 3, (int) (at - end), end);
+			free(G.lines[G.fline[i]]);
+			G.lines[G.fline[i]] = strdup(buf);
+			q->op = RSX_FP_MAD;
+			q->sat = 1;
+			q->nsrc = 3;
+			for(z = 0; z < 3; z++) {
+				q->src[z] = s[z];
+				FpSetLineAnySrc(i, z);
+			}
+			gone[t] = 1;
+			any++;
+			FpLiveness(lv, lo);
+			break;
+		}
+	}
+	any = any * OR_SHARE >= n;
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(gone);
+	return any;			/* (the caller loads the program again if not) */
+}
+
 /* PairScalarsFp helps where pairs are a good part of a program: with fewer than one for so many
    instructions, the order they ask for costs as much as they save. */
 #define PAIR_SHARE 33
@@ -29522,8 +29627,8 @@ static int FpPipelineFp(void)
 	}
 	WriteOutputsDirectFp();
 	{
-		FpState pre, best, loose;
-		int cost, bestCost = -1, looseCost = -1, loosePool = 0, m, like, bestLike = 0, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0, npre = G.nfucode;
+		FpState pre, best, loose, ors;
+		int cost, bestCost = -1, looseCost = -1, loosePool = 0, orsCost = -1, orsPool = 0, m, like, bestLike = 0, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0, npre = G.nfucode;
 		int behind = FpLookupsAfterKill(), level = Cg->options.OptLevel;
 
 		/* as it is, searched as if registers were free (a step that takes one more can lead to the
@@ -29537,7 +29642,7 @@ static int FpPipelineFp(void)
 		   (FpTight) but up to LOOSE_REGS would do without, the cheapest of these as they lie; at
 		   -O3 the walks take both, and get further with what lies loose. At -O1, -O2 and in -O3's second search (SearchLevelsFp)
 		   with copies of what is read alone too (NarrowCopiesFp): in -O3's first the walks then as
-		   often end dearer. Where the order kept has lookups ahead of a KIL they came after, all again with those kept
+		   often end dearer. With conditions "x || (a && b)" in one instruction (OrProductsFp). Where the order kept has lookups ahead of a KIL they came after, all again with those kept
 		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		NarrowForRegsFp();
@@ -29548,7 +29653,7 @@ static int FpPipelineFp(void)
 		   tried: with all of it, the walks get further from code found without that */
 		RsxFpDotHalf1 = level < 3;
 		for(m = 1; !G.failed; m++) {
-			if(m > 11) {
+			if(m > 12) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
 				FpLoadState(&best);
@@ -29559,18 +29664,18 @@ static int FpPipelineFp(void)
 				m = 1;
 				FpLoadState(&pre);
 			}
-			if(m == 11) {
+			if(m == 12) {
 				if(!FpTightUsed || FpTightUsed > LOOSE_REGS)
 					continue;
-			} else if(level > 2 ? m == 10 : m > 1 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
+			} else if(level > 2 ? m == 10 : m > 1 && m != 11 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
 				continue;
 			if(m == 2) {
 				if(!regsCost)
 					continue;
 				FpLoadState(&pre);
 			}
-			like = m < 11 ? m : level > 2 ? bestLike : 0;
-			if(m == 11)
+			like = m < 12 ? m : level > 2 ? bestLike : 0;
+			if(m == 12)
 				FpLoadState(&pre);
 			if(like > 2) {
 				int changed;
@@ -29579,7 +29684,7 @@ static int FpPipelineFp(void)
 				changed = like <= 4 ? ShareElementsFp(like) : like == 5 ? ScaleFactorsFp() :
 						  like == 6 ? SwapConstCopiesFp() : like == 7 ? NormalizedDotsFp() :
 						  like == 8 ? SplitCopyReadersFp() : like == 9 ? JoinCopiesFp(0) :
-						  NarrowCopiesFp();
+						  like == 10 ? NarrowCopiesFp() : OrProductsFp();
 				if(like == 9 && changed)
 					SplitCopyReadersFp();
 				if(!changed)
@@ -29587,9 +29692,9 @@ static int FpPipelineFp(void)
 				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
 			}
 			FpRegsFree = m == 1;
-			FpNoTight = m == 11;
+			FpNoTight = m == 12;
 			FpPlainSearch = level < 3 && m > 1 && !(m == 10 && FpSecondSearch);
-			if(like > 2 || m == 11 || RsxFpKillFirst)
+			if(like > 2 || m == 12 || RsxFpKillFirst)
 				FpOrderKnown = -1;		/* other code, or other rules for the registers */
 			cost = AllocateAndScheduleFp();
 			FpPlainSearch = 0;
@@ -29598,12 +29703,21 @@ static int FpPipelineFp(void)
 				regsCost = FpCodeCost() - cost;
 				cost += regsCost;
 			}
-			if(m == 11 && level > 2 && !G.failed && cost >= 0) {
+			if(m == 12 && level > 2 && !G.failed && cost >= 0) {
 				if(looseCost >= 0)
 					FpFreeState(&loose);
 				FpSaveState(&loose);
 				looseCost = cost;
 				loosePool = G.npool;
+				continue;
+			}
+			if(m == 11 && level > 2 && !G.failed && cost >= 0 && cost < bestCost + tie) {
+				/* the walks can get further from what it is cheaper than: both go on */
+				if(orsCost >= 0)
+					FpFreeState(&ors);
+				FpSaveState(&ors);
+				orsCost = cost;
+				orsPool = G.npool;
 				continue;
 			}
 			if(G.failed || cost < 0 || (bestCost >= 0 && cost >= bestCost + tie))
@@ -29651,6 +29765,17 @@ static int FpPipelineFp(void)
 						bestPool = loosePool;
 					}
 				}
+				if(orsCost >= 0 && !G.failed) {
+					orsCost = FinishSearchFp(&ors, orsCost);
+					if(!G.failed && orsCost < bestCost) {
+						FpState t = best;
+
+						best = ors;
+						ors = t;
+						bestCost = orsCost;
+						bestPool = orsPool;
+					}
+				}
 				SharedLiteralsFp(&best, &bestCost, &bestPool);
 				FpLoadState(&best);
 				G.npool = bestPool;
@@ -29660,6 +29785,8 @@ static int FpPipelineFp(void)
 			FpLoadState(&pre);
 		if(looseCost >= 0)
 			FpFreeState(&loose);
+		if(orsCost >= 0)
+			FpFreeState(&ors);
 		FpFreeState(&pre);
 		RsxFpDotHalf1 = 1;
 		return bestCost;
