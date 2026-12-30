@@ -21650,11 +21650,12 @@ static int FpZeroInit(int i, const int *written, const char *inLoop)
 }
 
 static void RemoveFpInsns(const char *gone);
+static void DropDeadResultsFp(void);
 
 static void RemoveSelfMoves(void)
 {
 	RsxFpInsn *in;
-	int i, j, c, n = G.nfucode, kept = 0;
+	int i, j, c, n = G.nfucode, kept = 0, tested = 0;
 	int written[MAX_TEMPS];
 	char *gone, *inLoop;
 
@@ -21686,7 +21687,7 @@ static void RemoveSelfMoves(void)
 			gone[j] = 1;
 		}
 		if(!in->flow && in->op == RSX_FP_MOV && in->nsrc == 1 && !in->sat && !in->scale && !in->bx2 &&
-		   !in->ccUpdate && in->cond == RSX_FP_COND_TR && in->dst != RSX_FP_NO_DST && G.fline[i] >= 0 &&
+		   !in->ccUpdate && in->dst != RSX_FP_NO_DST && G.fline[i] >= 0 &&		/* (nor does one on a condition do anything) */
 		   in->src[0].type == RSX_FP_SRC_TEMP && in->src[0].index == in->dst &&
 		   in->src[0].half == in->dstHalf && !in->src[0].neg && !in->src[0].abs &&
 		   (in->prec == 0 || (in->dstHalf && (in->prec == 1 || in->fixedSrc)))) {	/* (not one that cuts) */
@@ -21694,6 +21695,7 @@ static void RemoveSelfMoves(void)
 				;
 			if(c == 4) {
 				gone[i] = 1;
+				tested |= in->cond != RSX_FP_COND_TR;
 				continue;
 			}
 		}
@@ -21703,6 +21705,8 @@ static void RemoveSelfMoves(void)
 	if(kept < n)
 		RemoveFpInsns(gone);
 	free(gone);
+	if(tested)
+		DropDeadResultsFp();		/* (a comparison for such a copy alone) */
 }
 
 /* Fragment programs: does instruction i read element c of R register r (or an H register in it)? */
