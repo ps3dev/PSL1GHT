@@ -25776,19 +25776,49 @@ static void FpFreeState(FpState *st)
 /* Registers cost nothing for now (FpPipelineFp's first search). */
 static int FpRegsFree;
 
-/* How many thousandths longer a long program runs in regs registers than in six, whatever its
-   lookups: measured on the PS3, the same code with more and more registers declared. Little up to
-   15, a twentieth for each one past 18. */
+/* How many thousandths longer a program's passes take in regs registers than in four, whatever its
+   lookups: measured on the PS3, the same code with more and more registers declared. Next to nothing
+   up to 17, then as many times longer as they are more than 18. */
 static int FpRegsPerMille(int regs)
 {
-	static const short more[] = {0, 2, 4, 6, 9, 13, 17, 26, 35, 46, 60, 76, 92, 136, 182, 240, 305, 342, 378};	/* 6 to 24 */
+	static const short more[] = {1, 2, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8, 20, 69, 124, 185, 253, 329, 329};	/* 6 to 24 */
 
-	return regs <= 6 ? 0 : regs <= 24 ? more[regs - 6] : 378 + (regs - 24) * 55;
+	return regs <= 6 ? 0 : regs <= 24 ? more[regs - 6] : 329 + (regs - 24) * 55;
+}
+
+/* A program longer than this many slots (16 bytes: an instruction, or its constant) is read anew
+   for each group of fragments: measured on the PS3, programs of 27 to 460 slots with one to eight
+   of them a pass. 118 always fit; 119 fit with two slots a pass, not with four, and in none of the
+   real shaders tried. Where in memory a program starts makes no difference. */
+#define FP_CACHED_SLOTS 118
+
+/* The slots of the program, with the FENCB it gets at the end (FenceOutputFp) where that is the one
+   too many. */
+static int FpSlots(void)
+{
+	int i, slots = G.nfucode;
+
+	for(i = 0; i < G.nfucode; i++)
+		slots += RsxFpHasConst(&G.fucode[i]) != 0;
+	return slots + (slots == FP_CACHED_SLOTS && RsxFpFinalFence(G.fucode, G.nfucode, (unsigned long long) G.reserved));
+}
+
+/* What that takes, in thousandths of a cycle: so much for each 16 slots, more the more registers it
+   has (the groups are smaller), up to 18 of them. */
+static int FpSizeCost(int regs)
+{
+	static const short line[] = {215, 245, 270, 300, 325, 357, 375, 410, 435, 465, 535, 670, 710};	/* 6 to 18 */
+	int slots = FpSlots();
+
+	if(slots <= FP_CACHED_SLOTS)
+		return 0;
+	return (slots + 24) / 16 * line[regs <= 6 ? 0 : regs < 18 ? regs - 6 : 12];
 }
 
 /* What the pass model gives the code, in sixths of a cycle: the cycles of each straight stretch
    (its passes, and what ending the program or a branch costs), those in a loop counted eight
-   times, and one for each flow instruction; and a sixth for each register past six and each lookup
+   times, and one for each flow instruction; what the program's size and registers cost (FpSizeCost,
+   FpRegsPerMille); and, where that is more than the registers do, a sixth for each past six and each lookup
    at interpolated coordinates, of which it counts five at most. More registers leave fewer
    fragments in flight to hide a lookup's latency: measured on the hardware with compressed
    textures larger than the cache (with one that stays in it, twelve registers cost nothing).
@@ -25827,11 +25857,11 @@ static int FpCodeCost(void)
 		regs = FP_LIVE_REGS;
 	free(inLoop);
 	cost *= 6;
-	if(regs <= 6 || FpRegsFree)
-		return cost;
-	a = (int) (cost * (long long) FpRegsPerMille(regs) / 1000);
-	lookups *= regs - 6;
-	return cost + (a > lookups ? a : lookups);
+	if(FpRegsFree)
+		regs = 6;
+	a = (int) ((cost * (long long) FpRegsPerMille(regs) + 500) / 1000);
+	lookups *= regs > 6 ? regs - 6 : 0;
+	return cost + (a > lookups ? a : lookups) + (FpSizeCost(regs) * 6 + 500) / 1000;
 }
 
 /*
@@ -28857,6 +28887,340 @@ static int FinishSearchFp(FpState *best, int cost)
 	return cost;
 }
 
+static int FpPoolRegister(const float *v, int mask, const char *left, int nleft);
+static void InsertFpInsn(int at, RsxFpInsn in, const char *text, int after);
+
+/*
+ * Fragment programs: constants several instructions read, from a register. Each instruction that reads
+ * one has it beside it, another 16 bytes, and a program past FP_CACHED_SLOTS pays for all it has
+ * (FpSizeCost). Where one is just past that: "MOVR R7.xyz, {0.5, 0.25, 3}" at the start, and what
+ * read those reads R7. Only as many instructions as it takes, those first that have a read of the
+ * register file to spare: SCB and SCT of the next pass read two registers together, and constants do
+ * not count, so all of them would take a third more passes. Up to SHARED_LITERAL_REGS registers above
+ * those the code takes, each with the elements most of these instructions read: four literals, those
+ * with the other sign too where an operand has the one sign, or a uniform's. Kept where all of it,
+ * scheduled again and walked, is cheaper.
+ */
+enum { SHARED_SLOTS = 24 };			/* programs this much too long are tried */
+enum { SHARED_LITERAL_REGS = 2 };
+enum { SHARED_LITERALS = 16 };		/* the literals most instructions read, of which a register takes four */
+enum { SPARE_COST = 6 };			/* an instruction may cost a pass more for it, in sixths of a cycle */
+
+typedef struct SharedConst {
+	int param;				/* of a uniform: it, and its element; -1: a literal */
+	int elem;
+	float v;
+	int count;
+} SharedConst;
+
+/* Is source k of in read with the other sign, so that it reads literals without one? */
+static int FpFlippedLiteral(const RsxFpInsn *in, int k)
+{
+	int p, pos = RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : in->mask), any = 0;
+
+	if(!in->poolReg || in->src[k].abs || in->fixedSrc || in->src[k].cut || in->src[k].sat)
+		return 0;
+	for(p = 0; p < 4; p++)
+		if((pos >> p) & 1) {
+			if(!(in->constVal[in->src[k].swz[p]] < 0.0f))
+				return 0;
+			any = 1;
+		}
+	return any;
+}
+
+/* The constant the operand k of in reads at position p. */
+static void FpSharedConst(const RsxFpInsn *in, int k, int p, int flip, SharedConst *s)
+{
+	int e = in->src[k].swz[p];
+
+	s->param = in->poolReg ? -1 : in->constParam;
+	s->elem = in->poolReg ? 0 : e;
+	s->v = !in->poolReg ? 0.0f : flip ? -in->constVal[e] : in->constVal[e];
+	s->count = 0;
+}
+
+static int FpSameConst(const SharedConst *a, const SharedConst *b)
+{
+	return a->param == b->param && a->elem == b->elem && !memcmp(&a->v, &b->v, sizeof(float));
+}
+
+/* The constants instruction i reads, as numbers in key[0 .. n - 1] (add: with new ones), a bit each in
+   *m. Returns 0 where it reads none, or one that has no number. */
+static int FpSharedMask(int i, SharedConst *key, int *n, int max, int add, unsigned long long *m)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, p, q;
+
+	*m = 0;
+	if(in->flow || G.fline[i] < 0)
+		return 0;
+	for(k = 0; k < in->nsrc; k++) {
+		int pos = RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : in->mask), flip;
+
+		if(in->src[k].type != RSX_FP_SRC_CONST)
+			continue;
+		if(!in->poolReg && in->constParam < 0)
+			return 0;
+		flip = FpFlippedLiteral(in, k);
+		for(p = 0; p < 4; p++) {
+			SharedConst s;
+
+			if(!((pos >> p) & 1))
+				continue;
+			FpSharedConst(in, k, p, flip, &s);
+			for(q = 0; q < *n && !FpSameConst(&key[q], &s); q++)
+				;
+			if(q == *n) {
+				if(!add || *n == max)
+					return 0;
+				key[(*n)++] = s;
+			}
+			*m |= 1ULL << q;
+		}
+	}
+	return *m != 0;
+}
+
+/* Chooses the constants for one more register: up to four in s. Returns how many slots that saves (the
+   copy takes two), 0 for none. */
+static int ChooseSharedConsts(const char *spare, SharedConst *s, int *ns)
+{
+	SharedConst key[64], t;
+	unsigned long long *of = (unsigned long long *) malloc((G.nfucode + 1) * sizeof(unsigned long long)), m;
+	int i, j, a, b, c, d, n = 0, nof = 0, g, most = 2, nlit = 0;
+
+	for(i = 0; i < G.nfucode; i++)
+		if(spare[i] && FpSharedMask(i, key, &n, 64, 1, &m))
+			for(j = 0; j < n; j++)
+				key[j].count += (int) ((m >> j) & 1);
+	/* literals first, those most read in front (in the order of the code where as many read them) */
+	for(i = 1; i < n; i++)
+		for(j = i; j > 0 && ((key[j].param < 0 && key[j - 1].param >= 0) ||
+							 ((key[j].param < 0) == (key[j - 1].param < 0) && key[j].count > key[j - 1].count)); j--) {
+			t = key[j];
+			key[j] = key[j - 1];
+			key[j - 1] = t;
+		}
+	while(nlit < n && nlit < SHARED_LITERALS && key[nlit].param < 0)
+		nlit++;
+	for(i = 0; i < G.nfucode; i++)
+		if(spare[i] && FpSharedMask(i, key, &n, 64, 0, &m))
+			of[nof++] = m;
+	*ns = 0;
+	for(a = 0; a < nlit; a++)
+		for(b = a; b < nlit; b += b == a && a + 1 == nlit ? nlit : 1)
+			for(c = b; c < nlit; c += 1)
+				for(d = c; d < nlit; d++) {
+					if((b == a && c != b) || (c == b && d != c))
+						continue;			/* (one, two or three: the last again) */
+					m = 1ULL << a | 1ULL << b | 1ULL << c | 1ULL << d;
+					for(g = 0, i = 0; i < nof; i++)
+						g += !(of[i] & ~m);
+					if(g > most) {
+						most = g;
+						*ns = 0;
+						for(j = 0; j < nlit; j++)
+							if((m >> j) & 1)
+								s[(*ns)++] = key[j];
+					}
+				}
+	for(a = nlit; a < n; a++) {			/* a uniform: all of it that is read */
+		if(key[a].param < 0)
+			continue;
+		for(m = 0, j = nlit; j < n; j++)
+			if(key[j].param == key[a].param)
+				m |= 1ULL << j;
+		for(g = 0, i = 0; i < nof; i++)
+			g += !(of[i] & ~m);
+		if(g > most) {
+			most = g;
+			*ns = 0;
+			for(j = nlit; j < n; j++)
+				if((m >> j) & 1)
+					s[(*ns)++] = key[j];
+		}
+	}
+	free(of);
+	return most - 2;
+}
+
+/* Has instruction i read the constants it reads, all of them in key[0 .. ns - 1], from register r. */
+static void ReadSharedConsts(int i, const SharedConst *key, int ns, int r)
+{
+	RsxFpInsn *in = &G.fucode[i];
+	int k, p, c, flip[3];
+
+	for(k = 0; k < in->nsrc; k++)
+		flip[k] = in->src[k].type == RSX_FP_SRC_CONST && FpFlippedLiteral(in, k);
+	for(k = 0; k < in->nsrc; k++) {
+		int pos = RsxFpReadPositions(in->op, k, in->op == RSX_FP_KIL ? 15 : in->mask), any = -1;
+		unsigned char swz[4];
+
+		if(in->src[k].type != RSX_FP_SRC_CONST)
+			continue;
+		for(p = 0; p < 4; p++) {
+			SharedConst t;
+
+			if(!((pos >> p) & 1))
+				continue;
+			FpSharedConst(in, k, p, flip[k], &t);
+			for(c = 0; c < ns - 1 && !FpSameConst(&key[c], &t); c++)
+				;
+			swz[p] = (unsigned char) (key[c].param < 0 ? c : key[c].elem);
+			if(any < 0)
+				any = swz[p];
+		}
+		for(p = 0; p < 4; p++)		/* (positions the operation does not read) */
+			in->src[k].swz[p] = (pos >> p) & 1 ? swz[p] : (unsigned char) (any < 0 ? 0 : any);
+		in->src[k].neg ^= flip[k];
+	}
+	for(k = 0; k < in->nsrc; k++)
+		if(in->src[k].type == RSX_FP_SRC_CONST) {
+			in->src[k].type = RSX_FP_SRC_TEMP;
+			in->src[k].index = r;
+			in->src[k].half = 0;
+		}
+	in->poolReg = 0;
+	in->constParam = -1;
+	memset(in->constVal, 0, sizeof(in->constVal));
+}
+
+/* Copies the constants key[0 .. ns - 1] into register r at the start; instruction i reads them. */
+static void CopySharedConsts(int i, const SharedConst *key, int ns, int r)
+{
+	RsxFpInsn cp;
+	char text[64], elems[5];
+	int k, p, c, mask = 0;
+
+	RsxFpInitInsn(&cp);
+	cp.op = RSX_FP_MOV;
+	cp.dst = r;
+	cp.nsrc = 1;
+	cp.src[0].type = RSX_FP_SRC_CONST;
+	for(c = 0; c < ns; c++)
+		mask |= 1 << (key[c].param < 0 ? c : key[c].elem);
+	cp.mask = mask;
+	if(key[0].param < 0) {
+		float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+		for(c = 0; c < ns; c++)
+			v[c] = key[c].v;
+		cp.poolReg = FpPoolRegister(v, mask, NULL, 0) + 1;
+		memcpy(cp.constVal, G.pool[cp.poolReg - 1].v, sizeof(cp.constVal));
+	} else {
+		cp.constParam = key[0].param;
+		memcpy(cp.constVal, G.fucode[i].constVal, sizeof(cp.constVal));
+		for(k = 0; k < G.fucode[i].nsrc; k++)
+			if(G.fucode[i].src[k].type == RSX_FP_SRC_CONST)
+				cp.src[0].index = G.fucode[i].src[k].index;
+	}
+	for(c = 0, p = 0, k = -1; c < 4; c++)
+		if((mask >> c) & 1) {
+			elems[p++] = "xyzw"[c];
+			if(k < 0)
+				for(i = 0; i < c; i++)
+					cp.src[0].swz[i] = (unsigned char) c;
+			k = c;
+		} else if(k >= 0)
+			cp.src[0].swz[c] = (unsigned char) k;
+	elems[p] = 0;
+	snprintf(text, sizeof(text), "MOVR    R%d.%s, c[0];", r, elems);
+	InsertFpInsn(0, cp, text, 0);
+	FpSetLineAnySrc(0, 0);
+	if(r > G.maxTemp)
+		G.maxTemp = r;
+}
+
+/* What the passes cost, without the program's size. */
+static int FpPassCost(void)
+{
+	int regs = FpUnusedTemp();
+
+	return FpCodeCost() - (FpSizeCost(regs < 6 ? 6 : regs) * 6 + 500) / 1000;
+}
+
+/* Does that to the cheapest code so far (*best, with *bestPool literals). */
+static void SharedLiteralsFp(FpState *best, int *bestCost, int *bestPool)
+{
+	FpState now;
+	int i, j, k, c, r, ns, n, cost, most;
+
+	FpLoadState(best);
+	if(G.nfucode < 1 || G.fline[0] < 0 || FpSlots() <= FP_CACHED_SLOTS || FpSlots() > FP_CACHED_SLOTS + SHARED_SLOTS)
+		return;
+	G.npool = *bestPool;
+	FpSaveState(&now);
+	for(k = 0; k < SHARED_LITERAL_REGS && !G.failed; k++) {
+		SharedConst s[4];
+		char *spare;
+		unsigned long long m;
+
+		FpLoadState(&now);
+		if(FpSlots() <= FP_CACHED_SLOTS || (r = FpUnusedTemp()) < 0)
+			break;
+		/* the instructions that cost nothing more when they read a register instead */
+		spare = (char *) calloc(G.nfucode + 1, 1);
+		cost = FpPassCost();
+		for(i = 0; i < G.nfucode; i++) {
+			RsxFpInsn was = G.fucode[i];
+
+			n = 0;
+			if(!FpSharedMask(i, s, &n, 4, 1, &m))
+				continue;
+			ReadSharedConsts(i, s, n, r);
+			spare[i] = FpPassCost() - cost <= SPARE_COST;
+			G.fucode[i] = was;
+		}
+		c = ChooseSharedConsts(spare, s, &ns);
+		for(i = 0, j = -1; i < G.nfucode && j < 0 && c > 0; i++)
+			if(spare[i] && FpSharedMask(i, s, (n = ns, &n), 4, 0, &m))
+				j = i;
+		free(spare);
+		if(j < 0)
+			break;
+		CopySharedConsts(j, s, ns, r);
+		cost = FpPassCost();
+		/* those that cost nothing first, then the cheapest */
+		for(i = 1, most = 0; FpSlots() > FP_CACHED_SLOTS && (i < G.nfucode || (i = 1, ++most <= SPARE_COST)); i++) {
+			RsxFpInsn was = G.fucode[i];
+
+			n = ns;
+			if(!FpSharedMask(i, s, &n, 4, 0, &m))
+				continue;
+			ReadSharedConsts(i, s, ns, r);
+			if((c = FpPassCost()) > cost + most)
+				G.fucode[i] = was;
+			else {
+				cost = c;
+				for(j = 0; j < was.nsrc; j++)
+					FpSetLineAnySrc(i, j);
+			}
+		}
+		FpFreeState(&now);
+		FpSaveState(&now);
+		FpNoColorH0 = 1;
+		SchedulePassesFp();
+		FpNoColorH0 = 0;
+		cost = FpCodeCost();
+		if(FpSlots() <= FP_CACHED_SLOTS && cost < *bestCost + 3 * SPARE_COST) {
+			FpState with;
+
+			FpSaveState(&with);
+			WalkFp(&with, &cost, 1, WALK_RUNS + WALK_ELEMENT_RUNS);
+			if(cost < *bestCost) {
+				*bestCost = cost;
+				*bestPool = G.npool;
+				FpFreeState(best);
+				*best = with;
+			} else
+				FpFreeState(&with);
+		}
+	}
+	FpFreeState(&now);
+	FpLoadState(best);
+}
+
 /* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
    of the code (AllocateAndScheduleFp), or -1. */
 static int FpPipelineFp(void)
@@ -29000,6 +29364,7 @@ static int FpPipelineFp(void)
 						bestPool = loosePool;
 					}
 				}
+				SharedLiteralsFp(&best, &bestCost, &bestPool);
 				FpLoadState(&best);
 				G.npool = bestPool;
 			}
@@ -29626,7 +29991,7 @@ static int LoopLine(int at)
    it, in the same if or loop). */
 static void InsertFpInsn(int at, RsxFpInsn in, const char *text, int after)
 {
-	int t, line = after ? G.fline[at - 1] + 1 : LoopLine(at);
+	int t, line = after ? G.fline[at - 1] + 1 : G.fline[at] >= 0 ? G.fline[at] : LoopLine(at);
 	char *l;
 
 	NewFpInsn();

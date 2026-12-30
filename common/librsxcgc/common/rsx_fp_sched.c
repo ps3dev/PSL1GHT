@@ -119,12 +119,17 @@ typedef struct ConstRead {
 	unsigned val[4];
 } ConstRead;
 
+#define COORD_XY	1		/* x and y */
+#define COORD_ALL	2		/* and z and w, copied from an input */
+
 typedef struct Info {
 	unsigned char skip;		/* takes nothing (NOP) */
 	KeySet reads, writes;
 	unsigned long long regs;	/* R registers read (an H register counts as its R register) */
 	unsigned long long srcReg[3];	/* the one each source reads, or 0 */
 	unsigned char coordXY;	/* a lookup, not a TXP, reading its coordinates from x and y, in this order */
+	unsigned char coordSrc;	/* a lookup may take coordinates from it on SCT in the same pass: COORD_XY, COORD_ALL */
+	unsigned char coordNeed;	/* and as a lookup it needs that much */
 	int dreg;				/* the R register it writes (an H register counts as its R register), or -1 */
 	signed char upper;		/* it writes that register's w, or its upper half as H1, H3, ... */
 	signed char onlyW;		/* it writes w alone */
@@ -434,17 +439,17 @@ static void UnitOptions(const RsxFpInsn *in, Info *f, int input, int mask, int h
 
 	if(IsLookup(op)) {
 		/* coordinates from a register: TEX alone, reading what SCT of the same pass computed, or
-		   SCT and TEX. (Reading it in the same pass only from an R register, in full precision,
-		   overwriting all it reads, and neither the lookup nor what SCT writes conditional:
-		   "TEXR R2.xyz" or "TEXR H4" on R2.xyyy. The hardware's schedules have any other wait for
-		   the next pass: "TEXH R2", "TEXR H4.xyz", "TEXR H5", "TEXR R3".) */
+		   SCT and TEX. (Reading it in the same pass only a TEX, from an R register, in full precision,
+		   overwriting all that SCT writes in the pass, and neither the lookup nor what SCT writes
+		   conditional: behind "ADDR R2.xy", "TEXR R2.xy" or "TEXR H4", whatever z and w it names; behind
+		   "ADDR R2.xyz" too "TEXR R2.xyz", not "TEXR R2.xy". The hardware's schedules have any other
+		   wait for the next pass: "TEXH R2", "TEXR H4.xyz", "TEXR H5", "TEXR R3", a TXP, one behind a
+		   dot product, a RCP or a DIV of an input; a TXB or TXL but behind a copy of an input's four
+		   elements. Find looks at what SCT writes.) */
 		const RsxFpSrc *c = &in->src[0];
-		int read = 1 << c->swz[0] | 1 << c->swz[1] | 1 << c->swz[2] | 1 << c->swz[3];
 
-		if(!input && c->type == RSX_FP_SRC_TEMP && !c->half && in->dst != RSX_FP_NO_DST && !in->prec &&
-		   in->cond == RSX_FP_COND_TR &&
-		   (in->dstHalf ? in->dst == c->index * 2 && in->mask == 15 && !(read & 12) :
-						  in->dst == c->index && !(read & ~in->mask)))
+		if(!input && op != RSX_FP_TXP && c->type == RSX_FP_SRC_TEMP && !c->half && in->dst != RSX_FP_NO_DST &&
+		   !in->prec && in->cond == RSX_FP_COND_TR && (in->dstHalf ? in->dst >> 1 : in->dst) == c->index)
 			ALT(f, TEX, 1, TEX, 1);
 		ALT(f, TEX, 0, SCT, 1, TEX, 1);
 		return;
@@ -617,6 +622,11 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 				KeyAdd(&f->reads, CC_KEY + in->ccSwz[c]);
 	if(f->grad && input)
 		f->grad = GRAD_INPUT;
+	if(in->op == RSX_FP_MOV && input == 'f' && mask == 15)
+		f->coordSrc = COORD_ALL;
+	else if(IsPerComponent(in->op) || (!input && (in->op == RSX_FP_DIV || in->op == RSX_FP_DIVSQ)))
+		f->coordSrc = COORD_XY;
+	f->coordNeed = in->op == RSX_FP_TEX ? COORD_XY : COORD_ALL;
 	f->sctKind = input == 'c' ? SCT_COLOR : IsLookup(in->op) && in->op != RSX_FP_TXP &&
 				 !(input && (in->src[0].swz[0] == 2 || in->src[0].swz[1] == 2)) ? SCT_LOOKUP : SCT_ALU;
 	f->besideNrm = f->sctKind == SCT_LOOKUP || in->op == RSX_FP_TXP;
@@ -753,12 +763,28 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 		f->writeKey[f->nWriteKeys++] = (unsigned short) c;
 }
 
+#define SCT_OTHER	0xff
+#define PARTS_XY	0x0f		/* the parts of an R register's x and y */
+
+/* The parts of its register an instruction writes (AddParts). */
+static int WrittenParts(const Info *f)
+{
+	int i, parts = 0;
+
+	for(i = 0; i < f->nWriteKeys && f->writeKey[i] < CC_KEY; i++)
+		parts |= 1 << (f->writeKey[i] & 7);
+	return parts;
+}
+
 /* The model's state as instructions are placed. */
 typedef struct Pass {
 	unsigned char used[NUNITS];
 	unsigned flags;
 	unsigned long long sctRead;		/* registers SCT ops read */
 	unsigned char nSct;				/* instructions on SCT */
+	unsigned char sctReg;			/* the R register they write, plus one; SCT_OTHER: another too, or none */
+	unsigned char sctParts;			/* and the parts of it */
+	unsigned char sctCoords;		/* one of them writes its x and y as a lookup takes them (Info.coordSrc) */
 	unsigned long long scbFile;		/* registers SCB ops read from the register file */
 	unsigned long long scbExtra;	/* and those they read there through SCT (Place.sctExtra) */
 	struct {
@@ -1008,11 +1034,11 @@ static int Find(Sched *s, const Info *f, Place *best)
 			if(ok && alt->out == SCB && f->konst.mask)
 				for(i = 0; i < u->nScbConst && ok; i++)
 					ok = !ConstClash(&u->scbConst[i], &f->konst);
-			/* (from p0 on every part is there in time, but where it is forwarded: then every part
-			   read from SCT of the pass) */
+			/* (from p0 on every part is there in time, but where it is forwarded: then x and y come
+			   from SCT of the pass, and z and w it names from there or from before) */
 			for(j = 0; j < f->nReadKeys && ok && alt->fwd; j++) {
 				k = f->readKey[j];
-				ok = s->ready[k] == p * 4 + 1;
+				ok = s->ready[k] == p * 4 + 1 || (s->ready[k] <= p * 4 && !(PARTS_XY >> (k & 7) & 1));
 			}
 			if(ok && f->dreg >= 0 && f->dreg < 64)		/* (the hardware's passes write two registers at most) */
 				ok = beamLoose || AtMostTwo(GetPass(s, p)->written | 1ull << f->dreg);
@@ -1029,9 +1055,13 @@ static int Find(Sched *s, const Info *f, Place *best)
 			/* a conditional write behind another of the same elements on SCB of the pass waits */
 			for(j = 0; j < f->nWriteKeys && ok && f->condWrite; j++)
 				ok = s->ready[f->writeKey[j]] <= p * 4 + Stage[alt->out];
-			/* coordinates of the pass's own: from SCT0, which has SCT for itself */
-			if(ok && alt->fwd)
-				ok = f->coordXY && GetPass(s, p)->nSct < 2;
+			/* coordinates of the pass's own: from one instruction on SCT, all of SCT's results
+			   overwritten */
+			if(ok && alt->fwd) {
+				const Pass *w = GetPass(s, p);
+
+				ok = f->coordXY && w->sctCoords >= f->coordNeed && w->sctReg == f->dreg + 1 && !(w->sctParts & ~WrittenParts(f));
+			}
 			if(ok && alt->fwd) {
 				int any = 0;
 
@@ -1176,6 +1206,16 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 			u->flags |= PASS_LANE_Z(un);
 		if(un == SCT) {
 			u->nSct++;
+			if(pl->out != SCT || f->dreg < 0 || (u->sctReg && u->sctReg != f->dreg + 1))
+				u->sctReg = SCT_OTHER;
+			else {
+				int parts = WrittenParts(f);
+
+				u->sctReg = (unsigned char) (f->dreg + 1);
+				u->sctParts |= parts;
+				if((parts & PARTS_XY) == PARTS_XY && f->coordSrc > u->sctCoords)
+					u->sctCoords = f->coordSrc;
+			}
 			u->flags |= PASS_KIND(f->sctKind) | PASS_DIV(f->sctDiv) | (f->besideNrm ? PASS_NRM : 0) | (f->condWrite ? PASS_SCT_COND : 0) |
 				(f->sctMix && (pl->out == SCT || f->sctMix == SCT_FULL_LOOKUP) ? PASS_KIND(f->sctMix) : 0);
 			if(f->divisor)
@@ -1210,10 +1250,8 @@ static void Commit(Sched *s, const Info *f, const Place *pl)
 	else if(pl->out == SCB && !f->grad)
 		u->scbFile |= FileRegs(s, f, p) & ~pl->sctExtra;
 	if((pl->out == SCT || pl->out == TEX || pl->out == SRB) && !f->condWrite) {
-		int parts = 0;
+		int parts = WrittenParts(f);
 
-		for(i = 0; i < f->nWriteKeys && f->writeKey[i] < CC_KEY; i++)
-			parts |= 1 << (f->writeKey[i] & 7);
 		/* an H register both halves of SCT write is written x and y by one, z and w by the other:
 		   SCB reads "H8.xwxw" behind "MULH H8" from the file */
 		if(f->dstHalf && pl->out == SCT && pl->halves[0] == 3)
