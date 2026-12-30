@@ -16327,8 +16327,10 @@ static int FpOldValueDead(int i, int r, int c)
    registers (the reference compiler's FXAA starts the long chain through the direction and its
    lookups early, and leaves the centre's lookup and the contrast test for the passes after);
    FP_SCHED_UP builds the order from its end (ScheduleUpwards), with FP_SCHED_UP_LAST by the value
-   read last more than by what is live */
-enum { FP_SCHED_PARTIAL = 1, FP_SCHED_NET = 2, FP_SCHED_PASS = 4, FP_SCHED_UP = 8, FP_SCHED_UP_LAST = 16 };
+   read last more than by what is live; with FP_SCHED_UP_HELD first what reads a value held anyway
+   ("s += w * t" and "n += w" next to each other: not all of n's first, each w kept until then) */
+enum { FP_SCHED_PARTIAL = 1, FP_SCHED_NET = 2, FP_SCHED_PASS = 4, FP_SCHED_UP = 8, FP_SCHED_UP_LAST = 16,
+	   FP_SCHED_UP_HELD = 32 };
 static int IsFpLookup(int op);
 static int FpSchedRule;
 
@@ -16569,11 +16571,11 @@ static int ScheduleUpwards(FpWeb *w, int nw, const int *dstWeb, const int *srcWe
 			succs[i] += edge[i * m + j];
 	}
 	for(j = m - 1; j >= 0; j--) {
-		int bestAdd = 0, bestAge = 0;
+		int bestAdd = 0, bestAge = 0, bestHeld = 0;
 
 		best = -1;
 		for(i = m - 1; i >= 0; i--) {
-			int add = 0, age = 0;
+			int add = 0, age = 0, held = 0;
 
 			if(done[i] || succs[i])
 				continue;
@@ -16588,10 +16590,15 @@ static int ScheduleUpwards(FpWeb *w, int nw, const int *dstWeb, const int *srcWe
 					add -= gu[g];
 				if(opened[e] > age && dstWeb[a + i] >= 0 && WebFind(w, dstWeb[a + i]) == g)
 					age = opened[e];
+				if((FpSchedRule & FP_SCHED_UP_HELD) && opened[e] && !before[g] &&
+				   (dstWeb[a + i] < 0 || WebFind(w, dstWeb[a + i]) != g))
+					held = 1;
 			}
 			if((FpSchedRule & FP_SCHED_UP_LAST) && add > 0)
 				add = 1;
-			if(best < 0 || add < bestAdd || (add == bestAdd && age > bestAge)) {
+			if(best < 0 || add < bestAdd ||
+			   (add == bestAdd && (held > bestHeld || (held == bestHeld && age > bestAge)))) {
+				bestHeld = held;
 				best = i;
 				bestAdd = add;
 				bestAge = age;
@@ -17348,6 +17355,9 @@ static int FpPlaceR(FpWeb *w, const int *order, int ncol, int g, int rr, const i
 }
 
 #define TIGHT_REGS 8		/* more registers than this are too many: they are worth work to avoid */
+/* and more than this worth it where that costs a few passes: at -O3, whose search does better with the code as
+   it is, from where registers begin to cost much */
+#define MANY_REGS() (Cg->options.OptLevel < 3 ? TIGHT_REGS : 13)
 static int FpNoTight, FpTightUsed;	/* not to be used; it was, instead of so many registers */
 static int FpTight;			/* ColourGroupsOnce: into as few registers as it can */
 
@@ -18110,7 +18120,7 @@ static int FpHalfReads;				/* ReallocateTemps: H for values only H precision rea
 static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
 static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
 static int FpOrderRegs;				/* and the registers its colouring takes; */
-#define FP_ORDERS 11
+#define FP_ORDERS 13
 static int FpOrderCandRegs[FP_ORDERS];		/* those of each order (-1: not coloured, or as an earlier one) */
 
 /* Marks the instructions whose results cannot stand in for a later same computation: those a write keeping
@@ -18672,8 +18682,9 @@ static void ReallocateTemps(void)
 			FpOrderCandRegs[cand] = -1;
 		for(cand = 0; cand < FP_ORDERS; cand++) {
 			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3, 5: the passes'
-			   order (FP_SCHED_PASS), 6..8: that as RsxFpPassOrderMode 1..3 has it, 9, 10: from the
-			   end (FP_SCHED_UP), in fragment programs that take many registers */
+			   order (FP_SCHED_PASS), 6..8: that as RsxFpPassOrderMode 1..3 has it, 9..12: from the
+			   end (FP_SCHED_UP), in fragment programs that take many registers. Those hardly ever
+			   take fewest by 6..8: only at -O3 */
 			if(only >= 0 && cand != only)
 				continue;
 			if(!G.fp && bestRegs >= 0 && bestRegs <= fewest)
@@ -18681,7 +18692,11 @@ static void ReallocateTemps(void)
 			if(cand >= 6 && !G.fp && only < 0 && bestRegs >= 0 && bestRegs <= 32)
 				break;				/* the passes' searches: slow, and a vertex program's registers
 									   cost nothing as long as they fit */
+			if(cand >= 6 && cand < 9 && G.fp && only < 0 && Cg->options.OptLevel < 3 && bestRegs > TIGHT_REGS)
+				continue;
 			if(cand >= 9 && FpOrderOnly < 0 && (!G.fp || (bestRegs >= 0 && bestRegs <= TIGHT_REGS)))
+				continue;
+			if(cand >= 11 && FpOrderOnly < 0 && bestRegs >= 0 && bestRegs <= MANY_REGS())
 				continue;
 			memcpy(G.fucode, saved, n * sizeof(RsxFpInsn));
 			memcpy(G.lines, savedLines, G.nlines * sizeof(char *));
@@ -18689,7 +18704,8 @@ static void ReallocateTemps(void)
 			memcpy(srcWeb, oSrc, n * 3 * sizeof(int));
 			memcpy(killAt, oKill, n * sizeof(int));
 			if(cand != 1) {
-				FpSchedRule = cand == 9 ? FP_SCHED_UP : cand == 10 ? FP_SCHED_UP | FP_SCHED_UP_LAST : cand >= 5 ? FP_SCHED_PASS : cand ? cand - 1 : 0;
+				FpSchedRule = cand >= 9 ? FP_SCHED_UP | (cand % 2 ? 0 : FP_SCHED_UP_LAST) | (cand > 10 ? FP_SCHED_UP_HELD : 0) :
+							  cand >= 5 ? FP_SCHED_PASS : cand ? cand - 1 : 0;
 				RsxFpPassOrderMode = cand > 5 && cand < 9 ? cand - 5 : 0;
 				ScheduleFp(w, nw, dstWeb, srcWeb, killAt);
 				FpSchedRule = 0;
@@ -26398,6 +26414,8 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
 static int FpPlainSearch;		/* the first round alone, as it is */
 #define LOOSE_REGS (Cg->options.OptLevel > 2 ? 18 : 12)
 
+static int FpOrderKnown = -1;	/* the order that takes fewest registers for this code, where that is known (NarrowForRegsFp) */
+
 static int AllocateAndScheduleFp(void)
 {
 	int level = Cg->options.OptLevel;
@@ -26437,7 +26455,7 @@ static int AllocateAndScheduleFp(void)
 			continue;		/* the one the first round kept, or one not coloured or taking too many */
 		if(order >= 0 || round)
 			FpLoadState(&start);
-		FpOrderOnly = order;
+		FpOrderOnly = order < 0 && !round && level < 3 && nstart > SHORT_PROGRAM ? FpOrderKnown : order;	/* (elsewhere all are looked at) */
 		FpOrderKept = -1;
 		FpHalfReadsMoved = 0;
 		if(FpCoRead) {
@@ -28515,6 +28533,76 @@ static int SplitCopyReadersFp(void)
 	return any;
 }
 
+/* The positions of a source's swizzle that an instruction does not read, naming an element it does ("MUL
+   R0.x, R1.x, R2.xyzz"): the others are not kept for it. Returns whether any changed. */
+static int TidyReadsFp(void)
+{
+	int i, k, c, first, read, set, any = 0;
+
+	for(i = 0; i < G.nfucode; i++) {
+		RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow || G.fline[i] < 0)
+			continue;
+		for(k = 0; k < in->nsrc; k++) {
+			read = RsxFpReadPositions(in->op, k, in->mask);
+			if(in->src[k].type != RSX_FP_SRC_TEMP || !(read & 15))
+				continue;
+			for(first = 0; !((read >> first) & 1); first++)
+				;
+			for(c = set = 0; c < 4; c++)
+				if(!((read >> c) & 1) && in->src[k].swz[c] != in->src[k].swz[first]) {
+					in->src[k].swz[c] = in->src[k].swz[first];
+					set = 1;
+				}
+			if(set)
+				FpSetLineSwz(i, k);
+			any |= set;
+		}
+	}
+	return any;
+}
+
+/* The registers ReallocateTemps needs for this code (-1: it leaves it), and in *order the one it keeps. */
+static int RegsTakenFp(const FpState *code, int *order)
+{
+	FpLoadState(code);
+	FpOrderRegs = FpOrderKept = -1;
+	ReallocateTemps();
+	*order = FpOrderKept;
+	return FpOrderRegs;
+}
+
+/*
+ * What nothing reads is not computed ("filter(...).r", where the filter weights and adds up whole colours),
+ * where the program then takes fewer registers: ReallocateTemps keeps the elements of a value together, so
+ * those unread tie values of three such calls into one register, and each call's stay until the last is done.
+ * Only in programs that take many (MANY_REGS): in others the search does as well either way.
+ */
+static void NarrowForRegsFp(void)
+{
+	FpState plain, narrow;
+	int regs, less = -1, order, lessOrder = -1;
+
+	FpOrderKnown = -1;
+	FpSaveState(&plain);
+	if(NarrowDeadFp() | TidyReadsFp()) {
+		FpSaveState(&narrow);
+		regs = RegsTakenFp(&plain, &order);
+		if(regs > MANY_REGS() && !G.failed)
+			less = RegsTakenFp(&narrow, &lessOrder);
+		if(less < 0 || less >= regs || G.failed) {
+			FpLoadState(&plain);
+			FpOrderKnown = order;
+		} else {
+			FpLoadState(&narrow);
+			FpOrderKnown = lessOrder;
+		}
+		FpFreeState(&narrow);
+	}
+	FpFreeState(&plain);
+}
+
 static int FpSecondSearch;		/* -O3's search as -O2 does (SearchLevelsFp) */
 
 /* Do -O1 and -O2 try rewrite m of FpPipelineFp for a program of n instructions? Those of copies always (-O1 joins
@@ -28594,6 +28682,7 @@ static int FpPipelineFp(void)
 		   often end dearer. Where the order kept has lookups ahead of a KIL they came after, all again with those kept
 		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
+		NarrowForRegsFp();
 		FpSaveState(&pre);
 		FpTightUsed = 0;
 		RsxFpKillFirst = 0;
@@ -28642,6 +28731,8 @@ static int FpPipelineFp(void)
 			FpRegsFree = m == 1;
 			FpNoTight = m == 11;
 			FpPlainSearch = level < 3 && m > 1 && !(m == 10 && FpSecondSearch);
+			if(like > 2 || m == 11 || RsxFpKillFirst)
+				FpOrderKnown = -1;		/* other code, or other rules for the registers */
 			cost = AllocateAndScheduleFp();
 			FpPlainSearch = 0;
 			FpRegsFree = FpNoTight = 0;
@@ -28668,6 +28759,7 @@ static int FpPipelineFp(void)
 			bestPool = G.npool;
 		}
 		RsxFpKillFirst = 0;
+		FpOrderKnown = -1;
 		if(bestCost >= 0) {
 			if(!G.failed) {
 				/* once more, searched by other rules than the hardware's (for a dot product's w, beside a
@@ -31380,7 +31472,7 @@ void RsxCodegenReset(void)
 	FpTightLive = NULL;
 	FpTightLives = FpTightSeen = 0;
 	FpHalfReadsMoved = FpHalfReads = 0;
-	FpOrderOnly = FpOrderKept = -1;
+	FpOrderOnly = FpOrderKept = FpOrderKnown = -1;
 	fpUseful = NULL;
 	FpNoColorH0 = FpColorH0Done = FpExtraRegs = FpRegsFree = 0;
 	FpNarrowInputCopies = FpVariantRegCap = FpPlainSearch = FpSecondSearch = 0;
