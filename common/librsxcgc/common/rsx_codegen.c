@@ -16328,9 +16328,10 @@ static int FpOldValueDead(int i, int r, int c)
    lookups early, and leaves the centre's lookup and the contrast test for the passes after);
    FP_SCHED_UP builds the order from its end (ScheduleUpwards), with FP_SCHED_UP_LAST by the value
    read last more than by what is live; with FP_SCHED_UP_HELD first what reads a value held anyway
-   ("s += w * t" and "n += w" next to each other: not all of n's first, each w kept until then) */
+   ("s += w * t" and "n += w" next to each other: not all of n's first, each w kept until then), with
+   FP_SCHED_UP_BEAM searching (ScheduleBeam) */
 enum { FP_SCHED_PARTIAL = 1, FP_SCHED_NET = 2, FP_SCHED_PASS = 4, FP_SCHED_UP = 8, FP_SCHED_UP_LAST = 16,
-	   FP_SCHED_UP_HELD = 32 };
+	   FP_SCHED_UP_HELD = 32, FP_SCHED_UP_BEAM = 64 };
 static int IsFpLookup(int op);
 static int FpSchedRule;
 
@@ -16625,6 +16626,205 @@ static int ScheduleUpwards(FpWeb *w, int nw, const int *dstWeb, const int *srcWe
 	return j < 0;
 }
 
+/*
+ * ScheduleUpwards' order as a search: not the one instruction that leaves least live each time, but the
+ * SCHED_BEAM_WIDTH best orders so far, by the most units they had live, then by those live now. (Of sixteen
+ * lookups added up in four sums, the first ones opened decide which sums can be finished: one step does not
+ * show that.) Of orders that placed the same instructions the best is kept.
+ */
+#define SCHED_BEAM_WIDTH 60
+typedef struct SchedBeam {
+	unsigned long long key;		/* the units live at most, those live now, less the step that opened what the
+								   last instruction computes, then the order it continues and the later instruction: the least is best */
+	unsigned long long set;		/* a hash of what is placed */
+	int from, insn;				/* the order it continues, and with what */
+} SchedBeam;
+#define SCHED_KEY(peak, live, age, seq) \
+	((unsigned long long) (peak) << 50 | (unsigned long long) (live) << 36 | (unsigned long long) (0xffff - (age)) << 20 | (seq))
+enum { SCHED_BEAM_MOST = 1 << 20 };		/* those numbers */
+
+static void SchedSift(SchedBeam *h, int n, int i)
+{
+	SchedBeam x = h[i];
+	int k;
+
+	for(; (k = 2 * i + 1) < n; i = k) {
+		if(k + 1 < n && h[k + 1].key < h[k].key)
+			k++;
+		if(h[k].key >= x.key)
+			break;
+		h[i] = h[k];
+	}
+	h[i] = x;
+}
+
+static int ScheduleBeam(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, int a, int m, const char *edge,
+						const unsigned *anc, int words, const int *gu, const int *before, const int *later, int *perm)
+{
+	/* per instruction: its elements (el[i * 17] of them) as their place in a state * 4, with 1: live before the
+	   stretch, 2: after it; whether it computes them; and those that wait for others (on[at[i]..at[i + 1]]) */
+	int *el = (int *) malloc((size_t) m * 17 * sizeof(int)), *num = (int *) malloc((size_t) nw * 4 * sizeof(int));
+	int *own = (int *) malloc((size_t) m * 17 * sizeof(int)), *unit = (int *) malloc((size_t) m * 16 * sizeof(int));
+	int *cv = (int *) malloc(m * sizeof(int)), *at = (int *) malloc((m + 1) * sizeof(int)), *on;
+	int width = SCHED_BEAM_WIDTH < SCHED_BEAM_MOST / m ? SCHED_BEAM_WIDTH : SCHED_BEAM_MOST / m, ncv, cvIn, cvOut, ne = 0, non = 0, live0 = 0, i, j, k, s, n, step, size, nbeam = 1, ncand, room = 256;
+	unsigned long long *hash = (unsigned long long *) malloc(m * sizeof(*hash)), seed = 0x9E3779B97F4A7C15ULL;
+	SchedBeam *beam = (SchedBeam *) calloc(width, sizeof(SchedBeam)), *cand = (SchedBeam *) malloc(room * sizeof(SchedBeam));
+	int *trace = (int *) malloc((size_t) m * width * 2 * sizeof(int));
+	short *flags, *next, *swap;
+	char *wait;
+
+	ncv = CondValues(a, m, cv, &cvIn, &cvOut);
+	wait = (char *) calloc((size_t) ncv * ncv + 1, 1);		/* as in ScheduleUpwards */
+	for(i = 0; i < m; i++)
+		for(j = 0; j < i && cv[i] >= 0; j++)
+			if(cv[j] >= 0 && cv[j] != cv[i] && ((anc[i * words + j / 32] >> (j % 32)) & 1))
+				wait[cv[j] * ncv + cv[i]] = 1;
+	for(i = 1; i < ncv && cvIn; i++)
+		wait[i] = 1;
+	for(i = 0; i < ncv - 1 && cvOut; i++)
+		wait[i * ncv + ncv - 1] = 1;
+	memset(num, -1, (size_t) nw * 4 * sizeof(int));
+	for(i = 0; i < m; i++) {
+		int g = dstWeb[a + i] >= 0 ? WebFind(w, dstWeb[a + i]) : -1;
+
+		el[i * 17] = InsnElements(w, dstWeb, srcWeb, a + i, el + i * 17 + 1);
+		for(k = 1; k <= el[i * 17]; k++) {
+			int e = el[i * 17 + k];
+
+			if(num[e] < 0) {
+				unit[ne] = gu[e >> 2];
+				if(later[e >> 2])
+					live0 += unit[ne];
+				num[e] = ne++;
+			}
+			own[i * 17 + k] = (e >> 2) == g;
+			el[i * 17 + k] = num[e] * 4 + (before[e >> 2] != 0) + (later[e >> 2] != 0) * 2;
+		}
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		hash[i] = seed;
+	}
+	for(i = 0; i < m * m; i++)
+		non += edge[i];
+	on = (int *) malloc((non + 1) * sizeof(int));
+	for(i = non = 0; i < m; i++) {
+		at[i] = non;
+		for(j = 0; j < m; j++)
+			if(edge[j * m + i])
+				on[non++] = j;
+	}
+	at[m] = non;
+	/* a state: for each element the instructions left that touch it and the step that opened it; for each
+	   instruction those left that wait for it; for each of the condition register's values the instructions
+	   left and the values to place before; the value open (-1: none); how many can be placed next, and which */
+	size = 2 * ne + 2 * m + 2 * ncv + 2;
+	flags = (short *) calloc((size_t) size * width, sizeof(short));
+	next = (short *) malloc((size_t) size * width * sizeof(short));
+	{
+		short *succs = flags + 2 * ne, *cvs = succs + m, *ready = cvs + 2 * ncv + 2;
+
+		for(i = 0; i < m; i++) {
+			for(k = 1; k <= el[i * 17]; k++)
+				flags[el[i * 17 + k] >> 2]++;
+			if(cv[i] >= 0)
+				cvs[cv[i]]++;
+		}
+		for(i = 0; i < m; i++)
+			for(k = at[i]; k < at[i + 1]; k++)
+				succs[on[k]]++;
+		for(i = 0; i < ncv * ncv; i++)
+			cvs[ncv + i / ncv] += wait[i];
+		cvs[2 * ncv] = -1;
+		for(i = 0; i < m; i++)
+			if(!succs[i])
+				ready[cvs[2 * ncv + 1]++] = i;
+	}
+	beam[0].key = SCHED_KEY(live0, live0, 0, 0);
+	for(step = 0; step < m && nbeam; step++) {
+		ncand = 0;
+		for(s = 0; s < nbeam; s++) {
+			const short *st = flags + (size_t) s * size, *cvs = st + 2 * ne + m, *ready = cvs + 2 * ncv + 2;
+			int peak = (int) (beam[s].key >> 50), was = (int) (beam[s].key >> 36) & 0x3fff, open = cvs[2 * ncv];
+
+			for(j = 0; j < cvs[2 * ncv + 1]; j++) {
+				int live = was, age = 0;
+				const int *x, *end;
+
+				i = ready[j];
+				if(cv[i] >= 0 && cv[i] != open && (open >= 0 || cvs[ncv + cv[i]]))
+					continue;
+				for(x = el + i * 17 + 1, end = x + x[-1], k = i * 17 + 1; x < end; x++, k++) {
+					int e = *x >> 2, opened = st[ne + e];
+
+					if(!opened && !(*x & 2))
+						live += unit[e];
+					if(st[e] == 1 && !(*x & 1))
+						live -= unit[e];
+					if(opened > age && own[k])
+						age = opened;
+				}
+				if(ncand == room)
+					cand = (SchedBeam *) realloc(cand, (room *= 2) * sizeof(SchedBeam));
+				cand[ncand].key = SCHED_KEY(live > peak ? live : peak, live, age, s * m + m - 1 - i);
+				cand[ncand].set = beam[s].set ^ hash[i];
+				cand[ncand].from = s;
+				cand[ncand++].insn = i;
+			}
+		}
+		for(i = ncand / 2 - 1; i >= 0; i--)
+			SchedSift(cand, ncand, i);
+		for(n = 0; ncand && n < width;) {
+			SchedBeam best = cand[0];
+			short *st = next + (size_t) n * size, *succs = st + 2 * ne, *cvs = succs + m, *ready = cvs + 2 * ncv + 2;
+
+			cand[0] = cand[--ncand];
+			if(ncand)
+				SchedSift(cand, ncand, 0);
+			for(j = 0; j < n && beam[j].set != best.set; j++)
+				;
+			if(j < n)
+				continue;
+			k = best.insn;
+			swap = flags + (size_t) best.from * size;
+			memcpy(st, swap, (size - m + swap[size - m - 1]) * sizeof(short));
+			trace[(step * width + n) * 2] = best.from;
+			trace[(step * width + n) * 2 + 1] = k;
+			for(j = 0; ready[j] != k; j++)
+				;
+			for(i = --cvs[2 * ncv + 1]; j < i; j++)
+				ready[j] = ready[j + 1];
+			for(j = at[k]; j < at[k + 1]; j++)
+				if(!--succs[on[j]])
+					ready[cvs[2 * ncv + 1]++] = on[j];
+			if(cv[k] >= 0) {
+				cvs[2 * ncv] = --cvs[cv[k]] ? cv[k] : -1;
+				for(j = 0; j < ncv && cvs[2 * ncv] < 0; j++)
+					cvs[ncv + j] -= wait[j * ncv + cv[k]];
+			}
+			for(j = 1; j <= el[k * 17]; j++) {
+				int e = el[k * 17 + j] >> 2;
+
+				st[e]--;
+				if(!st[ne + e])
+					st[ne + e] = step + 1;
+			}
+			beam[n++] = best;
+		}
+		nbeam = n;
+		swap = flags;
+		flags = next;
+		next = swap;
+	}
+	for(step = m - 1, s = 0; step >= 0 && nbeam; step--) {
+		perm[m - 1 - step] = trace[(step * width + s) * 2 + 1];
+		s = trace[(step * width + s) * 2];
+	}
+	free(el); free(num); free(own); free(unit); free(cv); free(at); free(on); free(wait);
+	free(hash); free(beam); free(cand); free(trace); free(flags); free(next);
+	return nbeam > 0;
+}
+
 static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *killAt, int a, int b)
 {
 	int m = b - a, i, j, k, c, r, g, ng, best, bestScore, peak, origPeak, live, area = 0, origArea = 0;
@@ -16897,7 +17097,8 @@ static void ScheduleSegment(FpWeb *w, int nw, int *dstWeb, int *srcWeb, int *kil
 
 		for(g = 0; g < nw; g++)
 			each[g] = w[g].hBad && !w[g].exact ? 2 : 1;
-		j = ScheduleUpwards(w, nw, dstWeb, srcWeb, a, m, edge, anc, words, each, isLive, later, perm) ? m : 0;
+		j = (FpSchedRule & FP_SCHED_UP_BEAM ? ScheduleBeam : ScheduleUpwards)(w, nw, dstWeb, srcWeb, a, m, edge, anc, words, each,
+																			  isLive, later, perm) ? m : 0;
 		free(each);
 	} else if(height && RsxFpPassOrder(G.fucode + a, m, edge, height, perm))
 		j = m;		/* (the pass model's order; else the heights alone) */
@@ -18120,7 +18321,9 @@ static int FpHalfReads;				/* ReallocateTemps: H for values only H precision rea
 static int FpOrderOnly = -1;		/* ReallocateTemps: the one order to colour (-1: each, fewest registers) */
 static int FpOrderKept;				/* ReallocateTemps: the order it kept (-1: none), */
 static int FpOrderRegs;				/* and the registers its colouring takes; */
-#define FP_ORDERS 13
+#define FP_ORDERS 14
+#define BEAM_REGS 14			/* more than these are worth ScheduleBeam's search, and only a clear saving: that takes more
+								   passes now and then */
 static int FpOrderCandRegs[FP_ORDERS];		/* those of each order (-1: not coloured, or as an earlier one) */
 
 /* Marks the instructions whose results cannot stand in for a later same computation: those a write keeping
@@ -18684,7 +18887,7 @@ static void ReallocateTemps(void)
 			/* 0: the plain rules, 1: the order before scheduling, 2..4: rules 1..3, 5: the passes'
 			   order (FP_SCHED_PASS), 6..8: that as RsxFpPassOrderMode 1..3 has it, 9..12: from the
 			   end (FP_SCHED_UP), in fragment programs that take many registers. Those hardly ever
-			   take fewest by 6..8: only at -O3 */
+			   take fewest by 6..8: only at -O3. 13: from the end too, searched (FP_SCHED_UP_BEAM) */
 			if(only >= 0 && cand != only)
 				continue;
 			if(!G.fp && bestRegs >= 0 && bestRegs <= fewest)
@@ -18696,6 +18899,8 @@ static void ReallocateTemps(void)
 				continue;
 			if(cand >= 9 && FpOrderOnly < 0 && (!G.fp || (bestRegs >= 0 && bestRegs <= TIGHT_REGS)))
 				continue;
+			if(cand == 13 && FpOrderOnly < 0 && bestRegs >= 0 && bestRegs <= BEAM_REGS)
+				continue;
 			if(cand >= 11 && FpOrderOnly < 0 && bestRegs >= 0 && bestRegs <= MANY_REGS())
 				continue;
 			memcpy(G.fucode, saved, n * sizeof(RsxFpInsn));
@@ -18704,7 +18909,7 @@ static void ReallocateTemps(void)
 			memcpy(srcWeb, oSrc, n * 3 * sizeof(int));
 			memcpy(killAt, oKill, n * sizeof(int));
 			if(cand != 1) {
-				FpSchedRule = cand >= 9 ? FP_SCHED_UP | (cand % 2 ? 0 : FP_SCHED_UP_LAST) | (cand > 10 ? FP_SCHED_UP_HELD : 0) :
+				FpSchedRule = cand == 13 ? FP_SCHED_UP | FP_SCHED_UP_BEAM : cand >= 9 ? FP_SCHED_UP | (cand % 2 ? 0 : FP_SCHED_UP_LAST) | (cand > 10 ? FP_SCHED_UP_HELD : 0) :
 							  cand >= 5 ? FP_SCHED_PASS : cand ? cand - 1 : 0;
 				RsxFpPassOrderMode = cand > 5 && cand < 9 ? cand - 5 : 0;
 				ScheduleFp(w, nw, dstWeb, srcWeb, killAt);
@@ -18715,7 +18920,7 @@ static void ReallocateTemps(void)
 			}
 			regs = ColourGroups(w, nw, dstWeb, srcWeb, killAt, order);
 			FpOrderCandRegs[cand] = regs;
-			if(regs >= 0 && (bestRegs < 0 || regs < bestRegs)) {
+			if(regs >= 0 && (bestRegs < 0 || (cand == 13 ? regs * 14 <= bestRegs * 13 : regs < bestRegs))) {
 				FpOrderKept = cand;
 				FpOrderRegs = regs;
 				bestRegs = regs;
