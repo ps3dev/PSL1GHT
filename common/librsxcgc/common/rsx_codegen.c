@@ -287,6 +287,7 @@ static struct {
 	int failed;
 	SourceLoc *crowdedLoc;			/* fragment programs: where first more temps than the RSX has were taken */
 	int cAtom;
+	Symbol *dots[2][2];				/* FindDot: float and half dot of 3 and 4 elements made here */
 	/* A0: what each component holds (an index that cannot change while the program runs, or
 	   "" if unknown), when it was last used, and the components the current statement needs */
 	char addrKey[4][ADDR_KEY_SIZE];
@@ -3840,6 +3841,7 @@ static int SameValueLater(expr *e, int s)
 {
 	VarInfo *y;
 	expr *li;
+	int k;
 
 	if(!e)
 		return 1;
@@ -3854,6 +3856,8 @@ static int SameValueLater(expr *e, int s)
 	case UNARY_N:
 		return SameValueLater(e->un.arg, s);
 	case BINARY_N:
+		if(e->bin.op == ARRAY_INDEX_OP && ConstIndex(e->bin.right, &k) && (y = PlainRef(e->bin.left)) != NULL)
+			return Resolve(y)->cls == VC_UNIFORM;		/* a row of a matrix */
 		if(IsAssignOp(e->bin.op) || e->bin.op == ARRAY_INDEX_OP || e->bin.op == MEMBER_SELECTOR_OP)
 			return 0;
 		if(e->bin.op == FUN_CALL_OP || e->bin.op == FUN_BUILTIN_OP) {
@@ -30226,6 +30230,437 @@ static void InsertStatement(stmt *st, int s)
 	}
 }
 
+/*
+ * Fragment programs: a sum of products of the elements of one vector as a dot product: "c.r * 0.299 +
+ * c.g * 0.587 + c.b * 0.114" is "dot(c, float3(0.299, 0.587, 0.114))", one instruction for three, as the
+ * reference compiler has it. Also "mul(c, M).r" of a constant matrix M, a sum of M's rows only one element
+ * of which is read. The other factors are constants, or the elements of a second vector. Not in fixed
+ * precision, where each product and sum is cut to the range.
+ */
+#define MAX_DOT_TERMS	16
+
+typedef struct DotFactor { expr *v; int k, isConst; float c; } DotFactor;	/* v's element k, or c */
+typedef struct DotTerm { expr *l, *r; int lk, rk, neg, done, fneg; DotFactor f[2]; } DotTerm;	/* l.lk * r.rk (r NULL:
+									   l.lk), less if neg; f[0] * f[1], less if fneg */
+typedef struct DotSum { DotTerm t[MAX_DOT_TERMS]; int n, base, ndefs, defs[MAX_DOT_TERMS]; } DotSum;
+
+/* The builtin dot(n elements, n elements) of precision base: the library's, or one made here where the
+   program calls no dot (the library then comes without it) or has its own. */
+static Symbol *FindDot(Scope *scope, int base, int n)
+{
+	int atom = LookUpAddString(atable, "dot");
+	Symbol *f = LookUpSymbol(scope, atom), **own = &G.dots[base == TYPE_BASE_HALF][n - 3];
+	Type *t;
+
+	for(f = f && f->kind == FUNCTION_S ? f : NULL; f; f = f->details.fun.overload)
+		if(f->details.fun.group == RSX_BUILTIN_GROUP && f->details.fun.index == RSX_BI_DOT && f->type->fun.paramtypes) {
+			t = f->type->fun.paramtypes->type;
+			if(GetBase(t) == base && TypeLen(t) == n)
+				return f;
+		}
+	if(!*own) {
+		t = NewType(TYPE_CATEGORY_FUNCTION | base, 0);
+		t->fun.rettype = GetStandardType(base, 0, 0);
+		t->fun.paramtypes = (TypeList *) mem_Alloc(scope->pool, sizeof(TypeList));
+		t->fun.paramtypes->type = GetStandardType(base, n, 0);
+		t->fun.paramtypes->next = (TypeList *) mem_Alloc(scope->pool, sizeof(TypeList));
+		t->fun.paramtypes->next->type = t->fun.paramtypes->type;
+		t->fun.paramtypes->next->next = NULL;
+		f = *own = NewSymbol(G.loc, scope, atom, t, FUNCTION_S);
+		f->details.fun.group = RSX_BUILTIN_GROUP;
+		f->details.fun.index = RSX_BI_DOT;
+	}
+	return *own;
+}
+
+/* Element k of e: which vector's, or its value; returns whether negated. */
+static int SplitDotFactor(expr *e, int k, DotFactor *f)
+{
+	VarInfo *v;
+	float val[4];
+	int n, neg = 0;
+
+	f->isConst = 0;
+	for(;;) {
+		if((n = ConstEval(e, val)) >= 1) {
+			f->isConst = 1;
+			f->c = val[n == 1 ? 0 : k];
+			break;
+		}
+		if(TypeLen(e->common.type) == 1)
+			k = 0;
+		if((v = PlainRef(e)) != NULL && (v = Resolve(v))->subst && GetBase(v->subst->common.type) == GetBase(e->common.type) &&
+		   (PlainRef(v->subst) || (v->subst->common.kind == UNARY_N && v->subst->un.op == SWIZZLE_Z_OP))) {
+			e = v->subst;
+		} else if(e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP) {
+			k = (SUBOP_GET_MASK(e->un.subop) >> (2 * k)) & 3;
+			e = e->un.arg;
+		} else if(e->common.kind == UNARY_N && (e->un.op == NEG_OP || e->un.op == NEG_V_OP)) {
+			neg = !neg;
+			e = e->un.arg;
+		} else if(e->common.kind == UNARY_N && (e->un.op == CAST_CS_OP || e->un.op == CAST_CV_OP) &&
+				  GetBase(e->common.type) == TYPE_BASE_FLOAT && GetBase(e->un.arg->common.type) == TYPE_BASE_HALF) {
+			e = e->un.arg;
+		} else {
+			break;
+		}
+	}
+	f->v = e;
+	f->k = k;
+	return neg;
+}
+
+/* Can e be an operand of a dot product: a vector variable, or a row of a uniform? */
+static int IsDotVector(expr *e)
+{
+	int k, n = TypeLen(e->common.type), base = GetBase(e->common.type);
+
+	if(n < 2 || n > 4 || (base != TYPE_BASE_FLOAT && base != TYPE_BASE_HALF))
+		return 0;
+	return PlainRef(e) || (e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP && PlainRef(e->bin.left) &&
+						   ConstIndex(e->bin.right, &k));
+}
+
+static int SameDotVector(expr *a, expr *b)
+{
+	int i, j;
+
+	if(PlainRef(a) || PlainRef(b))
+		return PlainRef(a) && PlainRef(b) && Resolve(PlainRef(a)) == Resolve(PlainRef(b));
+	return Resolve(PlainRef(a->bin.left)) == Resolve(PlainRef(b->bin.left)) && ConstIndex(a->bin.right, &i) &&
+		   ConstIndex(b->bin.right, &j) && i == j;
+}
+
+static int IsUniformVector(expr *e)
+{
+	VarInfo *v = PlainRef(e) ? PlainRef(e) : PlainRef(e->bin.left);
+
+	return Resolve(v)->cls == VC_UNIFORM;
+}
+
+/* The terms of element k of e, less what is subtracted, into s; 0 if there are too many. */
+static int SplitDotTerms(DotSum *s, expr *e, int k, int neg)
+{
+	DotTerm *t;
+	VarInfo *v;
+	expr *d;
+	float val[4];
+	int sub, def;
+
+	if(TypeLen(e->common.type) == 1)
+		k = 0;
+	if(GetBase(e->common.type) == s->base && !ConstEval(e, val)) {
+		if(e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP)
+			return SplitDotTerms(s, e->un.arg, (SUBOP_GET_MASK(e->un.subop) >> (2 * k)) & 3, neg);
+		if(e->common.kind == UNARY_N && (e->un.op == NEG_OP || e->un.op == NEG_V_OP))
+			return SplitDotTerms(s, e->un.arg, k, !neg);
+		if(IsAddSub(e, &sub))
+			return SplitDotTerms(s, e->bin.left, k, neg) && SplitDotTerms(s, e->bin.right, k, neg != sub);
+		if((v = PlainRef(e)) != NULL) {
+			d = SubstOnce(e);
+			def = foldDef;
+			if(d != e && GetBase(d->common.type) == s->base && (IsAddSub(d, &sub) || IsMul(d))) {
+				if(def >= 0) {
+					if(s->ndefs == MAX_DOT_TERMS)
+						return 0;
+					s->defs[s->ndefs++] = def;
+				}
+				return SplitDotTerms(s, d, k, neg);
+			}
+		}
+	}
+	if(s->n == MAX_DOT_TERMS)
+		return 0;
+	t = &s->t[s->n++];
+	memset(t, 0, sizeof(*t));
+	t->neg = neg;
+	t->l = e;
+	t->lk = k;
+	if(IsMul(e) && GetBase(e->common.type) == s->base) {
+		t->l = e->bin.left;
+		t->r = e->bin.right;
+		t->lk = TypeLen(t->l->common.type) == 1 ? 0 : k;
+		t->rk = TypeLen(t->r->common.type) == 1 ? 0 : k;
+		t->fneg = neg ^ SplitDotFactor(t->l, t->lk, &t->f[0]) ^ SplitDotFactor(t->r, t->rk, &t->f[1]);
+	}
+	return 1;
+}
+
+/* Element k of e as a scalar of its own. */
+static expr *DotElement(expr *e, int k)
+{
+	expr *s;
+	int base = GetBase(e->common.type);
+
+	if(TypeLen(e->common.type) == 1)
+		return e;
+	s = (expr *) NewUnopSubNode(SWIZZLE_Z_OP, SUBOP_Z(k, 0, TypeLen(e->common.type), base), e);
+	s->un.type = GetStandardType(base, 0, 0);
+	return s;
+}
+
+/* v.<mask>, n elements, in precision base. */
+static expr *DotOperand(expr *v, int mask, int n, int base)
+{
+	expr *e = SwizzleOf(v, mask, n);
+	int from = GetBase(v->common.type);
+
+	if(from != base) {
+		e = (expr *) NewUnopSubNode(CAST_CV_OP, SUBOP_CV(base, n, from), e);
+		e->un.type = GetStandardType(base, n, 0);
+	}
+	return e;
+}
+
+/* A column of a uniform matrix, elements of its rows, and the dot products it could be in. */
+#define MAX_DOT_COLUMNS	32
+typedef struct DotColumn { int n, uses, k[4], base, s; expr *v[4], *value; Symbol *sym; } DotColumn;	/* sym: its copy, made before statement s */
+static DotColumn *dotColumns;
+static int nDotColumns, dotDry, dotStmt;	/* dotDry: only count the columns; dotStmt: the statement walked */
+
+static DotColumn *FindDotColumn(const DotColumn *c)
+{
+	int i, j;
+
+	for(i = 0; i < nDotColumns; i++) {
+		for(j = 0; j < c->n && dotColumns[i].n == c->n && dotColumns[i].base == c->base && dotColumns[i].k[j] == c->k[j] &&
+			SameDotVector(dotColumns[i].v[j], c->v[j]); j++)
+			;
+		if(j == c->n)
+			return &dotColumns[i];
+	}
+	if(!dotDry || nDotColumns == MAX_DOT_COLUMNS)
+		return NULL;
+	dotColumns[nDotColumns] = *c;
+	return &dotColumns[nDotColumns++];
+}
+
+/* The other factors of a dot product: constants, one vector's elements, a uniform matrix's column. */
+enum { DOT_CONST, DOT_VECTOR, DOT_COLUMN };
+
+/* Factor u of a product joined with those of kind: is it one of them? first: the group's first one. */
+static int DotFactorFits(int kind, DotFactor *u, DotFactor *first, int sameSign)
+{
+	if(kind == DOT_CONST)
+		return u->isConst;
+	if(u->isConst || !IsDotVector(u->v) || !sameSign)
+		return 0;
+	return kind == DOT_COLUMN ? IsUniformVector(u->v) : SameDotVector(u->v, first->v);
+}
+
+/* Element k of *pe, a scalar then, with three or four of its products joined to a dot product, where that
+   takes fewer instructions. (Two are not worth it: a MUL and a MAD share passes with others.) A
+   column is copied to a register, once for all its dot products, those outside branches and loops
+   (depth 0). */
+static int JoinDot(Scope *scope, expr **pe, int k, int depth)
+{
+	DotSum s;
+	DotTerm *t;
+	DotColumn col, *cp, *column = NULL;
+	Symbol *f;
+	expr *e = *pe, *sum, *a, *b, *x, *list;
+	float c[4];
+	Type *type = TypeLen(e->common.type) == 1 ? e->common.type : GetStandardType(GetBase(e->common.type), 0, 0);
+	int g[4], side[4], best[4], bestSide[4], i, j, o, p, n, nb = 0, plain = 0, bestKind = 0, kind, mask, umask, seen;
+
+	s.n = s.ndefs = 0;
+	s.base = GetBase(e->common.type);
+	if((s.base != TYPE_BASE_FLOAT && s.base != TYPE_BASE_HALF) || !SplitDotTerms(&s, e, k, 0) || s.n < 2)
+		return 0;
+	for(i = 0; i < s.n; i++)
+		plain |= !s.t[i].r;
+	for(i = 0; i < s.n; i++)
+		for(o = 0; o < 2; o++)
+			for(kind = DOT_CONST; kind <= DOT_COLUMN; kind++) {
+				DotFactor *v = &s.t[i].f[o], *u = &s.t[i].f[1 - o];
+
+				if(!s.t[i].r || v->isConst || !IsDotVector(v->v) || !DotFactorFits(kind, u, u, 1) ||
+				   (IsUniformVector(v->v) && (kind != DOT_VECTOR || IsUniformVector(u->v))) || (kind == DOT_COLUMN && depth))
+					continue;
+				for(j = i, n = seen = 0; j < s.n && n < 4; j++) {
+					t = &s.t[j];
+					for(p = 0; t->r && p < 2; p++)
+						if(!t->f[p].isConst && IsDotVector(t->f[p].v) && SameDotVector(t->f[p].v, v->v) &&
+						   DotFactorFits(kind, &t->f[1 - p], u, t->fneg == s.t[i].fneg))
+							break;
+					if(!t->r || p == 2)
+						continue;
+					g[n] = j;
+					side[n++] = p;
+					seen |= 1 << t->f[p].k;
+				}
+				if(n < 3 || n <= nb || !(seen & (seen - 1)) || 1 + s.n - n >= s.n - plain)
+					continue;
+				if(kind == DOT_COLUMN) {
+					memset(&col, 0, sizeof(col));
+					col.n = n;
+					col.base = s.base;
+					for(j = 0; j < n; j++) {
+						col.v[j] = s.t[g[j]].f[1 - side[j]].v;
+						col.k[j] = s.t[g[j]].f[1 - side[j]].k;
+					}
+					if(!(cp = FindDotColumn(&col)))
+						continue;
+					cp->uses += dotDry;
+					if(dotDry || cp->uses + n >= cp->uses * n)
+						continue;		/* no fewer instructions, the copies counted */
+				}
+				nb = n;
+				bestKind = kind;
+				column = kind == DOT_COLUMN ? cp : NULL;
+				memcpy(best, g, sizeof(g));
+				memcpy(bestSide, side, sizeof(side));
+			}
+	if(dotDry || !nb)
+		return 0;
+	f = FindDot(scope, s.base, nb);
+	for(i = mask = umask = 0; i < nb; i++) {
+		t = &s.t[best[i]];
+		t->done = 1;
+		mask |= t->f[bestSide[i]].k << (2 * i);
+		umask |= t->f[1 - bestSide[i]].k << (2 * i);
+		c[i] = t->fneg ? -t->f[1 - bestSide[i]].c : t->f[1 - bestSide[i]].c;
+	}
+	t = &s.t[best[0]];
+	a = DotOperand(t->f[bestSide[0]].v, mask, nb, s.base);
+	if(bestKind == DOT_CONST) {
+		b = (expr *) NewFConstNodeV(FCONST_V_OP, c, nb, s.base);
+	} else if(bestKind == DOT_VECTOR) {
+		b = DotOperand(t->f[1 - bestSide[0]].v, umask, nb, s.base);
+	} else {
+		if(!column->sym) {
+			for(i = 0, list = NULL; i < nb; i++) {
+				x = DotElement(column->v[i], column->k[i]);
+				list = GenExprList(list, x, x->common.type);
+			}
+			column->value = (expr *) NewUnopSubNode(VECTOR_V_OP, SUBOP_V(nb, s.base), list);
+			column->value->un.type = GetStandardType(s.base, nb, 0);
+			column->sym = DefineVar(G.loc, scope, GetNumberedAtom("$column", (int) (column - dotColumns) + 1, 4, '\0'),
+									column->value->un.type);
+			column->s = dotStmt;
+		}
+		b = GenSymb(column->sym);
+	}
+	if(bestKind != DOT_CONST && t->fneg) {
+		b = (expr *) NewUnopSubNode(NEG_V_OP, SUBOP_V(nb, s.base), b);
+		b->un.type = b->un.arg->common.type;
+	}
+	list = GenExprList(GenExprList(NULL, a, a->common.type), b, b->common.type);
+	for(x = list; x; x = x->bin.right)
+		x->bin.op = FUN_ARG_OP;
+	sum = (expr *) NewBinopNode(FUN_BUILTIN_OP, (expr *) NewSymbNode(VARIABLE_OP, f), list);
+	sum->bin.type = type;
+	/* the other terms, those added first */
+	for(p = 0; p < 2; p++)
+		for(i = 0; i < s.n; i++) {
+			t = &s.t[i];
+			if(t->done || t->neg != p)
+				continue;
+			x = DotElement(t->l, t->lk);
+			if(t->r) {
+				x = (expr *) NewBinopSubNode(MUL_OP, SUBOP_S(s.base), x, DotElement(t->r, t->rk));
+				x->bin.type = type;
+			}
+			sum = (expr *) NewBinopSubNode(p ? SUB_OP : ADD_OP, SUBOP_S(s.base), sum, x);
+			sum->bin.type = type;
+		}
+	for(i = 0; i < s.ndefs; i++)
+		G.removed[s.defs[i]] = 1;		/* read only here: computed here now */
+	*pe = sum;
+	return 1;
+}
+
+static int JoinDotsIn(Scope *scope, expr **pe, int depth)
+{
+	expr *e = *pe;
+	int sub, any = 0;
+
+	if(!e || PlainRef(e))
+		return 0;
+	if(TypeLen(e->common.type) == 1 && (IsAddSub(e, &sub) || (e->common.kind == UNARY_N && e->un.op == SWIZZLE_Z_OP)) &&
+	   JoinDot(scope, pe, 0, depth)) {
+		any = 1;
+		e = *pe;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		return JoinDotsIn(scope, &e->un.arg, depth) || any;
+	case BINARY_N:
+		if(e->bin.op == ARRAY_INDEX_OP || e->bin.op == MEMBER_SELECTOR_OP)
+			return any;
+		if(!IsAssignOp(e->bin.op))
+			any |= JoinDotsIn(scope, &e->bin.left, depth);
+		return JoinDotsIn(scope, &e->bin.right, depth) || any;
+	case TRINARY_N:
+		if(!IsCondAssignOp(e->tri.op))
+			any |= JoinDotsIn(scope, &e->tri.arg1, depth);
+		any |= JoinDotsIn(scope, &e->tri.arg2, depth);
+		return JoinDotsIn(scope, &e->tri.arg3, depth) || any;
+	default:
+		return any;
+	}
+}
+
+/* A local vector given a sum of which one element alone is read, "luma = mul(c, M).r" through a copy: the
+   sum of that element, for every element (the others are dropped where they cost something). */
+static int JoinDotOfElement(Scope *scope, int s)
+{
+	expr *e = StmtExpr(s), *x;
+	VarInfo *v;
+	int k, n, sub, base;
+
+	if(!e || G.info[s].kind != SK_STMT || e->common.kind != BINARY_N || (e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) ||
+	   !(v = PlainRef(e->bin.left)) || (v = Resolve(v))->cls != VC_LOCAL || v->subst || v->defs != 1 ||
+	   (n = TypeLen(v->type)) < 2 || n > 4 || !v->readMask || (v->readMask & (v->readMask - 1)))
+		return 0;
+	x = e->bin.right;
+	base = GetBase(x->common.type);
+	if(!IsAddSub(x, &sub) || TypeLen(x->common.type) != n || base != GetBase(v->type))
+		return 0;
+	for(k = 0; !((v->readMask >> k) & 1); k++)
+		;
+	if(!JoinDot(scope, &x, k, G.info[s].depth))
+		return 0;
+	e->bin.right = (expr *) NewUnopSubNode(SWIZZLE_Z_OP, SUBOP_Z(0, n, 1, base), x);
+	e->bin.right->un.type = GetStandardType(base, n, 0);
+	return 1;
+}
+
+static void SumsToDotsFp(Scope *scope)
+{
+	DotColumn columns[MAX_DOT_COLUMNS];
+	VarInfo *v;
+	int s, i, k, any = 0;
+
+	CountRefs();
+	for(v = G.vars; v; v = v->next)
+		v->readMask = 0;
+	for(s = 0; s < G.nstmts; s++)
+		NoteReads(StmtExpr(s), 0xf);
+	dotColumns = columns;
+	nDotColumns = 0;
+	for(dotDry = 1; dotDry >= 0; dotDry--)
+		for(s = 0; s < G.nstmts; s++)
+			if(!G.removed[s] && G.stmts[s]->commonst.kind == EXPR_STMT && G.stmts[s]->exprst.exp) {
+				dotStmt = s;
+				foldStmt = G.info[s].kind == SK_STMT ? s : -1;
+				any |= JoinDotOfElement(scope, s);
+				any |= JoinDotsIn(scope, &G.stmts[s]->exprst.exp, G.info[s].depth);
+			}
+	dotDry = 0;
+	foldStmt = -1;
+	for(i = 0; i < nDotColumns; i++) {
+		if(!columns[i].sym)
+			continue;
+		s = columns[i].s;
+		InsertStatement(CopyStmt(&G.stmts[s]->commonst.loc, GenSymb(columns[i].sym), columns[i].value), s);
+		for(k = i + 1; k < nDotColumns; k++)
+			columns[k].s += columns[k].s >= s;
+	}
+	if(any)
+		CountRefs();
+}
+
 static void ShareCtorsFp(Scope *scope)
 {
 	CtorUse *use = (CtorUse *) malloc(MAX_CTOR_USES * sizeof(CtorUse));
@@ -31050,6 +31485,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		CountRefs();
 		PropagateCopies();
 	}
+	if(fp)
+		SumsToDotsFp(fScope);
 	if(fp)
 		PlaceFixedCutsFp();
 	if(fp)
