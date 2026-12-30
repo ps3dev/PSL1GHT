@@ -3394,7 +3394,8 @@ static int LastReadWrites(int s, int u, VarInfo *y)
  * IsPureLeaf), and read only as rows with a constant index after they are written: each read
  * "m[k]" becomes the row's value. The copies go; "float4x3 P = { a, b, c, d }; mul(t, P)" with
  * a..d uniforms reads the uniforms, as the reference compiler does, instead of a register each
- * one is copied to. (PropagateCopies forwards whole variables only.)
+ * one is copied to. (PropagateCopies forwards whole variables only.) In a loop only a matrix of
+ * constants: one declared outside main is set up where it is used, there too.
  */
 #define MAX_FWD_ROWS 16
 
@@ -3527,7 +3528,7 @@ static int ForwardMatrixRows(void)
 		if(l->common.kind != BINARY_N || l->bin.op != ARRAY_INDEX_OP || !(x = PlainRef(l->bin.left)))
 			continue;
 		x = Resolve(x);
-		if(x->cls != VC_LOCAL || x->alias || x->subst || x->inLoop || !IsArray(x->type) ||
+		if(x->cls != VC_LOCAL || x->alias || x->subst || !IsArray(x->type) ||
 		   x->type->arr.numels > MAX_FWD_ROWS || x->defs != x->type->arr.numels)
 			continue;
 		/* its row writes: x->defs of them from s on, each "x[k] = value that keeps" */
@@ -3543,10 +3544,11 @@ static int ForwardMatrixRows(void)
 			if(!f || f->common.kind != BINARY_N || !IsAssignOp(f->bin.op) || Resolve(LValueBase(f->bin.left)) != x)
 				continue;
 			fl = f->bin.left;
-			if(G.info[t].kind != SK_STMT || G.info[t].depth > 0 || f->bin.op == ASSIGN_MASKED_KV_OP ||
+			/* (in a loop constants alone: written once, a row holds its constant wherever it is read) */
+			if(G.info[t].kind != SK_STMT || (G.info[t].depth > 0 && !x->inLoop) || f->bin.op == ASSIGN_MASKED_KV_OP ||
 			   fl->common.kind != BINARY_N || fl->bin.op != ARRAY_INDEX_OP || PlainRef(fl->bin.left) == NULL ||
 			   !ConstIndex(fl->bin.right, &idx) || idx < 0 || idx >= n || rows[idx] ||
-			   !((given = ConstGiven(x->type->arr.eltype, f->bin.right)) != NULL || IsPureLeaf(f->bin.right, t)) ||
+			   !((given = ConstGiven(x->type->arr.eltype, f->bin.right)) != NULL || (!x->inLoop && IsPureLeaf(f->bin.right, t))) ||
 			   !SameValueType(x->type->arr.eltype, f->bin.right->common.type))
 				break;
 			if(given)
