@@ -29221,6 +29221,282 @@ static void SharedLiteralsFp(FpState *best, int *bestCost, int *bestPool)
 	FpLoadState(best);
 }
 
+/*
+ * Fragment programs: scalars computed alike, two at a time. "MULR R1.x, R3.x, R4.y" and "MULR R2.x,
+ * R3.w, R4.z" read the same registers: they become "MULR R1.xy, R3.xw, R4.yz". Conditions of a
+ * shader written for each corner or edge ("a.x && b.y && c.z", "a.w && b.z && c.y") are chains of
+ * these: once the first two are one, the next two read its result and join too. Before the registers
+ * are allocated. The two go where the first is, if what the second reads is there by then, or where
+ * the second is, if nothing reads the first until then. Returns how many pairs it made.
+ */
+typedef struct PairReads {
+	int n, last;				/* readers (-1: the value cannot move), the last */
+	int *use, *useK;
+} PairReads;
+
+/* Does instruction i compute one element that can be computed beside another? */
+static int FpPairable(int i)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k;
+
+	if(in->flow || G.fline[i] < 0 || in->dst == RSX_FP_NO_DST || in->dstHalf || in->halfOut || in->ccUpdate ||
+	   in->cond != RSX_FP_COND_TR || !in->mask || (in->mask & (in->mask - 1)) || in->dst >= FP_LIVE_REGS ||
+	   ((G.reserved >> in->dst) & 1) || in->nsrc < 2)
+		return 0;
+	switch(in->op) {
+	case RSX_FP_MUL: case RSX_FP_ADD: case RSX_FP_MAD: case RSX_FP_MIN: case RSX_FP_MAX:
+	case RSX_FP_SLT: case RSX_FP_SGE: case RSX_FP_SLE: case RSX_FP_SGT: case RSX_FP_SNE: case RSX_FP_SEQ:
+		break;
+	default:
+		return 0;
+	}
+	for(k = 0; k < in->nsrc; k++)
+		if(in->src[k].type != RSX_FP_SRC_TEMP && in->src[k].type != RSX_FP_SRC_CONST)
+			return 0;
+	return 1;
+}
+
+/* Do operand k of x and operand l of y read one register the same way? */
+static int FpPairSrc(const RsxFpInsn *x, int k, const RsxFpInsn *y, int l)
+{
+	const RsxFpSrc *a = &x->src[k], *b = &y->src[l];
+
+	if(a->type != b->type || a->neg != b->neg || a->abs != b->abs)
+		return 0;
+	if(a->type == RSX_FP_SRC_TEMP)
+		return a->index == b->index && a->half == b->half;
+	return x->constParam == y->constParam && x->poolReg == y->poolReg && !memcmp(x->constVal, y->constVal, sizeof(x->constVal));
+}
+
+/* The same operation? */
+static int FpPairOp(const RsxFpInsn *x, const RsxFpInsn *y)
+{
+	return x->op == y->op && x->prec == y->prec && x->sat == y->sat && x->scale == y->scale && x->bx2 == y->bx2 &&
+		   x->fixedSrc == y->fixedSrc && x->halfCmp == y->halfCmp && x->kept == y->kept && x->nsrc == y->nsrc;
+}
+
+/* Can the two read the same registers? 1: as they are, 2: with the first two operands of y swapped. */
+static int FpPairSrcs(const RsxFpInsn *x, const RsxFpInsn *y)
+{
+	int swaps = x->op == RSX_FP_MUL || x->op == RSX_FP_ADD || x->op == RSX_FP_MAD || x->op == RSX_FP_MIN || x->op == RSX_FP_MAX;
+
+	if(x->nsrc > 2 && !FpPairSrc(x, 2, y, 2))
+		return 0;
+	if(FpPairSrc(x, 0, y, 0) && FpPairSrc(x, 1, y, 1))
+		return 1;
+	return swaps && FpPairSrc(x, 0, y, 1) && FpPairSrc(x, 1, y, 0) ? 2 : 0;
+}
+
+static int FpBitPos(int mask)
+{
+	return mask & 1 ? 0 : mask & 2 ? 1 : mask & 4 ? 2 : 3;
+}
+
+/* The only reader of the element instruction i computes, reading it as operand *k; -1: none, or several. */
+static int FpOnlyReader(int i, int *k)
+{
+	int r = G.fucode[i].dst, m = G.fucode[i].mask, t, j, u = -1;
+
+	for(t = i + 1; t < G.nfucode && !G.fucode[t].flow; t++) {
+		const RsxFpInsn *q = &G.fucode[t];
+
+		if(FpReadMask(t, r) & m) {
+			if(u >= 0)
+				return -1;
+			u = t;
+			*k = -1;
+			for(j = 0; j < q->nsrc; j++)
+				if(q->src[j].type == RSX_FP_SRC_TEMP && !q->src[j].half && q->src[j].index == r)
+					*k = *k < 0 ? j : 3;
+			if(*k < 0 || *k > 2)
+				return -1;
+		}
+		if(FpWriteMask(t, r) & m)
+			break;
+	}
+	return u;
+}
+
+/* How many more pairs follow from instructions i and j being one: their readers, those' readers, ... */
+static int FpPairsAfter(int i, int j)
+{
+	int n = 0, ki, kj, u, v;
+
+	while(n < 8) {
+		u = FpOnlyReader(i, &ki);
+		v = u < 0 ? -1 : FpOnlyReader(j, &kj);
+		if(v < 0 || u == v || !FpPairable(u) || !FpPairable(v) || !FpPairOp(&G.fucode[u], &G.fucode[v]) ||
+		   G.fucode[u].nsrc != 2 || (ki != kj && G.fucode[u].op != RSX_FP_MUL && G.fucode[u].op != RSX_FP_ADD &&
+									 G.fucode[u].op != RSX_FP_MIN && G.fucode[u].op != RSX_FP_MAX))
+			break;
+		if(!FpPairSrc(&G.fucode[u], 1 - ki, &G.fucode[v], 1 - kj))
+			break;
+		n++;
+		i = u;
+		j = v;
+	}
+	return n;
+}
+
+/* Is what instruction i reads the same in front of instruction p (p < i), or i of it still there at p (p > i)? */
+static int FpReadsKeep(int i, int p)
+{
+	const RsxFpInsn *in = &G.fucode[i];
+	int k, t, r, m, from = p < i ? p : i + 1, to = p < i ? i : p;
+
+	for(k = 0; k < in->nsrc; k++) {
+		if(in->src[k].type != RSX_FP_SRC_TEMP)
+			continue;
+		r = FpRegOf(in->src[k].index, in->src[k].half);
+		m = FpReadMask(i, r);
+		for(t = from; t < to; t++)
+			if(FpWriteMask(t, r) & m)
+				return 0;
+	}
+	return 1;
+}
+
+/* Does another instruction compute the same as i does (ReallocateTemps then removes one)? */
+static int FpRepeated(int i)
+{
+	const RsxFpInsn *x = &G.fucode[i], *y;
+	int t, k, w, p = FpBitPos(x->mask), q;
+
+	for(t = 0; t < G.nfucode; t++) {
+		y = &G.fucode[t];
+		if(t == i || y->flow || !FpPairOp(x, y) || !FpPairable(t) || !(w = FpPairSrcs(x, y)))
+			continue;
+		q = FpBitPos(y->mask);
+		for(k = 0; k < x->nsrc && x->src[k].swz[p] == y->src[w == 2 && k < 2 ? 1 - k : k].swz[q]; k++)
+			;
+		if(k == x->nsrc)
+			return 1;
+	}
+	return 0;
+}
+
+static int PairScalarsFp(void)
+{
+	int n = G.nfucode, i, j, k, c, e, any = 0, max = 3 * (n + 1);
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *buf = (int *) malloc((size_t) max * 4 * sizeof(int));
+	char *gone = (char *) calloc(n + 1, 1);
+	PairReads a, b;
+
+	a.use = buf;
+	a.useK = buf + max;
+	b.use = buf + 2 * max;
+	b.useK = buf + 3 * max;
+	FpLiveness(lv, lo);
+	for(i = 0; i < G.nfucode; i++) {
+		RsxFpInsn *x = &G.fucode[i], *y, z;
+		int best = -1, bestScore = -1, bestAt = 0, at, score, s, last, rr, r0, wide;
+
+		if(!FpPairable(i) || FpRepeated(i))
+			continue;
+		a.n = FpScalarReaders(i, x->dst, FpBitPos(x->mask), lv, lo, a.use, a.useK, &a.last);
+		if(a.n < 0)
+			continue;
+		for(j = i + 1; j < G.nfucode && !G.fucode[j].flow && !FpJoins(j); j++) {
+			y = &G.fucode[j];
+			if(!FpPairOp(x, y) || !FpPairable(j) || !FpPairSrcs(x, y))
+				continue;
+			if(FpReadsKeep(j, i))
+				at = i;
+			else if(a.use[0] > j && FpReadsKeep(i, j))
+				at = j;
+			else
+				continue;
+			if(FpRepeated(j))
+				continue;
+			score = FpPairsAfter(i, j);
+			if(score <= bestScore)
+				continue;
+			b.n = FpScalarReaders(j, y->dst, FpBitPos(y->mask), lv, lo, b.use, b.useK, &b.last);
+			if(b.n < 0)
+				continue;
+			best = j;
+			bestScore = score;
+			bestAt = at;
+		}
+		if(best < 0)
+			continue;
+		j = best;
+		y = &G.fucode[j];
+		b.n = FpScalarReaders(j, y->dst, FpBitPos(y->mask), lv, lo, b.use, b.useK, &b.last);
+		last = a.last > b.last ? a.last : b.last;
+		/* two free elements of one register */
+		for(rr = 0, r0 = -1; rr < FP_LIVE_REGS && r0 < 0; rr++) {
+			if((G.reserved >> rr) & 1)
+				continue;
+			for(e = 0; e < 4 && r0 < 0; e += 2)
+				if(FpElementFree(bestAt, last, rr, e, lv, lo) && FpElementFree(bestAt, last, rr, e + 1, lv, lo))
+					r0 = rr * 4 + e;
+		}
+		if(r0 < 0)
+			continue;
+		rr = r0 >> 2;
+		e = r0 & 3;
+		wide = FpPairSrcs(x, y);
+		z = *x;
+		z.dst = rr;
+		z.mask = 3 << e;
+		for(k = 0; k < z.nsrc; k++) {
+			s = wide == 2 && k < 2 ? 1 - k : k;
+			for(c = 0; c < 4; c++)
+				z.src[k].swz[c] = c <= e ? x->src[k].swz[FpBitPos(x->mask)] : y->src[s].swz[FpBitPos(y->mask)];
+		}
+		for(s = 0; s < 2; s++) {
+			const PairReads *p = s ? &b : &a;
+
+			for(k = 0; k < p->n; k++) {
+				RsxFpSrc *q = &G.fucode[p->use[k]].src[p->useK[k]];
+
+				q->index = rr;
+				memset(q->swz, e + s, sizeof(q->swz));
+				FpSetLineSrc(p->use[k], p->useK[k]);
+			}
+		}
+		if(bestAt == i) {
+			*x = z;
+			FpSetLineDst(i);
+			for(k = 0; k < z.nsrc; k++)
+				FpSetLineAnySrc(i, k);
+			gone[j] = 1;
+		} else {
+			/* (y's line has y's operand order) */
+			char *t = strdup(G.lines[G.fline[i]]);
+
+			free(G.lines[G.fline[j]]);
+			G.lines[G.fline[j]] = t;
+			*y = z;
+			FpSetLineDst(j);
+			for(k = 0; k < z.nsrc; k++)
+				FpSetLineAnySrc(j, k);
+			gone[i] = 1;
+		}
+		RemoveFpInsns(gone);
+		memset(gone, 0, n + 1);
+		any++;
+		FpLiveness(lv, lo);
+		if(bestAt != i)
+			i--;
+	}
+	free(lv);
+	free(lo);
+	free(buf);
+	free(gone);
+	return any;
+}
+
+/* PairScalarsFp helps where pairs are a good part of a program: with fewer than one for so many
+   instructions, the order they ask for costs as much as they save. */
+#define PAIR_SHARE 33
+static int FpPairing = 1;			/* do it (SearchFp) */
+static int FpPaired;				/* it was done */
+
 /* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
    of the code (AllocateAndScheduleFp), or -1. */
 static int FpPipelineFp(void)
@@ -29233,6 +29509,17 @@ static int FpPipelineFp(void)
 	LookupsIntoHalvesFp();
 	HalfReadLookupsFp();
 	CombineScalarsFp();
+	FpPaired = 0;
+	if(FpPairing) {
+		FpState single;
+		int n = G.nfucode;
+
+		FpSaveState(&single);
+		FpPaired = PairScalarsFp() * PAIR_SHARE >= n;
+		if(!FpPaired)
+			FpLoadState(&single);
+		FpFreeState(&single);
+	}
 	WriteOutputsDirectFp();
 	{
 		FpState pre, best, loose;
@@ -30601,20 +30888,37 @@ static void PlaceLiteralsFp(void)
    pass model. At -O1 only the first in longer programs: the second takes as long again, and ends cheaper
    for one in five of those that have such conditions, by 1% on average. Returns its cost, or -1. */
 #define BOTH_CC_PROGRAM 100
+#define BOTH_PAIR_PROGRAM 150
 static int SearchFp(void)
 {
 	FpState pre, with;
-	int reused, cost, costWith;
+	int reused = 0, paired = 0, all = Cg->options.OptLevel > 1, cost, costWith = -1, t;
 
 	FpSaveState(&pre);
-	reused = ReuseSavedCCFp();
-	RsxFpLiteralsPlaced = 1;
-	costWith = FpPipelineFp();
-	if(reused && (Cg->options.OptLevel > 1 || pre.ncode <= BOTH_CC_PROGRAM) && costWith >= 0 && !G.failed) {
-		FpSaveState(&with);
-		FpLoadState(&pre);
+	/* and where scalars were paired (PairScalarsFp), with them single: some are cheaper so */
+	for(t = 0; t < 4; t++) {
+		if(t && (costWith < 0 || G.failed))
+			break;
+		if(((t & 1) && (!reused || (!all && pre.ncode > BOTH_CC_PROGRAM))) ||
+		   (t > 1 && (!paired || (!all && pre.ncode > BOTH_PAIR_PROGRAM))))
+			continue;
+		if(t) {
+			FpSaveState(&with);
+			FpLoadState(&pre);
+		}
+		if(t > 1)
+			RsxFpRenameForget();	/* what it found for the pairs is not for this */
+		if(!(t & 1))
+			reused = ReuseSavedCCFp();
 		RsxFpLiteralsPlaced = 1;
+		FpPairing = t < 2;
 		cost = FpPipelineFp();
+		FpPairing = 1;
+		paired |= FpPaired;
+		if(!t) {
+			costWith = cost;
+			continue;
+		}
 		if(G.failed || cost < 0 || costWith < cost)
 			FpLoadState(&with);
 		else
