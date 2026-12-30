@@ -28577,7 +28577,9 @@ static int RegsTakenFp(const FpState *code, int *order)
  * What nothing reads is not computed ("filter(...).r", where the filter weights and adds up whole colours),
  * where the program then takes fewer registers: ReallocateTemps keeps the elements of a value together, so
  * those unread tie values of three such calls into one register, and each call's stay until the last is done.
- * Only in programs that take many (MANY_REGS): in others the search does as well either way.
+ * Only in programs that take many (MANY_REGS): in others the search does as well either way. -O3's first
+ * search ends dearer as often as not where that saves less than one register in 14: there only its second
+ * (SearchLevelsFp) starts from this.
  */
 static void NarrowForRegsFp(void)
 {
@@ -28591,7 +28593,7 @@ static void NarrowForRegsFp(void)
 		regs = RegsTakenFp(&plain, &order);
 		if(regs > MANY_REGS() && !G.failed)
 			less = RegsTakenFp(&narrow, &lessOrder);
-		if(less < 0 || less >= regs || G.failed) {
+		if(less < 0 || less >= regs || (Cg->options.OptLevel > 2 && less * 14 > regs * 13) || G.failed) {
 			FpLoadState(&plain);
 			FpOrderKnown = order;
 		} else {
