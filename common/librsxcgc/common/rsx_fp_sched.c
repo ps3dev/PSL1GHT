@@ -127,6 +127,7 @@ typedef struct Info {
 	KeySet reads, writes;
 	unsigned long long regs;	/* R registers read (an H register counts as its R register) */
 	unsigned long long srcReg[3];	/* the one each source reads, or 0 */
+	unsigned char srcParts[3];	/* and the parts of it (AddParts) */
 	unsigned char coordXY;	/* a lookup, not a TXP, reading its coordinates from x and y, in this order */
 	unsigned char coordSrc;	/* a lookup may take coordinates from it on SCT in the same pass: COORD_XY, COORD_ALL */
 	unsigned char coordNeed;	/* and as a lookup it needs that much */
@@ -614,6 +615,9 @@ static void Analyse(const RsxFpInsn *in, Info *f)
 			for(p = 0; p < 4; p++)
 				if(pos & (1 << p))
 					AddParts(&f->reads, s->index, s->half, s->swz[p]);
+			for(p = 0; p < 4; p++)
+				if(pos & (1 << p))
+					f->srcParts[k] |= s->half ? 1 << ((s->index & 1) * 4 + s->swz[p]) : 3 << s->swz[p] * 2;
 		}
 	}
 	if(in->cond != RSX_FP_COND_TR)		/* the elements it tests */
@@ -932,8 +936,17 @@ static unsigned long long FileRegs(Sched *s, const Info *f, int p)
 	int i, reg;
 
 	for(i = 0; p < s->npass && i < 4 && (reg = u->fwd[i].reg - 1) >= 0; i++)
-		if(((r >> reg) & 1) && Forwarded(u, reg, (f->reads.w[reg >> 2] >> (reg & 3) * 8) & 0xff))
-			r &= ~(1ull << reg);
+		if((r >> reg) & 1) {
+			int k, all = 1;
+
+			/* each source from an instruction of its own: "ADDX H16.w, H15.x, H14" behind "SNER H15.x"
+			   and "SNER H14.w" */
+			for(k = 0; k < 3 && all; k++)
+				if(f->srcReg[k] == 1ull << reg)
+					all = Forwarded(u, reg, f->srcParts[k]);
+			if(all)
+				r &= ~(1ull << reg);
+		}
 	return r;
 }
 
@@ -2132,6 +2145,204 @@ done:
 	free(ready);
 	free(waited);
 	return k == n;
+}
+
+/* The passes behind (SELF_BACK instructions) in which a register read may be saved, and how far on a
+   pass saved has to last. */
+#define SELF_BACK 16
+#define SELF_AHEAD 16
+
+typedef struct SelfRun {
+	const Info *f;
+	int n;
+	Sched s;						/* before instruction i */
+	int i;
+	Sched snap[SELF_BACK];			/* before those before it, each in front of its copies */
+	int *pass;						/* where each went */
+	unsigned char *out;
+	RsxFpSelfCopy *copy;			/* in order of at */
+	Info *copyInfo;
+	int ncopy;
+} SelfRun;
+
+/* Places instruction i, its copies first; returns its pass. */
+static int SelfPlace(const SelfRun *r, Sched *s, int i, Place *pl)
+{
+	int k;
+
+	for(k = 0; k < r->ncopy; k++)
+		if(r->copy[k].at == i && Find(s, &r->copyInfo[k], pl))
+			Commit(s, &r->copyInfo[k], pl);
+	if(!r->f[i].skip && Find(s, &r->f[i], pl))
+		Commit(s, &r->f[i], pl);
+	else
+		pl->pass = -1;
+	return pl->pass;
+}
+
+/* The elements f reads of register reg. */
+static int SelfReads(const Info *f, int reg)
+{
+	int c, k, parts = 0, mask = 0;
+
+	for(k = 0; k < 3; k++)
+		if(f->srcReg[k] == 1ull << reg)
+			parts |= f->srcParts[k];
+	for(c = 0; c < 4; c++)
+		if((parts >> 2 * c) & 3)
+			mask |= 1 << c;
+	return mask;
+}
+
+/* Instruction i began a pass. With copy c (g) for the pass before, do the instructions from i on get to
+   SELF_AHEAD later a pass earlier? (Not always at once: a register SCB does not read there leaves SCT of
+   the next pass one more, and that a half of SCT to those after.) */
+static int SelfSaves(SelfRun *r, int i, const RsxFpSelfCopy *c, const Info *g, int *plain)
+{
+	Sched s;
+	Place pl;
+	int j, end = i + SELF_AHEAD < r->n ? i + SELF_AHEAD : r->n - 1, saves = 0;
+
+	memset(&s, 0, sizeof(s));
+	SchedCopy(&s, &r->snap[c->at % SELF_BACK]);
+	for(j = 0; j < r->ncopy; j++)
+		if(r->copy[j].at == c->at && Find(&s, &r->copyInfo[j], &pl))
+			Commit(&s, &r->copyInfo[j], &pl);
+	if(Find(&s, g, &pl)) {
+		Commit(&s, g, &pl);
+		if(!r->f[c->at].skip && Find(&s, &r->f[c->at], &pl))
+			Commit(&s, &r->f[c->at], &pl);
+		for(j = c->at + 1; j <= end; j++)
+			SelfPlace(r, &s, j, &pl);
+		if(*plain < 0) {			/* (the same without it, once for all copies tried) */
+			Sched t;
+
+			memset(&t, 0, sizeof(t));
+			SchedCopy(&t, &r->s);
+			for(j = i + 1; j <= end; j++)
+				SelfPlace(r, &t, j, &pl);
+			*plain = t.curPass;
+			SchedFree(&t);
+		}
+		saves = s.curPass < *plain;
+	}
+	SchedFree(&s);
+	return saves;
+}
+
+/* Instruction i began a pass (r->s: behind it). A copy for the pass before that saves this one. */
+static int SelfFind(SelfRun *r, int i, RsxFpSelfCopy *found, Info *info)
+{
+	unsigned long long regs = r->f[i].regs;
+	int p = -1, j, at, reg, t, k, tried[3], plain = -1, low = i - SELF_BACK + 1;
+
+	for(j = i - 1; j >= 0 && j >= low && p < 0; j--)
+		p = r->pass[j];
+	if(p < 0)
+		return 0;
+	/* it goes before all of that pass but what is on SCT */
+	for(at = i, j = i - 1; j >= 0 && j >= low && (r->pass[j] == p || r->pass[j] < 0); j--)
+		if(r->pass[j] == p && r->out[j] != SCT)
+			at = j;
+	if(at == i || (j >= 0 && j < low))
+		return 0;
+	for(j = at; j < i; j++)
+		if(r->pass[j] == p && r->out[j] == SCB)
+			regs |= r->f[j].regs;
+	for(reg = 0; regs >> reg; reg++) {
+		int before = 0, all;
+
+		if(!((regs >> reg) & 1))
+			continue;
+		for(j = at; j < i; j++) {
+			if(r->pass[j] == p && r->out[j] == SCB)
+				before |= SelfReads(&r->f[j], reg);
+			if(r->f[j].dreg == reg)
+				break;
+		}
+		all = before | (j == i ? SelfReads(&r->f[i], reg) : 0);
+		tried[0] = before;
+		tried[1] = all;
+		tried[2] = j == i ? SelfReads(&r->f[i], reg) : 0;
+		for(t = 0; t < 3; t++) {
+			RsxFpInsn mov;
+
+			for(k = 0; k < t && tried[k] != tried[t]; k++)
+				;
+			if(!tried[t] || k < t)
+				continue;
+			RsxFpInitInsn(&mov);
+			mov.op = RSX_FP_MOV;
+			mov.dst = reg;
+			mov.mask = tried[t];
+			mov.nsrc = 1;
+			mov.src[0].type = RSX_FP_SRC_TEMP;
+			mov.src[0].index = reg;
+			for(k = 0; k < 4; k++)
+				mov.src[0].swz[k] = (unsigned char) k;
+			Analyse(&mov, info);
+			found->at = at;
+			found->reg = reg;
+			found->mask = tried[t];
+			if(SelfSaves(r, i, found, info, &plain))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+int RsxFpSelfCopies(const RsxFpInsn *prog, int a, int b, RsxFpSelfCopy *copy, int max)
+{
+	SelfRun r;
+	Info *f, info;
+	RsxFpSelfCopy c;
+	Place pl;
+	int i, k, n = b - a;
+
+	if(n < 2 || max < 1)
+		return 0;
+	memset(&r, 0, sizeof(r));
+	afterFlow = a > 0 && prog[a - 1].flow;
+	f = (Info *) malloc(n * sizeof(Info));
+	r.f = f;
+	r.n = n;
+	r.pass = (int *) malloc(n * sizeof(int));
+	r.out = (unsigned char *) malloc(n);
+	r.copy = copy;
+	r.copyInfo = (Info *) malloc(max * sizeof(Info));
+	for(i = 0; i < n; i++)
+		Analyse(&prog[a + i], &f[i]);
+	SchedInit(&r.s);
+	afterFlow = 0;
+	for(i = 0; i < n; i++) {
+		int was = r.s.curPass;
+
+		SchedPack(&r.snap[i % SELF_BACK], &r.s);
+		r.pass[i] = SelfPlace(&r, &r.s, i, &pl);
+		r.out[i] = pl.out;
+		if(r.pass[i] <= was || r.ncopy == max || !SelfFind(&r, i, &c, &info))
+			continue;
+		/* again from there, with it (behind the copies already there) */
+		for(k = r.ncopy; k > 0 && copy[k - 1].at > c.at; k--) {
+			copy[k] = copy[k - 1];
+			r.copyInfo[k] = r.copyInfo[k - 1];
+		}
+		copy[k] = c;
+		r.copyInfo[k] = info;
+		r.ncopy++;
+		SchedCopy(&r.s, &r.snap[c.at % SELF_BACK]);
+		i = c.at - 1;
+	}
+	for(k = 0; k < r.ncopy; k++)
+		copy[k].at += a;
+	for(i = 0; i < SELF_BACK; i++)
+		free(r.snap[i].pass);
+	SchedFree(&r.s);
+	free(r.copyInfo);
+	free(r.out);
+	free(r.pass);
+	free(f);
+	return r.ncopy;
 }
 
 /* What ends the stretch before prog[b]: 1 the program's end, TAIL_BRANCH a branch on the condition

@@ -94,6 +94,20 @@ int RsxFpHalves(const RsxFpInsn *in, int mask);
 int RsxFpRenamePasses(RsxFpInsn *prog, int n, int a, int b, int nregs, unsigned long long fixed, int *perm,
 					  unsigned char *map);
 
+/*
+ * Copies of registers onto themselves that save passes. SCB of a pass and SCT of the next read two
+ * registers between them, but SCB takes what SCT of its own pass wrote without reading it: "MOVR
+ * R4.w, R4" on a half of SCT that is free, and the SCB instructions of the pass read R4.w for nothing.
+ * (On SCB one can help too: what follows then goes with other instructions.)
+ * For instructions a..b-1 of prog, a straight-line stretch: at most max of them, each to go in front of
+ * instruction at (in that order; as prog is numbered now). Returns how many. The model gives the
+ * stretch fewer passes with them, but does not look at its end (RsxFpStretchCycles).
+ */
+typedef struct RsxFpSelfCopy {
+	int at, reg, mask;
+} RsxFpSelfCopy;
+int RsxFpSelfCopies(const RsxFpInsn *prog, int a, int b, RsxFpSelfCopy *copy, int max);
+
 /* Forgets the results RsxFpRenamePasses and RsxFpPassOrder keep for code they see again (at the
    end of a compilation: they are in the arena). */
 void RsxFpRenameForget(void);

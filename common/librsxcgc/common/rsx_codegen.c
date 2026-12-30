@@ -30932,6 +30932,49 @@ static void FpMoveLiteral(int i, const float *v, int mask, int r)
 }
 
 /*
+ * Fragment programs: registers copied onto themselves where that saves a pass (RsxFpSelfCopies), as in the
+ * reference compiler's code; on the PS3 such a copy keeps the bits of two half values. After the search:
+ * no other step has to know of them. A program that fits FP_CACHED_SLOTS still does.
+ */
+enum { SELF_COPIES = 64 };
+
+static void SelfCopiesFp(void)
+{
+	RsxFpSelfCopy copy[SELF_COPIES];
+	FpState best;
+	int a, i, k, n, now, max, cost = -1;
+
+	for(a = 0; a < G.nfucode && !G.failed; a = i) {
+		if(G.fucode[a].flow) {
+			i = a + 1;
+			continue;
+		}
+		for(i = a + 1; i < G.nfucode && !G.fucode[i].flow && !FpJoins(i); i++)
+			;
+		max = FP_CACHED_SLOTS - FpSlots();
+		n = RsxFpSelfCopies(G.fucode, a, i, copy, max < 0 || max > SELF_COPIES ? SELF_COPIES : max);
+		if(!n)
+			continue;
+		if(cost < 0)
+			cost = FpCodeCost();
+		FpSaveState(&best);
+		for(k = n - 1; k >= 0; k--) {
+			RsxFpInsn cp;
+			char text[96];
+
+			ShareCopy(&cp, text, copy[k].reg, copy[k].mask, copy[k].reg, copy[k].mask, 0);
+			InsertFpInsn(copy[k].at, cp, text, 0);
+		}
+		if((now = FpCodeCost()) < cost) {
+			cost = now;
+			i += n;
+		} else
+			FpLoadState(&best);
+		FpFreeState(&best);
+	}
+}
+
+/*
  * Fragment programs: the elements of literals read in one pass. The instructions on SCB of a pass read
  * one constant, those on SCT too: "MAD R0.xyz, R0, {2, 1}.x, -{2, 1}.y" and "MOV R0.w, {0.5}.x" do not go
  * together, "MOV R0.w, {0, 0, 0.5}.z" does. The pass model counts on the second wherever the values fit
@@ -32626,6 +32669,7 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		if(other)
 			FpFreeState(&plain);
 		ClampedPacksFp();
+		SelfCopiesFp();
 		FenceOutputFp();
 		RsxFpLiteralsPlaced = 0;
 		PlaceLiteralsFp();
