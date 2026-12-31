@@ -18072,16 +18072,20 @@ static int ColourGroupsOnce(FpWeb *w, int nw, const int *dstWeb, const int *srcW
    tight as it goes (FpTight): kept if that takes fewer. */
 static int ColourGroups(FpWeb *w, int nw, const int *dstWeb, const int *srcWeb, const int *killAt, int *order)
 {
-	int regs = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order), best = 0, i, k, t, lives = FpElementLives, last = 0;
+	int regs = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order), best = 0, i, k, t, lives = FpElementLives, last = 0, many = TIGHT_REGS;
 
-	if(!G.fp || (regs >= 0 && (regs <= TIGHT_REGS || FpNoTight)))
+	/* in a loop each takes 1/16 of a cycle for every round, measured on the PS3 with 3 to 18 of them */
+	for(i = 0; G.fp && i < G.nfucode; i++)
+		if(G.fucode[i].flow && (G.fucode[i].op == RSX_FP_LOOP || G.fucode[i].op == RSX_FP_REP))
+			many = 3;
+	if(!G.fp || (regs >= 0 && (regs <= many || FpNoTight)))
 		return regs;
 	i = regs;
 	FpTightLive = (int *) malloc((nw + 1) * sizeof(int));
 	/* 1: tight, 2: also values fp16 holds exactly in H registers; that may cost passes: for a
 	   single register less only in a program that takes many */
 	FpElementLives = 1;
-	for(k = 1; k <= 2 && (regs < 0 || regs > TIGHT_REGS); k++) {
+	for(k = 1; k <= 2 && (regs < 0 || regs > many); k++) {
 		FpTight = k;
 		last = k;
 		t = ColourGroupsOnce(w, nw, dstWeb, srcWeb, killAt, order);
