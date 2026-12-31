@@ -30022,7 +30022,8 @@ static int FpPipelineFp(void)
  * Fragment programs: values computed again inside ifs and loops, and values a loop computes anew
  * each time round though they stay the same. Outside both, only what ReallocateTemps does not find
  * computed twice: read from a register with other values in it ("float3(17 + m, 20, 3 - m)"), with the
- * factors or terms swapped, with the other sign ("b - a" after "a - b"), or written on a condition
+ * factors or terms swapped, with the other sign ("b - a" after "a - b"), with the elements in another order
+ * ("b.wxyz != c.wxyz" after "b != c"), or written on a condition
  * ("x < 0 ? -s : s", as in fmod()). Each element of each register gets the number of the value it
  * holds; the same operation on the same values gives the same number, and so does the same condition
  * over the same value before. An instruction in an if or a loop whose value one that ran before it
@@ -30074,6 +30075,7 @@ typedef struct Share {
 	int *first;				/* by instruction: itself, or the first ReallocateTemps finds the same */
 	char *mixed;			/* by instruction: ReallocateTemps leaves it (FpMixedValues) */
 	int *valOf;				/* and the one it computes */
+	signed char (*order)[4];	/* by instruction that copies a value with its elements in another order: which each reads (first -1: in order) */
 	ShareFrom (*from)[3];	/* by instruction moved in front of a loop */
 	int loops[MAX_SHARE_LOOPS], nloops;	/* the loops around, */
 	int ifs[MAX_SHARE_LOOPS];			/* and how many ifs are inside each */
@@ -30306,6 +30308,96 @@ static int ShareSame(const Share *S, const RsxFpInsn *a, const int (*num)[4], co
 	return 0;
 }
 
+/* Three or four elements? */
+static int FpWide(int mask)
+{
+	mask &= mask - 1;
+	return (mask & (mask - 1)) != 0;
+}
+
+/* Does each element of the result depend on nothing but the same element of what the operation reads? */
+static int SharePerElement(int op)
+{
+	switch(op) {
+	case RSX_FP_MUL: case RSX_FP_ADD: case RSX_FP_MAD: case RSX_FP_MIN: case RSX_FP_MAX: case RSX_FP_FRC: case RSX_FP_FLR:
+	case RSX_FP_SLT: case RSX_FP_SGE: case RSX_FP_SLE: case RSX_FP_SGT: case RSX_FP_SNE: case RSX_FP_SEQ:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* Does element f of b's source t read what element e of a's source k does (num: what a reads)? Whether the
+   signs differ in *sign. */
+static int ShareSameElement(const Share *S, const RsxFpInsn *a, const int (*num)[4], int k, int e, const RsxFpInsn *b, int t, int f, int *sign)
+{
+	const RsxFpSrc *x = &a->src[k], *y = &b->src[t];
+	int na, nb;
+
+	if(x->type != y->type || x->abs != y->abs || x->cut != y->cut)
+		return 0;
+	if(x->type == RSX_FP_SRC_INPUT && (a->input != b->input || a->noPersp != b->noPersp))
+		return 0;
+	if(x->type == RSX_FP_SRC_CONST && a->constParam != b->constParam)
+		return 0;
+	if(ShareRead(x, num[k][e], &na) != ShareRead(y, y->type == RSX_FP_SRC_TEMP ? S->vn[y->index][y->swz[f]] : -1, &nb))
+		return 0;
+	*sign = na != nb;
+	if(x->type == RSX_FP_SRC_CONST && a->constParam < 0)
+		return !memcmp(&a->constVal[x->swz[e]], &b->constVal[y->swz[f]], sizeof(float));
+	return x->type == RSX_FP_SRC_TEMP || x->swz[e] == y->swz[f];
+}
+
+/*
+ * Did a compute every element of b, if in others: "h != g" after "b != c", where h and g are b and c turned
+ * by as many elements? order[]: which element of a each of b is. As ShareSame: 1, -1 with the other sign.
+ */
+static int ShareSameTurned(const Share *S, const RsxFpInsn *a, const int (*num)[4], const RsxFpInsn *b, signed char *order)
+{
+	int add = a->op == RSX_FP_ADD, mad = a->op == RSX_FP_MAD, mul = a->op == RSX_FP_MUL;
+	int same = add || mad || mul || a->op == RSX_FP_SNE || a->op == RSX_FP_SEQ;	/* the first two in either order (not MIN, MAX: a NaN) */
+	int c, e, k, swap, flip = -1, flips;
+
+	if(a->op != b->op || !SharePerElement(a->op) || a->nsrc != b->nsrc || a->prec != b->prec || a->fixedSrc != b->fixedSrc ||
+	   a->sat != b->sat || a->scale != b->scale || a->bx2 != b->bx2 || a->halfOut != b->halfOut || a->ccUpdate || b->ccUpdate ||
+	   a->cond != RSX_FP_COND_TR || b->cond != RSX_FP_COND_TR)
+		return 0;
+	flips = (add || mad || mul) && !a->prec && !a->fixedSrc && !a->bx2 && !a->sat && !a->src[0].cut && !a->src[1].cut && !a->src[2].cut;
+	for(c = 0; c < 4; c++) {
+		int found = 0;
+
+		order[c] = 0;
+		if(!((b->mask >> c) & 1))
+			continue;
+		for(e = 0; e < 4 && !found; e++)
+			for(swap = 0; swap <= same && ((a->mask >> e) & 1) && !found; swap++) {
+				int sign[3] = { 0, 0, 0 }, now;
+
+				for(k = 0; k < a->nsrc; k++)
+					if(!ShareSameElement(S, a, num, k, e, b, swap && k < 2 ? 1 - k : k, c, &sign[k]))
+						break;
+				if(k < a->nsrc)
+					continue;
+				if(add)
+					now = sign[0] != sign[1] ? 2 : sign[0];
+				else if(mul)
+					now = sign[0] ^ sign[1];
+				else if(mad)
+					now = (sign[0] ^ sign[1]) != sign[2] ? 2 : sign[2];
+				else
+					now = sign[0] || sign[1] || sign[2] ? 2 : 0;
+				if(now > 1 || (now && !flips) || (flip >= 0 && flip != now))
+					continue;
+				flip = now;
+				order[c] = (signed char) e;
+				found = 1;
+			}
+		if(!found)
+			return 0;
+	}
+	return flip == 1 ? -1 : 1;
+}
+
 /* Does b, which ShareSame finds the same as instruction a, also write where the same holds, over the same? */
 static int ShareSameWhen(const Share *S, int a, const RsxFpInsn *b)
 {
@@ -30462,6 +30554,8 @@ static int ShareLoop(Share *S, int i)
 	return -1;
 }
 
+static int FpFirstElement(int mask);
+
 /* Instructions a to b, one after the other, with what the ifs and loops in them hold. avail: the values
    computed on every way to here. num: the numbers each instruction reads. */
 static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int navail)
@@ -30555,6 +30649,27 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 			}
 			continue;
 		}
+		if(!in->ccUpdate && !when && (in->mask & (in->mask - 1))) {
+			for(j = navail - 1; j >= 0; j--)
+				if((is = ShareSameTurned(S, &G.fucode[S->val[avail[j]].insn], (const int (*)[4]) num[S->val[avail[j]].insn], in, S->order[i])))
+					break;
+			if(j >= 0) {
+				ShareVal *x = &S->val[v = avail[j]];
+
+				for(c = 0; c < 4; c++)
+					if((in->mask >> c) & 1)
+						S->vn[to][c] = x->num[S->order[i][c]] ^ (is < 0 ? SHARE_NEG : 0);
+				S->steps[i] = ShareSteps(S, i, x->insn, is);
+				/* (one or two elements computed again often fit beside another instruction) */
+				if((S->nloops || S->nif || S->straight) && S->steps[i] >= (FpWide(in->mask) ? 1 : SHARE_STEPS)) {
+					S->copyOf[i] = v;
+					S->copyNeg[i] = is < 0;
+				} else
+					S->order[i][0] = -1;
+				continue;
+			}
+			S->order[i][0] = -1;
+		}
 		v = S->nval++;
 		{
 			ShareVal *x = &S->val[v];
@@ -30601,7 +30716,10 @@ static void ShareBlock(Share *S, int a, int b, int (*num)[3][4], int *avail, int
 				S->valOf[i] = v;
 			for(c = 0; c < 4; c++)
 				if((in->mask >> c) & 1) {
-					x->num[c] = S->vn[to][c] = ShareNumber(S, x->level);
+					/* (a dot product is the same in all) */
+					x->num[c] = S->vn[to][c] = c > FpFirstElement(in->mask) && !when &&
+						(in->op == RSX_FP_DP2 || in->op == RSX_FP_DP3 || in->op == RSX_FP_DP4) ?
+						x->num[FpFirstElement(in->mask)] : ShareNumber(S, x->level);
 					S->ofNum[x->num[c]] = v;
 				}
 			if(!when || !((G.reserved >> to) & 1))
@@ -30898,6 +31016,8 @@ static void ShareInFlowFp(int straight)
 	S.mixed = (char *) calloc(n + 1, 1);
 	FpMixedValues(S.mixed);
 	S.valOf = (int *) malloc((n + 1) * sizeof(int));
+	S.order = (signed char (*)[4]) malloc((n + 1) * sizeof(*S.order));
+	memset(S.order, -1, (n + 1) * sizeof(*S.order));
 	S.from = (ShareFrom (*)[3]) malloc((n + 1) * sizeof(*S.from));
 	num = (int (*)[3][4]) malloc((n + 1) * sizeof(*num));
 	avail = (int *) malloc((n + 1) * sizeof(int));
@@ -31049,6 +31169,15 @@ static void ShareInFlowFp(int straight)
 			if(S.copyOf[i] >= 0 && S.val[S.copyOf[i]].keep) {		/* a copy of the value */
 				x = &S.val[S.copyOf[i]];
 				ShareCopy(&cp, text, in->dst, in->mask, x->reg, x->mask, S.copyNeg[i]);
+				if(S.order[i][0] >= 0) {
+					char swz[8];
+
+					for(c = 0, k = FpFirstElement(in->mask); c < 4; c++)
+						cp.src[0].swz[c] = (unsigned char) (!(x->mask & (x->mask - 1)) ? FpFirstElement(x->mask) :
+															S.order[i][(in->mask >> c) & 1 ? c : k]);
+					SwizzleText(swz, cp.src[0].swz);
+					sprintf(strrchr(text, 'R'), "R%d%s;", x->reg, swz);
+				}
 				*in = cp;
 				free(G.lines[G.fline[at[i]]]);
 				G.lines[G.fline[at[i]]] = strdup(text);
@@ -31070,7 +31199,7 @@ static void ShareInFlowFp(int straight)
 		ForwardMovesFp(0);
 		DropDeadResultsFp();
 	}
-	free(S.vn); free(S.ofNum); free(S.level); free(S.val); free(S.copyOf); free(S.copyNeg); free(S.def); free(S.read); free(S.when); free(S.steps); free(S.first); free(S.mixed); free(S.valOf); free(S.from);
+	free(S.vn); free(S.ofNum); free(S.level); free(S.val); free(S.copyOf); free(S.copyNeg); free(S.def); free(S.read); free(S.when); free(S.steps); free(S.first); free(S.mixed); free(S.valOf); free(S.order); free(S.from);
 	free(num); free(avail); free(at);
 }
 
