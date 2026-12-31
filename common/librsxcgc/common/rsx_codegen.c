@@ -28908,6 +28908,45 @@ static int FinishSearchFp(FpState *best, int cost)
 	return cost;
 }
 
+static int SelfCopiesFp(void);
+
+/* The code's cost with the copies it gets at the end (SelfCopiesFp), by which finished ones compare. */
+static int FpFinishedCost(void)
+{
+	FpState st;
+	int cost;
+
+	FpSaveState(&st);
+	cost = SelfCopiesFp();
+	FpLoadState(&st);
+	FpFreeState(&st);
+	return cost;
+}
+
+/* Finishes other, and has it in best where it then costs less. */
+static void FinishOtherFp(FpState *best, int *bestCost, int *bestPool, FpState *other, int cost, int pool)
+{
+	int now, with;
+
+	if(G.failed)
+		return;
+	cost = FinishSearchFp(other, cost);
+	if(G.failed)
+		return;
+	FpLoadState(best);
+	now = FpFinishedCost();
+	FpLoadState(other);
+	with = FpFinishedCost();
+	if(with < now || (with == now && cost < *bestCost)) {
+		FpState t = *best;
+
+		*best = *other;
+		*other = t;
+		*bestCost = cost;
+		*bestPool = pool;
+	}
+}
+
 static int FpPoolRegister(const float *v, int mask, const char *left, int nleft);
 static void InsertFpInsn(int at, RsxFpInsn in, const char *text, int after);
 
@@ -29944,42 +29983,16 @@ static int FpPipelineFp(void)
 			}
 			if(!G.failed) {
 				bestCost = FinishSearchFp(&best, bestCost);
-				if(looseCost >= 0 && !G.failed) {
-					looseCost = FinishSearchFp(&loose, looseCost);
-					if(!G.failed && looseCost < bestCost) {
-						FpState t = best;
-
-						best = loose;
-						loose = t;
-						bestCost = looseCost;
-						bestPool = loosePool;
-					}
-				}
-				if(orsCost >= 0 && !G.failed) {
-					orsCost = FinishSearchFp(&ors, orsCost);
-					if(!G.failed && orsCost < bestCost) {
-						FpState t = best;
-
-						best = ors;
-						ors = t;
-						bestCost = orsCost;
-						bestPool = orsPool;
-					}
-				}
-				if(coCost >= 0 && !G.failed) {
-					coCost = FinishSearchFp(&co, coCost);
-					if(!G.failed && coCost < bestCost) {
-						FpState t = best;
-
-						best = co;
-						co = t;
-						bestCost = coCost;
-						bestPool = coPool;
-					}
-				}
+				if(looseCost >= 0)
+					FinishOtherFp(&best, &bestCost, &bestPool, &loose, looseCost, loosePool);
+				if(orsCost >= 0)
+					FinishOtherFp(&best, &bestCost, &bestPool, &ors, orsCost, orsPool);
+				if(coCost >= 0)
+					FinishOtherFp(&best, &bestCost, &bestPool, &co, coCost, coPool);
 				SharedLiteralsFp(&best, &bestCost, &bestPool);
 				FpLoadState(&best);
 				G.npool = bestPool;
+				bestCost = FpFinishedCost();
 			}
 			FpFreeState(&best);
 		} else if(!G.failed)
@@ -31137,11 +31150,13 @@ static void FpMoveLiteral(int i, const float *v, int mask, int r)
 /*
  * Fragment programs: registers copied onto themselves where that saves a pass (RsxFpSelfCopies), as in the
  * reference compiler's code; on the PS3 such a copy keeps the bits of two half values. After the search:
- * no other step has to know of them. A program that fits FP_CACHED_SLOTS still does.
+ * no other step has to know of them, but it compares programs by what they cost with them
+ * (FpFinishedCost). A program that fits FP_CACHED_SLOTS still does.
  */
 enum { SELF_COPIES = 64 };
 
-static void SelfCopiesFp(void)
+/* Returns what the code costs then. */
+static int SelfCopiesFp(void)
 {
 	RsxFpSelfCopy copy[SELF_COPIES];
 	FpState best;
@@ -31175,6 +31190,7 @@ static void SelfCopiesFp(void)
 			FpLoadState(&best);
 		FpFreeState(&best);
 	}
+	return cost < 0 ? FpCodeCost() : cost;
 }
 
 /*
@@ -31352,7 +31368,7 @@ static void SearchLevelsFp(const FpState *plain)
 			RsxFpJoinedReads = 0;
 			RsxFpRenameForget();
 			if(!G.failed && cost >= 0)
-				cost = FpCodeCost();
+				cost = FpFinishedCost();
 		}
 		if(G.failed || cost < 0 || cost >= bestCost) {
 			FpLoadState(&best);
