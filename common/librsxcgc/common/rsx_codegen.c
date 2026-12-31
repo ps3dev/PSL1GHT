@@ -28909,6 +28909,7 @@ static int FinishSearchFp(FpState *best, int cost)
 }
 
 static int SelfCopiesFp(void);
+static void SharedLiteralsFp(FpState *best, int *bestCost, int *bestPool);
 
 /* The code's cost with the copies it gets at the end (SelfCopiesFp), by which finished ones compare. */
 static int FpFinishedCost(void)
@@ -28923,9 +28924,11 @@ static int FpFinishedCost(void)
 	return cost;
 }
 
-/* Finishes other, and has it in best where it then costs less. */
+/* Finishes other, with constants from a register (SharedLiteralsFp) as best has them by now, and has it in
+   best where it then costs less. */
 static void FinishOtherFp(FpState *best, int *bestCost, int *bestPool, FpState *other, int cost, int pool)
 {
+	PoolReg *kept;
 	int now, with;
 
 	if(G.failed)
@@ -28933,6 +28936,10 @@ static void FinishOtherFp(FpState *best, int *bestCost, int *bestPool, FpState *
 	cost = FinishSearchFp(other, cost);
 	if(G.failed)
 		return;
+	kept = (PoolReg *) malloc((*bestPool + 1) * sizeof(PoolReg));	/* best's literals: other's go in the same places */
+	if(*bestPool)
+		memcpy(kept, G.pool, *bestPool * sizeof(PoolReg));
+	SharedLiteralsFp(other, &cost, &pool);
 	FpLoadState(best);
 	now = FpFinishedCost();
 	FpLoadState(other);
@@ -28944,7 +28951,9 @@ static void FinishOtherFp(FpState *best, int *bestCost, int *bestPool, FpState *
 		*other = t;
 		*bestCost = cost;
 		*bestPool = pool;
-	}
+	} else if(*bestPool)
+		memcpy(G.pool, kept, *bestPool * sizeof(PoolReg));	/* (the pool never shrinks: there is room) */
+	free(kept);
 }
 
 static int FpPoolRegister(const float *v, int mask, const char *left, int nleft);
@@ -29983,13 +29992,13 @@ static int FpPipelineFp(void)
 			}
 			if(!G.failed) {
 				bestCost = FinishSearchFp(&best, bestCost);
+				SharedLiteralsFp(&best, &bestCost, &bestPool);
 				if(looseCost >= 0)
 					FinishOtherFp(&best, &bestCost, &bestPool, &loose, looseCost, loosePool);
 				if(orsCost >= 0)
 					FinishOtherFp(&best, &bestCost, &bestPool, &ors, orsCost, orsPool);
 				if(coCost >= 0)
 					FinishOtherFp(&best, &bestCost, &bestPool, &co, coCost, coPool);
-				SharedLiteralsFp(&best, &bestCost, &bestPool);
 				FpLoadState(&best);
 				G.npool = bestPool;
 				bestCost = FpFinishedCost();
