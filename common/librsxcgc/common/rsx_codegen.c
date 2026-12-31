@@ -242,7 +242,7 @@ typedef unsigned long long TempMask;
 #define TBIT(r)		(1ull << (r))
 #define MAX_TEMPS	(RSX_FP_WORK_TEMPS > RSX_VP_MAX_TEMPS ? RSX_FP_WORK_TEMPS : RSX_VP_MAX_TEMPS)
 
-static struct {
+static struct GenState {
 	SourceLoc *loc;
 	stmt **stmts;
 	StmtInfo *info;					/* parallel to stmts */
@@ -7580,7 +7580,7 @@ static int IsMulNode(expr *e);
 static expr *ByOne(expr *e, int *sign);
 
 /*
- * Vertex programs: does every element of e hold the same value? A constant with equal elements,
+ * Does every element of e hold the same value? A constant with equal elements,
  * a swizzle repeating one element ("v.xxx"), a constructor of one scalar repeated ("float3(f, f,
  * f)", "float3(m)"), and per-element arithmetic of those (an inlined function's broadcast
  * arguments: "2 * (m - t) * (one - t)" with t = float3(field)). Such a value is computed as a
@@ -7669,6 +7669,10 @@ static Operand Broadcast(Operand o, int n)
 	return o;
 }
 
+/* Fragment programs: elements that all hold one value are computed one by one all the same (CodeBothWaysFp);
+   some were computed once. */
+static int FpAllElements, FpOneElement;
+
 static Operand GenNode(expr *e)
 {
 	int t, n;
@@ -7712,7 +7716,8 @@ static Operand GenNode(expr *e)
 		NotYetOp("operation on matrices", e->common.kind == BINARY_N ? e->bin.op : VARIABLE_OP);
 		return OpNone();
 	}
-	if(!G.fp && n > 1 && UniformValued(e, 0)) {
+	if(n > 1 && (!G.fp || !FpAllElements) && UniformValued(e, 0)) {
+		FpOneElement = 1;
 		/* every element the same: one element computed, read broadcast */
 		if(e->common.kind == UNARY_N && e->un.op == VECTOR_V_OP)
 			return Broadcast(Gen(e->un.arg->bin.left), n);
@@ -27820,6 +27825,90 @@ static int SwapConstCopiesFp(void)
 }
 
 /*
+ * Fragment programs: a uniform read from a copy ("MOV R0.xyz, c0.x", "ADD R1.x, c1.x, -R0.x", "MAD R2.xyz,
+ * R3, R1.x, R0") by an instruction that reads no other constant is read by it directly: it need not wait for
+ * the copy. Only where nothing reads the copy then, or fewer elements of it. (Not literals: instructions
+ * reading them from one register or constant share passes.)
+ */
+static void ReadConstantsFp(void)
+{
+	int n = G.nfucode, i, j, k, p, c, any = 0, last, nuse, left, take;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	int *use = (int *) malloc((size_t) (n + 1) * 6 * sizeof(int)), *useK = use + (n + 1) * 3;
+	char *gone = (char *) calloc(n + 1, 1);
+
+	FpLiveness(lv, lo);
+	for(i = 0; i < n; i++) {
+		RsxFpInsn *x = &G.fucode[i];
+		const RsxFpSrc *xs = &x->src[0];
+
+		if(x->flow || x->op != RSX_FP_MOV || xs->type != RSX_FP_SRC_CONST || x->constParam < 0 || xs->cut || x->sat ||
+		   x->scale || x->bx2 || x->ccUpdate || x->cond != RSX_FP_COND_TR || x->dst == RSX_FP_NO_DST || x->dstHalf ||
+		   x->halfOut || x->prec || x->dst >= FP_LIVE_REGS ||
+		   ((G.reserved >> x->dst) & 1) || G.fline[i] < 0)
+			continue;
+		if((nuse = FpVectorReaders(i, x->dst, x->mask, lv, lo, use, useK, &last)) < 1)
+			continue;
+		for(left = 0, take = 0, j = 0; j < nuse; j++) {
+			const RsxFpInsn *y = &G.fucode[use[j]];
+			const RsxFpSrc *s = &y->src[useK[j]];
+			int pos = RsxFpReadPositions(y->op, useK[j], y->op == RSX_FP_KIL ? 15 : y->mask), other = 0;
+
+			for(k = 0; k < y->nsrc; k++)		/* (nor the copy twice) */
+				other |= y->src[k].type == RSX_FP_SRC_CONST ||
+						 (k != useK[j] && y->src[k].type == RSX_FP_SRC_TEMP && !y->src[k].half && y->src[k].index == x->dst);
+			if(other || y->flow || y->op == RSX_FP_KIL || IsFpLookup(y->op) || y->prec > 1 || y->fixedSrc || y->bx2 || s->cut) {
+				for(p = 0; p < 4; p++)
+					if((pos >> p) & 1)
+						left |= 1 << s->swz[p];
+				useK[j] = -1;
+			} else
+				take++;
+		}
+		if(!take || left == x->mask)
+			continue;
+		for(j = 0; j < nuse; j++) {
+			RsxFpInsn *y = &G.fucode[use[j]];
+			RsxFpSrc *s;
+
+			if(useK[j] < 0)
+				continue;
+			s = &y->src[useK[j]];
+			for(p = 0; p < 4; p++) {
+				for(c = s->swz[p]; !((x->mask >> c) & 1); c = (c + 1) & 3)
+					;		/* (an element not read: one the copy has) */
+				s->swz[p] = xs->swz[c];
+			}
+			if(!s->abs) {				/* (else |x| of the copy: |constant|) */
+				s->abs = xs->abs;
+				s->neg ^= xs->neg;
+			}
+			s->type = RSX_FP_SRC_CONST;
+			s->index = xs->index;
+			memcpy(y->constVal, x->constVal, sizeof(y->constVal));
+			y->constParam = x->constParam;
+			y->poolReg = x->poolReg;
+			FpSetLineAnySrc(use[j], useK[j]);
+		}
+		if(!left)
+			gone[i] = 1;
+		else {
+			x->mask = left;
+			FpSetLineDst(i);
+		}
+		any = 1;
+		FpLiveness(lv, lo);
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(use);
+	free(gone);
+}
+
+/*
  * Fragment programs: the dot product of a normalized vector nothing else reads, "DIVSQ R1.xyz, R1,
  * R0.x" and "DP3 R2.x, R1, R3", as the dot product of the vector, divided: "DP3 R4.x, R1, R3" and
  * "DIVSQ R2.x, R4.x, R0.x", as the reference compiler has it. The dot product no longer waits for
@@ -29826,6 +29915,7 @@ static int FpPipelineFp(void)
 {
 	UncondThenFp();
 	ForwardMovesFp(0);
+	ReadConstantsFp();
 	MergeLookupsFp();
 	DropDeadResultsFp();
 	NormalizedSumsFp();
@@ -32940,12 +33030,122 @@ static int PlainCodeFp(FpState *plain)
 	return 0;
 }
 
+/* Generates the statements. */
+static void GenStatements(void)
+{
+	int s;
+
+	for(s = 0; s < G.nstmts && !G.failed; s++) {
+		if(G.removed[s])
+			continue;
+		G.cur = s;
+		G.busyMask = BusyTemps(s);
+		G.tempMask = 0;
+		G.addrStmtMask = 0;
+		GenStatement(s);
+	}
+}
+
+/* Fragment programs: the statements' code, searched. */
+static void SearchedCodeFp(SourceLoc *loc)
+{
+	FpState plain;
+	int other;
+
+	G.loc = loc;
+	RsxFpLiteralsPlaced = 0;
+	RsxFpDotHalf1 = 1;
+	InputPrecisionFp();
+	FoldZeroComparesFp();
+	CompareOperandsFp();
+	AndNotFp();
+	ScaledProductsFp();
+	other = PlainCodeFp(&plain);
+	SearchLevelsFp(other ? &plain : NULL);
+	if(other)
+		FpFreeState(&plain);
+}
+
+/*
+ * Fragment programs: the code of the statements. At -O3, where vectors of one value were computed in one
+ * element (GenNode), also the code that computes every element: both are searched and the cheaper is kept.
+ * The second is no shorter, but nothing waits for that one element, and now and then it ends cheaper. For it
+ * all that generating code changes is put back (G, its literals and labels, what is known of the variables);
+ * each has a listing and code of its own.
+ */
+static void CodeBothWaysFp(SourceLoc *loc)
+{
+	struct GenState *start = NULL, *once;
+	FpState first, second;
+	VarInfo *v, *vars = NULL;
+	int i, n = 0, cost, same;
+
+	FpAllElements = FpOneElement = 0;
+	if(Cg->options.OptLevel >= 3) {
+		for(v = G.vars; v; v = v->next)
+			n++;
+		vars = (VarInfo *) malloc((n + 1) * sizeof(VarInfo));
+		for(i = 0, v = G.vars; v; v = v->next)
+			vars[i++] = *v;
+		start = (struct GenState *) malloc(sizeof(G));
+		*start = G;
+		start->labelInsn = (int *) malloc((G.nlabels + 1) * sizeof(int));
+		memcpy(start->labelInsn, G.labelInsn, G.nlabels * sizeof(int));
+		start->maxpool = G.npool;
+		start->pool = (PoolReg *) malloc((G.npool + 1) * sizeof(PoolReg));
+		if(G.npool)
+			memcpy(start->pool, G.pool, G.npool * sizeof(PoolReg));
+		start->maxrel = G.nrel;
+		start->rel = (RelRange *) malloc((G.nrel + 1) * sizeof(RelRange));
+		if(G.nrel)
+			memcpy(start->rel, G.rel, G.nrel * sizeof(RelRange));
+	}
+	GenStatements();
+	if(!start || !FpOneElement || G.failed || GetErrorCount()) {
+		if(!G.failed)
+			SearchedCodeFp(loc);
+		return;
+	}
+	FpSaveState(&first);
+	SearchedCodeFp(loc);
+	if(G.failed)
+		return;
+	cost = FpFinishedCost();
+	once = (struct GenState *) malloc(sizeof(G));
+	*once = G;
+	G = *start;
+	for(i = 0, v = G.vars; v; v = v->next)
+		*v = vars[i++];
+	FpAllElements = 1;
+	RsxFpRenameForget();
+	GenStatements();
+	FpAllElements = 0;
+	FpSaveState(&second);
+	same = second.ncode == first.ncode && !memcmp(second.code, first.code, first.ncode * sizeof(RsxFpInsn));
+	FpFreeState(&first);
+	FpFreeState(&second);
+	if(!same && !G.failed)
+		SearchedCodeFp(loc);
+	if(same || G.failed || FpFinishedCost() >= cost) {
+		for(i = 0; i < G.nlines; i++)
+			free(G.lines[i]);
+		free(G.lines);
+		free(G.fucode);
+		free(G.fline);
+		G = *once;
+		RsxFpRenameForget();
+	}
+	free(once);
+	free(start);
+	free(vars);
+}
+
 static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firstFreeConstReg, int fp)
 {
 	FILE *out = Cg->options.outfd;
 	slHAL *hal = Cg->theHAL;
 	Binding *b;
-	int s, i, maxInsns, count;
+	int i, maxInsns, count;
 
 	memset(&G, 0, sizeof(G));
 	G.loc = loc;
@@ -33021,30 +33221,12 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	ReserveOutputs();
 	AllocateVariables();
 
-	for(s = 0; s < G.nstmts && !G.failed; s++) {
-		if(G.removed[s])
-			continue;
-		G.cur = s;
-		G.busyMask = BusyTemps(s);
-		G.tempMask = 0;
-		G.addrStmtMask = 0;
-		GenStatement(s);
-	}
+	if(fp)
+		CodeBothWaysFp(loc);
+	else
+		GenStatements();
 	G.loc = loc;
-	RsxFpLiteralsPlaced = 0;
-	RsxFpDotHalf1 = 1;
 	if(!G.failed && fp) {
-		InputPrecisionFp();
-		FoldZeroComparesFp();
-		CompareOperandsFp();
-		AndNotFp();
-		ScaledProductsFp();
-		FpState plain;
-		int other = PlainCodeFp(&plain);
-
-		SearchLevelsFp(other ? &plain : NULL);
-		if(other)
-			FpFreeState(&plain);
 		ClampedPacksFp();
 		SelfCopiesFp();
 		FenceOutputFp();
