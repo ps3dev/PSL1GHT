@@ -26661,6 +26661,10 @@ static void VectorLanesFp(FpState *best, int *bestCost, int lookupsOnly)
 static int FpPlainSearch;		/* the first round alone, as it is */
 #define LOOSE_REGS (Cg->options.OptLevel > 2 ? 18 : 12)
 
+static int FpCoRounds;			/* AllocateAndScheduleFp: the rounds with FpCoRead alone, H precision's values or not */
+static int FpCoSkipped;			/* AllocateAndScheduleFp: those rounds were left out */
+static int FpCoBaseRegs;		/* the registers its first round took */
+
 static int FpOrderKnown = -1;	/* the order that takes fewest registers for this code, where that is known (NarrowForRegsFp) */
 
 static int AllocateAndScheduleFp(void)
@@ -26679,8 +26683,11 @@ static int AllocateAndScheduleFp(void)
 	   (FpCoWindow, FpCoHalves), kept apart too (bestPK): each the scalar lanes (ScalarLanesFp) of
 	   its cheapest, then the cheapest of all. (The search by stricter rules, RsxFpStrict: the first
 	   round alone, as it is and with both copies (variant), which find nearly all it finds) */
-	for(round = 0; round < (RsxFpStrict || FpPlainSearch ? 1 : 6) && !G.failed; round++) {
-	if(level < 3 && round != 0 && round != 2 && (level < 2 || round != 5) &&
+	FpCoSkipped = 0;
+	if(FpCoRounds)
+		baseRegs = FpCoBaseRegs;
+	for(round = FpCoRounds ? 3 : 0; round < (FpCoRounds ? 6 : RsxFpStrict || FpPlainSearch ? 1 : 6) && !G.failed; round++) {
+	if(FpCoRounds ? level < 3 && round != 4 : level < 3 && round != 0 && round != 2 && (level < 2 || round != 5) &&
 	   (nstart > SHORT_PROGRAM || (round != 1 && round != 4)))
 		continue;
 	FpOutputsWhole = round == 1;
@@ -26695,7 +26702,7 @@ static int AllocateAndScheduleFp(void)
 	}
 	if(round)
 		last = FP_ORDERS - 1;
-	for(order = -1; order <= (level > 2 || (!round && !FpPlainSearch && nstart <= SHORT_PROGRAM) ? last : -1) &&
+	for(order = -1; order <= ((level > 2 && !FpCoRounds) || (!round && !FpPlainSearch && nstart <= SHORT_PROGRAM) ? last : -1) &&
 					!G.failed; order++) {
 		if(order >= 0 && (order == kept || candRegs[order] < 0 || candRegs[order] > minRegs + 2 ||
 						  (candRegs[order] > 8 && candRegs[order] > minRegs)))
@@ -26716,15 +26723,17 @@ static int AllocateAndScheduleFp(void)
 		FpOrderOnly = -1;
 		if(G.failed)
 			break;
-		if(FpHalfReads && !FpHalfReadsMoved)
+		if(FpHalfReads && !FpHalfReadsMoved && !FpCoRounds) {
+			FpCoSkipped = 1;
 			break;		/* no value H precision alone reads (in any order: the groups come before it) */
+		}
 		regs = FpOrderRegs;		/* (renaming in the pass scheduler adds none) */
 		if(round && regs > baseRegs && regs > 6)
 			continue;		/* not into the registers that slow the program, for this */
 		if(order < 0) {
 			minRegs = regs;
-			if(!FpOutputsWhole)
-				baseRegs = regs;
+			if(!FpOutputsWhole && !FpCoRounds)
+				baseRegs = FpCoBaseRegs = regs;
 			kept = FpOrderKept;
 			memcpy(candRegs, FpOrderCandRegs, sizeof(candRegs));
 			if(kept < 0)
@@ -29731,6 +29740,38 @@ static int SplitCoordinateSumsFp(void)
 static int FpPairing = 1;			/* do it (SearchFp) */
 static int FpPaired;				/* it was done */
 
+/* Does an instruction read three registers? */
+static int FpThreeRegs(void)
+{
+	int i;
+
+	for(i = 0; i < G.nfucode; i++) {
+		const RsxFpInsn *q = &G.fucode[i];
+
+		if(!q->flow && q->nsrc == 3 && q->src[0].type == RSX_FP_SRC_TEMP && q->src[1].type == RSX_FP_SRC_TEMP &&
+		   q->src[2].type == RSX_FP_SRC_TEMP && q->src[0].index != q->src[1].index &&
+		   q->src[0].index != q->src[2].index && q->src[1].index != q->src[2].index)
+			return 1;
+	}
+	return 0;
+}
+
+/* Rewrite m of FpPipelineFp. Returns 0 where it changes nothing. */
+static int RewriteFp(int m)
+{
+	int changed = m <= 4 ? ShareElementsFp(m) : m == 5 ? ScaleFactorsFp() :
+				  m == 6 ? SwapConstCopiesFp() : m == 7 ? NormalizedDotsFp() :
+				  m == 8 ? SplitCopyReadersFp() : m == 9 ? JoinCopiesFp(0) :
+				  m == 10 ? NarrowCopiesFp() : m == 11 ? OrProductsFp() : SplitCoordinateSumsFp();
+
+	if(!changed)
+		return 0;
+	if(m == 9)
+		SplitCopyReadersFp();
+	DropDeadResultsFp();			/* the copies of inputs the joined ones read */
+	return 1;
+}
+
 /* Fragment programs: the passes from UncondThenFp to the schedule. Returns the model's cost
    of the code (AllocateAndScheduleFp), or -1. */
 static int FpPipelineFp(void)
@@ -29756,7 +29797,8 @@ static int FpPipelineFp(void)
 	}
 	WriteOutputsDirectFp();
 	{
-		FpState pre, best, loose, ors;
+		FpState pre, best, loose, ors, co;
+		int coCost = -1, coPool = 0, coBase = 0, coKill = 0, coSkipped = 0;
 		int cost, bestCost = -1, looseCost = -1, loosePool = 0, orsCost = -1, orsPool = 0, m, like, bestLike = 0, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0, npre = G.nfucode;
 		int behind = FpLookupsAfterKill(), level = Cg->options.OptLevel;
 
@@ -29808,18 +29850,9 @@ static int FpPipelineFp(void)
 			if(m == 13)
 				FpLoadState(&pre);
 			if(like > 2) {
-				int changed;
-
 				FpLoadState(&pre);
-				changed = like <= 4 ? ShareElementsFp(like) : like == 5 ? ScaleFactorsFp() :
-						  like == 6 ? SwapConstCopiesFp() : like == 7 ? NormalizedDotsFp() :
-						  like == 8 ? SplitCopyReadersFp() : like == 9 ? JoinCopiesFp(0) :
-						  like == 10 ? NarrowCopiesFp() : like == 11 ? OrProductsFp() : SplitCoordinateSumsFp();
-				if(like == 9 && changed)
-					SplitCopyReadersFp();
-				if(!changed)
+				if(!RewriteFp(like))
 					continue;
-				DropDeadResultsFp();		/* the copies of inputs the joined ones read */
 			}
 			FpRegsFree = m == 1;
 			FpNoTight = m == 13;
@@ -29827,6 +29860,7 @@ static int FpPipelineFp(void)
 			if(like > 2 || m == 13 || RsxFpKillFirst)
 				FpOrderKnown = -1;		/* other code, or other rules for the registers */
 			cost = AllocateAndScheduleFp();
+			coSkipped |= FpCoSkipped;
 			FpPlainSearch = 0;
 			FpRegsFree = FpNoTight = 0;
 			if(m == 1 && cost >= 0 && !G.failed) {
@@ -29860,10 +29894,34 @@ static int FpPipelineFp(void)
 			FpSaveState(&best);
 			bestCost = cost;
 			bestLike = like;
+			coBase = FpCoBaseRegs;
+			coKill = RsxFpKillFirst;
 			bestPool = G.npool;
 		}
 		RsxFpKillFirst = 0;
 		FpOrderKnown = -1;
+		/* values into registers read beside them for programs the rounds left that out for: cheaper code is
+		   finished beside the other, as the walks may end dearer from it. At -O1 and -O2 only where an
+		   instruction still reads three registers, which beside a lookup takes a pass of its own; at -O3
+		   with the order that takes fewest registers alone (all of them: twice the time for little more) */
+		if(bestCost >= 0 && !G.failed && (level > 2 ? coSkipped : level > 1 || npre <= LONG_PROGRAM)) {
+			FpLoadState(&best);
+			if(level > 2 || FpThreeRegs()) {
+				FpLoadState(&pre);
+				if(bestLike > 2)
+					RewriteFp(bestLike);
+				FpCoRounds = 1;
+				FpCoBaseRegs = coBase;
+				RsxFpKillFirst = coKill;
+				cost = AllocateAndScheduleFp();
+				RsxFpKillFirst = FpCoRounds = 0;
+				if(!G.failed && cost >= 0 && cost < bestCost) {
+					FpSaveState(&co);
+					coCost = cost;
+					coPool = G.npool;
+				}
+			}
+		}
 		if(bestCost >= 0) {
 			if(!G.failed) {
 				/* once more, searched by other rules than the hardware's (for a dot product's w, beside a
@@ -29908,6 +29966,17 @@ static int FpPipelineFp(void)
 						bestPool = orsPool;
 					}
 				}
+				if(coCost >= 0 && !G.failed) {
+					coCost = FinishSearchFp(&co, coCost);
+					if(!G.failed && coCost < bestCost) {
+						FpState t = best;
+
+						best = co;
+						co = t;
+						bestCost = coCost;
+						bestPool = coPool;
+					}
+				}
 				SharedLiteralsFp(&best, &bestCost, &bestPool);
 				FpLoadState(&best);
 				G.npool = bestPool;
@@ -29919,6 +29988,8 @@ static int FpPipelineFp(void)
 			FpFreeState(&loose);
 		if(orsCost >= 0)
 			FpFreeState(&ors);
+		if(coCost >= 0)
+			FpFreeState(&co);
 		FpFreeState(&pre);
 		RsxFpDotHalf1 = 1;
 		return bestCost;
@@ -32665,7 +32736,7 @@ void RsxCodegenReset(void)
 	writeCounts = NULL;
 	nwriteCounts = maxwriteCounts = 0;
 	FpOutputsWhole = VpViewBase = FpReallocKept = FpSchedRule = 0;
-	FpCoRead = FpCoWindow = FpCoHalves = FpElementLives = 0;
+	FpCoRead = FpCoWindow = FpCoHalves = FpElementLives = FpCoRounds = 0;
 	FpNoTight = FpTightUsed = FpTight = 0;
 	FpTightLive = NULL;
 	FpTightLives = FpTightSeen = 0;
