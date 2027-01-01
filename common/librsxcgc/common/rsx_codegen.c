@@ -33624,6 +33624,458 @@ void RsxCodegenReset(void)
 }
 
 /*
+ * Fragment programs: vectors put together from the same scalars, "float3(a, b, c)", "float3(c, a, d)", ... of
+ * the brightnesses around a pixel, take a copy for each element of each of them. The scalars that are read
+ * together are calculated into elements of one register instead, and each vector is that register with a
+ * swizzle. Scalars are often calculated again for each vector, so what calculates the same is found first,
+ * by numbers given to values: two elements with the same number hold the same. Where all of them are absolute
+ * values, that is taken of the whole register at once. A scalar that is read by itself too is calculated for
+ * that as well, so it saves nothing. Before the registers are allocated, within a straight run.
+ */
+typedef struct FpValue {
+	int at, c;					/* the instruction that wrote it first, as that element of its register; -1: none here */
+	int raw, neg, abs;			/* a copy of value raw (-1: none) with that sign, or its absolute value */
+	unsigned hash;
+	int next;					/* with the same hash % size */
+} FpValue;
+
+typedef struct FpValues {
+	FpValue *v;
+	int n, max, size;
+	int *list;					/* the first of each hash */
+	int *reads;					/* the value instruction i reads at position p of operand k: [i * 12 + k * 4 + p] */
+} FpValues;
+
+enum { GATHER_SETS = 64 };		/* vectors looked at */
+#define GATHER_GAIN 2			/* instructions a register of them has to save */
+
+typedef struct FpGathered {
+	int n, v[4];				/* the values, in this order, in one register */
+	int copies;					/* what the vectors made of them take now */
+	int first, last;			/* the first instruction that reads one, the last that calculates one */
+	int reg;
+} FpGathered;
+
+static int NewFpValue(FpValues *V, int at, int c, unsigned hash)
+{
+	FpValue *v;
+
+	if(V->n == V->max) {
+		V->max *= 2;
+		V->v = (FpValue *) realloc(V->v, V->max * sizeof(FpValue));
+	}
+	v = &V->v[V->n];
+	v->at = at;
+	v->c = c;
+	v->raw = -1;
+	v->neg = v->abs = 0;
+	v->hash = hash;
+	v->next = -1;
+	return V->n++;
+}
+
+/* The value that instruction i calculates as element c: one calculated before, or a new one. */
+static int FpValueOf(FpValues *V, int i, int c)
+{
+	const RsxFpInsn *x = &G.fucode[i], *y;
+	const RsxFpSrc *s, *t;
+	int k, p, e, pos, each, u;
+	unsigned h;
+	float f, g;
+
+	if(x->dstHalf || x->halfOut)
+		return NewFpValue(V, -1, c, 0);
+	if(x->cond != RSX_FP_COND_TR || x->nsrc < 1)
+		return NewFpValue(V, i, c, 0);
+	each = FpPerElement(x, 1 << c);
+	if(!each && x->op != RSX_FP_DP2 && x->op != RSX_FP_DP3 && x->op != RSX_FP_DP4 && x->op != RSX_FP_RCP && x->op != RSX_FP_EX2 &&
+	   x->op != RSX_FP_LG2)
+		return NewFpValue(V, i, c, 0);
+	h = x->op * 31 + x->prec + 1;
+	for(k = 0; k < x->nsrc; k++) {
+		pos = each ? 1 << c : RsxFpReadPositions(x->op, k, x->mask);
+		for(p = 0; p < 4; p++)
+			if((pos >> p) & 1)
+				h = (h ^ (x->src[k].type == RSX_FP_SRC_TEMP ? V->reads[i * 12 + k * 4 + p] + 8 : x->src[k].type)) * 16777619u;
+	}
+	for(u = V->list[h % V->size]; u >= 0; u = V->v[u].next) {
+		if(V->v[u].hash != h || V->v[u].at < 0)
+			continue;
+		y = &G.fucode[V->v[u].at];
+		e = V->v[u].c;
+		if(!FpPairOp(x, y) || (!each && x->mask != y->mask && RsxFpReadPositions(x->op, 0, x->mask) != RsxFpReadPositions(y->op, 0, y->mask)))
+			continue;
+		for(k = 0; k < x->nsrc; k++) {
+			s = &x->src[k];
+			t = &y->src[k];
+			if(s->type != t->type || s->neg != t->neg || s->abs != t->abs || s->sat != t->sat || s->cut != t->cut ||
+			   (s->type == RSX_FP_SRC_INPUT && (x->input != y->input || x->noPersp != y->noPersp)) ||
+			   (s->type == RSX_FP_SRC_CONST && x->constParam != y->constParam))
+				break;
+			pos = each ? 1 << c : RsxFpReadPositions(x->op, k, x->mask);
+			for(p = 0; p < 4; p++) {
+				int q = each ? e : p;
+
+				if(!((pos >> p) & 1))
+					continue;
+				if(s->type == RSX_FP_SRC_TEMP) {
+					if(V->reads[i * 12 + k * 4 + p] != V->reads[V->v[u].at * 12 + k * 4 + q])
+						break;
+				} else if(s->type == RSX_FP_SRC_CONST && x->constParam < 0) {
+					f = x->constVal[s->swz[p]];
+					g = y->constVal[t->swz[q]];
+					if(memcmp(&f, &g, sizeof(f)))
+						break;
+				} else if(s->swz[p] != t->swz[q])
+					break;
+			}
+			if(p < 4)
+				break;
+		}
+		if(k == x->nsrc)
+			return u;
+	}
+	u = NewFpValue(V, i, c, h);
+	V->v[u].next = V->list[h % V->size];
+	V->list[h % V->size] = u;
+	return u;
+}
+
+/* A plain copy of temps: what it reads is what it writes, but for a sign or an absolute value. */
+static int FpCopyOfTemps(const RsxFpInsn *x)
+{
+	return !x->flow && x->op == RSX_FP_MOV && x->src[0].type == RSX_FP_SRC_TEMP && !x->src[0].half && !x->src[0].sat && !x->src[0].cut &&
+		   !x->prec && !x->sat && !x->scale && !x->bx2 && !x->fixedSrc && !x->ccUpdate && !x->dstHalf && !x->halfOut &&
+		   x->cond == RSX_FP_COND_TR && x->dst != RSX_FP_NO_DST && x->dst < FP_LIVE_REGS;
+}
+
+/* An instruction to put in front of instruction at, its listing line that of instruction like (-1: a MOV). */
+typedef struct FpPutIn { RsxFpInsn q; int at, like; } FpPutIn;
+
+/* The values of g as elements of register r; plain: without the sign all of them have. */
+static void FpCalculateInto(const FpValues *V, const FpGathered *g, int r, int plain, FpPutIn *put, int *nput)
+{
+	int i, k;
+	RsxFpInsn q;
+
+	for(k = 0; k < g->n; k++) {
+		const FpValue *v = &V->v[g->v[k]], *raw = v->raw >= 0 ? &V->v[v->raw] : v;
+
+		q = G.fucode[raw->at];
+		if((v == raw || plain) && FpMovableDef(&q) && !q.prec && q.op != RSX_FP_MOV && !FpJoins(raw->at)) {
+			if(FpPerElement(&q, q.mask))
+				for(i = 0; i < q.nsrc; i++)
+					memset(q.src[i].swz, q.src[i].swz[raw->c], sizeof(q.src[i].swz));
+			put[*nput].at = put[*nput].like = raw->at;
+		} else {
+			RsxFpInitInsn(&q);
+			q.op = RSX_FP_MOV;
+			q.nsrc = 1;
+			FpTempSrc(&q.src[0], G.fucode[raw->at].dst, raw->c, raw->c, raw->c, raw->c, plain ? 0 : v->neg);
+			q.src[0].abs = plain ? 0 : v->abs;
+			put[*nput].at = raw->at + 1;
+			put[*nput].like = -1;
+		}
+		q.dst = r;
+		q.mask = 1 << k;
+		put[(*nput)++].q = q;
+	}
+}
+
+/* Does operand k of instruction i read elements put together by copies? Their values, each once, in *g. */
+static int FpPutTogether(const FpValues *V, const int *writer, int i, int k, FpGathered *g)
+{
+	const RsxFpInsn *x = &G.fucode[i];
+	int p, j, w, pos, w0 = -1, several = 0;
+
+	if(x->flow || x->op == RSX_FP_MOV || x->src[k].type != RSX_FP_SRC_TEMP || x->src[k].half || x->src[k].index >= FP_LIVE_REGS ||
+	   G.fline[i] < 0)
+		return 0;
+	pos = RsxFpReadPositions(x->op, k, x->op == RSX_FP_KIL ? 15 : x->mask);
+	g->n = 0;
+	for(p = 0; p < 4; p++) {
+		if(!((pos >> p) & 1))
+			continue;
+		if((w = writer[i * 12 + k * 4 + p]) < 0 || !FpCopyOfTemps(&G.fucode[w]))
+			return 0;
+		several |= w0 >= 0 && w != w0;
+		w0 = w;
+		w = V->reads[i * 12 + k * 4 + p];
+		if(V->v[V->v[w].raw >= 0 ? V->v[w].raw : w].at < 0)
+			return 0;
+		for(j = 0; j < g->n && g->v[j] != w; j++)
+			;
+		if(j == g->n)
+			g->v[g->n++] = w;
+	}
+	return several;
+}
+
+/* Adds the values of s to those of g that it lacks. Returns how many it had, or -1 where not all fit. */
+static int FpGatherMore(FpGathered *g, const FpGathered *s, int add)
+{
+	int i, j, had = 0, n = g->n;
+
+	for(i = 0; i < s->n; i++) {
+		for(j = 0; j < g->n && g->v[j] != s->v[i]; j++)
+			;
+		if(j < g->n)
+			had++;
+		else if(n++ == 4)
+			return -1;
+		else if(add)
+			g->v[n - 1] = s->v[i];
+	}
+	if(add)
+		g->n = n;
+	return had;
+}
+
+static int GatherScalarsFp(void)
+{
+	FpGathered set[GATHER_SETS], group[GATHER_SETS], s;
+	int in[GATHER_SETS];
+	int cur[FP_LIVE_REGS][4], by[FP_LIVE_REGS][4], *writer, n = G.nfucode, i, j, k, p, c, r, m, had, best, nset = 0, ngroup = 0, any = 0, smeared = 0;
+	FpValues V;
+	FpPutIn *put;
+	char *alone;
+
+	for(i = m = 0; i < n; i++)
+		m += FpCopyOfTemps(&G.fucode[i]);
+	if(m < 4)
+		return 0;
+	V.n = 0;
+	V.max = V.size = n * 2 + 16;
+	V.v = (FpValue *) malloc(V.max * sizeof(FpValue));
+	V.list = (int *) malloc(V.size * sizeof(int));
+	memset(V.list, 0xff, V.size * sizeof(int));
+	V.reads = (int *) malloc((n + 1) * 12 * sizeof(int));
+	writer = (int *) malloc((n + 1) * 12 * sizeof(int));
+	memset(cur, 0xff, sizeof(cur));
+	memset(by, 0xff, sizeof(by));
+	for(i = 0; i < n; i++) {
+		const RsxFpInsn *x = &G.fucode[i];
+		int value[4];
+
+		if(x->flow || FpJoins(i)) {		/* (what a branch calculated is not there behind it) */
+			memset(cur, 0xff, sizeof(cur));
+			memset(by, 0xff, sizeof(by));
+			memset(V.list, 0xff, V.size * sizeof(int));
+			if(x->flow)
+				continue;
+		}
+		for(k = 0; k < x->nsrc; k++) {
+			const RsxFpSrc *q = &x->src[k];
+
+			if(q->type != RSX_FP_SRC_TEMP)
+				continue;
+			r = FpRegOf(q->index, q->half);
+			for(p = 0; p < 4; p++) {
+				c = q->swz[p];
+				if(r >= FP_LIVE_REGS || q->half) {
+					V.reads[i * 12 + k * 4 + p] = NewFpValue(&V, -1, 0, 0);
+					writer[i * 12 + k * 4 + p] = -1;
+					continue;
+				}
+				if(cur[r][c] < 0)
+					cur[r][c] = NewFpValue(&V, -1, c, 0);
+				V.reads[i * 12 + k * 4 + p] = cur[r][c];
+				writer[i * 12 + k * 4 + p] = by[r][c];
+			}
+		}
+		if(x->op == RSX_FP_KIL || x->dst == RSX_FP_NO_DST || (r = FpRegOf(x->dst, x->dstHalf)) >= FP_LIVE_REGS)
+			continue;
+		m = FpWriteMask(i, r);
+		for(c = 0; c < 4; c++) {
+			if(!((m >> c) & 1))
+				continue;
+			if(FpCopyOfTemps(x)) {
+				value[c] = V.reads[i * 12 + c];
+				if(x->src[0].neg || x->src[0].abs) {
+					int raw = value[c], neg = x->src[0].neg, abs = x->src[0].abs;
+					unsigned h = (raw * 4 + neg * 2 + abs) * 2654435761u | 1;
+
+					for(j = V.v[raw].raw >= 0 ? -1 : V.list[h % V.size]; j >= 0; j = V.v[j].next)
+						if(V.v[j].raw == raw && V.v[j].neg == neg && V.v[j].abs == abs)
+							break;
+					if(j < 0) {
+						j = NewFpValue(&V, i, c, h);
+						if(V.v[raw].raw < 0) {		/* (of a copy with a sign: a value of its own) */
+							V.v[j].raw = raw;
+							V.v[j].neg = neg;
+							V.v[j].abs = abs;
+							V.v[j].next = V.list[h % V.size];
+							V.list[h % V.size] = j;
+						}
+					}
+					value[c] = j;
+				}
+			} else
+				value[c] = FpValueOf(&V, i, c);
+		}
+		for(c = 0; c < 4; c++)
+			if((m >> c) & 1) {
+				cur[r][c] = value[c];
+				by[r][c] = i;
+			}
+	}
+	/* the vectors, those of the same values once, and the registers that can hold several */
+	for(i = 0; i < n; i++)
+		for(k = 0; k < G.fucode[i].nsrc; k++) {
+			if(!FpPutTogether(&V, writer, i, k, &s) || s.n < 2)
+				continue;
+			for(j = 0; j < nset && (set[j].n != s.n || FpGatherMore(&set[j], &s, 0) != s.n); j++)
+				;
+			if(j < nset || nset == GATHER_SETS)
+				continue;
+			for(c = 0, best = -1, m = 0; c < ngroup; c++)
+				if((had = FpGatherMore(&group[c], &s, 0)) > m) {
+					m = had;
+					best = c;
+				}
+			if(best < 0) {
+				best = ngroup++;
+				group[best].n = group[best].copies = 0;
+				group[best].first = i;
+				group[best].last = -1;
+			}
+			FpGatherMore(&group[best], &s, 1);
+			group[best].copies += s.n;
+			set[nset] = s;
+			in[nset++] = best;
+		}
+	/* the values read by themselves too: calculated for that as well */
+	alone = (char *) calloc(V.n + 1, 1);
+	for(i = 0; i < n && ngroup; i++) {
+		const RsxFpInsn *x = &G.fucode[i];
+
+		if(x->flow || FpCopyOfTemps(x))
+			continue;
+		for(k = 0; k < x->nsrc; k++) {
+			if(x->src[k].type != RSX_FP_SRC_TEMP)
+				continue;
+			m = RsxFpReadPositions(x->op, k, x->op == RSX_FP_KIL ? 15 : x->mask);
+			for(p = 0; p < 4; p++)
+				if((m >> p) & 1)
+					alone[V.reads[i * 12 + k * 4 + p]] = 1;
+		}
+	}
+	for(c = 0; c < ngroup; c++) {
+		FpGathered *g = &group[c];
+		int copied = 0, alike = 1;
+
+		for(j = 0; j < g->n; j++) {
+			const FpValue *v = &V.v[g->v[j]], *v0 = &V.v[g->v[0]], *raw = v->raw >= 0 ? &V.v[v->raw] : v;
+
+			if(raw->at > g->last)
+				g->last = raw->at;
+			copied += !FpMovableDef(&G.fucode[raw->at]) || alone[raw - V.v];
+			alike &= v->raw >= 0 && v->neg == v0->neg && v->abs == v0->abs;
+		}
+		g->reg = -1;
+		if(g->last >= g->first || g->copies - copied - (alike ? 1 : 0) < GATHER_GAIN)
+			continue;
+		g->reg = alike;
+		any = 1;
+	}
+	put = (FpPutIn *) malloc((any ? ngroup * 5 : 1) * sizeof(FpPutIn));
+	r = any ? FpUnusedTemp() : -1;
+	for(c = 0; c < ngroup && r >= 0; c++) {
+		FpGathered *g = &group[c];
+
+		if(g->reg < 0)
+			continue;
+		if(r + 1 >= RSX_FP_MAX_TEMPS) {
+			g->reg = -1;
+			continue;
+		}
+		g->copies = g->reg;				/* copied with a sign at the end, from register reg + 1 */
+		g->reg = r;
+		r += 1 + g->copies;
+	}
+	for(i = 0; i < n; i++)
+		for(k = 0; k < G.fucode[i].nsrc; k++) {
+			RsxFpSrc *q = &G.fucode[i].src[k];
+			int pos, one = -1;
+
+			if(!FpPutTogether(&V, writer, i, k, &s))
+				continue;
+			if(s.n == 1) {				/* one value in each: any of them will do */
+				pos = RsxFpReadPositions(G.fucode[i].op, k, G.fucode[i].op == RSX_FP_KIL ? 15 : G.fucode[i].mask);
+				memset(q->swz, q->swz[FpBitPos(pos)], sizeof(q->swz));
+				FpSetLineAnySrc(i, k);
+				smeared = 1;
+				continue;
+			}
+			for(j = 0; j < nset && (set[j].n != s.n || FpGatherMore(&set[j], &s, 0) != s.n); j++)
+				;
+			if(j == nset || group[in[j]].reg < 0)
+				continue;
+			pos = RsxFpReadPositions(G.fucode[i].op, k, G.fucode[i].op == RSX_FP_KIL ? 15 : G.fucode[i].mask);
+			for(p = 0; p < 4; p++) {
+				if(!((pos >> p) & 1))
+					continue;
+				for(c = 0; group[in[j]].v[c] != V.reads[i * 12 + k * 4 + p]; c++)
+					;
+				q->swz[p] = (unsigned char) c;
+				if(one < 0)
+					one = c;
+			}
+			for(p = 0; p < 4; p++)
+				if(!((pos >> p) & 1))
+					q->swz[p] = (unsigned char) one;
+			q->index = group[in[j]].reg;
+			FpSetLineAnySrc(i, k);
+		}
+	/* what calculates them, the last first, as it moves what comes after */
+	for(c = 0, m = 0; c < ngroup; c++) {
+		FpGathered *g = &group[c];
+
+		if(g->reg < 0)
+			continue;
+		if(g->copies) {
+			RsxFpInsn q;
+
+			RsxFpInitInsn(&q);
+			q.op = RSX_FP_MOV;
+			q.dst = g->reg;
+			q.mask = (1 << g->n) - 1;
+			q.nsrc = 1;
+			FpTempSrc(&q.src[0], g->reg + 1, 0, 1, g->n > 2 ? 2 : 1, g->n > 2 ? g->n - 1 : 1, V.v[g->v[0]].neg);
+			q.src[0].abs = V.v[g->v[0]].abs;
+			put[m].at = g->last + 1;
+			put[m].like = -1;
+			put[m++].q = q;
+		}
+		FpCalculateInto(&V, g, g->reg + g->copies, g->copies, put, &m);
+	}
+	for(; m > 0 && !G.failed; m--) {
+		char *line;
+
+		for(j = 1, best = 0; j < m; j++)
+			if(put[j].at > put[best].at)
+				best = j;
+		line = strdup(put[best].like < 0 ? "MOV     R0, R0;" : G.lines[G.fline[put[best].like]]);
+		InsertFpInsn(put[best].at, put[best].q, line, 0);
+		free(line);
+		if(!G.failed) {
+			FpSetLineDst(put[best].at);
+			if(put[best].like < 0 || FpPerElement(&put[best].q, put[best].q.mask))
+				for(k = 0; k < put[best].q.nsrc; k++)
+					FpSetLineAnySrc(put[best].at, k);
+		}
+		memmove(&put[best], &put[best + 1], (m - best - 1) * sizeof(FpPutIn));
+	}
+	free(put);
+	free(V.v);
+	free(V.list);
+	free(V.reads);
+	free(alone);
+	free(writer);
+	return any || smeared;
+}
+
+/*
  * The rewrites that leave fewer instructions: ScaledResultsFp, ShareInFlowFp, JoinCopiesFp. Where they
  * save few (up to PLAIN_PERCENT), the search now and then ends dearer from there: at -O3 *plain is then
  * the code without them, for a search of its own (SearchLevelsFp). Returns whether it is. (With 3 percent
@@ -33690,6 +34142,8 @@ static void SearchedCodeFp(SourceLoc *loc)
 	CompareOperandsFp();
 	AndNotFp();
 	ScaledProductsFp();
+	if(GatherScalarsFp())
+		DropDeadResultsFp();
 	other = PlainCodeFp(&plain);
 	SearchLevelsFp(other ? &plain : NULL);
 	if(other)
