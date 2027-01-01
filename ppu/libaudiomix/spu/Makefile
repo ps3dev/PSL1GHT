@@ -7,6 +7,9 @@ ifeq ($(strip $(PSL1GHT)),)
 $(error "Please set PSL1GHT in your environment. export PSL1GHT=<path>")
 endif
 
+# a release build also with make DEBUG=1
+override DEBUG :=
+
 include $(PSL1GHT)/spu_rules
 
 #---------------------------------------------------------------------------------

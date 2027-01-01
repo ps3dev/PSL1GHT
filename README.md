@@ -58,7 +58,7 @@ PSL1GHT's `make` and `make install` also build and install a debug version of ea
 library, with `_dbg` appended, such as `librsx_dbg.a`. `make DEBUG_LIBS=0` and
 `make DEBUG_LIBS=0 install` leave them out.
 
-To build a sample or your own program that uses `ppu_rules` for a debugger:
+To build a sample or your own program that uses `ppu_rules` or `spu_rules` for a debugger:
 
 ```sh
 make DEBUG=1
@@ -67,7 +67,9 @@ make DEBUG=1
 The program is compiled with `-Og -gdwarf-4` in place of its own `-O` option,
 and links the `_dbg` libraries that are installed. Load the `.fake.self` in the
 debugger; the symbols are in the `.elf`. `DEBUG_OPT=-O0` turns optimization off.
-SPU programs, PRX modules' libraries and the startup code stay release builds.
+SPU programs built with `spu_rules` are compiled the same way; their symbols are also in the
+copy that is embedded in the PPU program, and take up no local store. The SPU libraries,
+PRX modules' libraries and the startup code stay release builds.
 
 PSL1GHT's libraries keep the objects of the two kinds in separate folders (`ppu` and
 `ppu_dbg`), and `make DEBUG=1` in PSL1GHT builds only the debug ones. A sample or program

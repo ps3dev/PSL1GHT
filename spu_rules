@@ -42,7 +42,28 @@ PREFIX	:=	spu-
 
 MACHDEP = -mdual-nops -fmodulo-sched -ffunction-sections -fdata-sections
 
+#---------------------------------------------------------------------------------
+# make DEBUG=1: SPU programs for a debugger, as in ppu_rules
+#
+# Adds DEBUG_CFLAGS after a project's own flags (so -Og replaces its -O2). The libraries
+# linked are the release ones. The symbols stay in the .elf, also in the copy of it that
+# is embedded in the PPU program; they do not take up local store.
+#---------------------------------------------------------------------------------
+DEBUG_OPT		?=	-Og
+
+ifeq ($(strip $(DEBUG)),1)
+DEBUG_ASFLAGS	:=	-gdwarf-4
+DEBUG_CFLAGS	:=	$(DEBUG_OPT) $(DEBUG_ASFLAGS) -fno-modulo-sched
+endif
+
+# objects depend on this file, which changes with DEBUG, so that no build mixes the two kinds
+BUILDMODE		:=	.build-mode
+
 include $(PSL1GHT)/base_rules
+
+.PHONY: .force-build-mode
+$(BUILDMODE): .force-build-mode
+	@echo '$(or $(DEBUG_CFLAGS),release)' | cmp -s - $@ || echo '$(or $(DEBUG_CFLAGS),release)' > $@
 
 #---------------------------------------------------------------------------------
 %.task:
