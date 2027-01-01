@@ -2679,6 +2679,12 @@ static void FindFlattenedUniformIfs(void)
  *         the long one.  Not where there are texture lookups or derivatives in the branches: these take
  *         the differences to the neighbours, which may be in the other one.
  *
+ *         Large ifs that follow each other, none changing what a later one tests, are skipped together:
+ *
+ *             if (c0) { ... } if (c1) { ... }  ->  if (c0 || c1) { if (c0) { ... } if (c1) { ... } }
+ *
+ *         and the last of them can be a branch in this one as well (PixelIfGroup).
+ *
  *         A program that takes too many registers this way is compiled without (CompileProgram).
  *
  *         Measured on a PS3: below MIN_PIXEL_BRANCH_WORK programs became up to 16% slower where
@@ -2690,6 +2696,7 @@ static void FindFlattenedUniformIfs(void)
 
 int PixelIfBranches;            // is there one? -1: the program didn't fit with it, and is generated again
 static stmt *lPixelIf;          // it
+static stmt *lInnerPixelIf;     // one in the long side of it, or NULL
 static stmt *lFlatStatements;   // the program without it
 static int lTailMark;           // (its address marks the tail's own variables, in tempptr)
 
@@ -2795,6 +2802,92 @@ static stmt *FindPixelIf(stmt *fStmt)
     }
     return lIf;
 } // FindPixelIf
+
+/* An assignment to a variable that an if's condition names: arg1->found set. */
+
+typedef struct CondWrites_Rec {
+    stmt *ifs;                  // an if, its condition alone counts
+    int found;
+} CondWrites;
+
+static expr *FindCondWrites(expr *fExpr, void *arg1, int arg2)
+{
+    CondWrites *lWrites = (CondWrites *) arg1;
+    Symbol *lSymb = fExpr->common.kind == SYMB_N ? NULL : AssignedSymbol(fExpr);
+    SymbolUse lUse;
+
+    if (lSymb && !lWrites->found) {
+        lUse.symb = lSymb;
+        lUse.named = lUse.assigned = 0;
+        PostApplyToNodes(CountSymbolUse, lWrites->ifs->ifst.cond, &lUse, 0);
+        lWrites->found = lUse.named > 0;
+    }
+    return fExpr;
+} // FindCondWrites
+
+/* Any assignment: *arg1 set. */
+
+static expr *FindAssignment(expr *fExpr, void *arg1, int arg2)
+{
+    if (fExpr->common.kind != SYMB_N && AssignedSymbol(fExpr))
+        *(int *) arg1 = 1;
+    return fExpr;
+} // FindAssignment
+
+/*
+ * PixelIfGroup() - The ifs in front of fIf, directly one after the other, that can be skipped together
+ *         with it: put into one if on any of their conditions.  Returns that, or NULL.
+ */
+
+static stmt *PixelIfGroup(stmt **fList, stmt *fIf)
+{
+    stmt **lLink, **lFirst = NULL, *lGroup, *lStmt, *lNext;
+    CondWrites lWrites;
+    expr *lCond;
+    int n, lAssigns;
+
+    for (lLink = fList; *lLink != fIf; lLink = &lStmt->commonst.next) {
+        lStmt = *lLink;
+        n = lAssigns = 0;
+        if (lStmt->commonst.kind != IF_STMT || lStmt->ifst.elsestmt ||
+            (IsUniformCond(lStmt->ifst.cond, &n) && n) ||
+            StmtWork(lStmt->ifst.thenstmt, 0, MIN_PIXEL_BRANCH_WORK) < MIN_PIXEL_BRANCH_WORK) {
+            lFirst = NULL;
+            continue;
+        }
+        if (!lFirst)
+            lFirst = lLink;
+        // (one that changes a later condition can't be in the group, nor those before it)
+        for (lNext = lStmt->commonst.next; lNext && lNext->commonst.kind == IF_STMT; lNext = lNext->commonst.next) {
+            lWrites.ifs = lNext;
+            lWrites.found = 0;
+            PostApplyToExpressions(FindCondWrites, lStmt->ifst.thenstmt, &lWrites, 0);
+            lAssigns |= lWrites.found;
+            if (lNext == fIf)
+                break;
+        }
+        PostApplyToNodes(FindAssignment, lStmt->ifst.cond, &lAssigns, 0);
+        if (lAssigns)
+            lFirst = NULL;
+    }
+    if (!lFirst)
+        return NULL;
+    lAssigns = 0;
+    PostApplyToNodes(FindAssignment, fIf->ifst.cond, &lAssigns, 0);
+    if (lAssigns)
+        return NULL;
+    lCond = DupExpr((*lFirst)->ifst.cond);
+    for (lStmt = *lFirst; lStmt != fIf; ) {
+        lStmt = lStmt->commonst.next;
+        lCond = (expr *) NewBinopSubNode(BOR_OP, SUBOP__(TYPE_BASE_BOOLEAN), lCond, DupExpr(lStmt->ifst.cond));
+        lCond->bin.type = BooleanType;
+    }
+    lGroup = (stmt *) NewIfStmt(&fIf->commonst.loc, lCond, *lFirst, NULL);
+    lGroup->commonst.next = fIf->commonst.next;
+    fIf->commonst.next = NULL;
+    *lFirst = lGroup;
+    return lGroup;
+} // PixelIfGroup
 
 static stmt **EndOfStatements(stmt **fList)
 {
@@ -2925,9 +3018,12 @@ static stmt *TakeTailCopies(stmt **fList, stmt *fIf, stmt *fTail)
     return lCopies;
 } // TakeTailCopies
 
-static stmt *BranchPixelIf(Scope *fScope, stmt *fStmt)
+/* fBefore: the program around fStmt, the long side of another such if in it; else NULL. */
+
+static stmt *BranchPixelIf(Scope *fScope, stmt *fStmt, stmt *fBefore)
 {
-    stmt *lIf, *lTail, *lShort, *lCopies, *lHead, *lStmt, *lOther, **lLink;
+    static int lnTails;
+    stmt *lIf, *lGroup = NULL, *lTail, *lShort, *lCopies, *lHead, *lStmt, *lOther, **lLink;
     TailNames lNames;
     Symbol *lSymb;
     expr *lCopy;
@@ -2944,16 +3040,33 @@ static stmt *BranchPixelIf(Scope *fScope, stmt *fStmt)
     if (lFound || StmtWork(lTail, 0, MAX_PIXEL_BRANCH_TAIL + 1) > MAX_PIXEL_BRANCH_TAIL)
         return fStmt;
 
-    lFlatStatements = DuplicateStatementTree(fStmt);
-    PixelIfBranches = 1;
+    if (!fBefore) {
+        lFlatStatements = DuplicateStatementTree(fStmt);
+        PixelIfBranches = 1;
+        lnTails = 0;
+        if ((lGroup = PixelIfGroup(&fStmt, lIf)) != NULL) {
+            lFound = 0;
+            PostApplyToExpressions(FindDerivatives, lGroup->ifst.thenstmt, &lFound, 0);
+            if (lFound) {
+                fStmt = DuplicateStatementTree(lFlatStatements);
+                lIf = FindPixelIf(fStmt);
+                lTail = lIf->commonst.next;
+                lGroup = NULL;
+            } else {
+                lIf = lGroup;
+            }
+        }
+    }
     lIf->commonst.next = NULL;
     lShort = DuplicateStatementTree(lTail);
     PostApplyToExpressions(MarkTailVariables, lTail, NULL, 0);
     PostApplyToExpressions(UnmarkVariable, fStmt, NULL, 0);
+    PostApplyToExpressions(UnmarkVariable, fBefore, NULL, 0);
     lNames.scope = fScope;
     lNames.list = NULL;
-    lNames.n = 0;
+    lNames.n = lnTails;
     PostApplyToExpressions(RenameTailVariable, lShort, &lNames, 0);
+    lnTails = lNames.n;
     lCopies = TakeTailCopies(&fStmt, lIf, lTail);
 
     // The short branch reads the copies' sources, where nothing assigns to either later; the copies nothing
@@ -2984,9 +3097,15 @@ static stmt *BranchPixelIf(Scope *fScope, stmt *fStmt)
     *EndOfStatements(&lCopies) = lIf->ifst.thenstmt;
     *EndOfStatements(&lCopies) = lTail;
     lIf->ifst.thenstmt = lHead;
-    lIf->ifst.elsestmt = lCopies;
     lIf->ifst.cond = GenBoolNot(lIf->ifst.cond);
-    lPixelIf = lIf;
+    if (fBefore) {
+        lInnerPixelIf = lIf;
+    } else {
+        lPixelIf = lIf;
+        if (lGroup)
+            lCopies = BranchPixelIf(fScope, lCopies, fStmt);
+    }
+    lIf->ifst.elsestmt = lCopies;
     return fStmt;
 } // BranchPixelIf
 
@@ -2996,7 +3115,7 @@ static int IsBranchingUniformIf(stmt *fStmt)
 {
     int ii;
 
-    if (fStmt == lPixelIf)
+    if (fStmt == lPixelIf || (lInnerPixelIf && fStmt == lInnerPixelIf))
         return 1;
     for (ii = 0; ii < lnUniformIfs; ii++)
         if (lUniformIfs[ii].ifstmt == fStmt)
@@ -3315,7 +3434,7 @@ static stmt *FlattenIfStatements(Scope *fScope, stmt *fStmt, int fBranchPixelIf)
     if (lBranchNestedIfs)
         FindLoopIfs(fStmt, 0);
     lnUniformIfs = 0;
-    lPixelIf = NULL;
+    lPixelIf = lInnerPixelIf = NULL;
     if (fBranchPixelIf)
         PixelIfBranches = 0;
     if (lBranchUniformIfs) {
@@ -3323,13 +3442,13 @@ static stmt *FlattenIfStatements(Scope *fScope, stmt *fStmt, int fBranchPixelIf)
         PostApplyToExpressions(FindWrittenUniforms, fStmt, NULL, 0);
         ResolveKnownIfs(fStmt, NULL);
         if (fBranchPixelIf)
-            fStmt = BranchPixelIf(fScope, fStmt);
+            fStmt = BranchPixelIf(fScope, fStmt, NULL);
         FindUniformIfs(fStmt);
     }
     FindFlattenedUniformIfs();
     lStmt = PreApplyToStatements(FlattenIfStatementsStmt, fStmt, &lFlatten, 0);
     lnLoopIfs = lnUniformIfs = 0;
-    lPixelIf = NULL;
+    lPixelIf = lInnerPixelIf = NULL;
     return lStmt;
 } // FlattenIfStatements
 
