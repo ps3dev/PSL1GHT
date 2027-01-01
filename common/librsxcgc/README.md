@@ -19,7 +19,7 @@ gives take fewer cycles.
 |---|---|---|---|
 | `-O1` | the library | | 0.2 to 0.7 s for a typical lighting shader on the PS3 |
 | `-O2` | | 1.5% fewer on average | about twice |
-| `-O3` | the command line | 4% fewer on average | about twelve times |
+| `-O3` | the command line | 4% fewer on average | about 25 times |
 
 The averages are over 506 test programs; larger lighting shaders gain more (43 of them: 2.5% with
 `-O2`, 5% with `-O3`). All levels compute the same, and vertex programs are the same with each. To
@@ -41,7 +41,7 @@ add it to `CGCFLAGS`. `rsx-cgc -help` lists the other options.
 ## Where the sources come from
 
 `common/` is a copy of the compiler's sources from <https://github.com/shagkur/cgcomp-v2>, commit
-`864cc87`. Develop there and copy the result here; don't change the copies. Not copied: the
+`ed5c93e`. Develop there and copy the result here; don't change the copies. Not copied: the
 tests, the encoder test tool `rsxvpasm.c`, the sample shaders and the build files.
 
 Two of the files are generated and copied as they are, so that no build here needs bison or a

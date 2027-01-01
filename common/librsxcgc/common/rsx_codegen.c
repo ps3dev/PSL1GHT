@@ -28132,8 +28132,10 @@ static void RetargetValuesFp(FpState *best, int *bestCost)
 #define WALK_LITERAL_RUNS 1		/* and more with literals movable (PlaceLiteralsFp) */
 #define WALK_ELEMENT_RUNS 2		/* more, that move elements of vectors too (WalkValue) */
 #define WALK_STEPS 400			/* for each instruction of the stretch, */
-#define WALK_MAX_STEPS 20000	/* up to this many a walk */
+#define WALK_MAX_STEPS 20000	/* up to this many a walk, */
+#define WALK_FULL 2				/* times this at -O3: 0.5% cheaper on average, for a third more time */
 
+static int FpSecondSearch;		/* -O3's search as -O2 does (SearchLevelsFp) */
 static unsigned WalkState;
 
 /* a number from 0 to n - 1 */
@@ -28351,6 +28353,8 @@ static void WalkFp(FpState *best, int *bestCost, int run1, int runs)
 		steps = m * WALK_STEPS < WALK_MAX_STEPS ? m * WALK_STEPS : WALK_MAX_STEPS;
 		if(!RsxFpLiteralsPlaced)
 			steps /= 2;			/* (the walks before did most of it: all of them find one more of 500 programs) */
+		if(Cg->options.OptLevel > 2 || FpSecondSearch)
+			steps *= WALK_FULL;
 		for(run = run1; run < run1 + runs; run++) {
 			WalkState = run * 2654435761u;
 			memcpy(&G.fucode[a], bestCode, m * sizeof(RsxFpInsn));
@@ -28981,7 +28985,6 @@ static void NarrowForRegsFp(void)
 	FpFreeState(&plain);
 }
 
-static int FpSecondSearch;		/* -O3's search as -O2 does (SearchLevelsFp) */
 
 /* Do -O1 and -O2 try rewrite m of FpPipelineFp for a program of n instructions? Those of copies always (-O1 joins
    them, 9, only where that is not long: seldom cheaper in others); vectors sharing elements, normalized dot
