@@ -31908,7 +31908,8 @@ static void InsertStatement(stmt *st, int s)
  * Fragment programs: a sum of products of the elements of one vector as a dot product: "c.r * 0.299 +
  * c.g * 0.587 + c.b * 0.114" is "dot(c, float3(0.299, 0.587, 0.114))", one instruction for three, as the
  * reference compiler has it. Also "mul(c, M).r" of a constant matrix M, a sum of M's rows only one element
- * of which is read. The other factors are constants, or the elements of a second vector. Not in fixed
+ * of which is read. The other factors are constants, or the elements of a second vector. And a sum of
+ * squares, "y * y + cb * cb + cr * cr", as a vector's product with itself (SquaresVector). Not in fixed
  * precision, where each product and sum is cut to the range.
  */
 #define MAX_DOT_TERMS	16
@@ -32122,6 +32123,134 @@ static int DotFactorFits(int kind, DotFactor *u, DotFactor *first, int sameSign)
 	return kind == DOT_COLUMN ? IsUniformVector(u->v) : SameDotVector(u->v, first->v);
 }
 
+/* Vectors of values squared, each assigned before its statement once all are walked. */
+typedef struct DotSquares { Symbol *sym; expr *value; int s; } DotSquares;
+static DotSquares *dotSquares;
+static int nDotSquares, maxDotSquares;
+
+/* Is term t the square of a scalar? */
+static int IsSquare(const DotTerm *t)
+{
+	return t->r && !t->neg && !t->f[0].isConst && TypeLen(t->l->common.type) == 1 && TypeLen(t->r->common.type) == 1 &&
+		   SameValueExpr(t->l, t->r);
+}
+
+/* What a local read by its square alone is given, in the straight stretch before statement dotStmt, or NULL. */
+static expr *SquaredOnce(expr *e)
+{
+	VarInfo *v = PlainRef(e);
+	expr *d;
+	int k;
+
+	if(!v || (v = Resolve(v))->cls != VC_LOCAL || v->subst || v->defs != 1 || v->uses != 2 || v->lastDef < 0 || v->lastDef >= dotStmt)
+		return NULL;
+	for(k = v->lastDef; k < dotStmt; k++)
+		if(G.info[k].kind != SK_STMT || G.info[k].depth != G.info[dotStmt].depth)
+			return NULL;
+	d = StmtExpr(v->lastDef);
+	if(!d || d->common.kind != BINARY_N || d->bin.op != ASSIGN_OP || !PlainRef(d->bin.left) || Resolve(PlainRef(d->bin.left)) != v ||
+	   !SameSubstLater(d->bin.right, v->lastDef))
+		return NULL;
+	return d->bin.right;
+}
+
+/* The scalars e[0..m), sums and products alike of constants, one vector's elements and scalars they share, as
+   one vector ("s0 * (c.b - y)" and "s1 * (c.r - y)": "{ s0, s1 } * (c.br - y)"), or NULL. */
+static expr *AlikeScalars(expr **e, int m)
+{
+	expr *l[4], *r[4], *a, *b, *v;
+	float val[4], one[MAX_ELEMS];
+	int i, mask, op, sub, base = GetBase(e[0]->common.type);
+
+	for(i = 0; i < m; i++) {
+		e[i] = Unsubst(e[i]);
+		if(GetBase(e[i]->common.type) != base || TypeLen(e[i]->common.type) != 1)
+			return NULL;
+	}
+	for(i = 0; i < m && ConstEval(e[i], one) == 1; i++)
+		val[i] = one[0];
+	if(i == m)
+		return GenFConstV(val, m, base);
+	for(i = 1; i < m && SameValueExpr(e[0], e[i]); i++)
+		;
+	if(i == m) {
+		v = (expr *) NewUnopSubNode(SWIZZLE_Z_OP, SUBOP_Z(0, m, 0, base), e[0]);
+		v->un.type = GetStandardType(base, m, 0);
+		return v;
+	}
+	for(i = mask = 0; i < m; i++) {
+		if(e[i]->common.kind != e[0]->common.kind)
+			return NULL;
+		if(e[i]->common.kind == UNARY_N && e[i]->un.op == SWIZZLE_Z_OP && PlainRef(e[i]->un.arg) &&
+		   TypeLen(e[i]->un.arg->common.type) > 1 && SameValueExpr(e[i]->un.arg, e[0]->un.arg))
+			mask |= (SUBOP_GET_MASK(e[i]->un.subop) & 3) << (i * 2);
+		else if(e[i]->common.kind == UNARY_N)
+			return NULL;
+	}
+	if(e[0]->common.kind == UNARY_N)
+		return SwizzleOf(e[0]->un.arg, mask, m);
+	if(e[0]->common.kind != BINARY_N || ((op = e[0]->bin.op) != ADD_OP && op != SUB_OP && op != MUL_OP))
+		return NULL;
+	sub = SUBOP_GET_T(e[0]->bin.subop);
+	for(i = 0; i < m; i++) {
+		if(e[i]->bin.op != op)
+			return NULL;
+		l[i] = e[i]->bin.left;
+		r[i] = e[i]->bin.right;
+	}
+	if(!(a = AlikeScalars(l, m)) || !(b = AlikeScalars(r, m)))
+		return NULL;
+	v = (expr *) NewBinopSubNode(op + 1, SUBOP_V(m, sub), a, b);
+	v->bin.type = GetStandardType(base, m, 0);
+	return v;
+}
+
+/* Three or four squares of scalars in s, "a * a + b * b + c * c", as the dot product of a vector made of
+   them with itself, where all of them but one at most are calculated alike for that alone, and now together:
+   that vector, a variable, or NULL. (Each in an instruction of its own costs more copies than it saves.)
+   Which in g[], their number in *pn. */
+static expr *SquaresVector(Scope *scope, DotSum *s, int *g, int *pn)
+{
+	DotSquares *q;
+	expr *e[4], *list = NULL, *other = NULL, *x;
+	int i, n = 0, m = 0, at = -1;
+
+	for(i = 0; i < s->n && n < 4; i++) {
+		if(!IsSquare(&s->t[i]))
+			continue;
+		if((x = SquaredOnce(s->t[i].l)) != NULL) {
+			e[m++] = x;
+		} else if(at < 0) {
+			at = i;
+			other = s->t[i].l;
+		} else {
+			continue;
+		}
+		g[n++] = i;
+	}
+	if(n < 3 || m < 2 || !(x = AlikeScalars(e, m)))
+		return NULL;
+	if(nDotSquares == maxDotSquares) {
+		maxDotSquares = maxDotSquares ? maxDotSquares * 2 : 16;
+		dotSquares = (DotSquares *) realloc(dotSquares, maxDotSquares * sizeof(DotSquares));
+	}
+	if(other) {
+		list = GenExprList(NULL, other, other->common.type);
+		list = GenExprList(list, x, x->common.type);
+		x = (expr *) NewUnopSubNode(VECTOR_V_OP, SUBOP_V(n, s->base), list);
+		x->un.type = GetStandardType(s->base, n, 0);
+	}
+	for(i = 0; i < n; i++)
+		if(g[i] != at && s->ndefs < MAX_DOT_TERMS)
+			s->defs[s->ndefs++] = Resolve(PlainRef(s->t[g[i]].l))->lastDef;
+	q = &dotSquares[nDotSquares++];
+	q->value = x;
+	q->sym = DefineVar(G.loc, scope, GetNumberedAtom("$squares", nDotSquares, 4, '\0'), x->common.type);
+	q->s = dotStmt;
+	*pn = n;
+	return GenSymb(q->sym);
+}
+
 /* Element k of *pe, a scalar then, with three or four of its products joined to a dot product, where that
    takes fewer instructions. (Two are not worth it: a MUL and a MAD share passes with others.) A
    column is copied to a register, once for all its dot products, those outside branches and loops
@@ -32132,10 +32261,10 @@ static int JoinDot(Scope *scope, expr **pe, int k, int depth)
 	DotTerm *t;
 	DotColumn col, *cp, *column = NULL;
 	Symbol *f;
-	expr *e = *pe, *sum, *a, *b, *x, *list;
+	expr *e = *pe, *sum, *a, *b, *x, *list, *square = NULL;
 	float c[4];
 	Type *type = TypeLen(e->common.type) == 1 ? e->common.type : GetStandardType(GetBase(e->common.type), 0, 0);
-	int g[4], side[4], best[4], bestSide[4], i, j, o, p, n, nb = 0, plain = 0, bestKind = 0, kind, mask, umask, seen;
+	int g[4], side[4], best[4], bestSide[4], i, j, o, p, n, nb = 0, squares = 0, plain = 0, bestKind = 0, kind, mask, umask, seen;
 
 	s.n = s.ndefs = 0;
 	s.base = GetBase(e->common.type);
@@ -32185,19 +32314,25 @@ static int JoinDot(Scope *scope, expr **pe, int k, int depth)
 				memcpy(best, g, sizeof(g));
 				memcpy(bestSide, side, sizeof(side));
 			}
+	if(!dotDry && !nb && (square = SquaresVector(scope, &s, best, &nb)))
+		squares = 1;
 	if(dotDry || !nb)
 		return 0;
 	f = FindDot(scope, s.base, nb);
 	for(i = mask = umask = 0; i < nb; i++) {
 		t = &s.t[best[i]];
 		t->done = 1;
+		if(squares)
+			continue;
 		mask |= t->f[bestSide[i]].k << (2 * i);
 		umask |= t->f[1 - bestSide[i]].k << (2 * i);
 		c[i] = t->fneg ? -t->f[1 - bestSide[i]].c : t->f[1 - bestSide[i]].c;
 	}
 	t = &s.t[best[0]];
-	a = DotOperand(t->f[bestSide[0]].v, mask, nb, s.base);
-	if(bestKind == DOT_CONST) {
+	a = squares ? square : DotOperand(t->f[bestSide[0]].v, mask, nb, s.base);
+	if(squares) {
+		b = GenSymb(a->sym.symbol);
+	} else if(bestKind == DOT_CONST) {
 		b = (expr *) NewFConstNodeV(FCONST_V_OP, c, nb, s.base);
 	} else if(bestKind == DOT_VECTOR) {
 		b = DotOperand(t->f[1 - bestSide[0]].v, umask, nb, s.base);
@@ -32215,7 +32350,7 @@ static int JoinDot(Scope *scope, expr **pe, int k, int depth)
 		}
 		b = GenSymb(column->sym);
 	}
-	if(bestKind != DOT_CONST && t->fneg) {
+	if(!squares && bestKind != DOT_CONST && t->fneg) {
 		b = (expr *) NewUnopSubNode(NEG_V_OP, SUBOP_V(nb, s.base), b);
 		b->un.type = b->un.arg->common.type;
 	}
@@ -32303,6 +32438,7 @@ static int JoinDotOfElement(Scope *scope, int s)
 static void SumsToDotsFp(Scope *scope)
 {
 	DotColumn columns[MAX_DOT_COLUMNS];
+	DotSquares *q;
 	VarInfo *v;
 	int s, i, k, any = 0;
 
@@ -32312,7 +32448,8 @@ static void SumsToDotsFp(Scope *scope)
 	for(s = 0; s < G.nstmts; s++)
 		NoteReads(StmtExpr(s), 0xf);
 	dotColumns = columns;
-	nDotColumns = 0;
+	dotSquares = NULL;
+	nDotColumns = nDotSquares = maxDotSquares = 0;
 	for(dotDry = 1; dotDry >= 0; dotDry--)
 		for(s = 0; s < G.nstmts; s++)
 			if(!G.removed[s] && G.stmts[s]->commonst.kind == EXPR_STMT && G.stmts[s]->exprst.exp) {
@@ -32330,6 +32467,13 @@ static void SumsToDotsFp(Scope *scope)
 		InsertStatement(CopyStmt(&G.stmts[s]->commonst.loc, GenSymb(columns[i].sym), columns[i].value), s);
 		for(k = i + 1; k < nDotColumns; k++)
 			columns[k].s += columns[k].s >= s;
+		for(k = 0; k < nDotSquares; k++)
+			dotSquares[k].s += dotSquares[k].s >= s;
+	}
+	for(i = nDotSquares - 1; i >= 0; i--) {		/* (the last first: the others keep their places) */
+		q = &dotSquares[i];
+		InsertStatement(CopyStmt(&G.stmts[q->s]->commonst.loc, GenSymb(q->sym), q->value), q->s);
+		G.info[q->s].depth = G.info[q->s + 1].depth;
 	}
 	if(any)
 		CountRefs();
