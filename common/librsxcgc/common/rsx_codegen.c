@@ -23640,6 +23640,7 @@ static void MergeLookupsFp(void)
 				if(r1 != r2 && !((G.reserved >> r2) & 1) && !((G.reserved >> r1) & 1) &&
 				   LookupIntoOther(i, j, need, lv, lo)) {
 					gone[j] = 1;
+					b->mask = b->nsrc = 0;		/* (it writes and reads nothing for a third one) */
 					any = 1;
 					FpLiveness(lv, lo);
 				}
@@ -23650,6 +23651,7 @@ static void MergeLookupsFp(void)
 			b->mask = need;
 			if(r1 == r2) {
 				gone[j] = 1;
+				b->mask = b->nsrc = 0;
 			} else {
 				char *line = G.lines[G.fline[j]], *o, *dt, *de, buf[256];
 
