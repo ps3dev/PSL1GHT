@@ -30943,14 +30943,15 @@ static int ShareLive(const unsigned long long *lo, int i)
  * Which values need their register, and how long: of a chain of steps computed twice only the last
  * copy is read, the others go. Those stay as they are (DropDeadResultsFp drops them), so that they are
  * right whatever else keeps its place. A value with copies is needed where it is computed even if nothing
- * reads it there (of an unrolled loop's rounds, each computing it, only the last one's is read).
+ * reads it there (of an unrolled loop's rounds, each computing it, only the last one's is read), but not for
+ * one copy alone: computed there instead it takes as many instructions and no register in between.
  */
 static void ShareNeeded(Share *S, int (*num)[3][4])
 {
 	int n = G.nfucode, i, k, p, u, v, more;
 	size_t size = ((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long);
 	unsigned long long *lv = (unsigned long long *) malloc(size), *lo = (unsigned long long *) malloc(size);
-	int *nsrc = (int *) malloc((n + 1) * 3 * sizeof(int)), *cond = nsrc + n + 1, *needed = cond + n + 1;
+	int *nsrc = (int *) malloc((n + 1) * 4 * sizeof(int)), *cond = nsrc + n + 1, *needed = cond + n + 1, *copies = needed + n + 1;
 
 	for(i = 0; i < n; i++) {
 		nsrc[i] = G.fucode[i].nsrc;
@@ -30962,13 +30963,32 @@ static void ShareNeeded(Share *S, int (*num)[3][4])
 		}
 	}
 	do {
+		int alone = 0;
+
 		FpUsefulLiveness(lv, lo, needed);
+		memset(copies, 0, (n + 1) * sizeof(int));
+		for(i = 0; i < n; i++)
+			if((v = S->copyOf[i]) >= 0 && ShareLive(lo, i))
+				copies[v]++;
 		for(i = more = 0; i < n; i++) {
 			if((v = S->copyOf[i]) < 0 || S->val[v].before >= 0 || needed[u = S->val[v].insn] || !ShareLive(lo, i))
 				continue;
+			if(copies[v] == 1 && !ShareLive(lo, u)) {
+				alone = 1;
+				continue;
+			}
 			needed[u] = G.fucode[u].mask;
 			more |= !ShareLive(lo, u);
 		}
+		for(i = 0; i < n && alone && !more; i++) {	/* (once all that is read is known) */
+			if((v = S->copyOf[i]) < 0 || S->val[v].before >= 0 || needed[u = S->val[v].insn] || copies[v] != 1 ||
+			   !ShareLive(lo, i) || ShareLive(lo, u))
+				continue;
+			S->copyOf[i] = -1;
+			G.fucode[i].nsrc = nsrc[i];
+			G.fucode[i].cond = cond[i];
+		}
+		more |= alone;
 	} while(more);
 	for(i = 0; i < n; i++) {
 		G.fucode[i].nsrc = nsrc[i];
@@ -31071,13 +31091,50 @@ static void ShareGroupRegister(Share *S, int g, int first)
 	}
 }
 
+/*
+ * Which instructions set the condition register beside theirs, but for no test ("SGEC" for a step() that is
+ * only calculated with)? Their ccUpdate is 0 until ShareInFlowFp has found the values computed again; then
+ * they set it as before, as the passes behind may have a test use it. NULL: none.
+ */
+static char *ShareUntested(void)
+{
+	unsigned long long *lv, *lo;
+	size_t size = ((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(*lv);
+	char *untested;
+	int i, c, live;
+
+	for(i = 0; i < G.nfucode && (G.fucode[i].flow || !G.fucode[i].ccUpdate || G.fucode[i].dst == RSX_FP_NO_DST); i++)
+		;
+	if(i == G.nfucode)
+		return NULL;
+	untested = (char *) calloc(G.nfucode + 1, 1);
+	lv = (unsigned long long *) malloc(size);
+	lo = (unsigned long long *) malloc(size);
+	FpUsefulLiveness(lv, lo, NULL);
+	for(; i < G.nfucode; i++) {
+		RsxFpInsn *in = &G.fucode[i];
+
+		if(in->flow || in->op == RSX_FP_KIL || !in->ccUpdate || in->dst == RSX_FP_NO_DST)
+			continue;
+		for(c = live = 0; c < 4; c++)
+			live |= ((in->mask >> c) & 1) && FP_LIVE_BIT(lo + (size_t) i * FP_LIVE_WORDS, FP_LIVE_CC + c);
+		if(!live) {
+			untested[i] = 1;
+			in->ccUpdate = 0;
+		}
+	}
+	free(lv);
+	free(lo);
+	return untested;
+}
+
 /* The pass, for code just generated: nothing in H registers yet. */
 static void ShareInFlowFp(int straight)
 {
 	Share S;
 	int n = G.nfucode, i, k, p, c, r, v, regs, first, *avail, *at;
 	int (*num)[3][4];
-	char text[96];
+	char text[96], *untested;
 
 	for(i = 0; i < n; i++) {
 		const RsxFpInsn *in = &G.fucode[i];
@@ -31122,6 +31179,7 @@ static void ShareInFlowFp(int straight)
 		S.copyOf[i] = S.valOf[i] = -1;
 		S.first[i] = i;
 	}
+	untested = ShareUntested();
 	ShareBlock(&S, 0, n, num, avail, 0);
 	ShareNeeded(&S, num);
 	/* registers for them: elements as computed, where no other value is held in that stretch */
@@ -31195,6 +31253,17 @@ static void ShareInFlowFp(int straight)
 		if(r >= regs)
 			regs = r + 1;
 	}
+	for(i = 0; i < n && untested; i++) {
+		const ShareVal *x = S.valOf[i] >= 0 && S.val[S.valOf[i]].keep ? &S.val[S.valOf[i]] : NULL;
+
+		if(!untested[i])
+			continue;
+		if(x && (x->before >= 0 || x->mask != G.fucode[i].mask))	/* elsewhere it could be in a test's way */
+			FpClearLineCC(G.fline[i]);
+		else
+			G.fucode[i].ccUpdate = 1;
+	}
+	free(untested);
 	if(regs > first) {
 		if(G.maxTemp < regs)
 			G.maxTemp = regs;
