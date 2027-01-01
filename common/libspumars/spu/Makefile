@@ -28,6 +28,9 @@ export DEPSDIR		:= $(DEPF)/$(PLATFORM)
 endif
 #---------------------------------------------------------------------------------
 
+# a release build also with make DEBUG=1
+override DEBUG :=
+
 include	$(PSL1GHT)/spu_rules
 
 LD				:= $(CC)
