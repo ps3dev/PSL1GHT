@@ -3416,6 +3416,167 @@ static stmt *FlattenIfStatementsStmt(stmt *fStmt, void *arg1, int flevel)
 } // FlattenIfStatementsStmt
 
 /*
+ * ResolveSelects() - Tests in a chain of "?:" that others decide:
+ *
+ *             y < 0.2 ? a : y < 0.4 ? b : y < 0.6 ? b : c     ->  y < 0.2 ? a : y < 0.6 ? b : c
+ *             y < 0.5 ? (y < 0.7 ? a : b) : c                 ->  y < 0.5 ? a : c
+ */
+
+typedef struct KnownTest_Rec {
+    struct KnownTest_Rec *outer;
+    expr *cond;
+    int value;
+} KnownTest;
+
+typedef struct ConstCompare_Rec {
+    expr *arg;
+    float limit;
+    int less;                   // arg < limit, else arg > limit
+    int equal;                  // or equal
+} ConstCompare;
+
+static int IsConstCompare(expr *e, ConstCompare *fComp)
+{
+    expr *lLimit;
+
+    if (e->common.kind != BINARY_N)
+        return 0;
+    switch (e->bin.op) {
+    case LT_OP: fComp->less = 1; fComp->equal = 0; break;
+    case LE_OP: fComp->less = 1; fComp->equal = 1; break;
+    case GT_OP: fComp->less = 0; fComp->equal = 0; break;
+    case GE_OP: fComp->less = 0; fComp->equal = 1; break;
+    default: return 0;
+    }
+    fComp->arg = e->bin.left;
+    lLimit = e->bin.right;
+    if (fComp->arg->common.kind == CONST_N) {
+        fComp->arg = e->bin.right;
+        lLimit = e->bin.left;
+        fComp->less = !fComp->less;
+    }
+    if (lLimit->common.kind != CONST_N)
+        return 0;
+    switch (lLimit->co.op) {
+    case FCONST_OP: case HCONST_OP: case XCONST_OP:
+        fComp->limit = lLimit->co.val[0].f;
+        return 1;
+    case ICONST_OP:
+        fComp->limit = (float) lLimit->co.val[0].i;
+        return fComp->limit < 1e6f && fComp->limit > -1e6f;
+    default:
+        return 0;
+    }
+} // IsConstCompare
+
+/* Is b decided where a is true: 1 if it is true, 0 if it is false, -1 if that isn't known.  Limits that
+   differ may be the same once rounded: "x <= 1.0" doesn't make "x < 1.0001" true.  Nothing follows
+   from a being false other than by this, the value may be a NaN. */
+
+static int DecidedBy(expr *a, expr *b)
+{
+    ConstCompare ca, cb;
+
+    if (IsSameCond(a, b))
+        return 1;
+    if (!IsConstCompare(a, &ca) || !IsConstCompare(b, &cb) || !IsSameCond(ca.arg, cb.arg))
+        return -1;
+    if (ca.less == cb.less) {
+        if (ca.equal && !cb.equal)
+            return -1;
+        return (ca.less ? ca.limit <= cb.limit : ca.limit >= cb.limit) ? 1 : -1;
+    }
+    if (ca.equal && cb.equal)
+        return -1;
+    return (ca.less ? ca.limit <= cb.limit : ca.limit >= cb.limit) ? 0 : -1;
+} // DecidedBy
+
+/* The same where a's value is known. */
+
+static int DecidedByTest(expr *a, int value, expr *b)
+{
+    if (value)
+        return DecidedBy(a, b);
+    return DecidedBy(b, a) == 1 ? 0 : -1;
+} // DecidedByTest
+
+static int IsScalarSelect(expr *e)
+{
+    return e->common.kind == TRINARY_N && (e->tri.op == COND_OP || e->tri.op == COND_SV_OP);
+} // IsScalarSelect
+
+/* What a chain of selects gives where cond has this value. */
+
+static expr *SelectedBy(expr *e, expr *cond, int value)
+{
+    int n;
+
+    while (IsScalarSelect(e) && (n = DecidedByTest(cond, value, e->tri.arg1)) >= 0)
+        e = n ? e->tri.arg2 : e->tri.arg3;
+    return e;
+} // SelectedBy
+
+static expr *ResolveSelectsExpr(expr *e, KnownTest *fKnown)
+{
+    KnownTest lKnown, *k;
+    int n;
+
+    if (!e)
+        return NULL;
+    switch (e->common.kind) {
+    case UNARY_N:
+        e->un.arg = ResolveSelectsExpr(e->un.arg, fKnown);
+        break;
+    case BINARY_N:
+        e->bin.left = ResolveSelectsExpr(e->bin.left, fKnown);
+        e->bin.right = ResolveSelectsExpr(e->bin.right, fKnown);
+        break;
+    case TRINARY_N:
+        e->tri.arg1 = ResolveSelectsExpr(e->tri.arg1, fKnown);
+        if (!IsScalarSelect(e)) {
+            e->tri.arg2 = ResolveSelectsExpr(e->tri.arg2, fKnown);
+            e->tri.arg3 = ResolveSelectsExpr(e->tri.arg3, fKnown);
+            break;
+        }
+        for (k = fKnown; k; k = k->outer)
+            if ((n = DecidedByTest(k->cond, k->value, e->tri.arg1)) >= 0)
+                return ResolveSelectsExpr(n ? e->tri.arg2 : e->tri.arg3, fKnown);
+        lKnown.outer = fKnown;
+        lKnown.cond = e->tri.arg1;
+        lKnown.value = 1;
+        e->tri.arg2 = ResolveSelectsExpr(e->tri.arg2, &lKnown);
+        lKnown.value = 0;
+        e->tri.arg3 = ResolveSelectsExpr(e->tri.arg3, &lKnown);
+        // a test both answers of which the other side gives as well
+        if (IsSameCond(e->tri.arg2, SelectedBy(e->tri.arg3, e->tri.arg1, 1)))
+            return e->tri.arg3;
+        if (IsSameCond(e->tri.arg3, SelectedBy(e->tri.arg2, e->tri.arg1, 0)))
+            return e->tri.arg2;
+        break;
+    default:
+        break;
+    }
+    return e;
+} // ResolveSelectsExpr
+
+static expr *ResolveSelects(expr *fExpr, void *arg1, int arg2)
+{
+    expr **lValue = &fExpr;
+    int lAssigns = 0;
+
+    if (fExpr->common.kind == BINARY_N && IsAssignSVOp(fExpr))
+        lValue = &fExpr->bin.right;
+    else if (fExpr->common.kind == TRINARY_N && IsAssignCondSVOp(fExpr))
+        lValue = &fExpr->tri.arg3;
+    if (HasSelectExpr(*lValue)) {
+        PostApplyToNodes(FindAssignment, *lValue, &lAssigns, 0);
+        if (!lAssigns)
+            *lValue = ResolveSelectsExpr(*lValue, NULL);
+    }
+    return fExpr;
+} // ResolveSelects
+
+/*
  * FlattenIfStatements() - Convert if statements into conditional assignments.
  *  
  */
@@ -3928,6 +4089,7 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
 
                 ApplyToTopExpressions(SubstituteConstScalars, lStmt, NULL, 0);
                 PostApplyToExpressions(ConstantFoldNode, lStmt, NULL, 0);
+                ApplyToTopExpressions(ResolveSelects, lStmt, NULL, 0);
 
                 // Lots more optimization stuff goes here...
 
@@ -3955,6 +4117,7 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
                     lStmt = FlattenIfStatements(lScope, lFlatStatements, 0);
                     ApplyToTopExpressions(SubstituteConstScalars, lStmt, NULL, 0);
                     PostApplyToExpressions(ConstantFoldNode, lStmt, NULL, 0);
+                    ApplyToTopExpressions(ResolveSelects, lStmt, NULL, 0);
                     program->details.fun.statements = lStmt;
                     theHAL->GenerateCode(loc, fScope, program);
                 }

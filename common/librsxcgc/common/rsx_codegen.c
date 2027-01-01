@@ -29887,6 +29887,387 @@ static int SplitCoordinateSumsFp(void)
 	return any;
 }
 
+/*
+ * Fragment programs: two sums of two products computed alike, as one of four elements. Two directions turned
+ * by one angle, "a = v.xy * s + v.zw * d; b = v.zw * s - v.xy * d", are a multiplication and a MAD each:
+ * with both signs of d beside each other, "ADD R2.xy, R1, -R1.yxyy; MUL R3, R4, s; MAD R3, R4.zwxy, R2.xxyy,
+ * R3" computes both. Where s is "t - 1", v * t - v takes the place of the product. The scalars are often
+ * calculated for each of the two, so how they are calculated is compared (FpSum). The search tries it (FpPipelineFp). Returns if it changed the
+ * program.
+ */
+typedef struct FpElem {
+	int w, r, c;				/* the instruction that wrote element c of register r, -1: none known */
+} FpElem;
+
+/* A scalar as a sum: one or two elements, each with its sign, and a constant. */
+typedef struct FpSum {
+	int n, neg[2];
+	FpElem e[2];
+	float k;
+} FpSum;
+
+typedef struct FpProduct {
+	int at, v, s, neg;			/* instruction at: its operands v, the vector, and s, the scalar; of the whole */
+	FpSum sum;					/* the scalar with the sign */
+} FpProduct;
+
+/* What wrote element c of R register r, as instruction i reads it: in its straight run, always, in full. */
+static FpElem FpElemAt(int i, int r, int c)
+{
+	FpElem e;
+	int t;
+
+	e.w = -1;
+	e.r = r;
+	e.c = c;
+	for(t = i - 1; t >= 0 && !G.fucode[t].flow && !FpJoins(t + 1); t--)
+		if(FpWriteMask(t, r) & (1 << c)) {
+			const RsxFpInsn *q = &G.fucode[t];
+
+			if(q->cond == RSX_FP_COND_TR && !q->dstHalf && !q->prec && !q->scale && !q->sat && !q->bx2)
+				e.w = t;
+			break;
+		}
+	return e;
+}
+
+static int FpSameElem(FpElem a, FpElem b, int depth);
+
+/* Do the two read the same value there (element p of operand k of x at a, element q of l of y at b)? */
+static int FpSameRead(int a, int k, int p, int b, int l, int q, int depth)
+{
+	const RsxFpInsn *x = &G.fucode[a], *y = &G.fucode[b];
+	const RsxFpSrc *s = &x->src[k], *t = &y->src[l];
+	int c = s->swz[p], d = t->swz[q];
+
+	if(s->type != t->type || s->neg != t->neg || s->abs != t->abs || s->sat != t->sat || s->half || t->half)
+		return 0;
+	if(s->type == RSX_FP_SRC_TEMP)
+		return FpSameElem(FpElemAt(a, s->index, c), FpElemAt(b, t->index, d), depth - 1);
+	if(s->type == RSX_FP_SRC_INPUT)
+		return x->input == y->input && x->noPersp == y->noPersp && c == d;
+	return x->constParam == y->constParam && (x->constParam < 0 ? x->constVal[c] == y->constVal[d] : c == d);
+}
+
+/* Do two elements hold the same value? */
+static int FpSameElem(FpElem a, FpElem b, int depth)
+{
+	const RsxFpInsn *x, *y;
+	int k;
+
+	if(a.w < 0 || b.w < 0 || depth < 0)
+		return 0;
+	if(a.w == b.w && a.r == b.r && a.c == b.c)
+		return 1;
+	x = &G.fucode[a.w];
+	y = &G.fucode[b.w];
+	if(!FpPairOp(x, y))
+		return 0;
+	switch(x->op) {
+	case RSX_FP_MOV: case RSX_FP_MUL: case RSX_FP_ADD: case RSX_FP_MAD: case RSX_FP_FRC: case RSX_FP_MIN: case RSX_FP_MAX:
+	case RSX_FP_SLT: case RSX_FP_SGE: case RSX_FP_SLE: case RSX_FP_SGT: case RSX_FP_SNE: case RSX_FP_SEQ:
+		break;
+	default:
+		return 0;
+	}
+	for(k = 0; k < x->nsrc; k++)
+		if(!FpSameRead(a.w, k, a.c, b.w, k, b.c, depth))
+			return 0;
+	return 1;
+}
+
+/* Adds element p of operand k of instruction i to the sum, with that sign. */
+static int FpAddToSum(FpSum *s, int i, int k, int p, int neg, int depth)
+{
+	const RsxFpInsn *q = &G.fucode[i];
+	const RsxFpSrc *t = &q->src[k];
+	FpElem e;
+
+	if(t->abs || t->sat || t->half)
+		return 0;
+	neg ^= t->neg;
+	if(t->type == RSX_FP_SRC_CONST && q->constParam < 0) {
+		s->k += neg ? -q->constVal[t->swz[p]] : q->constVal[t->swz[p]];
+		return 1;
+	}
+	if(t->type != RSX_FP_SRC_TEMP)
+		return 0;
+	e = FpElemAt(i, t->index, t->swz[p]);
+	if(e.w < 0)
+		return 0;
+	if(depth > 0 && G.fucode[e.w].op == RSX_FP_ADD)
+		return FpAddToSum(s, e.w, 0, e.c, neg, depth - 1) && FpAddToSum(s, e.w, 1, e.c, neg, depth - 1);
+	if(s->n == 2)
+		return 0;
+	s->e[s->n] = e;
+	s->neg[s->n++] = neg;
+	return 1;
+}
+
+/* Are the two sums the same (opposite: but for the sign)? */
+static int FpSameSum(const FpSum *a, const FpSum *b, int opposite)
+{
+	int i, j;
+
+	if(a->n != b->n || a->k != (opposite ? -b->k : b->k))
+		return 0;
+	for(j = 0; j < a->n; j++) {
+		for(i = 0; i < a->n && a->neg[i] == (b->neg[i ^ j] ^ opposite) && FpSameElem(a->e[i], b->e[i ^ j], 4); i++)
+			;
+		if(i == a->n)
+			return 1;
+	}
+	return 0;
+}
+
+/* Instruction i's first two operands as a vector's elements pos times a scalar. */
+static int FpVectorByScalar(int i, const int *pos, int neg, FpProduct *f)
+{
+	const RsxFpInsn *q = &G.fucode[i];
+	int k;
+
+	for(k = 0; k < 2; k++)
+		if(q->src[k].type != RSX_FP_SRC_TEMP || q->src[k].half || q->src[k].abs || q->src[k].sat)
+			return 0;
+	for(k = 0; k < 2 && q->src[k].swz[pos[0]] != q->src[k].swz[pos[1]]; k++)
+		;
+	if(k == 2 || q->src[1 - k].swz[pos[0]] == q->src[1 - k].swz[pos[1]])
+		return 0;
+	f->at = i;
+	f->s = k;
+	f->v = 1 - k;
+	f->neg = neg ^ q->src[0].neg ^ q->src[1].neg;
+	memset(&f->sum, 0, sizeof(f->sum));
+	/* (the scalar's own sign is in the sum) */
+	return FpAddToSum(&f->sum, i, k, pos[0], neg ^ q->src[1 - k].neg, 2) && f->sum.n > 0;
+}
+
+/* A plain write of elements of a register? */
+static int FpPlainWrite(const RsxFpInsn *q)
+{
+	return !q->flow && q->dst != RSX_FP_NO_DST && !q->dstHalf && !q->halfOut && !q->prec && !q->scale && !q->sat && !q->bx2 &&
+		   !q->ccUpdate && q->cond == RSX_FP_COND_TR && q->dst < FP_LIVE_REGS;
+}
+
+/* Is instruction i a sum of two products of two elements? The elements: pos. */
+static int FpTwoProducts(int i, int *pos, FpProduct *f)
+{
+	const RsxFpInsn *q = &G.fucode[i];
+	int p, n = 0, t, mpos[2];
+
+	if(q->op != RSX_FP_MAD || G.fline[i] < 0 || !FpPlainWrite(q) || ((G.reserved >> q->dst) & 1) ||
+	   q->src[2].type != RSX_FP_SRC_TEMP || q->src[2].half || q->src[2].abs || q->src[2].sat)
+		return 0;
+	for(p = 0; p < 4; p++)
+		if((q->mask >> p) & 1) {
+			if(n == 2)
+				return 0;
+			pos[n++] = p;
+		}
+	if(n != 2)
+		return 0;
+	for(p = 0; p < 2; p++)
+		mpos[p] = q->src[2].swz[pos[p]];
+	t = FpElemAt(i, q->src[2].index, mpos[0]).w;
+	if(t < 0 || t != FpElemAt(i, q->src[2].index, mpos[1]).w || G.fucode[t].op != RSX_FP_MUL || mpos[0] == mpos[1])
+		return 0;
+	return FpVectorByScalar(i, pos, 0, &f[0]) && FpVectorByScalar(t, mpos, q->src[2].neg, &f[1]);
+}
+
+/* The element of register r, as instruction i reads it, that holds what e does; -1: none. */
+static int FpElemIn(int i, int r, FpElem e)
+{
+	int c;
+
+	for(c = 0; c < 4; c++)
+		if(FpSameElem(FpElemAt(i, r, c), e, 4))
+			return c;
+	return -1;
+}
+
+/* The elements of product f's vector in register r, as instruction i reads it, to swz. */
+static int FpVectorIn(int i, int r, const FpProduct *f, const int *pos, int add, unsigned char *swz)
+{
+	const RsxFpInsn *q = &G.fucode[f->at];
+	int p, c, t = add >= 0 ? add : f->at;
+
+	for(p = 0; p < 2; p++) {
+		c = add >= 0 ? G.fucode[t].src[2].swz[pos[p]] : pos[p];
+		if((c = FpElemIn(i, r, FpElemAt(f->at, q->src[f->v].index, q->src[f->v].swz[c]))) < 0)
+			return 0;
+		swz[p] = (unsigned char) c;
+	}
+	return 1;
+}
+
+static void FpTempSrc(RsxFpSrc *s, int r, int a, int b, int c, int d, int neg)
+{
+	RsxFpInsn none;
+
+	RsxFpInitInsn(&none);
+	*s = none.src[0];
+	s->type = RSX_FP_SRC_TEMP;
+	s->index = r;
+	s->swz[0] = (unsigned char) a;
+	s->swz[1] = (unsigned char) b;
+	s->swz[2] = (unsigned char) c;
+	s->swz[3] = (unsigned char) d;
+	s->neg = neg;
+}
+
+/* Puts x in front of instruction at. */
+static void InsertFpVector(int at, const RsxFpInsn *x)
+{
+	int k;
+
+	InsertFpInsn(at, *x, x->nsrc == 3 ? "MAD     R0, R0, R0, R0;" : x->op == RSX_FP_MUL ? "MUL     R0, R0, R0;" : "ADD     R0, R0, R0;", 0);
+	if(G.failed)
+		return;
+	FpSetLineDst(at);
+	for(k = 0; k < x->nsrc; k++)
+		FpSetLineAnySrc(at, k);
+}
+
+/* The sums of instructions i and j as one in front of i's first product; u, v: i's products with the scalar
+   of both and the other one, u2, v2: j's. */
+static int JoinTwoSums(int i, int j, const int *pi, const int *pj, const FpProduct *u, const FpProduct *v, const FpProduct *u2,
+					   const FpProduct *v2, const unsigned long long *lv, const unsigned long long *lo, int *use)
+{
+	const RsxFpInsn *q = &G.fucode[u->at], *w;
+	int r = q->src[u->v].index, max = (G.nfucode + 1) * 3, n[2], last, k, p, s, dr = -1, a, b, big, t, opposite, m, at = u->at < v->at ? u->at : v->at;
+	unsigned char us[4], vs[4];
+	RsxFpInsn x[3];
+	FpElem e;
+
+	if(!FpVectorIn(at, r, u, pi, u->at == i ? -1 : i, us) || !FpVectorIn(at, r, u2, pj, u2->at == j ? -1 : j, us + 2) ||
+	   !FpVectorIn(at, r, v, pi, v->at == i ? -1 : i, vs) || !FpVectorIn(at, r, v2, pj, v2->at == j ? -1 : j, vs + 2))
+		return 0;
+	opposite = FpSameSum(&v->sum, &v2->sum, 1);
+	if(!opposite && !FpSameSum(&v->sum, &v2->sum, 0))
+		return 0;
+	RsxFpInitInsn(&x[0]);
+	x[1] = x[2] = x[0];
+	/* v and -v: the difference of two elements of one register, both ways */
+	if(opposite) {
+		if(v->sum.n != 2 || v->sum.k != 0 || v->sum.neg[0] == v->sum.neg[1])
+			return 0;
+		k = v->sum.neg[0];
+		dr = v->sum.e[k].r;
+		if((a = FpElemIn(at, dr, v->sum.e[k])) < 0 || (b = FpElemIn(at, dr, v->sum.e[1 - k])) < 0)
+			return 0;
+		x[0].op = RSX_FP_ADD;
+		x[0].mask = 3;
+		x[0].nsrc = 2;
+		FpTempSrc(&x[0].src[0], dr, a, b, b, b, 0);
+		FpTempSrc(&x[0].src[1], dr, b, a, a, a, 1);
+	}
+	/* the vector times the scalar of both */
+	p = u->at == i ? pi[0] : G.fucode[i].src[2].swz[pi[0]];
+	e = FpElemAt(u->at, q->src[u->s].index, q->src[u->s].swz[p]);
+	if(e.w < 0)
+		return 0;
+	x[1].op = RSX_FP_MUL;
+	x[1].mask = 15;
+	x[1].nsrc = 2;
+	FpTempSrc(&x[1].src[0], r, us[0], us[1], us[2], us[3], 0);
+	w = &G.fucode[e.w];
+	for(k = 0; k < 2 && w->op == RSX_FP_ADD; k++) {
+		const RsxFpSrc *c = &w->src[k], *o = &w->src[1 - k];
+		float f;
+
+		if(c->type != RSX_FP_SRC_CONST || w->constParam >= 0 || o->type != RSX_FP_SRC_TEMP || o->half || o->abs || o->sat || c->abs)
+			continue;
+		f = c->neg ? -w->constVal[c->swz[e.c]] : w->constVal[c->swz[e.c]];
+		t = FpElemAt(e.w, o->index, o->swz[e.c]).w;
+		if((f != 1 && f != -1) || t < 0 || FpElemAt(at, o->index, o->swz[e.c]).w != t)
+			continue;
+		x[1].op = RSX_FP_MAD;
+		x[1].nsrc = 3;
+		FpTempSrc(&x[1].src[1], o->index, o->swz[e.c], o->swz[e.c], o->swz[e.c], o->swz[e.c], o->neg ^ u->neg);
+		FpTempSrc(&x[1].src[2], r, us[0], us[1], us[2], us[3], (f < 0) ^ u->neg);
+		break;
+	}
+	if(x[1].nsrc == 2) {
+		if(FpElemAt(at, e.r, e.c).w != e.w)
+			return 0;
+		FpTempSrc(&x[1].src[1], e.r, e.c, e.c, e.c, e.c, u->neg);
+	}
+	/* and the other products added */
+	x[2].op = RSX_FP_MAD;
+	x[2].mask = 15;
+	x[2].nsrc = 3;
+	FpTempSrc(&x[2].src[0], r, vs[0], vs[1], vs[2], vs[3], 0);
+	if(!opposite) {
+		q = &G.fucode[v->at];
+		p = v->at == i ? pi[0] : G.fucode[i].src[2].swz[pi[0]];
+		e = FpElemAt(v->at, q->src[v->s].index, q->src[v->s].swz[p]);
+		if(e.w < 0 || FpElemAt(at, e.r, e.c).w != e.w)
+			return 0;
+		FpTempSrc(&x[2].src[1], e.r, e.c, e.c, e.c, e.c, v->neg);
+	}
+	/* their readers read the new register */
+	n[0] = FpVectorReaders(i, G.fucode[i].dst, G.fucode[i].mask, lv, lo, use, use + max, &last);
+	n[1] = FpVectorReaders(j, G.fucode[j].dst, G.fucode[j].mask, lv, lo, use + 2 * max, use + 3 * max, &last);
+	if(n[0] < 1 || n[1] < 1 || (big = FpUnusedTemp()) < 0 || (opposite && big + 1 >= RSX_FP_MAX_TEMPS))
+		return 0;
+	for(s = 0; s < 2; s++)
+		for(k = 0; k < n[s]; k++) {
+			RsxFpSrc *o = &G.fucode[use[s * 2 * max + k]].src[use[(s * 2 + 1) * max + k]];
+			const int *pos = s ? pj : pi;
+
+			o->index = big;
+			for(m = 0; m < 4; m++)
+				o->swz[m] = (unsigned char) (s * 2 + (o->swz[m] == pos[1]));
+			FpSetLineAnySrc(use[s * 2 * max + k], use[(s * 2 + 1) * max + k]);
+		}
+	x[1].dst = x[2].dst = big;
+	FpTempSrc(&x[2].src[2], big, 0, 1, 2, 3, 0);
+	InsertFpVector(at, &x[1]);
+	if(opposite && !G.failed) {
+		x[0].dst = big + 1;
+		FpTempSrc(&x[2].src[1], x[0].dst, 0, 0, 1, 1, 0);
+		InsertFpVector(at, &x[0]);
+		at++;
+	}
+	if(!G.failed)
+		InsertFpVector(at + 1, &x[2]);
+	return 1;
+}
+
+/* Joins all it can. Returns if it changed the program. */
+static int JoinTwoSumsFp(void)
+{
+	int i, j, a, b, any = 0, pi[2], pj[2], *use, done;
+	unsigned long long *lv, *lo;
+	FpProduct x[2], y[2];
+
+	for(i = 0; i < G.nfucode && !G.failed; i++) {
+		if(!FpTwoProducts(i, pi, x))
+			continue;
+		for(j = i + 1, done = 0; j < G.nfucode && !done && !G.fucode[j].flow && !FpJoins(j); j++) {
+			if(!FpTwoProducts(j, pj, y))
+				continue;
+			for(a = 0; a < 2 && !done; a++)
+				for(b = 0; b < 2 && !done; b++) {
+					if(!FpSameSum(&x[a].sum, &y[b].sum, 0))
+						continue;
+					lv = (unsigned long long *) malloc(((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+					lo = (unsigned long long *) malloc(((size_t) G.nfucode + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+					use = (int *) malloc((size_t) (G.nfucode + 1) * 12 * sizeof(int));
+					FpLiveness(lv, lo);
+					done = JoinTwoSums(i, j, pi, pj, &x[a], &x[1 - a], &y[b], &y[1 - b], lv, lo, use);
+					free(lv);
+					free(lo);
+					free(use);
+				}
+		}
+		any |= done;
+		if(done)
+			i += 3;
+	}
+	return any;
+}
+
 /* PairScalarsFp helps where pairs are a good part of a program: with fewer than one for so many
    instructions, the order they ask for costs as much as they save. */
 #define PAIR_SHARE 33
@@ -29915,7 +30296,8 @@ static int RewriteFp(int m)
 	int changed = m <= 4 ? ShareElementsFp(m) : m == 5 ? ScaleFactorsFp() :
 				  m == 6 ? SwapConstCopiesFp() : m == 7 ? NormalizedDotsFp() :
 				  m == 8 ? SplitCopyReadersFp() : m == 9 ? JoinCopiesFp(0) :
-				  m == 10 ? NarrowCopiesFp() : m == 11 ? OrProductsFp() : SplitCoordinateSumsFp();
+				  m == 10 ? NarrowCopiesFp() : m == 11 ? OrProductsFp() :
+				  m == 12 ? SplitCoordinateSumsFp() : JoinTwoSumsFp();
 
 	if(!changed)
 		return 0;
@@ -29951,7 +30333,8 @@ static int FpPipelineFp(void)
 	}
 	WriteOutputsDirectFp();
 	{
-		FpState pre, best, loose, ors, co;
+		FpState pre, best, loose, ors, co, two;
+		int twoCost = -1, twoPool = 0;
 		int coCost = -1, coPool = 0, coBase = 0, coKill = 0, coSkipped = 0;
 		int cost, bestCost = -1, looseCost = -1, loosePool = 0, orsCost = -1, orsPool = 0, m, like, bestLike = 0, npool = G.npool, bestPool = npool, tie = 0, regsCost = 0, npre = G.nfucode;
 		int behind = FpLookupsAfterKill(), level = Cg->options.OptLevel;
@@ -29968,7 +30351,8 @@ static int FpPipelineFp(void)
 		   -O3 the walks take both, and get further with what lies loose. At -O1, -O2 and in -O3's second search (SearchLevelsFp)
 		   with copies of what is read alone too (NarrowCopiesFp): in -O3's first the walks then as
 		   often end dearer. With conditions "x || (a && b)" in one instruction (OrProductsFp), with lookups' coordinates
-		   added up beside them (SplitCoordinateSumsFp). Where the order kept has lookups ahead of a KIL they came after, all again with those kept
+		   added up beside them (SplitCoordinateSumsFp). With two sums of two products as one (JoinTwoSumsFp),
+		   finished beside the other at every level: the last steps get less from some. Where the order kept has lookups ahead of a KIL they came after, all again with those kept
 		   behind it (RsxFpKillFirst), taken where that costs no more: a discarded fragment then
 		   reads no texture for them (on the hardware rarely worth a cycle of every fragment) */
 		NarrowForRegsFp();
@@ -29979,7 +30363,7 @@ static int FpPipelineFp(void)
 		   tried: with all of it, the walks get further from code found without that */
 		RsxFpDotHalf1 = level < 3;
 		for(m = 1; !G.failed; m++) {
-			if(m > 13) {
+			if(m > 14) {
 				if(RsxFpKillFirst || !behind || bestCost < 0)
 					break;
 				FpLoadState(&best);
@@ -29990,18 +30374,18 @@ static int FpPipelineFp(void)
 				m = 1;
 				FpLoadState(&pre);
 			}
-			if(m == 13) {
+			if(m == 14) {
 				if(!FpTightUsed || FpTightUsed > LOOSE_REGS)
 					continue;
-			} else if(level > 2 ? m == 10 || (m == 12 && npre > SEARCH_LONG) : m > 1 && m != 11 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
+			} else if(level > 2 ? m == 10 || (m == 12 && npre > SEARCH_LONG) : m > 1 && m != 11 && m != 13 && !SeldomRewrite(m, npre) && !(m == 10 && FpSecondSearch))
 				continue;
 			if(m == 2) {
 				if(!regsCost)
 					continue;
 				FpLoadState(&pre);
 			}
-			like = m < 13 ? m : level > 2 ? bestLike : 0;
-			if(m == 13)
+			like = m < 14 ? m : level > 2 ? bestLike : 0;
+			if(m == 14)
 				FpLoadState(&pre);
 			if(like > 2) {
 				FpLoadState(&pre);
@@ -30009,9 +30393,9 @@ static int FpPipelineFp(void)
 					continue;
 			}
 			FpRegsFree = m == 1;
-			FpNoTight = m == 13;
+			FpNoTight = m == 14;
 			FpPlainSearch = level < 3 && m > 1 && !(m == 10 && FpSecondSearch);
-			if(like > 2 || m == 13 || RsxFpKillFirst)
+			if(like > 2 || m == 14 || RsxFpKillFirst)
 				FpOrderKnown = -1;		/* other code, or other rules for the registers */
 			cost = AllocateAndScheduleFp();
 			coSkipped |= FpCoSkipped;
@@ -30021,12 +30405,21 @@ static int FpPipelineFp(void)
 				regsCost = FpCodeCost() - cost;
 				cost += regsCost;
 			}
-			if(m == 13 && level > 2 && !G.failed && cost >= 0) {
+			if(m == 14 && level > 2 && !G.failed && cost >= 0) {
 				if(looseCost >= 0)
 					FpFreeState(&loose);
 				FpSaveState(&loose);
 				looseCost = cost;
 				loosePool = G.npool;
+				continue;
+			}
+			if(m == 13) {
+				/* (the last steps get less from some: both go on) */
+				if(G.failed || cost < 0 || twoCost >= 0)
+					continue;
+				FpSaveState(&two);
+				twoCost = cost;
+				twoPool = G.npool;
 				continue;
 			}
 			if((m == 11 || m == 12) && level > 2 && !G.failed && cost >= 0 && cost < bestCost + tie) {
@@ -30097,12 +30490,18 @@ static int FpPipelineFp(void)
 				}
 			}
 			if(!G.failed) {
+				if(twoCost > bestCost + 6 && level < 3) {	/* a pass dearer: not the cheaper in the end either */
+					FpFreeState(&two);
+					twoCost = -1;
+				}
 				bestCost = FinishSearchFp(&best, bestCost);
 				SharedLiteralsFp(&best, &bestCost, &bestPool);
 				if(looseCost >= 0)
 					FinishOtherFp(&best, &bestCost, &bestPool, &loose, looseCost, loosePool);
 				if(orsCost >= 0)
 					FinishOtherFp(&best, &bestCost, &bestPool, &ors, orsCost, orsPool);
+				if(twoCost >= 0)
+					FinishOtherFp(&best, &bestCost, &bestPool, &two, twoCost, twoPool);
 				if(coCost >= 0)
 					FinishOtherFp(&best, &bestCost, &bestPool, &co, coCost, coPool);
 				FpLoadState(&best);
@@ -30116,6 +30515,8 @@ static int FpPipelineFp(void)
 			FpFreeState(&loose);
 		if(orsCost >= 0)
 			FpFreeState(&ors);
+		if(twoCost >= 0)
+			FpFreeState(&two);
 		if(coCost >= 0)
 			FpFreeState(&co);
 		FpFreeState(&pre);
