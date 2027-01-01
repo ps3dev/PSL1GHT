@@ -3516,6 +3516,25 @@ static expr *SelectedBy(expr *e, expr *cond, int value)
     return e;
 } // SelectedBy
 
+static expr *SimplifySelect(expr *e)
+{
+    expr *lInner;
+
+    // a test both answers of which the other side gives as well
+    if (IsSameCond(e->tri.arg2, SelectedBy(e->tri.arg3, e->tri.arg1, 1)))
+        return e->tri.arg3;
+    if (IsSameCond(e->tri.arg3, SelectedBy(e->tri.arg2, e->tri.arg1, 0)))
+        return e->tri.arg2;
+    // one inside that is true only where this one is goes in front
+    lInner = e->tri.arg2;
+    if (IsScalarSelect(lInner) && DecidedBy(lInner->tri.arg1, e->tri.arg1) == 1) {
+        e->tri.arg2 = lInner->tri.arg3;
+        lInner->tri.arg3 = SimplifySelect(e);
+        return SimplifySelect(lInner);
+    }
+    return e;
+} // SimplifySelect
+
 static expr *ResolveSelectsExpr(expr *e, KnownTest *fKnown)
 {
     KnownTest lKnown, *k;
@@ -3547,12 +3566,7 @@ static expr *ResolveSelectsExpr(expr *e, KnownTest *fKnown)
         e->tri.arg2 = ResolveSelectsExpr(e->tri.arg2, &lKnown);
         lKnown.value = 0;
         e->tri.arg3 = ResolveSelectsExpr(e->tri.arg3, &lKnown);
-        // a test both answers of which the other side gives as well
-        if (IsSameCond(e->tri.arg2, SelectedBy(e->tri.arg3, e->tri.arg1, 1)))
-            return e->tri.arg3;
-        if (IsSameCond(e->tri.arg3, SelectedBy(e->tri.arg2, e->tri.arg1, 0)))
-            return e->tri.arg2;
-        break;
+        return SimplifySelect(e);
     default:
         break;
     }

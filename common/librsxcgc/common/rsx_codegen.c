@@ -34294,6 +34294,317 @@ static void GenStatements(void)
 	}
 }
 
+/* The copy of an input ("MOVR R3, f[TEX0]") an operand's element ec of instruction i reads, or NULL. */
+static const RsxFpInsn *FpTestInput(int i, const RsxFpSrc *s, int ec)
+{
+	const RsxFpInsn *m;
+	int t;
+
+	if(s->type != RSX_FP_SRC_TEMP || s->half)
+		return NULL;
+	for(t = i; t > 0 && !FpJoins(t); t--) {
+		m = &G.fucode[t - 1];
+		if(m->flow)
+			return NULL;
+		if(m->op == RSX_FP_KIL || !FpWritesReg(t - 1, s->index, ec))
+			continue;
+		return m->op == RSX_FP_MOV && m->prec == 0 && m->cond == RSX_FP_COND_TR && !m->dstHalf && !m->sat && !m->scale &&
+			   !m->bx2 && m->src[0].type == RSX_FP_SRC_INPUT && !m->src[0].neg && !m->src[0].abs ? m : NULL;
+	}
+	return NULL;
+}
+
+/* Are instructions j and i (j before i, in one straight run) the same comparison, of one element each, of
+   values that are the same at both? cj, ci: the elements they write. With constants only the operands that
+   are none (the others may be different literals). */
+static int FpSameTest(int j, int cj, int i, int ci, int constants)
+{
+	const RsxFpInsn *x = &G.fucode[j], *y = &G.fucode[i];
+	int k, t;
+
+	if(x->op != y->op || x->prec != y->prec || x->fixedSrc != y->fixedSrc || x->nsrc != y->nsrc || x->bx2 != y->bx2 ||
+	   x->halfCmp != y->halfCmp || x->noPersp != y->noPersp || x->input != y->input)
+		return 0;
+	for(k = 0; k < x->nsrc; k++) {
+		const RsxFpSrc *p = &x->src[k], *q = &y->src[k];
+		const RsxFpInsn *mp, *mq;
+		int ep = p->swz[cj], eq = q->swz[ci];
+
+		if(p->type != q->type || p->neg != q->neg || p->abs != q->abs)
+			return 0;
+		if(p->type == RSX_FP_SRC_CONST) {
+			if(constants ? x->constParam >= 0 || y->constParam >= 0 || !x->poolReg || !y->poolReg :
+			   x->constParam != y->constParam || (x->constParam >= 0 ? ep != eq :
+												  memcmp(&x->constVal[ep], &y->constVal[eq], sizeof(float)) != 0))
+				return 0;
+			continue;
+		}
+		/* (each statement reads inputs by copies of its own) */
+		if(p->type == RSX_FP_SRC_TEMP && (mp = FpTestInput(j, p, ep)) != NULL && (mq = FpTestInput(i, q, eq)) != NULL &&
+		   mp->input == mq->input && mp->noPersp == mq->noPersp && mp->src[0].swz[ep] == mq->src[0].swz[eq])
+			continue;
+		if(p->index != q->index || p->half != q->half || ep != eq)
+			return 0;
+		if(p->type != RSX_FP_SRC_TEMP)
+			continue;
+		for(t = j; t < i; t++)
+			if(G.fucode[t].op != RSX_FP_KIL && FpWritesReg(t, FpRegOf(p->index, p->half), p->half ? (p->index & 1) * 2 + (ep >> 1) : ep))
+				return 0;
+	}
+	return 1;
+}
+
+typedef struct FpTest {
+	int c;				/* the element it writes (-1: it stays as it is) */
+	int id;				/* the first of the run with its result */
+	int last;			/* the last instruction testing that */
+	int to;				/* the element it has from here on */
+	int gone, with;		/* dropped; computed by that one (-1: by itself) */
+} FpTest;
+
+/*
+ * Fragment programs: comparisons that only set the condition register, in a straight run, repeated or of one
+ * value with several numbers ("fp.y < 0.2 ? a : fp.y < 0.4 ? b : c" for several a, b, c). The results stay in
+ * the register's four elements while they are needed again: of those held, the one needed last gives way
+ * (VpShareConds does that in vertex programs). Those of one value that find their elements free where the
+ * first is computed are computed there, by one instruction. Only where enough of the run's comparisons go:
+ * those that stay overlap less with fewer elements left. Returns whether anything changed.
+ */
+enum { SHARED_TESTS = 4 };
+
+static int ShareTestsFp(void)
+{
+	int n = G.nfucode, a, b, i, j, c, e, k, t, any = 0;
+	unsigned long long *lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	unsigned long long *lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	FpTest *T = (FpTest *) malloc((n + 1) * sizeof(FpTest));
+	char *gone = (char *) calloc(n + 1, 1), *taken = (char *) malloc(n + 1);
+
+	FpLiveness(lv, lo);
+	for(a = 0; a < n; a = b) {
+		int owner[4], held[4], until[4], map[4], tests = 0, drops = 0, merges = 0, ok = 1;
+
+		b = a + 1;
+		if(G.fucode[a].flow)
+			continue;
+		while(b < n && !G.fucode[b].flow && !FpJoins(b))
+			b++;
+		/* what can move, and how far its tests go */
+		memset(taken + a, 0, b - a);
+		for(c = 0; c < 4; c++)
+			owner[c] = FP_LIVE_BIT(lv + (size_t) a * FP_LIVE_WORDS, FP_LIVE_CC + c) ? a : -1;
+		for(i = a; i < b; i++) {
+			const RsxFpInsn *in = &G.fucode[i];
+			int tm = FpTestedCC(i), sm = FpSetCC(i);
+
+			T[i].c = T[i].with = -1;
+			T[i].gone = 0;
+			T[i].last = i;
+			T[i].id = i;
+			for(c = 0; c < 4; c++)
+				if((tm >> c) & 1 && owner[c] >= 0) {
+					if(tm != 1 << c || G.fline[i] < 0 || !FpSetLineCond(i, in->cond, c, 1))
+						T[owner[c]].c = -1;
+					T[owner[c]].last = i;
+				}
+			if(!sm)
+				continue;
+			for(c = 0; c < 4; c++)
+				if((sm >> c) & 1)
+					owner[c] = i;
+			for(c = 0; c < 3 && !((sm >> c) & 1); c++)
+				;
+			if(sm == 1 << c && in->dst == RSX_FP_NO_DST && in->cond == RSX_FP_COND_TR && FpSetOp(in->op) && in->nsrc == 2 &&
+			   !in->sat && !in->scale && !in->bx2 && G.fline[i] >= 0 && RsxFpReadPositions(in->op, 0, sm) == sm) {
+				T[i].c = c;
+				tests++;
+			}
+		}
+		if(tests < 2)
+			continue;
+		for(c = 0; c < 4; c++)
+			if(owner[c] >= 0 && b <= n && FP_LIVE_BIT(lo + (size_t) (b - 1) * FP_LIVE_WORDS, FP_LIVE_CC + c)) {
+				T[owner[c]].c = -1;
+				T[owner[c]].last = b - 1;
+			}
+		/* the elements what stays takes (also what the run starts with) */
+		for(c = 0; c < 4; c++)
+			if(FP_LIVE_BIT(lv + (size_t) a * FP_LIVE_WORDS, FP_LIVE_CC + c))
+				for(i = a; i < b; i++) {
+					taken[i] |= 1 << c;
+					if((FpSetCC(i) >> c) & 1)
+						break;
+				}
+		for(i = a; i < b; i++)
+			if(FpSetCC(i) && T[i].c < 0)
+				for(t = i; t <= T[i].last; t++)
+					taken[t] |= (char) FpSetCC(i);
+		for(i = a; i < b; i++)
+			for(j = i - 1; j >= a && T[i].c >= 0; j--)
+				if(T[j].c >= 0 && FpSameTest(j, T[j].c, i, T[i].c, 0)) {
+					T[i].id = T[j].id;
+					break;
+				}
+		for(e = 0; e < 4; e++)
+			held[e] = until[e] = -1;
+		for(i = a; i < b && ok; i++) {
+			int best = -1, bestAt = -1;
+
+			for(e = 0; e < 4; e++)
+				if((taken[i] >> e) & 1)
+					held[e] = -1;
+			if(T[i].c < 0)
+				continue;
+			for(e = 0; e < 4 && best < 0; e++)
+				if(held[e] == T[i].id) {
+					for(t = i; t <= T[i].last && !((taken[t] >> e) & 1); t++)
+						;
+					if(t > T[i].last)
+						best = e;
+				}
+			if(best >= 0) {
+				T[i].gone = 1;
+				drops++;
+			} else {
+				for(k = 0; k < 4; k++) {
+					e = (T[i].c + 4 - k) & 3;		/* (its own first) */
+					if(until[e] >= i)
+						continue;
+					for(t = i; t <= T[i].last && !((taken[t] >> e) & 1); t++)
+						;
+					if(t <= T[i].last)
+						continue;
+					for(j = i + 1; j < b && held[e] >= 0 && !(T[j].c >= 0 && T[j].id == held[e]); j++)
+						;
+					if(held[e] < 0)
+						j = b + 1;
+					if(j > bestAt) {
+						bestAt = j;
+						best = e;
+					}
+				}
+				if(best < 0) {
+					ok = 0;
+					break;
+				}
+				held[best] = T[i].id;
+			}
+			if(T[i].last > until[best])
+				until[best] = T[i].last;
+			T[i].to = best;
+		}
+		if(!ok)
+			continue;
+		/* one instruction for those of one value with other numbers (with repeats dropped as well, that
+		   is now and then dearer: where more is tried; for a pair it gains nothing) */
+		for(i = a; i < b && tests > 2 && (!drops || Cg->options.OptLevel > 2); i++) {
+			int mask;
+
+			if(T[i].c < 0 || T[i].gone || T[i].with >= 0)
+				continue;
+			mask = 1 << T[i].to;
+			for(j = i + 1; j < b; j++) {
+				int f = 1;
+
+				if(T[j].c < 0 || T[j].gone || T[j].with >= 0 || (mask >> T[j].to) & 1 || !FpSameTest(i, T[i].c, j, T[j].c, 1))
+					continue;
+				/* its element: neither set nor tested from i to j */
+				for(t = i; t < j && f; t++) {
+					if((taken[t] >> T[j].to) & 1)
+						f = 0;
+					if(t > i && T[t].c >= 0 && T[t].to == T[j].to)
+						f = 0;
+				}
+				for(t = a; t < i && f; t++)
+					if(T[t].c >= 0 && T[t].to == T[j].to && T[t].last >= i)
+						f = 0;
+				if(!f)
+					continue;
+				T[j].with = i;
+				mask |= 1 << T[j].to;
+				merges++;
+			}
+		}
+		if((drops + merges) * SHARED_TESTS < tests)
+			continue;
+		any = 1;
+		/* the tests, then the comparisons */
+		for(c = 0; c < 4; c++)
+			map[c] = c;
+		for(i = a; i < b; i++) {
+			int tm = FpTestedCC(i);
+
+			for(c = 0; c < 4; c++)
+				if(tm == 1 << c && map[c] != c) {
+					FpSetLineCond(i, G.fucode[i].cond, map[c], 0);
+					for(k = 0; k < 4; k++)
+						G.fucode[i].ccSwz[k] = (unsigned char) map[c];
+					break;
+				}
+			if(T[i].c >= 0)
+				map[T[i].c] = T[i].to;
+			else
+				for(c = 0; c < 4; c++)
+					if((FpSetCC(i) >> c) & 1)
+						map[c] = c;
+		}
+		for(i = a; i < b; i++) {
+			RsxFpInsn *in = &G.fucode[i];
+			int mask = 1 << T[i].to, join = 0;
+			float v[4] = { 0, 0, 0, 0 };
+
+			if(T[i].c < 0)
+				continue;
+			if(T[i].gone || T[i].with >= 0) {
+				gone[i] = 1;
+				continue;
+			}
+			for(k = 0; k < 2; k++)
+				if(in->src[k].type == RSX_FP_SRC_CONST)
+					v[T[i].to] = in->constVal[in->src[k].swz[T[i].c]];
+			for(j = i + 1; j < b; j++)
+				if(T[j].c >= 0 && T[j].with == i) {
+					const RsxFpInsn *q = &G.fucode[j];
+
+					for(k = 0; k < 2; k++)
+						if(q->src[k].type == RSX_FP_SRC_CONST)
+							v[T[j].to] = q->constVal[q->src[k].swz[T[j].c]];
+					mask |= 1 << T[j].to;
+					join = 1;
+				}
+			if(!join && T[i].to == T[i].c)
+				continue;
+			in->mask = mask;
+			for(k = 0; k < 2; k++) {
+				e = in->src[k].swz[T[i].c];
+				for(c = 0; c < 4; c++)
+					in->src[k].swz[c] = (unsigned char) (join && in->src[k].type == RSX_FP_SRC_CONST ? c : e);
+			}
+			if(join) {
+				int r = FpPoolRegister(v, mask, NULL, 0);
+
+				in->poolReg = r + 1;
+				memcpy(in->constVal, G.pool[r].v, sizeof(in->constVal));
+				for(k = 0; k < 2; k++)		/* (elements not written read one that is) */
+					for(c = 0; c < 4; c++)
+						if(in->src[k].type == RSX_FP_SRC_CONST && !((mask >> c) & 1))
+							in->src[k].swz[c] = (unsigned char) T[i].to;
+			}
+			FpSetLineCCMask(G.fline[i], mask);
+			for(k = 0; k < 2; k++)
+				FpSetLineAnySrc(i, k);
+		}
+	}
+	if(any)
+		RemoveFpInsns(gone);
+	free(lv);
+	free(lo);
+	free(T);
+	free(gone);
+	free(taken);
+	return any;
+}
+
 /* Fragment programs: the statements' code, searched. */
 static void SearchedCodeFp(SourceLoc *loc)
 {
@@ -34311,6 +34622,7 @@ static void SearchedCodeFp(SourceLoc *loc)
 	ClampedResultsFp();
 	if(GatherScalarsFp())
 		DropDeadResultsFp();
+	ShareTestsFp();
 	other = PlainCodeFp(&plain);
 	SearchLevelsFp(other ? &plain : NULL);
 	if(other)
