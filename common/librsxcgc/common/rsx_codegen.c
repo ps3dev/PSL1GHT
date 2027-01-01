@@ -9493,6 +9493,21 @@ static void GenBuiltin(expr *e, Dest *d)
 		   The same for [-1, 1] at B precision ("MULB", "MINB R1, R1, 0.5") */
 		if(G.fp && !d->sat && !d->scale && FixedClamp(e, d))
 			return;
+		/* min(max(x, a), 1) with no element of a below 0: max(x, a) with _SAT */
+		if(G.fp && op == RSX_BI_MIN && !d->sat && !d->scale) {
+			int k, j;
+			expr *x0, *x1;
+
+			for(k = 0; k < 2; k++)
+				if(ConstAll(args[k], 1.0f, 0) && IsBuiltinCall(args[1 - k], RSX_BI_MAX, &x0, &x1) && x0 && x1)
+					for(j = 0; j < 2; j++)
+						if(ConstAll(j ? x1 : x0, -0.0f, 1) || ConstAll(j ? x1 : x0, 0.0f, 0)) {
+							td = *d;
+							td.sat = 1;
+							GenInto(Unsubst(args[1 - k]), &td);
+							return;
+						}
+		}
 		/* clamp(x, a, 1), max(a, min(x, 1)) with every element of a in [0, 1]: MAX_SAT d, x, a
 		   (the reference compiler) */
 		if(G.fp && op == RSX_BI_MAX && !d->sat && !d->scale) {
@@ -34075,6 +34090,154 @@ static int GatherScalarsFp(void)
 	return any || smeared;
 }
 
+enum { CLAMP_WRITERS = 16 };		/* instructions a clamped vector may come from */
+
+/* Can the instruction clamp its own result, as the reference compiler has it do? (Not RSQ, derivatives, lookups
+   and normalizations.) */
+static int FpClampsItself(const RsxFpInsn *q)
+{
+	if(q->bx2 || q->fixedSrc || q->ccUpdate || q->prec > 1 || q->cond != RSX_FP_COND_TR)
+		return 0;
+	switch(q->op) {
+	case RSX_FP_MOV: case RSX_FP_MUL: case RSX_FP_ADD: case RSX_FP_MAD: case RSX_FP_MIN: case RSX_FP_MAX:
+	case RSX_FP_DP2: case RSX_FP_DP3: case RSX_FP_DP4: case RSX_FP_DP2A: case RSX_FP_FRC: case RSX_FP_FLR:
+	case RSX_FP_DIV: case RSX_FP_RCP: case RSX_FP_EX2: case RSX_FP_LG2: case RSX_FP_SIN: case RSX_FP_COS:
+		return 1;
+	case RSX_FP_DIVSQ:
+		return (q->mask & 7) != 7;		/* (a normalization may become a NRM) */
+	}
+	return 0;
+}
+
+/* The instructions that calculate what instruction i reads at its operand k, through plain copies, in w[0..n-1]:
+   their number with those there already, -1 where one cannot clamp its result or anything else reads it. */
+static int FpClampWriters(int i, int k, const unsigned long long *lo, int *w, int n)
+{
+	const RsxFpInsn *q = &G.fucode[i], *d;
+	int r = q->src[k].index, p, e, t, j, pos;
+
+	if(q->src[k].type != RSX_FP_SRC_TEMP || q->src[k].half || q->src[k].neg || q->src[k].abs || q->src[k].sat ||
+	   q->src[k].cut || r >= FP_LIVE_REGS)
+		return -1;
+	pos = RsxFpReadPositions(q->op, k, q->mask);
+	for(p = 0; p < 4; p++) {
+		if(!((pos >> p) & 1))
+			continue;
+		if((t = FpValueWriter(i, k, p)) < 0)
+			return -1;
+		d = &G.fucode[t];
+		for(e = 0; e < 4; e++) {
+			if(!((d->mask >> e) & 1))
+				continue;
+			for(j = t + 1; j < i; j++)
+				if(FpReadsReg(j, r, e))
+					return -1;
+			if(FP_LIVE_BIT(lo + i * FP_LIVE_WORDS, r * 4 + e) &&
+			   !(q->dst == r && !q->dstHalf && q->cond == RSX_FP_COND_TR && ((q->mask >> e) & 1)))
+				return -1;
+		}
+		if(FpCopyOfTemps(d) && !d->src[0].neg && !d->src[0].abs) {
+			j = FpClampWriters(t, 0, lo, w, n);
+			if(j >= 0) {
+				n = j;
+				continue;
+			}
+		}
+		if(!FpSetOp(d->op) && !FpClampsItself(d))
+			return -1;
+		for(j = 0; j < n && w[j] != t; j++)
+			;
+		if(j == CLAMP_WRITERS)
+			return -1;
+		if(j == n)
+			w[n++] = t;
+	}
+	return n;
+}
+
+/*
+ * Fragment programs: saturate(x), clamp(x, 0, 1), where x comes from instructions that can clamp their results:
+ * "EX2 R1.x, R0.x; EX2 R1.y, R0.y; MOV_SAT R2.xy, R1.xyyy" is "EX2_SAT R1.x, ...; EX2_SAT R1.y, ...; MOV R2.xy,
+ * R1.xyyy", a copy that mostly goes away, as the reference compiler does it. Where nothing else reads x.
+ */
+static void ClampedResultsFp(void)
+{
+	int n = G.nfucode, i, k, j, c, nw, w[CLAMP_WRITERS];
+	unsigned long long *lv, *lo;
+	RsxFpInsn q;
+	char *line, *a, *b, *text;
+
+	for(i = 0; i < n && !(G.fucode[i].sat && (G.fucode[i].op == RSX_FP_MOV || G.fucode[i].op == RSX_FP_MAX)); i++)
+		;
+	if(i == n)
+		return;
+	lv = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	lo = (unsigned long long *) malloc(((size_t) n + 1) * FP_LIVE_WORDS * sizeof(unsigned long long));
+	FpLiveness(lv, lo);
+	for(; i < n; i++) {
+		q = G.fucode[i];
+		if(q.flow || !q.sat || (q.op != RSX_FP_MOV && q.op != RSX_FP_MAX) || q.scale || q.bx2 || q.fixedSrc || q.prec > 1 ||
+		   G.fline[i] < 0 || q.dst == RSX_FP_NO_DST)
+			continue;
+		k = 0;
+		if(q.op == RSX_FP_MAX) {		/* MAX_SAT x, 0 */
+			k = q.src[0].type == RSX_FP_SRC_CONST;
+			if(q.src[1 - k].type != RSX_FP_SRC_CONST || q.constParam >= 0)
+				continue;
+			for(c = 0; c < 4 && (!((q.mask >> c) & 1) || q.constVal[q.src[1 - k].swz[c]] == 0.0f); c++)
+				;
+			if(c < 4)
+				continue;
+		}
+		if((nw = FpClampWriters(i, k, lo, w, 0)) < 0)
+			continue;
+		for(j = 0; j < nw && G.fucode[w[j]].op == RSX_FP_MOV; j++)
+			;
+		if(j == nw)
+			continue;
+		for(j = 0; j < nw; j++) {
+			RsxFpInsn *d = &G.fucode[w[j]];
+
+			if(d->sat || (FpSetOp(d->op) && !d->scale) || G.fline[w[j]] < 0)
+				continue;
+			d->sat = 1;
+			line = G.lines[G.fline[w[j]]];
+			a = line + strcspn(line, " ");
+			b = a + strspn(a, " ");
+			text = (char *) malloc(strlen(line) + 16);
+			c = sprintf(text, "%.*s_SAT", (int) (a - line), line);
+			sprintf(text + c, "%*s%s", c < 7 ? 8 - c : 1, "", b);
+			free(line);
+			G.lines[G.fline[w[j]]] = text;
+		}
+		G.fucode[i].sat = 0;
+		G.fucode[i].op = RSX_FP_MOV;
+		if(q.op == RSX_FP_MAX) {
+			G.fucode[i].src[0] = q.src[k];
+			G.fucode[i].nsrc = 1;
+			RsxFpInitInsn(&q);
+			memcpy(G.fucode[i].constVal, q.constVal, sizeof(q.constVal));
+			G.fucode[i].src[1] = q.src[1];
+			G.fucode[i].constParam = q.constParam;
+			G.fucode[i].poolReg = q.poolReg;
+		}
+		line = G.lines[G.fline[i]];
+		a = strstr(line, "_SAT");
+		b = strstr(line, ", ");
+		if(a && b && a < b) {
+			text = (char *) malloc(strlen(line) + 16);
+			c = sprintf(text, "MOV%.*s", (int) (a - line - 3), line + 3);
+			a += 4 + strspn(a + 4, " ");
+			sprintf(text + c, "%*s%.*s, R0;", c < 7 ? 8 - c : 1, "", (int) (b - a), a);
+			free(line);
+			G.lines[G.fline[i]] = text;
+			FpSetLineAnySrc(i, 0);
+		}
+	}
+	free(lv);
+	free(lo);
+}
+
 /*
  * The rewrites that leave fewer instructions: ScaledResultsFp, ShareInFlowFp, JoinCopiesFp. Where they
  * save few (up to PLAIN_PERCENT), the search now and then ends dearer from there: at -O3 *plain is then
@@ -34142,6 +34305,7 @@ static void SearchedCodeFp(SourceLoc *loc)
 	CompareOperandsFp();
 	AndNotFp();
 	ScaledProductsFp();
+	ClampedResultsFp();
 	if(GatherScalarsFp())
 		DropDeadResultsFp();
 	other = PlainCodeFp(&plain);
