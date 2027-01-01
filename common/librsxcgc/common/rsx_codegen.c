@@ -25285,7 +25285,7 @@ static int SpreadCCFp(int otherHalves)
 						fr = 0;
 					if(t > i && t < lastVal && FpWritesReg(t, rr, ce))
 						fr = 0;
-					if(t < lastVal && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, rr * 4 + ce))
+					if((t < lastVal || t == i) && FP_LIVE_BIT(lo + t * FP_LIVE_WORDS, rr * 4 + ce))	/* (i: a value nothing reads) */
 						fr = 0;
 				}
 				if(fr)

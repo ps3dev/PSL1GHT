@@ -2381,6 +2381,7 @@ static int lBranchUniformIfs;
 typedef struct UniformIf_Rec {
     stmt *ifstmt;
     int flatten;                // there is another one on the same condition, or it is in a chain
+    int pixel;                  // no uniform if: an if/else that BranchPixelElse keeps
 } UniformIf;
 
 static UniformIf *lUniformIfs;
@@ -2591,7 +2592,97 @@ static int StmtWork(stmt *fStmt, int work, int max)
     return work;
 } // StmtWork
 
+/*
+ * BranchPixelElse() - Fragment programs: nested if/elses on values computed for each pixel, which pick
+ *         one of several calculations, stay branches where a pixel's way through them is much shorter than
+ *         all of them together. (BranchPixelIf has the ifs without an else.)
+ *
+ *             if (c4 != c8) { if (c7 == c5) { ... } else { ... } } else { ... }
+ *
+ *         Only where the conditions compare such values for equality: most neighbours then go the same
+ *         way.  Measured on a PS3 at -O3 (clocks with a noise, with a drawn picture): super_eagle 96, 97 -> 37, 56,
+ *         super_2xsai 132, 135 -> 85, 117; 2xbr_v3_7c, on the place in a texel, 137 -> 166: nothing is
+ *         skipped there; and 3xbr_v2_1, which saves fewer operations, 231 -> 248, 285.
+ */
+
+#define PIXEL_BRANCH_PRICE 10           // what a branch costs, in operations
+#define MIN_PIXEL_ELSE_SAVING 30        // what it has to save, by the same count
+#define MIN_INNER_ELSE_SAVING 15        // inside of one that stays a branch
+#define MAX_COUNTED_WORK 10000
+
+static expr *FindDerivatives(expr *fExpr, void *arg1, int arg2);
+
+static int PixelElseSaving(stmt *fIf);
+
+/* Nothing but comparisons for equality, neither side a constant? */
+
+static int IsPixelEquality(expr *e)
+{
+    if (e->common.kind == UNARY_N)
+        return e->un.op == BNOT_OP && IsPixelEquality(e->un.arg);
+    if (e->common.kind != BINARY_N)
+        return 0;
+    if (e->bin.op == BAND_OP || e->bin.op == BOR_OP)
+        return IsPixelEquality(e->bin.left) && IsPixelEquality(e->bin.right);
+    return (e->bin.op == EQ_OP || e->bin.op == NE_OP) && e->bin.left->common.kind != CONST_N &&
+           e->bin.right->common.kind != CONST_N;
+} // IsPixelEquality
+
+/* What the ones in these statements save, if they stay branches. */
+
+static int InnerElseSaving(stmt *fStmt)
+{
+    int lSaving = 0, n;
+
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        if (fStmt->commonst.kind == BLOCK_STMT)
+            lSaving += InnerElseSaving(fStmt->blockst.body);
+        else if (fStmt->commonst.kind == IF_STMT && (n = PixelElseSaving(fStmt)) >= MIN_INNER_ELSE_SAVING)
+            lSaving += n;
+    }
+    return lSaving;
+} // InnerElseSaving
+
+/* The operations that a branch saves, about: of all of them the ones of a pixel's way, between the
+   average of the two sides and the longer one; less than 0 where it can't be one. */
+
+static int PixelElseSaving(stmt *fIf)
+{
+    int lSide[2], lAll, lSaving, ii, n = 0;
+    stmt *lStmt;
+
+    if (!fIf->ifst.elsestmt || !IsPixelEquality(fIf->ifst.cond) || IsUniformCond(fIf->ifst.cond, &n) ||
+        NeedsBranch(fIf->ifst.thenstmt) || NeedsBranch(fIf->ifst.elsestmt))
+        return -1;
+    n = 0;
+    PostApplyToExpressions(FindDerivatives, fIf->ifst.thenstmt, &n, 0);
+    PostApplyToExpressions(FindDerivatives, fIf->ifst.elsestmt, &n, 0);
+    if (n)
+        return -1;
+    for (ii = lAll = 0; ii < 2; ii++) {
+        lStmt = ii ? fIf->ifst.elsestmt : fIf->ifst.thenstmt;
+        lSide[ii] = StmtWork(lStmt, 0, MAX_COUNTED_WORK);
+        lAll += lSide[ii];
+        lSide[ii] -= InnerElseSaving(lStmt);
+    }
+    lSaving = lSide[0] > lSide[1] ? lSide[0] - lSide[1] : lSide[1] - lSide[0];
+    return lAll - PIXEL_BRANCH_PRICE - (lSide[0] + lSide[1]) / 2 - lSaving / 4;
+} // PixelElseSaving
+
 /* Outside of loops: there ifs are flattened as before. */
+
+static void AddUniformIf(stmt *fIf, int fPixel)
+{
+    if (lnUniformIfs == lmaxUniformIfs) {
+        int max = lmaxUniformIfs ? lmaxUniformIfs * 2 : 16;
+
+        lUniformIfs = (UniformIf *) mem_Check((realloc)(lUniformIfs, max * sizeof(UniformIf)));
+        lmaxUniformIfs = max;       // (the list stays for the next compilation)
+    }
+    lUniformIfs[lnUniformIfs].ifstmt = fIf;
+    lUniformIfs[lnUniformIfs].pixel = fPixel;
+    lUniformIfs[lnUniformIfs++].flatten = 0;
+} // AddUniformIf
 
 static void FindUniformIfs(stmt *fStmt)
 {
@@ -2603,16 +2694,8 @@ static void FindUniformIfs(stmt *fStmt)
             n = 0;
             if (IsUniformCond(fStmt->ifst.cond, &n) && n &&
                 StmtWork(fStmt->ifst.elsestmt, StmtWork(fStmt->ifst.thenstmt, 0, MIN_BRANCH_WORK), MIN_BRANCH_WORK) >=
-                    MIN_BRANCH_WORK) {
-                if (lnUniformIfs == lmaxUniformIfs) {
-                    int max = lmaxUniformIfs ? lmaxUniformIfs * 2 : 16;
-
-                    lUniformIfs = (UniformIf *) mem_Check((realloc)(lUniformIfs, max * sizeof(UniformIf)));
-                    lmaxUniformIfs = max;       // (the list stays for the next compilation)
-                }
-                lUniformIfs[lnUniformIfs].ifstmt = fStmt;
-                lUniformIfs[lnUniformIfs++].flatten = 0;
-            }
+                    MIN_BRANCH_WORK)
+                AddUniformIf(fStmt, 0);
             FindUniformIfs(fStmt->ifst.thenstmt);
             FindUniformIfs(fStmt->ifst.elsestmt);
             break;
@@ -2624,6 +2707,28 @@ static void FindUniformIfs(stmt *fStmt)
         }
     }
 } // FindUniformIfs
+
+/* Finds those to keep, inner: in one of them.  Returns whether there are any. */
+
+static int BranchPixelElse(stmt *fStmt, int inner)
+{
+    int lAny = 0, lKeep;
+
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        if (fStmt->commonst.kind == BLOCK_STMT) {
+            lAny |= BranchPixelElse(fStmt->blockst.body, inner);
+        } else if (fStmt->commonst.kind == IF_STMT) {
+            lKeep = PixelElseSaving(fStmt) >= (inner ? MIN_INNER_ELSE_SAVING : MIN_PIXEL_ELSE_SAVING);
+            if (lKeep) {
+                AddUniformIf(fStmt, 1);
+                BranchPixelElse(fStmt->ifst.thenstmt, 1);
+                BranchPixelElse(fStmt->ifst.elsestmt, 1);
+                lAny = 1;
+            }
+        }
+    }
+    return lAny;
+} // BranchPixelElse
 
 /* The one that is all the else part of this one holds, or NULL. */
 
@@ -2648,11 +2753,14 @@ static void FindFlattenedUniformIfs(void)
 
     for (ii = 0; ii < lnUniformIfs; ii++) {
         for (jj = 0; jj < ii; jj++)
-            if (!(lUniformIfs[ii].flatten && lUniformIfs[jj].flatten) &&
+            if (!lUniformIfs[ii].pixel && !lUniformIfs[jj].pixel &&
+                !(lUniformIfs[ii].flatten && lUniformIfs[jj].flatten) &&
                 IsSameCond(lUniformIfs[ii].ifstmt->ifst.cond, lUniformIfs[jj].ifstmt->ifst.cond))
                 lUniformIfs[ii].flatten = lUniformIfs[jj].flatten = 1;
     }
     for (ii = 0; ii < lnUniformIfs; ii++) {
+        if (lUniformIfs[ii].pixel)
+            continue;
         for (n = 0, lIf = &lUniformIfs[ii]; lIf && n <= MAX_BRANCH_CHAIN; lIf = NextInChain(lIf))
             n++;
         if (n > MAX_BRANCH_CHAIN)
@@ -3619,6 +3727,10 @@ static stmt *FlattenIfStatements(Scope *fScope, stmt *fStmt, int fBranchPixelIf)
         if (fBranchPixelIf)
             fStmt = BranchPixelIf(fScope, fStmt, NULL);
         FindUniformIfs(fStmt);
+        if (fBranchPixelIf && !lPixelIf && BranchPixelElse(fStmt, 0)) {
+            lFlatStatements = DuplicateStatementTree(fStmt);
+            PixelIfBranches = 1;
+        }
     }
     FindFlattenedUniformIfs();
     lStmt = PreApplyToStatements(FlattenIfStatementsStmt, fStmt, &lFlatten, 0);
