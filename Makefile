@@ -10,11 +10,23 @@ endif
 
 .PHONY: samples
 
+# make builds the libraries twice, for release and for a debugger (libfoo_dbg.a), and make
+# install installs both; make DEBUG_LIBS=0 leaves the debug libraries out
+DEBUG_LIBS	?=	1
+
 all:
 	@$(MAKE) -C ppu --no-print-directory
 	@$(MAKE) -C spu --no-print-directory
 	@$(MAKE) -C common --no-print-directory
 	@$(MAKE) -C tools --no-print-directory
+ifneq ($(strip $(DEBUG_LIBS)),0)
+	@$(MAKE) debug-libs --no-print-directory
+endif
+
+# after the rest: libaudiomix and libspumars embed SPU programs
+debug-libs:
+	@$(MAKE) -C ppu debug-libs --no-print-directory
+	@$(MAKE) -C common debug-libs --no-print-directory
 
 samples:
 	@$(MAKE) -C samples --no-print-directory
@@ -34,7 +46,7 @@ install-ctrl:
 install-socat:
 	@$(MAKE) -C tools install-socat --no-print-directory
 
-install:
+install: all
 	@$(MAKE) -C ppu install --no-print-directory
 	@$(MAKE) -C spu install --no-print-directory
 	@$(MAKE) -C common install --no-print-directory
@@ -46,4 +58,4 @@ clean:
 	@$(MAKE) -C common clean --no-print-directory
 	@$(MAKE) -C tools clean --no-print-directory
 
-.PHONY: all clean install doc
+.PHONY: all debug-libs clean install doc

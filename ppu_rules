@@ -25,7 +25,7 @@ MACHDEP			=	-mhard-float -fmodulo-sched -ffunction-sections -fdata-sections
 #
 # Adds DEBUG_CFLAGS after a project's own flags (so -Og replaces its -O2), and links the
 # debug library libfoo_dbg.a for each -lfoo in LIBS that has one in LIBPATHS or in PSL1GHT,
-# whose own come from make DEBUG=1 install. Load the .fake.self in the debugger, its symbols are in
+# where make install puts its own. Load the .fake.self in the debugger, its symbols are in
 # the .elf. DEBUG_OPT=-O0 turns optimization off altogether.
 #
 # DWARF 4 because the assembler's DWARF 5 line tables are not read by every PS3 debugger.

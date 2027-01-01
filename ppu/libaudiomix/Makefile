@@ -2,7 +2,7 @@
 # libaudiomix: lib/libaudiomix.a with the mix job built in; its sample is samples/audio/audiomixtest
 #
 #   make            the mix job in spu/, then the library
-#   make install    libaudiomix.a into $(PSL1GHT)/ppu/lib; its header,
+#   make install    the libraries in lib/ into $(PSL1GHT)/ppu/lib; its header,
 #                   ppu/include/audiomix/audiomix.h, is installed with the other
 #                   ppu/include headers by ppu/Makefile
 #   make clean
@@ -57,7 +57,7 @@ $(BUILD): job
 
 install: all
 	@[ -d $(PSL1GHT)/ppu/lib ] || mkdir -p $(PSL1GHT)/ppu/lib
-	@cp -frv $(OUTPUT).a $(PSL1GHT)/ppu/lib
+	@cp -frv $(CURDIR)/$(LIBDIR)/*.a $(PSL1GHT)/ppu/lib
 
 clean:
 	@echo clean ...

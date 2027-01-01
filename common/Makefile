@@ -10,6 +10,12 @@ all:
 	@$(MAKE) -C libspumars --no-print-directory
 	@$(MAKE) -C librsxcgc --no-print-directory
 
+# the PPU libraries again, for a debugger
+debug-libs:
+	@$(MAKE) -C libsimdmath/ppu DEBUG=1 --no-print-directory
+	@$(MAKE) -C libspumars/ppu DEBUG=1 --no-print-directory
+	@$(MAKE) -C librsxcgc/ppu DEBUG=1 --no-print-directory
+
 install:
 	@$(MAKE) -C libsimdmath install --no-print-directory
 	@$(MAKE) -C vectormath install --no-print-directory
@@ -22,4 +28,4 @@ clean:
 	@$(MAKE) -C libspumars clean --no-print-directory
 	@$(MAKE) -C librsxcgc clean --no-print-directory
 
-.PHONY: all clean install
+.PHONY: all debug-libs clean install

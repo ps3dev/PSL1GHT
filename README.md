@@ -54,21 +54,23 @@ make clean
 
 ### Debug builds
 
-`make DEBUG=1` builds for a debugger, PSL1GHT as well as programs that use its
-`ppu_rules`:
+PSL1GHT's `make` and `make install` also build and install a debug version of each PPU
+library, with `_dbg` appended, such as `librsx_dbg.a`. `make DEBUG_LIBS=0` and
+`make DEBUG_LIBS=0 install` leave them out.
+
+To build a sample or your own program that uses `ppu_rules` for a debugger:
 
 ```sh
-make DEBUG=1 install     # in PSL1GHT: adds libraries with _dbg appended, such as librsx_dbg.a
-make DEBUG=1             # in a sample or your own program
+make DEBUG=1
 ```
 
-Such a program is compiled with `-Og -gdwarf-4` in place of its own `-O` option,
+The program is compiled with `-Og -gdwarf-4` in place of its own `-O` option,
 and links the `_dbg` libraries that are installed. Load the `.fake.self` in the
 debugger; the symbols are in the `.elf`. `DEBUG_OPT=-O0` turns optimization off.
 SPU programs, PRX modules' libraries and the startup code stay release builds.
 
 PSL1GHT's libraries keep the objects of the two kinds in separate folders (`ppu` and
-`ppu_dbg`), so switching between them recompiles only what changed. A sample or program
+`ppu_dbg`), and `make DEBUG=1` in PSL1GHT builds only the debug ones. A sample or program
 has one `build` folder: it is recompiled when `DEBUG` changes, without a `make clean`.
 
 ## Building Applications

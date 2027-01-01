@@ -124,13 +124,11 @@ jobs:
         test -f templates/vsh-plugin/vsh-plugin.sprx
 
       # Debug libraries: installed next to the normal ones, as libfoo_dbg.a.
-      # After the samples, which are release builds and must not need them.
-    - name: Build debug libraries
+      # The samples are release builds and must not link them.
+    - name: Check debug libraries
       shell: bash
       run: |
         set -euo pipefail
-        make DEBUG=1
-        make DEBUG=1 install
         failed=0
         libs=$(grep -rhoE 'lib[A-Za-z0-9_]+\$\(DEBUG_SUFFIX\)' ppu common --include=Makefile | sed 's/\$.*//' | sort -u)
         [ -n "$libs" ]
@@ -147,6 +145,11 @@ jobs:
             echo "ok      $dbg"
           fi
         done
+        maps=$(find samples -name '*.elf.map')
+        [ -n "$maps" ]
+        if grep -l '_dbg\.a' $maps; then
+          echo "RELEASE SAMPLES LINK DEBUG LIBRARIES"; failed=1
+        fi
         exit $failed
 
       # A sample and a program without LIBPATHS must link the debug libraries.
