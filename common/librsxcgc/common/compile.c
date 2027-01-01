@@ -2547,42 +2547,42 @@ static void ResolveKnownIfs(stmt *fStmt, KnownCond *fKnown)
 } // ResolveKnownIfs
 
 /*
- * ExprWork(), StmtWork() - About how many operations do these take?  Counts up to MIN_BRANCH_WORK.
+ * ExprWork(), StmtWork() - About how many operations do these take?  Counts up to max.
  */
 
-static int ExprWork(expr *e, int work)
+static int ExprWork(expr *e, int work, int max)
 {
-    if (!e || work >= MIN_BRANCH_WORK)
+    if (!e || work >= max)
         return work;
     switch (e->common.kind) {
     case UNARY_N:
-        return ExprWork(e->un.arg, work);
+        return ExprWork(e->un.arg, work, max);
     case BINARY_N:
         if (e->bin.op != MEMBER_SELECTOR_OP && e->bin.op != ARRAY_INDEX_OP && e->bin.op != EXPR_LIST_OP &&
             e->bin.op != FUN_ARG_OP && !IsAssignSVOp(e))
             work++;
-        return ExprWork(e->bin.right, ExprWork(e->bin.left, work));
+        return ExprWork(e->bin.right, ExprWork(e->bin.left, work, max), max);
     case TRINARY_N:
-        work = ExprWork(e->tri.arg1, work + 1);
-        return ExprWork(e->tri.arg3, ExprWork(e->tri.arg2, work));
+        work = ExprWork(e->tri.arg1, work + 1, max);
+        return ExprWork(e->tri.arg3, ExprWork(e->tri.arg2, work, max), max);
     default:
         return work;
     }
 } // ExprWork
 
-static int StmtWork(stmt *fStmt, int work)
+static int StmtWork(stmt *fStmt, int work, int max)
 {
-    for (; fStmt && work < MIN_BRANCH_WORK; fStmt = fStmt->commonst.next) {
+    for (; fStmt && work < max; fStmt = fStmt->commonst.next) {
         switch (fStmt->commonst.kind) {
         case EXPR_STMT:
-            work = ExprWork(fStmt->exprst.exp, work);
+            work = ExprWork(fStmt->exprst.exp, work, max);
             break;
         case IF_STMT:
-            work = ExprWork(fStmt->ifst.cond, work);
-            work = StmtWork(fStmt->ifst.elsestmt, StmtWork(fStmt->ifst.thenstmt, work));
+            work = ExprWork(fStmt->ifst.cond, work, max);
+            work = StmtWork(fStmt->ifst.elsestmt, StmtWork(fStmt->ifst.thenstmt, work, max), max);
             break;
         case BLOCK_STMT:
-            work = StmtWork(fStmt->blockst.body, work);
+            work = StmtWork(fStmt->blockst.body, work, max);
             break;
         default:
             break;
@@ -2602,7 +2602,8 @@ static void FindUniformIfs(stmt *fStmt)
         case IF_STMT:
             n = 0;
             if (IsUniformCond(fStmt->ifst.cond, &n) && n &&
-                StmtWork(fStmt->ifst.elsestmt, StmtWork(fStmt->ifst.thenstmt, 0)) >= MIN_BRANCH_WORK) {
+                StmtWork(fStmt->ifst.elsestmt, StmtWork(fStmt->ifst.thenstmt, 0, MIN_BRANCH_WORK), MIN_BRANCH_WORK) >=
+                    MIN_BRANCH_WORK) {
                 if (lnUniformIfs == lmaxUniformIfs) {
                     int max = lmaxUniformIfs ? lmaxUniformIfs * 2 : 16;
 
@@ -2660,12 +2661,343 @@ static void FindFlattenedUniformIfs(void)
     }
 } // FindFlattenedUniformIfs
 
+/*
+ * BranchPixelIf() - Fragment programs: a large if on a value computed for each pixel stays a branch as
+ *         well.  The RSX skips its statements where no pixel of an area needs them; where one does, a
+ *         flattened if costs about the same.  Only the last if outside of others: each one more keeps
+ *         what the later ones read in registers, and every register makes the whole program slower.
+ *         For the same reason what follows the if goes into both of its branches, the results of its
+ *         statements needn't be held for it then:
+ *
+ *             d0 = t; d1 = t; if (c) { d0 = f; d1 = g; } o = lerp(d0, d1, x);
+ *
+ *         becomes
+ *
+ *             if (!c) { o = lerp(t, t, x); } else { d0 = t; d1 = t; d0 = f; d1 = g; o = lerp(d0, d1, x); }
+ *
+ *         The short branch is the first one: registers it reads would otherwise be taken for all of
+ *         the long one.  Not where there are texture lookups or derivatives in the branches: these take
+ *         the differences to the neighbours, which may be in the other one.
+ *
+ *         A program that takes too many registers this way is compiled without (CompileProgram).
+ *
+ *         Measured on a PS3: below MIN_PIXEL_BRANCH_WORK programs became up to 16% slower where
+ *         nothing is skipped.
+ */
+
+#define MIN_PIXEL_BRANCH_WORK 200
+#define MAX_PIXEL_BRANCH_TAIL 200
+
+int PixelIfBranches;            // is there one? -1: the program didn't fit with it, and is generated again
+static stmt *lPixelIf;          // it
+static stmt *lFlatStatements;   // the program without it
+static int lTailMark;           // (its address marks the tail's own variables, in tempptr)
+
+/* x or x[1]: the variable, or NULL. */
+
+static Symbol *PlaceSymbol(expr *e)
+{
+    while (e && e->common.kind == BINARY_N && e->bin.op == ARRAY_INDEX_OP && e->bin.right->common.kind == CONST_N)
+        e = e->bin.left;
+    return e && e->common.kind == SYMB_N && e->sym.op == VARIABLE_OP ? e->sym.symbol : NULL;
+} // PlaceSymbol
+
+/* The variable an expression assigns to, whole or in part, or NULL. */
+
+static Symbol *AssignedSymbol(expr *e)
+{
+    if (e->common.kind == BINARY_N && IsAssignSVOp(e))
+        e = e->bin.left;
+    else if (e->common.kind == TRINARY_N &&
+             (e->tri.op == ASSIGN_COND_OP || e->tri.op == ASSIGN_COND_V_OP || e->tri.op == ASSIGN_COND_SV_OP ||
+              e->tri.op == ASSIGN_COND_GEN_OP))
+        e = e->tri.arg1;
+    else
+        return NULL;
+    while (e && e->common.kind != SYMB_N)
+        e = e->common.kind == UNARY_N ? e->un.arg : e->common.kind == BINARY_N ? e->bin.left : NULL;
+    return e && e->sym.op == VARIABLE_OP ? e->sym.symbol : NULL;
+} // AssignedSymbol
+
+/* "x = y;" with variables or elements of arrays: is it that? */
+
+static int IsPlaceCopy(stmt *fStmt)
+{
+    expr *e = fStmt->commonst.kind == EXPR_STMT ? fStmt->exprst.exp : NULL;
+
+    return e && e->common.kind == BINARY_N &&
+           (e->bin.op == ASSIGN_OP || e->bin.op == ASSIGN_V_OP || e->bin.op == ASSIGN_GEN_OP) &&
+           PlaceSymbol(e->bin.left) && PlaceSymbol(e->bin.right) &&
+           PlaceSymbol(e->bin.left) != PlaceSymbol(e->bin.right);
+} // IsPlaceCopy
+
+typedef struct SymbolUse_Rec {
+    Symbol *symb;
+    int named, assigned;
+} SymbolUse;
+
+static expr *CountSymbolUse(expr *fExpr, void *arg1, int arg2)
+{
+    SymbolUse *lUse = (SymbolUse *) arg1;
+
+    if (fExpr->common.kind == SYMB_N && fExpr->sym.symbol == lUse->symb)
+        lUse->named++;
+    else if (fExpr->common.kind != SYMB_N && AssignedSymbol(fExpr) == lUse->symb)
+        lUse->assigned++;
+    return fExpr;
+} // CountSymbolUse
+
+static SymbolUse UseOfSymbol(Symbol *fSymb, stmt *fStmt)
+{
+    SymbolUse lUse;
+
+    lUse.symb = fSymb;
+    lUse.named = lUse.assigned = 0;
+    PostApplyToExpressions(CountSymbolUse, fStmt, &lUse, 0);
+    return lUse;
+} // UseOfSymbol
+
+/* A lookup or a derivative: *arg1 set. */
+
+static expr *FindDerivatives(expr *fExpr, void *arg1, int arg2)
+{
+    const char *lName;
+
+    if (fExpr->common.kind == SYMB_N) {
+        if (GetBase(fExpr->sym.symbol->type) >= TYPE_BASE_FIRST_USER)
+            *(int *) arg1 = 1;          // a sampler
+        if (fExpr->sym.symbol->kind == FUNCTION_S) {
+            lName = GetAtomString(atable, fExpr->sym.symbol->name);
+            if (!strcmp(lName, "ddx") || !strcmp(lName, "ddy"))
+                *(int *) arg1 = 1;
+        }
+    }
+    return fExpr;
+} // FindDerivatives
+
+/* The last if fStmt and the blocks in it hold that is to be a branch, or NULL. */
+
+static stmt *FindPixelIf(stmt *fStmt)
+{
+    stmt *lIf = NULL, *lStmt;
+    int n;
+
+    for (; fStmt; fStmt = fStmt->commonst.next) {
+        if (fStmt->commonst.kind == BLOCK_STMT) {
+            if ((lStmt = FindPixelIf(fStmt->blockst.body)) != NULL)
+                lIf = lStmt;
+        } else if (fStmt->commonst.kind == IF_STMT && !fStmt->ifst.elsestmt) {
+            n = 0;
+            if (!(IsUniformCond(fStmt->ifst.cond, &n) && n) &&
+                StmtWork(fStmt->ifst.thenstmt, 0, MIN_PIXEL_BRANCH_WORK) >= MIN_PIXEL_BRANCH_WORK)
+                lIf = fStmt;
+        }
+    }
+    return lIf;
+} // FindPixelIf
+
+static stmt **EndOfStatements(stmt **fList)
+{
+    while (*fList)
+        fList = &(*fList)->commonst.next;
+    return fList;
+} // EndOfStatements
+
+/* The statements of blocks in place of the blocks. */
+
+static stmt *DissolveBlocks(stmt *fStmt)
+{
+    stmt *lHead = NULL, **lEnd = &lHead, *lNext;
+
+    for (; fStmt; fStmt = lNext) {
+        lNext = fStmt->commonst.next;
+        if (fStmt->commonst.kind == BLOCK_STMT) {
+            *lEnd = DissolveBlocks(fStmt->blockst.body);
+        } else {
+            *lEnd = fStmt;
+            fStmt->commonst.next = NULL;
+        }
+        lEnd = EndOfStatements(lEnd);
+    }
+    return lHead;
+} // DissolveBlocks
+
+/* The variables the tail assigns to are marked, other than the program's inputs and outputs; then those
+   also named before it are not any more; the others get a name of their own in its copy. */
+
+static expr *MarkTailVariables(expr *fExpr, void *arg1, int arg2)
+{
+    Symbol *lSymb = fExpr->common.kind == SYMB_N ? NULL : AssignedSymbol(fExpr);
+
+    if (lSymb && strcmp(GetAtomString(atable, lSymb->name), "$vin") && strcmp(GetAtomString(atable, lSymb->name), "$vout"))
+        lSymb->tempptr = &lTailMark;
+    return fExpr;
+} // MarkTailVariables
+
+static expr *UnmarkVariable(expr *fExpr, void *arg1, int arg2)
+{
+    if (fExpr->common.kind == SYMB_N && fExpr->sym.symbol->tempptr == &lTailMark)
+        fExpr->sym.symbol->tempptr = NULL;
+    return fExpr;
+} // UnmarkVariable
+
+typedef struct TailNames_Rec {
+    Scope *scope;
+    SymbolList *list;           // the variables replaced
+    int n;
+} TailNames;
+
+static expr *RenameTailVariable(expr *fExpr, void *arg1, int arg2)
+{
+    TailNames *lNames = (TailNames *) arg1;
+    SymbolList *lList;
+    Symbol *lSymb;
+    Type *lType;
+
+    if (fExpr->common.kind != SYMB_N || fExpr->sym.op != VARIABLE_OP)
+        return fExpr;
+    lSymb = fExpr->sym.symbol;
+    if (lSymb->tempptr == &lTailMark) {
+        lList = (SymbolList *) mem_Alloc(lNames->scope->pool, sizeof(SymbolList));
+        lList->symb = lSymb;
+        lList->next = lNames->list;
+        lNames->list = lList;
+        lSymb->tempptr = DefineVar(&lSymb->loc, lNames->scope, GetNumberedAtom("$tail", ++lNames->n, 4, '\0'), lSymb->type);
+    } else {
+        for (lList = lNames->list; lList && lList->symb != lSymb; lList = lList->next)
+            ;
+        if (!lList)
+            return fExpr;
+    }
+    lType = fExpr->common.type;
+    fExpr = GenSymb((Symbol *) lSymb->tempptr);
+    fExpr->common.type = lType;
+    return fExpr;
+} // RenameTailVariable
+
+/* Reads of x after "x = y": y instead (arg1: that statement's expression). */
+
+static expr *ReadCopiedPlace(expr *fExpr, void *arg1, int arg2)
+{
+    expr *lCopy = (expr *) arg1;
+
+    return PlaceSymbol(fExpr) && IsSameCond(fExpr, lCopy->bin.left) ? DupExpr(lCopy->bin.right) : fExpr;
+} // ReadCopiedPlace
+
+/* Takes the copies the tail reads, made before fIf and not touched from there on to it, out of *fList. */
+
+static stmt *TakeTailCopies(stmt **fList, stmt *fIf, stmt *fTail)
+{
+    stmt *lCopies = NULL, **lEnd = &lCopies, *lStmt, *lOther, *lNext, *lBody = fIf->ifst.thenstmt;
+    SymbolUse lTo, lFrom;
+    expr *lExpr;
+
+    fIf->ifst.thenstmt = NULL;  // (only the condition counts)
+    while ((lStmt = *fList) != fIf) {
+        lNext = lStmt->commonst.next;
+        if (IsPlaceCopy(lStmt)) {
+            lExpr = lStmt->exprst.exp;
+            lTo = UseOfSymbol(PlaceSymbol(lExpr->bin.left), fTail);
+            if (lTo.named) {
+                lTo = UseOfSymbol(lTo.symb, lNext);
+                lFrom = UseOfSymbol(PlaceSymbol(lExpr->bin.right), lNext);
+                // copies to other elements of the array don't count
+                for (lOther = lNext; lOther != fIf; lOther = lOther->commonst.next) {
+                    if (IsPlaceCopy(lOther) && PlaceSymbol(lOther->exprst.exp->bin.left) == lTo.symb &&
+                        !IsSameCond(lOther->exprst.exp->bin.left, lExpr->bin.left) &&
+                        lOther->exprst.exp->bin.left->common.kind == BINARY_N && lExpr->bin.left->common.kind == BINARY_N) {
+                        lTo.named--;
+                        lTo.assigned--;
+                    }
+                }
+                if (!lTo.named && !lTo.assigned && !lFrom.assigned) {
+                    *fList = lNext;
+                    lStmt->commonst.next = NULL;
+                    *lEnd = lStmt;
+                    lEnd = &lStmt->commonst.next;
+                    continue;
+                }
+            }
+        }
+        fList = &lStmt->commonst.next;
+    }
+    fIf->ifst.thenstmt = lBody;
+    return lCopies;
+} // TakeTailCopies
+
+static stmt *BranchPixelIf(Scope *fScope, stmt *fStmt)
+{
+    stmt *lIf, *lTail, *lShort, *lCopies, *lHead, *lStmt, *lOther, **lLink;
+    TailNames lNames;
+    Symbol *lSymb;
+    expr *lCopy;
+    int lFound = 0;
+
+    if (!(lIf = FindPixelIf(fStmt)))
+        return fStmt;
+    PostApplyToExpressions(FindDerivatives, lIf->ifst.thenstmt, &lFound, 0);
+    if (lFound)
+        return fStmt;
+    fStmt = DissolveBlocks(fStmt);
+    lTail = lIf->commonst.next;
+    PostApplyToExpressions(FindDerivatives, lTail, &lFound, 0);
+    if (lFound || StmtWork(lTail, 0, MAX_PIXEL_BRANCH_TAIL + 1) > MAX_PIXEL_BRANCH_TAIL)
+        return fStmt;
+
+    lFlatStatements = DuplicateStatementTree(fStmt);
+    PixelIfBranches = 1;
+    lIf->commonst.next = NULL;
+    lShort = DuplicateStatementTree(lTail);
+    PostApplyToExpressions(MarkTailVariables, lTail, NULL, 0);
+    PostApplyToExpressions(UnmarkVariable, fStmt, NULL, 0);
+    lNames.scope = fScope;
+    lNames.list = NULL;
+    lNames.n = 0;
+    PostApplyToExpressions(RenameTailVariable, lShort, &lNames, 0);
+    lCopies = TakeTailCopies(&fStmt, lIf, lTail);
+
+    // The short branch reads the copies' sources, where nothing assigns to either later; the copies nothing
+    // reads any more are dropped: variables both branches assign to are harder to keep in few registers
+    lHead = DuplicateStatementTree(lCopies);
+    for (lStmt = lHead; lStmt; lStmt = lStmt->commonst.next) {
+        lCopy = lStmt->exprst.exp;
+        lSymb = PlaceSymbol(lCopy->bin.right);
+        if (UseOfSymbol(PlaceSymbol(lCopy->bin.left), lShort).assigned || UseOfSymbol(lSymb, lShort).assigned ||
+            UseOfSymbol(lSymb, lStmt->commonst.next).assigned)
+            continue;
+        PostApplyToExpressions(ReadCopiedPlace, lShort, lCopy, 0);
+        for (lOther = lStmt->commonst.next; lOther; lOther = lOther->commonst.next)
+            if (IsSameCond(lOther->exprst.exp->bin.right, lCopy->bin.left))
+                lOther->exprst.exp->bin.right = DupExpr(lCopy->bin.right);
+    }
+    for (lLink = &lHead; (lStmt = *lLink) != NULL; ) {
+        lSymb = PlaceSymbol(lStmt->exprst.exp->bin.left);
+        lFound = UseOfSymbol(lSymb, lShort).named;
+        for (lOther = lStmt->commonst.next; lOther && !lFound; lOther = lOther->commonst.next)
+            lFound = PlaceSymbol(lOther->exprst.exp->bin.right) == lSymb;
+        if (lFound)
+            lLink = &lStmt->commonst.next;
+        else
+            *lLink = lStmt->commonst.next;
+    }
+    *lLink = lShort;
+    *EndOfStatements(&lCopies) = lIf->ifst.thenstmt;
+    *EndOfStatements(&lCopies) = lTail;
+    lIf->ifst.thenstmt = lHead;
+    lIf->ifst.elsestmt = lCopies;
+    lIf->ifst.cond = GenBoolNot(lIf->ifst.cond);
+    lPixelIf = lIf;
+    return fStmt;
+} // BranchPixelIf
+
 /* Is this if one of them, and to stay a branch? */
 
 static int IsBranchingUniformIf(stmt *fStmt)
 {
     int ii;
 
+    if (fStmt == lPixelIf)
+        return 1;
     for (ii = 0; ii < lnUniformIfs; ii++)
         if (lUniformIfs[ii].ifstmt == fStmt)
             return !lUniformIfs[ii].flatten;
@@ -2969,7 +3301,7 @@ static stmt *FlattenIfStatementsStmt(stmt *fStmt, void *arg1, int flevel)
  *  
  */
 
-static stmt *FlattenIfStatements(Scope *fScope, stmt *fStmt)
+static stmt *FlattenIfStatements(Scope *fScope, stmt *fStmt, int fBranchPixelIf)
 {
     FlattenIf lFlatten;
     stmt *lStmt;
@@ -2983,15 +3315,21 @@ static stmt *FlattenIfStatements(Scope *fScope, stmt *fStmt)
     if (lBranchNestedIfs)
         FindLoopIfs(fStmt, 0);
     lnUniformIfs = 0;
+    lPixelIf = NULL;
+    if (fBranchPixelIf)
+        PixelIfBranches = 0;
     if (lBranchUniformIfs) {
         lnWrittenUniforms = 0;
         PostApplyToExpressions(FindWrittenUniforms, fStmt, NULL, 0);
         ResolveKnownIfs(fStmt, NULL);
+        if (fBranchPixelIf)
+            fStmt = BranchPixelIf(fScope, fStmt);
         FindUniformIfs(fStmt);
     }
     FindFlattenedUniformIfs();
     lStmt = PreApplyToStatements(FlattenIfStatementsStmt, fStmt, &lFlatten, 0);
     lnLoopIfs = lnUniformIfs = 0;
+    lPixelIf = NULL;
     return lStmt;
 } // FlattenIfStatements
 
@@ -3465,7 +3803,7 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
                 lBranchSelects = theHAL->GetCapsBit(CAPS_BRANCH_SELECTS);
                 lBranchUniformIfs = theHAL->GetCapsBit(CAPS_BRANCH_UNIFORM_IFS);
                 if (!theHAL->GetCapsBit(CAPS_DONT_FLATTEN_IF_STATEMENTS))
-                    lStmt = FlattenIfStatements(lScope, lStmt);
+                    lStmt = FlattenIfStatements(lScope, lStmt, 1);
 
                 // Optimizations:
 
@@ -3493,6 +3831,14 @@ int CompileProgram(CgStruct *Cg, SourceLoc *loc, Scope *fScope)
             if (GetErrorCount() == 0) {
                 if (!Cg->options.NoCodeGen)
                     theHAL->GenerateCode(loc, fScope, program);
+                if (PixelIfBranches < 0) {
+                    // it took too many registers or instructions with its per-pixel branch
+                    lStmt = FlattenIfStatements(lScope, lFlatStatements, 0);
+                    ApplyToTopExpressions(SubstituteConstScalars, lStmt, NULL, 0);
+                    PostApplyToExpressions(ConstantFoldNode, lStmt, NULL, 0);
+                    program->details.fun.statements = lStmt;
+                    theHAL->GenerateCode(loc, fScope, program);
+                }
             }
 
             if (Cg->options.ErrorMode)

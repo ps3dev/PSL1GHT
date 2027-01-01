@@ -171,6 +171,8 @@ expr *GenBoolSmear(expr *fExpr, int len);
 expr *GenExprList(expr *fExpr, expr *nExpr, Type *ftype);
 expr *GenIntConst(int fval);
 expr *GenFConstV(float *fval, int len, int base);
+
+extern int PixelIfBranches;     // BranchPixelIf()
 expr *GenConvertVectorLength(expr *fExpr, int base, int len, int newlen);
 expr *DupExpr(expr *fExpr);
 

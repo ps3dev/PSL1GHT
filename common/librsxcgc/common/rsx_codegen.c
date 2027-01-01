@@ -4825,10 +4825,19 @@ static void ExtendLoopRanges(void)
 	} while(changed);
 }
 
+/* The name of variable n of a kind code generation makes. A program generated again without its per-pixel
+   branch (PixelIfBranches) still has the first ones in its scope: other names then. */
+static int VariableName(const char *root, int n)
+{
+	return GetNumberedAtom(root, n, 4, PixelIfBranches < 0 ? '$' : '\0');
+}
+
 static void TooManyTemps(void)
 {
 	if(!G.failed) {
-		if(G.fp)
+		if(G.fp && PixelIfBranches > 0)
+			PixelIfBranches = -1;		/* compiled again without */
+		else if(G.fp)
 			SemanticError(CurLoc(), ERROR_D_RSX_FP_TOO_MANY_TEMPS, RSX_FP_MAX_TEMPS);
 		else
 			SemanticError(CurLoc(), ERROR_D_RSX_VP_TOO_MANY_TEMPS, RSX_VP_MAX_TEMPS);
@@ -11488,6 +11497,13 @@ static int AddBranch(SourceLoc *loc, expr *cond, int label, int when)
 	return AddCollected((stmt *) NewExprStmt(loc, cond), SK_BRANCH, label, when);
 }
 
+/* A branch or label just added is this flow instruction. (Not "G.info[AddBranch(...)].flow = ...": adding
+   it may move the list, after its address was read.) */
+static void SetFlow(int s, int flow)
+{
+	G.info[s].flow = flow;
+}
+
 /* Does the body of a loop hold a statement of this kind for that loop (not for a loop inside)? */
 static int HasJumpKind(stmt *st, int kind)
 {
@@ -11625,7 +11641,7 @@ static void CollectIfFp(stmt *st)
 			G.failed = 1;
 			return;
 		}
-		G.info[AddBranch(loc, st->ifst.cond, G.jumps[G.njumps - 1].brk, BR_IF_TRUE)].flow = FL_BRK;
+		SetFlow(AddBranch(loc, st->ifst.cond, G.jumps[G.njumps - 1].brk, BR_IF_TRUE), FL_BRK);
 		return;
 	}
 	if(!st->ifst.thenstmt && st->ifst.elsestmt) {
@@ -11640,16 +11656,16 @@ static void CollectIfFp(stmt *st)
 	}
 	lelse = G.nlabels++;
 	lend = st->ifst.elsestmt ? G.nlabels++ : lelse;
-	G.info[AddBranch(loc, st->ifst.cond, lelse, BR_IF_FALSE)].flow = FL_IF;
+	SetFlow(AddBranch(loc, st->ifst.cond, lelse, BR_IF_FALSE), FL_IF);
 	G.depth++;
 	CollectStatements(st->ifst.thenstmt);
 	if(st->ifst.elsestmt) {
-		G.info[AddBranch(loc, NULL, lend, BR_ALWAYS)].flow = FL_ELSE;
+		SetFlow(AddBranch(loc, NULL, lend, BR_ALWAYS), FL_ELSE);
 		AddLabel(loc, lelse);
 		CollectStatements(st->ifst.elsestmt);
 	}
 	G.depth--;
-	G.info[AddLabel(loc, lend)].flow = FL_ENDIF;
+	SetFlow(AddLabel(loc, lend), FL_ENDIF);
 }
 
 /*
@@ -11691,13 +11707,13 @@ static void CollectLoopFp(stmt *st, stmt *init, expr *cond, stmt *step, stmt *bo
 	G.info[top].flow = FL_LOOP;
 	G.info[top].loopCount = RSX_FP_MAX_LOOP_COUNT;
 	if(kind != DO_STMT && !ConstTrue(cond, NULL))
-		G.info[AddBranch(loc, DupExpr(cond), end, BR_IF_FALSE)].flow = FL_BRK;
+		SetFlow(AddBranch(loc, DupExpr(cond), end, BR_IF_FALSE), FL_BRK);
 	CollectStatements(body);
 	CollectStatements(step);
 	if(kind == DO_STMT && ConstFalse(cond))
 		G.info[top].loopCount = 1;		/* "do { } while(false)", from unrolling a loop with break */
 	else if(kind == DO_STMT && !ConstTrue(cond, NULL))
-		G.info[AddBranch(loc, DupExpr(cond), end, BR_IF_FALSE)].flow = FL_BRK;
+		SetFlow(AddBranch(loc, DupExpr(cond), end, BR_IF_FALSE), FL_BRK);
 	G.loops[l].top = top;
 	G.loops[l].hasJump = 1;		/* leaves from the middle */
 	G.loops[l].bottom = AddBranch(loc, NULL, G.info[top].label, BR_ALWAYS);
@@ -11974,7 +11990,7 @@ static stmt *LowerDynStmt(stmt *st, void *arg1, int arg2)
 	list.first = list.last = NULL;
 	rhs = *prhs;
 	if(rhs->common.kind != CONST_N && rhs->common.kind != SYMB_N) {
-		tmp = DefineVar(&st->commonst.loc, dynScope, GetNumberedAtom("$dynval", ++dynTemps, 4, '\0'),
+		tmp = DefineVar(&st->commonst.loc, dynScope, VariableName("$dynval", ++dynTemps),
 						rhs->common.type);
 		AppendStatements(&list, NewSimpleAssignmentStmt(&st->commonst.loc, GenSymb(tmp), rhs, 0));
 		rhs = GenSymb(tmp);
@@ -11983,7 +11999,7 @@ static stmt *LowerDynStmt(stmt *st, void *arg1, int arg2)
 	if(idx->common.kind != SYMB_N || !IsScalar(idx->common.type) ||
 	   (GetBase(idx->common.type) != TYPE_BASE_INT && GetBase(idx->common.type) != TYPE_BASE_CINT)) {
 		/* the index once, truncated to an integer as Cg indices are */
-		tmp = DefineVar(&st->commonst.loc, dynScope, GetNumberedAtom("$dynidx", ++dynTemps, 4, '\0'),
+		tmp = DefineVar(&st->commonst.loc, dynScope, VariableName("$dynidx", ++dynTemps),
 						IntType);
 		if(!IsScalar(idx->common.type) || GetBase(idx->common.type) != TYPE_BASE_INT)
 			idx = NewCastOperator(Cg->tokenLoc, idx, IntType);
@@ -12154,7 +12170,7 @@ static expr *ScalarizeElement(expr *e, void *arg1, int arg2)
 	if(!a->elem)
 		a->elem = (Symbol **) calloc(n, sizeof(Symbol *));
 	if(!a->elem[k])
-		a->elem[k] = DefineVar(&a->sym->loc, dynScope, GetNumberedAtom("$elem", ++dynTemps, 4, '\0'),
+		a->elem[k] = DefineVar(&a->sym->loc, dynScope, VariableName("$elem", ++dynTemps),
 							   a->type->arr.eltype);
 	return GenSymb(a->elem[k]);
 }
@@ -12898,7 +12914,7 @@ static void CopyWrittenUniforms(Scope *scope, Symbol *program)
 	if(!writtenUniforms)
 		return;
 	for(w = writtenUniforms; w; w = w->next)
-		w->copy = DefineVar(&w->sym->loc, scope, GetNumberedAtom("$ucopy", ++n, 4, '\0'), w->sym->type);
+		w->copy = DefineVar(&w->sym->loc, scope, VariableName("$ucopy", ++n), w->sym->type);
 	ApplyToTopExpressions(UseUniformCopiesTop, program->details.fun.statements, NULL, 0);
 	for(w = writtenUniforms; w; w = w->next) {
 		loc = &w->sym->loc;
@@ -32245,7 +32261,7 @@ static expr *SquaresVector(Scope *scope, DotSum *s, int *g, int *pn)
 			s->defs[s->ndefs++] = Resolve(PlainRef(s->t[g[i]].l))->lastDef;
 	q = &dotSquares[nDotSquares++];
 	q->value = x;
-	q->sym = DefineVar(G.loc, scope, GetNumberedAtom("$squares", nDotSquares, 4, '\0'), x->common.type);
+	q->sym = DefineVar(G.loc, scope, VariableName("$squares", nDotSquares), x->common.type);
 	q->s = dotStmt;
 	*pn = n;
 	return GenSymb(q->sym);
@@ -32344,7 +32360,7 @@ static int JoinDot(Scope *scope, expr **pe, int k, int depth)
 			}
 			column->value = (expr *) NewUnopSubNode(VECTOR_V_OP, SUBOP_V(nb, s.base), list);
 			column->value->un.type = GetStandardType(s.base, nb, 0);
-			column->sym = DefineVar(G.loc, scope, GetNumberedAtom("$column", (int) (column - dotColumns) + 1, 4, '\0'),
+			column->sym = DefineVar(G.loc, scope, VariableName("$column", (int) (column - dotColumns) + 1),
 									column->value->un.type);
 			column->s = dotStmt;
 		}
@@ -32503,7 +32519,7 @@ static void ShareCtorsFp(Scope *scope)
 			if(!sym) {
 				if(!SameSubstLater(e, s))
 					break;
-				sym = DefineVar(G.loc, scope, GetNumberedAtom("$ctor", ++nvars, 4, '\0'), e->common.type);
+				sym = DefineVar(G.loc, scope, VariableName("$ctor", ++nvars), e->common.type);
 			}
 			*use[j].pe = GenSymb(sym);
 			for(k = j; k <= use[j].last; k++)
@@ -33053,7 +33069,7 @@ static int WidenBlocks(Scope *scope, const int *at, VarInfo **target, const int 
 	w.vec.common.type = GetStandardType(TYPE_BASE_FLOAT, m, 0);
 	for(w.dry = 1; w.dry >= 0; w.dry--) {
 		for(k = 0; k < w.nvars && !w.dry; k++) {
-			w.wide[k] = DefineVar(G.loc, scope, GetNumberedAtom("$wide", ++nwide, 4, '\0'),
+			w.wide[k] = DefineVar(G.loc, scope, VariableName("$wide", ++nwide),
 								  GetStandardType(GetBase(w.var[k][0]->type), m, 0));
 		}
 		for(k = 0; k < n; k++) {
@@ -33466,7 +33482,9 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 	if(!G.failed && !fp && count > maxInsns)
 		count = VpFinalCount();
 	if(!G.failed && count > maxInsns) {
-		if(fp)
+		if(fp && PixelIfBranches > 0)
+			PixelIfBranches = -1;
+		else if(fp)
 			SemanticError(G.insnsFull ? &G.insnsFullLoc : loc, ERROR_DD_RSX_FP_TOO_MANY_INSNS, count, maxInsns);
 		else
 			SemanticError(G.insnsFull ? &G.insnsFullLoc : loc, ERROR_DD_RSX_VP_TOO_MANY_INSNS, count, maxInsns);
