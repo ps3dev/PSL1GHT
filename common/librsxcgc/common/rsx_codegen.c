@@ -7494,14 +7494,15 @@ static int WritesDestTwice(expr *e)
 {
 	expr *x;
 
+	e = Unsubst(e);					/* (an inlined "sin(v)": float3(sin(v.x), ...)) */
 	if((x = WithoutZero(e)) != NULL)
-		return WritesDestTwice(Unsubst(x));
+		return WritesDestTwice(x);
 	if(e->common.kind == UNARY_N && e->un.op == VECTOR_V_OP)
 		return IsOpNode(e);
 	if(e->common.kind == TRINARY_N)
 		return 1;
 	if(IsFixedCut(e))				/* its operand computed straight into the destination */
-		return WritesDestTwice(Unsubst(e->un.arg));
+		return WritesDestTwice(e->un.arg);
 	return 0;
 }
 
@@ -10974,7 +10975,7 @@ static void GenAssign(expr *e)
 			NextGroup(&lv, done, &d);
 			d.prec = PrecOf(lhs);
 			if(k == 3 && !d.cond && !d.ccTest && !d.sat && !d.scale &&
-			   !(WritesDestTwice(rhs->tri.arg2) && ReadsVar(rhs->tri.arg2, base))) {
+			   !(WritesDestTwice(rhs->tri.arg2) && (ReadsVar(rhs->tri.arg2, base) || ReadsVar(rhs->tri.arg1, base)))) {
 				/* computed straight into x, each write under the condition ("SEQC RC, g, 2;
 				   MAD R1(NE), ...", as the reference compiler), no temp and MOV */
 				d.cond = rhs->tri.arg1;
@@ -11040,8 +11041,10 @@ static void GenCondAssign(expr *e)
 		while(NextGroup(&lv, tmp, &d))
 			groups++;
 		base = Resolve(LValueBase(e->tri.arg1));
-		if(groups == 1 && !(WritesDestTwice(e->tri.arg3) && base && ReadsVar(e->tri.arg3, base))) {
-			/* compute the value straight into the variable, each write under the condition */
+		if(groups == 1 && !(WritesDestTwice(e->tri.arg3) && base &&
+		   (ReadsVar(e->tri.arg3, base) || ReadsVar(e->tri.arg2, base)))) {
+			/* compute the value straight into the variable, each write under the condition (which an
+			   earlier write must not change) */
 			memset(done, 0, sizeof(done));
 			NextGroup(&lv, done, &d);
 			d.cond = e->tri.arg2;
