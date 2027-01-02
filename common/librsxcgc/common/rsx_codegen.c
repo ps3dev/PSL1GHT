@@ -38,8 +38,9 @@
  *      register and one input register per instruction; a copy made for that is reused while
  *      it lasts. A dynamic index into a uniform array or const table is loaded into a component
  *      of A0 (ARL) and read as c[A0.c + first]; a component keeps its index for later statements
- *      as long as that index cannot change. dot(float4(p, 1), r) is DPH, comparisons that decide
- *      a branch or a select update the condition register directly.
+ *      as long as that index cannot change. A statement with more than four indices takes A1 too.
+ *      dot(float4(p, 1), r) is DPH, comparisons that decide a branch or a select update the
+ *      condition register directly.
  *
  * Not handled yet: calls to functions that are not inlined, local arrays of matrices or structs
  * indexed at run time.
@@ -97,7 +98,7 @@ typedef struct Operand {
 	unsigned char swz[4];
 	int neg, abs;
 	int owned;					/* expression temporary, released by the consumer */
-	int rel, addrComp;			/* RK_CONST only: c[A0.<addrComp> + index] */
+	int rel, addrComp;			/* RK_CONST only: c[A0.<addrComp> + index], from 4 on A1 */
 	int noPersp;				/* RK_INPUT, fragment programs: g[], read without perspective
 								   correction (see GenDivSq) */
 } Operand;
@@ -171,6 +172,7 @@ typedef struct BranchFix { int insn, label; } BranchFix;
 typedef struct RelRange { int first, count; } RelRange;
 
 #define ADDR_KEY_SIZE	192
+#define ADDR_COMPS	8			/* A0.xyzw, A1.xyzw */
 
 typedef enum { VC_LOCAL, VC_UNIFORM, VC_INPUT, VC_OUTPUT, VC_SAMPLER, VC_UNSUPPORTED } VarClass;
 
@@ -291,12 +293,13 @@ static struct GenState {
 	SourceLoc *crowdedLoc;			/* fragment programs: where first more temps than the RSX has were taken */
 	int cAtom;
 	Symbol *dots[2][2];				/* FindDot: float and half dot of 3 and 4 elements made here */
-	/* A0: what each component holds (an index that cannot change while the program runs, or
-	   "" if unknown), when it was last used, and the components the current statement needs */
-	char addrKey[4][ADDR_KEY_SIZE];
-	int addrAge[4], addrClock;
+	/* A0 and A1: what each component holds (an index that cannot change while the program runs, or
+	   "" if unknown), when it was last used, and the components the current statement needs. A1 is
+	   taken by statements needing more than A0 has. */
+	char addrKey[ADDR_COMPS][ADDR_KEY_SIZE];
+	int addrAge[ADDR_COMPS], addrClock;
 	unsigned int addrStmtMask;
-	int usedAddr;
+	int usedAddr;				/* how many of the two */
 	RelRange *rel;
 	int nrel, maxrel;
 	/* Legalize: temp t holds a full copy of c[copyIndex[t]] or v[copyIndex[t]] (copyKind[t]) as
@@ -5536,7 +5539,7 @@ static void SrcText(char *out, const Operand *o, const Dest *d, int layout)
 		break;
 	case RK_CONST:
 		if(o->rel)
-			sprintf(name, "c[A0.%c%+d]", "xyzw"[o->addrComp & 3], o->index);
+			sprintf(name, "c[A%d.%c%+d]", o->addrComp >> 2, "xyzw"[o->addrComp & 3], o->index);
 		else
 			sprintf(name, "c[%d]", o->index);
 		break;
@@ -5873,8 +5876,8 @@ static void AddUcode(const char *opname, const Dest *d, int nsrc, const Operand 
 		r->neg = s[i].neg;
 		r->abs = s[i].abs;
 		r->rel = s[i].rel;
-		r->addrReg = 0;
-		r->addrSwz = s[i].rel ? s[i].addrComp : 0;
+		r->addrReg = s[i].rel ? s[i].addrComp >> 2 : 0;
+		r->addrSwz = s[i].rel ? s[i].addrComp & 3 : 0;
 	}
 }
 
@@ -6746,9 +6749,9 @@ static int IsIntegralValue(expr *e, int depth)
 }
 
 /*
- * Loads floor(index) * scale into a component of A0 and returns the component. Constant terms
- * added to the index go to *offset instead (scaled), to become part of the relative constant
- * address. A component that already holds the same index, from an earlier statement, is reused.
+ * Loads floor(index) * scale into a component of A0 or A1 and returns the component (0-3, 4-7).
+ * Constant terms added to the index go to *offset instead (scaled), to become part of the
+ * relative constant address. A component that already holds the same index, from an earlier statement, is reused.
  * An index "V.k" loads every component of the vector V at once (see below).
  */
 /* The value converted, for a variable standing for "int(v)" (IsIndexCast); NULL otherwise. */
@@ -6769,7 +6772,7 @@ static int GenAddress(expr *index, int scale, int *offset)
 	Operand a, t1;
 	Dest d, td;
 	float fscale = (float) scale;
-	int k, c, best, keyed, t, n;
+	int k, c, best, bank, keyed, t, n;
 
 	*offset = 0;
 	for(;;) {
@@ -6810,7 +6813,7 @@ static int GenAddress(expr *index, int scale, int *offset)
 	snprintf(key, sizeof(key), "s%d:", scale);
 	keyed = IndexKey(index, key);
 	if(keyed) {
-		for(c = 0; c < 4; c++) {
+		for(c = 0; c < ADDR_COMPS; c++) {
 			if(G.addrKey[c][0] && !strcmp(G.addrKey[c], key)) {
 				G.addrStmtMask |= 1u << c;
 				G.addrAge[c] = ++G.addrClock;
@@ -6819,25 +6822,26 @@ static int GenAddress(expr *index, int scale, int *offset)
 		}
 	}
 	best = -1;
-	for(c = 0; c < 4; c++) {
+	bank = (G.addrStmtMask & 15) == 15 ? 4 : 0;		/* A1 once the statement needs all of A0 */
+	for(c = bank; c < bank + 4; c++) {
 		if(G.addrStmtMask & (1u << c))
 			continue;
 		if(best < 0 || (G.addrKey[best][0] && (!G.addrKey[c][0] || G.addrAge[c] < G.addrAge[best])))
 			best = c;
 	}
 	if(best < 0) {
-		NotYet("more than four dynamic array indices in one statement");
+		NotYet("more than eight dynamic indices of matrices in one statement");
 		return 0;
 	}
 	c = best;
 
 	memset(&d, 0, sizeof(d));
 	d.kind = RK_ADDR;
-	d.index = 0;
+	d.index = bank >> 2;
 
 	/* "V.k" with V a vector: A0.xyzw = V * scale. V.x, V.y, ... (the bone indices of skinning)
 	   then share one MUL and one ARL; component k of A0 holds V.k. */
-	if(keyed && !G.addrStmtMask && index->common.kind == UNARY_N && index->un.op == SWIZZLE_Z_OP &&
+	if(keyed && !(G.addrStmtMask >> bank) && index->common.kind == UNARY_N && index->un.op == SWIZZLE_Z_OP &&
 	   SUBOP_GET_S2(index->un.subop) <= 1 && (n = TypeLen(index->un.arg->common.type)) >= 2 && n <= 4) {
 		for(k = 0; k < n && keyed; k++) {
 			snprintf(keys[k], sizeof(keys[k]), "s%d:(u%d.%d ", scale, SWIZZLE_Z_OP,
@@ -6845,7 +6849,7 @@ static int GenAddress(expr *index, int scale, int *offset)
 			keyed = IndexKey(index->un.arg, keys[k]) && KeyAppend(keys[k], ")");
 		}
 		if(keyed) {
-			c = SUBOP_GET_MASK(index->un.subop) & 3;
+			c = bank + (SUBOP_GET_MASK(index->un.subop) & 3);
 			d.len = n;
 			for(k = 0; k < 4; k++)
 				d.comp[k] = (signed char) (k < n ? k : -1);
@@ -6866,18 +6870,19 @@ static int GenAddress(expr *index, int scale, int *offset)
 			Emit1("ARL", &d, a, SL_DEST);
 			Release(&a);
 			for(k = 0; k < n; k++) {
-				strcpy(G.addrKey[k], keys[k]);
-				G.addrAge[k] = ++G.addrClock;
+				strcpy(G.addrKey[bank + k], keys[k]);
+				G.addrAge[bank + k] = ++G.addrClock;
 			}
 			G.addrStmtMask |= 1u << c;
-			G.usedAddr = 1;
+			if(G.usedAddr <= d.index)
+				G.usedAddr = d.index + 1;
 			return c;
 		}
 		keyed = 1;
 	}
 
 	d.len = 1;
-	d.comp[0] = (signed char) c;
+	d.comp[0] = (signed char) (c & 3);
 	d.comp[1] = d.comp[2] = d.comp[3] = -1;
 	if(index->common.kind == UNARY_N && index->un.op == SWIZZLE_Z_OP && SUBOP_GET_S2(index->un.subop) <= 1 &&
 	   (vec = IndexCastOf(index->un.arg)) != NULL) {
@@ -6911,7 +6916,8 @@ static int GenAddress(expr *index, int scale, int *offset)
 	strcpy(G.addrKey[c], keyed ? key : "");
 	G.addrAge[c] = ++G.addrClock;
 	G.addrStmtMask |= 1u << c;
-	G.usedAddr = 1;
+	if(G.usedAddr <= d.index)
+		G.usedAddr = d.index + 1;
 	return c;
 }
 
@@ -7528,7 +7534,9 @@ static Operand GenLeaf(expr *e)
 	Loc l;
 	float val[4];
 	expr *li;
-	int i, n, idx, mask;
+	int i, n, t, idx, mask;
+	unsigned int held;
+	Dest d;
 
 	if((v = PlainRef(e)) != NULL) {
 		v = Resolve(v);
@@ -7612,6 +7620,7 @@ static Operand GenLeaf(expr *e)
 				o.swz[0] = o.swz[1] = o.swz[2] = o.swz[3] = a.swz[idx & 3];
 				return o;
 			}
+			held = G.addrStmtMask;
 			if(!GenLoc(e, &l))
 				return OpNone();
 			n = TypeLen(e->common.type);
@@ -7627,6 +7636,14 @@ static Operand GenLeaf(expr *e)
 			o.len = n;
 			for(i = 0; i < 4; i++)
 				o.swz[i] = i < n ? i : n - 1;
+			if(o.rel && G.addrStmtMask == (1u << ADDR_COMPS) - 1 && !(held & (1u << o.addrComp))) {
+				/* the last free component of A0 and A1: read now, for the next index to take it */
+				t = NewTemp();
+				d = DestTemp(t, n);
+				Emit1("MOV", &d, o, SL_DEST);
+				G.addrStmtMask = held;
+				return OpTemp(t, n);
+			}
 			return o;
 		}
 		if(e->bin.op == MEMBER_SELECTOR_OP) {
@@ -15504,7 +15521,8 @@ static int VpOwnTemp(int i, const char *start, const unsigned long long *live, i
 		for(k = 0; k < 3; k++)
 			if(c[t].src[k].type == RSX_SRC_TEMP && c[t].src[k].index == q)
 				c[t].src[k].index = f;
-		if(t < b && c[t].vecOp != RSX_VEC_NOP && c[t].vec.temp == q)
+		if(t < b && c[t].vecOp != RSX_VEC_NOP && c[t].vecOp != RSX_VEC_ARL && c[t].vecOp != RSX_VEC_ARR &&
+		   c[t].vecOp != RSX_VEC_ARA && c[t].vec.temp == q)
 			c[t].vec.temp = f;
 		if(t < b && c[t].scaOp != RSX_SCA_NOP && c[t].sca.temp == q)
 			c[t].sca.temp = f;
@@ -16575,6 +16593,8 @@ static int FpSameInsn(int i, int j, const int *vn, const FpWeb *w)
 			if(x.src[k].rel || y.src[k].rel)
 				return 0;
 		}
+		if((x.vecOp == RSX_VEC_ARL || x.vecOp == RSX_VEC_ARR || x.vecOp == RSX_VEC_ARA) && x.vec.temp != y.vec.temp)
+			return 0;				/* A0 and A1 */
 		x.vec.temp = x.vec.temp == RSX_VP_NO_REG ? RSX_VP_NO_REG : 0;
 		x.sca.temp = x.sca.temp == RSX_VP_NO_REG ? RSX_VP_NO_REG : 0;
 		y.vec.temp = y.vec.temp == RSX_VP_NO_REG ? RSX_VP_NO_REG : 0;
@@ -34993,6 +35013,8 @@ static int GenerateCode(SourceLoc *loc, Scope *fScope, Symbol *program, int firs
 		fprintf(out, "TEMP RC;\n");
 	if(G.usedAddr)
 		fprintf(out, "ADDRESS A0;\n");
+	if(G.usedAddr > 1)
+		fprintf(out, "ADDRESS A1;\n");
 	for(i = 0; i < G.nlines; i++)
 		fprintf(out, "%s\n", G.lines[i]);
 	fprintf(out, "END\n");
