@@ -187,6 +187,8 @@ typedef struct VarInfo {
 	struct VarInfo *base;		/* set for a version made by RenameVersions: the variable it versions */
 	struct VarInfo *curVer;		/* RenameVersions: version live at the statement being walked */
 	int noRename;				/* a reference node is shared between versions: keep one register */
+	int runLocal;				/* FindRunLocals: no value of it goes from one straight run to another */
+	int runAt, runMask;			/* the run last seen naming it, the components written there so far */
 	expr *subst;			/* defined once by a cheap pure expression: uses regenerate it */
 	SourceLoc *substLoc;	/* where that definition was (for errors in it) */
 	int sunk;				/* subst: computed where it is read once (SinkSingleUses) */
@@ -258,6 +260,7 @@ static struct GenState {
 	BranchFix *fixes;
 	int nfixes, maxfixes;
 	int renameInLoop;				/* RenameVersions: the statement walked is inside a loop */
+	int renameRun;					/* the straight run it is in, counted from 1 */
 	int cur;						/* statement being generated */
 	VarInfo *vars;
 	VarInfo *varHash[1024];			/* the variables themselves, without the versions of them */
@@ -831,9 +834,9 @@ static void RenameRef(expr *e, VarInfo *b, int fullDef)
 		return;
 	if((b->nregs != 1 || TypeLen(b->type) == 0) && !IsMatrix(b->type, &len, &len2))
 		return;						/* arrays and structs keep one register range */
-	/* inside a loop a definition updates the version live at the loop, which the next iteration
-	   and the code after the loop read */
-	if(fullDef && !G.renameInLoop) {
+	/* inside a loop or an if a definition updates the version live before it, which the next iteration
+	   and the code after it read; not where no value goes that far (FindRunLocals) */
+	if(b->runLocal ? fullDef || b->runAt != G.renameRun : fullDef && !G.renameInLoop) {
 		ver = (VarInfo *) calloc(1, sizeof(VarInfo));
 		*ver = *b;
 		ver->base = b;
@@ -842,6 +845,7 @@ static void RenameRef(expr *e, VarInfo *b, int fullDef)
 		G.vars = ver;
 		b->curVer = ver;
 	}
+	b->runAt = G.renameRun;
 	SetNodeVersion(e, b->curVer ? b->curVer : b);
 }
 
@@ -905,11 +909,117 @@ static void RenameExpr(expr *e)
 	}
 }
 
+/* FindRunLocals: components comps of what e names are read. */
+static void RunRead(expr *e, int comps)
+{
+	VarInfo *v;
+
+	if(!e)
+		return;
+	if((v = PlainRefBase(e)) != NULL) {
+		if(v->runAt != G.renameRun || (comps & ~v->runMask))
+			v->runLocal = 0;
+		return;
+	}
+	switch(e->common.kind) {
+	case UNARY_N:
+		if(e->un.op == SWIZZLE_Z_OP && PlainRefBase(e->un.arg)) {
+			int i, n = SUBOP_GET_S2(e->un.subop), m = 0;
+
+			for(i = 0; i < (n ? n : 1); i++)
+				m |= 1 << ((SUBOP_GET_MASK(e->un.subop) >> (i * 2)) & 3);
+			RunRead(e->un.arg, m);
+		} else
+			RunRead(e->un.arg, 15);
+		break;
+	case BINARY_N:
+		RunRead(e->bin.left, 15);
+		RunRead(e->bin.right, 15);
+		break;
+	case TRINARY_N:
+		RunRead(e->tri.arg1, 15);
+		RunRead(e->tri.arg2, 15);
+		RunRead(e->tri.arg3, 15);
+		break;
+	default:
+		break;
+	}
+}
+
+/* The local a statement writes at least some components of, those in *mask; else NULL. */
+static VarInfo *RunWritten(expr *e, int *mask)
+{
+	VarInfo *v;
+	expr *l;
+	int i, n;
+
+	if(!e || e->common.kind != BINARY_N || !IsAssignOp(e->bin.op))
+		return NULL;
+	l = e->bin.left;
+	*mask = 15;
+	if((v = PlainRefBase(l)) != NULL) {
+		if(e->bin.op == ASSIGN_MASKED_KV_OP)
+			*mask = SUBOP_GET_MASK(e->bin.subop);
+		return v;
+	}
+	if((e->bin.op != ASSIGN_OP && e->bin.op != ASSIGN_V_OP) || l->common.kind != UNARY_N || l->un.op != SWIZZLE_Z_OP ||
+	   !(v = PlainRefBase(l->un.arg)))
+		return NULL;
+	n = SUBOP_GET_S2(l->un.subop);
+	for(i = *mask = 0; i < (n ? n : 1); i++)
+		*mask |= 1 << ((SUBOP_GET_MASK(l->un.subop) >> (i * 2)) & 3);
+	return v;
+}
+
+/*
+ * The locals no value of which goes from one straight run of code (up to a label, or to and with a
+ * branch) to another: in each run what is read of them was written there before. So are mostly those
+ * of inlined functions, which are the same variables in every copy of an unrolled loop's body: where
+ * that holds a loop or an if that stays a branch, as one version each took a register from the first
+ * copy to the last, and programs of 50 lines ran out of registers. Each run has its own versions of them.
+ */
+static void FindRunLocals(void)
+{
+	VarInfo *v;
+	expr *e;
+	int s, mask;
+
+	for(v = G.vars; v; v = v->next) {
+		v->runLocal = !G.fp && v->cls == VC_LOCAL;
+		v->runAt = v->runMask = 0;
+	}
+	if(G.fp)
+		return;				/* (their registers are allocated again, ReallocateTemps) */
+	G.renameRun = 1;
+	for(s = 0; s < G.nstmts; s++) {
+		if(G.info[s].kind == SK_LABEL)
+			G.renameRun++;
+		if(G.removed[s])
+			continue;
+		if(G.stmts[s]->commonst.kind == DISCARD_STMT)
+			RunRead(G.stmts[s]->discardst.cond, 15);
+		else if(G.stmts[s]->commonst.kind == RETURN_STMT)
+			RunRead(G.stmts[s]->returnst.exp, 15);
+		e = G.stmts[s]->commonst.kind == EXPR_STMT ? G.stmts[s]->exprst.exp : NULL;
+		if((v = RunWritten(e, &mask)) != NULL) {
+			RunRead(e->bin.right, 15);
+			v->runMask = (v->runAt == G.renameRun ? v->runMask : 0) | mask;
+			v->runAt = G.renameRun;
+			if(v->runMask == (1 << TypeLen(v->type)) - 1)
+				v->runMask = 15;
+		} else
+			RunRead(e, 15);			/* (a write to part of one by an index too: as if it read it) */
+		if(G.info[s].kind == SK_BRANCH)
+			G.renameRun++;
+	}
+}
+
 static void RenameVersions(void)
 {
 	VarInfo *v, **link;
 	int s;
 
+	FindRunLocals();
 	do {
 		/* drop the versions of an earlier attempt */
 		for(link = &G.vars; *link; ) {
@@ -919,6 +1029,7 @@ static void RenameVersions(void)
 				free(v);
 			} else {
 				v->curVer = NULL;
+				v->runAt = 0;
 				link = &v->next;
 			}
 		}
@@ -926,10 +1037,15 @@ static void RenameVersions(void)
 		G.nodeVer = NULL;
 		G.nodeVerCap = G.nodeVerCount = 0;
 		G.renameConflict = 0;
+		G.renameRun = 1;
 		for(s = 0; s < G.nstmts; s++) {
+			if(G.info[s].kind == SK_LABEL)
+				G.renameRun++;
 			G.renameInLoop = G.info[s].depth > 0;
 			if(!G.removed[s] && G.stmts[s]->commonst.kind == EXPR_STMT)
 				RenameExpr(G.stmts[s]->exprst.exp);
+			if(G.info[s].kind == SK_BRANCH)
+				G.renameRun++;
 		}
 		G.renameInLoop = 0;
 	} while(G.renameConflict);
@@ -4776,6 +4892,15 @@ static int IsFullDef(expr *e, VarInfo *v)
 	return Resolve(PlainRef(e->bin.left)) == v && !ReadsVar(e->bin.right, v);
 }
 
+/* Are statements a to b in one straight run (b may be the branch that ends it)? */
+static int InOneRun(int a, int b)
+{
+	for(; a < b; a++)
+		if(G.info[a].kind != SK_STMT || G.info[a + 1].kind == SK_LABEL)
+			return 0;
+	return 1;
+}
+
 /*
  * The allocator sees statement-granular live ranges of straight-line code. Across a loop's back
  * edge a variable stays live if it was live on entering the loop, or if an iteration can read the
@@ -4796,6 +4921,8 @@ static void ExtendLoopRanges(void)
 			for(v = G.vars; v; v = v->next) {
 				if(v->cls != VC_LOCAL || v->alias || v->subst || v->first < 0 ||
 				   v->last < L->top || v->first > L->bottom)
+					continue;
+				if(v->base && v->base->runLocal && InOneRun(v->first, v->last))
 					continue;
 				if(v->first < L->top || L->hasJump) {
 					/* live into the loop; or a break or continue skips code in between */
@@ -14725,6 +14852,21 @@ static int VpSourcesWritten(const RsxVpInsn *x, int a, int b)
 	return 0;
 }
 
+/* Does an instruction from a up to b (not b) write the address register source s is indexed with? */
+static int VpAddressWritten(const RsxVpSrc *s, int a, int b)
+{
+	VpUse r, w;
+
+	if(s->type != RSX_SRC_CONST || !s->rel)
+		return 0;
+	for(; a < b; a++) {
+		VpUses(&G.ucode[a], &r, &w);
+		if((w.m >> ((s->addrReg & 1) * 4 + (s->addrSwz & 3))) & 1)
+			return 1;
+	}
+	return 0;
+}
+
 /*
  * "MOV R0.xy, c[7]; MOV o[0], R0.xyxy": the readers of a copy read what it copied, where all of
  * them can, and the copy goes.
@@ -15612,6 +15754,8 @@ static int VpProductSum(int i, const char *start, const unsigned long long *live
 			for(k = 0; k < 4; k++)
 				if((VpSrcComps(&x, 2) >> k) & 1 && VpWritesTemp(&c[i], x.src[2].index, k))
 					return 0;
+		if(VpAddressWritten(&x.src[2], i, j))
+			return 0;
 		for(t = i + 1; t < j; t++) {
 			VpUses(&c[t], &r, &u);
 			if(UsesMeet(&wr, &r) || UsesMeet(&wr, &u) ||
@@ -15646,7 +15790,7 @@ static int VpScaleLast(int i, const char *start, const unsigned long long *live)
 		   (t = VpOnlyCopy(i, k, start, live)) >= 0)
 			break;
 	if(k == 2 || (j = VpOnlyReader(i, 3, &p, start, live)) < 0 || (c[j].vecOp != RSX_VEC_MUL && c[j].vecOp != RSX_VEC_MAD) ||
-	   c[j].src[p].abs)
+	   c[j].src[p].abs || VpAddressWritten(&c[i].src[1 - k], i, j))
 		return 0;
 	lit = VpCopyFor(t, &c[i].src[k], c[i].vec.mask, 0).src[0];
 	for(e = 0; e < 4; e++) {

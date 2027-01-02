@@ -2466,6 +2466,8 @@ static int IsSameCond(expr *a, expr *b)
 {
     int ii;
 
+    if (!a || !b) // the end of an argument list
+        return a == b;
     if (a->common.kind != b->common.kind)
         return 0;
     switch (a->common.kind) {
