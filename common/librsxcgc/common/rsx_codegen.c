@@ -10843,6 +10843,29 @@ static int NextGroup(const LVal *lv, int *done, Dest *d)
 	return 1;
 }
 
+/* o into an lvalue in several registers (matrix elements), under the n elements of CC if n >= 0. The
+   register o itself is in comes last: the others still read it ("m._m00_m10 = m._m01_m00") */
+static void MoveGroups(const LVal *lv, Operand o, int prec, int n)
+{
+	int done[MAX_ELEMS], own = 0;
+	Dest d, last;
+
+	memset(done, 0, sizeof(done));
+	while(NextGroup(lv, done, &d)) {
+		d.prec = prec;
+		if(n >= 0)
+			d = CondDest(d, n);
+		if(d.kind == o.kind && d.index == o.index) {
+			last = d;
+			own = 1;
+			continue;
+		}
+		Emit1("MOV", &d, o, SL_DEST);
+	}
+	if(own)
+		Emit1("MOV", &last, o, SL_DEST);
+}
+
 /* lhs = rhs for matrices, row by row; under cond if not NULL ("m@@(c) = X": "mul(X, v)" in an
    IF converted to conditional writes, its parameter copy) */
 static void GenMatrixCopy(expr *lhs, expr *rhs, expr *cond)
@@ -11008,17 +11031,14 @@ static void GenAssign(expr *e)
 		return;
 	}
 	o = Gen(rhs);
-	while(NextGroup(&lv, done, &d)) {
-		d.prec = PrecOf(lhs);
-		Emit1("MOV", &d, o, SL_DEST);
-	}
+	MoveGroups(&lv, o, PrecOf(lhs), -1);
 	Release(&o);
 }
 
 static void GenCondAssign(expr *e)
 {
 	LVal lv;
-	Dest d, dc;
+	Dest d;
 	Operand v;
 	int done[MAX_ELEMS], n;
 
@@ -11055,12 +11075,7 @@ static void GenCondAssign(expr *e)
 	}
 	v = Gen(e->tri.arg3);
 	n = GenCC(e->tri.arg2);
-	memset(done, 0, sizeof(done));
-	while(NextGroup(&lv, done, &d)) {
-		d.prec = PrecOf(e->tri.arg1);
-		dc = CondDest(d, n);
-		Emit1("MOV", &dc, v, SL_DEST);
-	}
+	MoveGroups(&lv, v, PrecOf(e->tri.arg1), n);
 	Release(&v);
 }
 
